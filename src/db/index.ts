@@ -1615,6 +1615,16 @@ function setUpDatabase(_db: Database.Database): void {
         );
       },
     },
+    {
+      version: 23,
+      description:
+        "idx_tasks_status_created_cover — the decompose task retrieval (a status list or the unfinished-only flag, with an optional created_at range, ORDER BY created_at DESC LIMIT ?) either searched a status index, read each matching row past the long text columns and sorted in a temp b-tree, or walked the creation-time index reading rows until the limit filled; the covering index answers it from the index alone",
+      up: (db) => {
+        db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_tasks_status_created_cover ON tasks(status, created_at, priority, title, task_id)",
+        );
+      },
+    },
   ];
   for (const m of SCHEMA_MIGRATIONS) {
     if (schemaVersion < m.version) {
@@ -1632,7 +1642,7 @@ function setUpDatabase(_db: Database.Database): void {
  * database this code has fully set up. Bump it with every appended migration
  * (index-readonly.test.ts pins it against a fresh initDatabase).
  */
-export const SCHEMA_MIGRATION_HEAD = 22;
+export const SCHEMA_MIGRATION_HEAD = 23;
 
 /**
  * Opens an EXISTING database read-only for an operator script that runs next to

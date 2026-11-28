@@ -240,11 +240,24 @@ export async function decomposeQuestion(
  * that specifically wants failed/cancelled work as signal uses `status_in`
  * instead, not `exclude_completed`.
  */
-const TERMINAL_TASK_STATUSES = [
+export const TERMINAL_TASK_STATUSES = [
   "completed",
   "completed_with_concerns",
   "cancelled",
   "failed",
+] as const;
+
+/**
+ * Non-terminal `tasks` statuses — work not yet finished. An angle with
+ * `exclude_completed: true` keeps rows whose status is in this list.
+ */
+export const NON_TERMINAL_TASK_STATUSES = [
+  "pending",
+  "classifying",
+  "queued",
+  "running",
+  "needs_context",
+  "blocked",
 ] as const;
 
 /** Default / ceiling row count when an angle omits / over-asks `limit`. */
@@ -284,7 +297,8 @@ type TaskEvidenceRow = {
  * boundaries map 1:1 onto real `tasks` columns —
  *   status_in        → status IN (...)
  *   date_from/to     → created_at >= / <=
- *   exclude_completed→ status NOT IN (completed, completed_with_concerns, cancelled)
+ *   exclude_completed→ status IN (NON_TERMINAL_TASK_STATUSES), which leaves out
+ *                      TERMINAL_TASK_STATUSES
  *   limit            → LIMIT min(limit ?? DEFAULT, MAX)
  * Newest-first. No LLM; pure SQL with bound parameters.
  */
@@ -295,37 +309,7 @@ export function retrieveTasksForBoundaries(
   const db = options.db ?? getDatabase();
   const retrievedAt = options.nowIso ?? new Date().toISOString();
 
-  const where: string[] = [];
-  const params: (string | number)[] = [];
-
-  if (boundaries.status_in && boundaries.status_in.length > 0) {
-    where.push(`status IN (${boundaries.status_in.map(() => "?").join(",")})`);
-    params.push(...boundaries.status_in);
-  }
-  if (boundaries.date_from) {
-    where.push("created_at >= ?");
-    params.push(boundaries.date_from);
-  }
-  if (boundaries.date_to) {
-    where.push("created_at <= ?");
-    params.push(boundaries.date_to);
-  }
-  if (boundaries.exclude_completed) {
-    where.push(
-      `status NOT IN (${TERMINAL_TASK_STATUSES.map(() => "?").join(",")})`,
-    );
-    params.push(...TERMINAL_TASK_STATUSES);
-  }
-
-  const limit = Math.min(
-    boundaries.limit ?? DEFAULT_ANGLE_LIMIT,
-    MAX_ANGLE_LIMIT,
-  );
-
-  const sql =
-    `SELECT task_id, title, status, priority, created_at FROM tasks` +
-    (where.length ? ` WHERE ${where.join(" AND ")}` : "") +
-    ` ORDER BY created_at DESC LIMIT ?`;
+  const { sql, params, limit } = buildTaskRetrieval(boundaries);
 
   const rows = db.prepare(sql).all(...params, limit) as TaskEvidenceRow[];
 
@@ -344,6 +328,48 @@ export function retrieveTasksForBoundaries(
     excerpt: `[${r.status}/${r.priority}] ${r.title}`,
     retrieved_at: retrievedAt,
   }));
+}
+
+/**
+ * The task retrieval statement for an angle's boundaries: the SQL text, its
+ * bound parameters in order, and the row limit, which is bound after them.
+ */
+export function buildTaskRetrieval(
+  boundaries: DecompositionAngle["boundaries"],
+): { sql: string; params: (string | number)[]; limit: number } {
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+
+  if (boundaries.status_in && boundaries.status_in.length > 0) {
+    where.push(`status IN (${boundaries.status_in.map(() => "?").join(",")})`);
+    params.push(...boundaries.status_in);
+  }
+  if (boundaries.date_from) {
+    where.push("created_at >= ?");
+    params.push(boundaries.date_from);
+  }
+  if (boundaries.date_to) {
+    where.push("created_at <= ?");
+    params.push(boundaries.date_to);
+  }
+  if (boundaries.exclude_completed) {
+    where.push(
+      `status IN (${NON_TERMINAL_TASK_STATUSES.map(() => "?").join(",")})`,
+    );
+    params.push(...NON_TERMINAL_TASK_STATUSES);
+  }
+
+  const limit = Math.min(
+    boundaries.limit ?? DEFAULT_ANGLE_LIMIT,
+    MAX_ANGLE_LIMIT,
+  );
+
+  const sql =
+    `SELECT task_id, title, status, priority, created_at FROM tasks` +
+    (where.length ? ` WHERE ${where.join(" AND ")}` : "") +
+    ` ORDER BY created_at DESC LIMIT ?`;
+
+  return { sql, params, limit };
 }
 
 /**
