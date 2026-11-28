@@ -151,16 +151,16 @@ export function getSignalCounts(
 // Maintenance
 // ---------------------------------------------------------------------------
 
+/** pruneOldSignals' delete; exported so its query plan is pinned. */
+export const PRUNE_OLD_SIGNALS_SQL =
+  "DELETE FROM signals WHERE collected_at < datetime('now', '-' || ? || ' days')";
+
 /** Prune signals older than N days. Returns deleted count. */
 export function pruneOldSignals(days: number = 30): number {
   const db = getDatabase();
   let changes = 0;
   writeWithRetry(() => {
-    const result = db
-      .prepare(
-        "DELETE FROM signals WHERE collected_at < datetime('now', '-' || ? || ' days')",
-      )
-      .run(days);
+    const result = db.prepare(PRUNE_OLD_SIGNALS_SQL).run(days);
     changes = result.changes;
   });
   return changes;

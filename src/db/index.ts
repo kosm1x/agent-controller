@@ -1585,6 +1585,36 @@ function setUpDatabase(_db: Database.Database): void {
         );
       },
     },
+    {
+      version: 20,
+      description:
+        "idx_tasks_status_completed_updated — the evolution-log task count (status IN the two completed states AND COALESCE(completed_at, updated_at) >= ?) read the whole tasks table, long text columns included; the covering index answers it from the index alone",
+      up: (db) => {
+        db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_tasks_status_completed_updated ON tasks(status, completed_at, updated_at)",
+        );
+      },
+    },
+    {
+      version: 21,
+      description:
+        "idx_signals_collected_at — pruneOldSignals (DELETE FROM signals WHERE collected_at < ?) read the whole signals table, text columns included; the index lets the delete search the old rows (getRecentSignals without a source or domain searches it too)",
+      up: (db) => {
+        db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_signals_collected_at ON signals(collected_at)",
+        );
+      },
+    },
+    {
+      version: 22,
+      description:
+        "idx_jarvis_files_path_updated — the KB re-index read of path and updated_at read the whole jarvis_files table, content column included; the covering index answers it from the index alone",
+      up: (db) => {
+        db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_jarvis_files_path_updated ON jarvis_files(path, updated_at)",
+        );
+      },
+    },
   ];
   for (const m of SCHEMA_MIGRATIONS) {
     if (schemaVersion < m.version) {
@@ -1602,7 +1632,7 @@ function setUpDatabase(_db: Database.Database): void {
  * database this code has fully set up. Bump it with every appended migration
  * (index-readonly.test.ts pins it against a fresh initDatabase).
  */
-export const SCHEMA_MIGRATION_HEAD = 19;
+export const SCHEMA_MIGRATION_HEAD = 22;
 
 /**
  * Opens an EXISTING database read-only for an operator script that runs next to

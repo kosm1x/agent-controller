@@ -12,6 +12,12 @@ import { getDatabase } from "../db/index.js";
 import { RITUALS_TIMEZONE } from "./config.js";
 import { fenceBegin, fenceEnd, renderVerbatimBlock } from "./verbatim-block.js";
 
+/** computeMetrics' task count; exported so its query plan is pinned. */
+export const EVOLUTION_LOG_TASK_COUNT_SQL = `SELECT COUNT(*) AS total,
+         COALESCE(SUM(status IN ('completed','completed_with_concerns')
+           AND COALESCE(completed_at, updated_at) >= ?), 0) AS completed
+       FROM tasks`;
+
 /**
  * Count today's conversations mechanically from the DB.
  * Conversations are stored with UTC timestamps; we compute the
@@ -69,12 +75,7 @@ function computeMetrics(): {
   const utcStart = `${mxDate} 06:00:00`;
 
   const tasks = db
-    .prepare(
-      `SELECT COUNT(*) AS total,
-         COALESCE(SUM(status IN ('completed','completed_with_concerns')
-           AND COALESCE(completed_at, updated_at) >= ?), 0) AS completed
-       FROM tasks`,
-    )
+    .prepare(EVOLUTION_LOG_TASK_COUNT_SQL)
     .get(utcStart) as { total: number; completed: number } | undefined;
 
   // Streak = consecutive MX days with >= 1 conversation, ending today;

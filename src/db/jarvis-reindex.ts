@@ -179,6 +179,9 @@ export function upsertFromDiskWrite(
   return isProjectRecordPath(rel) ? applyProjectRecord(rel, content) : undefined;
 }
 
+/** reindexJarvisKb's registry read; exported so its query plan is pinned. */
+export const REINDEX_REGISTRY_ROWS_SQL = "SELECT path, updated_at FROM jarvis_files";
+
 /**
  * Walk the mirror dir and upsert any FS-only .md files into jarvis_files.
  * Idempotent: if every FS file is already in the DB, returns drift=0 and
@@ -201,7 +204,7 @@ export function reindexJarvisKb(opts?: { kbRoot?: string }): ReindexResult {
   const db = getDatabase();
   const dbUpdatedAt = new Map(
     (
-      db.prepare("SELECT path, updated_at FROM jarvis_files").all() as Array<{
+      db.prepare(REINDEX_REGISTRY_ROWS_SQL).all() as Array<{
         path: string;
         updated_at: string;
       }>

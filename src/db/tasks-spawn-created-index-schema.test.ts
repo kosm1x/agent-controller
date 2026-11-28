@@ -45,10 +45,10 @@ const COVER_COLS = ["spawn_type", "created_at", "status", "title", "task_id"];
 const SINCE = "2026-08-10 00:00:00";
 
 describe("migration v19 — idx_tasks_spawn_created_cover (precedents lookup)", () => {
-  it("fresh DB: head is v19 with the index on (spawn_type, created_at, status, title, task_id)", () => {
+  it("fresh DB: head is v22 with the index on (spawn_type, created_at, status, title, task_id)", () => {
     initDatabase(":memory:");
     const db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(19);
+    expect(db.pragma("user_version", { simple: true })).toBe(22);
     expect(indexCols(db, "idx_tasks_spawn_created_cover")).toEqual(COVER_COLS);
   });
 
@@ -111,7 +111,7 @@ describe("migration v19 — idx_tasks_spawn_created_cover (precedents lookup)", 
     raw.close();
 
     initDatabase(tmpDbPath);
-    expect(getDatabase().pragma("user_version", { simple: true })).toBe(19);
+    expect(getDatabase().pragma("user_version", { simple: true })).toBe(22);
     expect(indexCols(getDatabase(), "idx_tasks_spawn_created_cover")).toEqual(COVER_COLS);
     closeDatabase();
 
@@ -119,7 +119,7 @@ describe("migration v19 — idx_tasks_spawn_created_cover (precedents lookup)", 
     pin.exec("PRAGMA user_version = 18;");
     pin.close();
     expect(() => initDatabase(tmpDbPath!)).not.toThrow();
-    expect(getDatabase().pragma("user_version", { simple: true })).toBe(19);
+    expect(getDatabase().pragma("user_version", { simple: true })).toBe(22);
     expect(indexCols(getDatabase(), "idx_tasks_spawn_created_cover")).toEqual(COVER_COLS);
   });
 });
