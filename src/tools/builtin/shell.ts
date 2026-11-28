@@ -10,7 +10,7 @@ import type { Tool } from "../types.js";
 import { homedir } from "os";
 import { dirname, resolve as resolvePath } from "path";
 import { fileURLToPath } from "url";
-import { validateShellCommand } from "./shell-check.js";
+import { checkShellCommand } from "./shell-check-runner.js";
 import {
   buildFlailingBlockMessage,
   checkFlailing,
@@ -370,7 +370,7 @@ RESTRICTIONS:
     }
 
     // Validate command before execution
-    const validation = validateShellCommand(command);
+    const validation = await checkShellCommand(command);
     if (!validation.allowed) {
       // Redact before logging: the journal must never hold plaintext keys that
       // an `export FOO_KEY="…"` command carried into shell_exec (H6).

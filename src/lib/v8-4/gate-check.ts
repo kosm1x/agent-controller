@@ -26,10 +26,10 @@ import { getDatabase } from "../../db/index.js";
 import { getJarvisKbRoot } from "../../db/jarvis-fs.js";
 import {
   pmShimMissing,
-  validateShellCommand,
   withAgentGithubEnv,
   withPmShimPath,
 } from "../../tools/builtin/shell.js";
+import { checkShellCommand } from "../../tools/builtin/shell-check-runner.js";
 import { redactSecrets } from "../../api/mcp-server/redact.js";
 import { redactAgentToken } from "../github-authority.js";
 import {
@@ -259,12 +259,13 @@ export async function runCheck(
     };
   }
   // Same guard as shell_exec — a check may not do what the tool may not do.
-  // A guard that throws has not judged the command: the check FAILS and the
+  // A guard that throws or rejects has not judged the command (in worker mode
+  // the runner rejects a check not judged in time): the check FAILS and the
   // gate stays closed, like a check that ran and failed — never an exception
   // that leaves the ledger unadjudicated.
-  let guard: ReturnType<typeof validateShellCommand>;
+  let guard: Awaited<ReturnType<typeof checkShellCommand>>;
   try {
-    guard = validateShellCommand(row.check_cmd, { cwd: opts.cwd });
+    guard = await checkShellCommand(row.check_cmd, { cwd: opts.cwd });
   } catch (err) {
     return {
       ok: false,

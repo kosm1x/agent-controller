@@ -1,7 +1,11 @@
 /**
  * Lock test: shell-check.ts, the shell tool's command text check, loads only a
  * fixed list of four files and the node builtins fs, path and os, and shell.ts
- * re-exports exactly its exported names. Text only: no scanned file is loaded.
+ * re-exports exactly its exported names. Its worker-thread entry and its
+ * runner each load that closure, themselves and the worker-threads builtin,
+ * and no `.ts` file under src other than the runner names the runner's arm or
+ * disarm function, leaving out test files, declaration files, `src/test-utils/`
+ * and `__fixtures__` folders. Text only: no scanned file is loaded.
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -14,6 +18,8 @@ import { buildImportGraph, type ImportGraph } from "../../test-utils/import-grap
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const CHECK = "src/tools/builtin/shell-check.ts";
 const SHELL = "src/tools/builtin/shell.ts";
+const WORKER = "src/tools/builtin/shell-check-worker.ts";
+const RUNNER = "src/tools/builtin/shell-check-runner.ts";
 const ALLOWED_FILES = [
   CHECK,
   "src/db/kb-root.ts",
@@ -155,6 +161,42 @@ describe("shell-check.ts loads without the rest of the shell tool", () => {
     expect(elements.map((e) => e.name.text).sort()).toEqual(wanted);
     const local = topLevelNames(shell);
     expect(wanted.filter((n) => local.has(n))).toEqual([]);
+  });
+});
+
+describe("the check's worker entry and its runner load the check's closure and the worker-threads builtin", () => {
+  let scanned: ImportGraph | undefined;
+  const repo = (): ImportGraph => {
+    scanned ??= buildImportGraph(REPO);
+    expect(scanned.files, "a start file is not in the graph").toEqual(expect.arrayContaining([WORKER, RUNNER]));
+    return scanned;
+  };
+  // A package finding without its line number: "<file> <specifier>".
+  const packages = (files: string[]): string[] => packageFindings(REPO, files).map((f) => f.replace(/:\d+ /, " "));
+
+  it("the worker entry's closure is the check's closure plus itself, and its one extra package is the worker-threads builtin", { timeout: 60_000 }, () => {
+    const files = closureOf(repo(), WORKER);
+    expect(files).toEqual([...ALLOWED_FILES, WORKER].sort());
+    expect(packages(files)).toEqual([`${WORKER} node:worker_threads`]);
+    expect(blindSpots(repo(), files)).toEqual([]);
+  });
+
+  it("the runner's closure is the check's closure plus itself, and its one extra package is the worker-threads builtin", () => {
+    const files = closureOf(repo(), RUNNER);
+    expect(files).toEqual([...ALLOWED_FILES, RUNNER].sort());
+    expect(packages(files)).toEqual([`${RUNNER} node:worker_threads`]);
+    expect(blindSpots(repo(), files)).toEqual([]);
+  });
+
+  it("neither imports shell.ts", () => {
+    expect(repo().edges.filter((e) => (e.from === WORKER || e.from === RUNNER) && e.to === SHELL)).toEqual([]);
+  });
+
+  it("no .ts file under src other than the runner names the arm or disarm function (test, declaration, test-utils and `__fixtures__` files left out)", () => {
+    const naming = repo().files.filter(
+      (file) => file !== RUNNER && /\b(?:armShellCheckWorker|disarmShellCheckWorker)\b/.test(readFileSync(join(REPO, file), "utf8")),
+    );
+    expect(naming).toEqual([]);
   });
 });
 

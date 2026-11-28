@@ -14,9 +14,15 @@ vi.mock("../../tools/builtin/shell.js", async (importOriginal) => {
   return {
     ...actual,
     pmShimMissing: (dir?: string) => shimProbe.missing ?? actual.pmShimMissing(dir),
-    validateShellCommand: (...a: Parameters<typeof actual.validateShellCommand>) => {
+  };
+});
+vi.mock("../../tools/builtin/shell-check-runner.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../tools/builtin/shell-check-runner.js")>();
+  return {
+    ...actual,
+    checkShellCommand: (...a: Parameters<typeof actual.checkShellCommand>) => {
       if (shimProbe.validatorThrows !== undefined) throw shimProbe.validatorThrows;
-      return actual.validateShellCommand(...a);
+      return actual.checkShellCommand(...a);
     },
   };
 });

@@ -60,6 +60,8 @@ describe("isImmutableCorePath", () => {
       "src/tools/builtin/code-editing.ts",
       "src/tools/builtin/shell.ts",
       "src/tools/builtin/shell-check.ts",
+      "src/tools/builtin/shell-check-runner.ts",
+      "src/tools/builtin/shell-check-worker.ts",
       "src/tools/builtin/write-guard.ts",
       "src/tools/builtin/write-boundary.ts",
       "src/tools/builtin/git.ts",
