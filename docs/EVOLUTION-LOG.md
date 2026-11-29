@@ -3901,3 +3901,159 @@ None detected.
 
 ### Research notes
 Still a steady-use phase with a 5-day streak. Milestone: QR delivery fully verified. Note: the memory_search and memory_reflect tools were not available in this run's tool set, so this entry draws on the day narrative and project list only; no recall data was used.
+
+## 2026-11-22
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 14 |
+| Total tasks | 4811 |
+| Conversations today | 4 (telegram: 4) |
+| Streak days | 6 |
+
+### Interactions summary
+Fede asked about the best-selling car brand of 2025 (Toyota, including China), then asked for the Liga MX calculator link and for it to be updated and refreshed weekly. Late in the day he asked for the agent-controller KB to be updated with the repo state. Shell and KB file edits were the main tools. The calculator was updated to 151 matches (cutoff 2026-11-22) and published, and `projects/agent-controller/history.md` got a new section.
+
+### What Jarvis learned
+No new patterns surfaced via memory_reflect today. The memory_search and memory_reflect tools were not available in this session, so this entry rests on the narrative and project list only. Fede keeps using Jarvis for quick factual lookups and for maintaining ongoing projects (Liga MX calculator, agent-controller).
+
+### Friction points
+The weekly automatic refresh Fede asked for on the calculator is not active yet. Jarvis gave the calculator link from memory without verifying it that day. The car-brand figures were not verified, and the narrative cuts that answer off.
+
+### Research notes
+The pattern is steady, project-oriented use over Telegram, with 4 conversations and a 6-day streak. Today's open item is the weekly calculator refresh, which is a request for recurring autonomy that has not been delivered yet.
+
+## 2026-11-23
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 22 |
+| Total tasks | 4818 |
+| Conversations today | 11 (telegram: 11) |
+| Streak days | 7 |
+
+### Interactions summary
+Fede worked in four blocks: hardening the masviviendanomenos site (removing LEEME.txt, security headers in Caddy), checking the bourgoing@eurekams.net mailbox and changing the EurekaMS footer text (commit 99217cf, not pushed), and several steps on "The Good Life" (removing the old "The Happy Life" name, a competitor landing analysis, and a first draft site). Shell execution, Stalwart inbox checks, KB edits and Google Docs replacement were the most used tools.
+
+### What Jarvis learned
+The mailbox name Fede gave (javier.bourgoing) did not match the real account (bourgoing@), so account names from Fede should be checked against the actual list before acting. When the shell-guard blocked rm, Jarvis used a reversible mv to /tmp, and Fede accepted that. Jarvis also stated plainly which checks it had not done (Google Doc not re-read, draft site not tested in a browser).
+
+### Friction points
+The shell-guard blocked rm, so a workaround was needed. The javier.bourgoing premise did not match the real account. The day-log entry for the Caddy headers request was cut off, so that outcome is not recorded. Several verifications were left incomplete (SMTP and external receipt, Doc re-read, browser test of the site).
+
+### Research notes
+Still in an early, task-oriented phase: Fede delegates multi-step operational work and Jarvis reports its own verification gaps openly. Memory_search and memory_reflect were not available as tools in this run, so no recall data was used. The entry is based on the day narrative and project_list. The Good Life moved meaningfully today, as did EurekaMS.
+
+## 2026-11-24
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 21 |
+| Total tasks | 4808 |
+| Conversations today | 8 (telegram: 8) |
+| Streak days | 8 |
+
+### Interactions summary
+Fede worked on three threads: three KB updates of Agent-Controller history from the repo, prep for the Soriana media-team meeting on 27-Nov (talking points from the pilot PPTX, saved to the azteca-tvpromo-compete KB with a weekly schedule and a results dashboard model added), and reorganizing The Good Life study listings (new Google Doc, four older files renamed "[OBSOLETO 2026-11-24]"). He also asked for the Soriana Caddy preview URL. Mostly KB writes, Drive operations and file reading.
+
+### What Jarvis learned
+Fede confirms finished deliverables with a short "Excelente" (three times today). He tends to ask for follow-on deliverables right after a save, and he wants old documents explicitly deprecated rather than left in place. Jarvis kept stating when saves were not re-read and when a source file had little content.
+
+### Friction points
+None detected.
+
+### Research notes
+Work is increasingly project-anchored (the KB is the shared memory across sessions), with routine KB-sync requests recurring several times a day. Steady-state collaboration phase; no new milestone crossed today.
+
+## 2026-11-25
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 25 |
+| Total tasks | 4801 |
+| Conversations today | 12 (telegram: 12) |
+| Streak days | 9 |
+
+### Interactions summary
+Fede's day centered on agent-controller KB maintenance (four appended `history.md` updates, plus a narration of the latest commit batch and a weekly progress report: 209 commits, 1109 files touched) and on @MexicoNecesario editorial work (calendar status, pending queue, a 23-tweet December calendar, and a replacement schedule). He also asked about Tailscale and using his local model remotely. Mostly KB file read/append operations and repo analysis.
+
+### What Jarvis learned
+Fede reverses instructions quickly: he first asked to queue unpublished tweets, then 10 minutes later asked to ignore them. He approves destructive steps (deleting the old schedule) when Jarvis flags the risk first, answering "Sí a todo". He also gives short positive feedback ("Excelente") on completed multi-step work.
+
+### Friction points
+- Instruction change on the unpublished-tweet queue (add, then ignore), which left the queue section orphaned in the Oct-Nov calendar.
+- The 23:09 KB update cited the path `projects/agent-control/history.md`, which differs from `projects/agent-controller/history.md`. It was not verified whether this was a real error.
+- The pending queue was saved without being re-read.
+
+### Research notes
+Still a high-frequency, task-oriented relationship: Jarvis does repeated KB upkeep and Fede delegates editorial pipelines end to end. Jarvis's habit of asking before an irreversible action (the schedule deletion) was accepted, which suggests trust is calibrated to risk.
+
+## 2026-11-26
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 55 |
+| Total tasks | 4819 |
+| Conversations today | 43 (telegram: 43) |
+| Streak days | 10 |
+
+### Interactions summary
+Work alternated between The Good Life (site v1/v2, official logo, Brand Framework, KB rename/merge, project registered in the DB) and TMN/Soriana (6-week pauta, dashboard, 5-slide deck, meeting points for Fri 27-Nov). Fede also asked for research on chlorine dioxide, the Mexican bottled-water market with Danone Bonafont ideas (Google Docs shared with Javier), and an NFL rule. Tools used most: shell/file checks, Caddy previews, Google Docs/Slides/Sheets and web search.
+
+### What Jarvis learned
+Fede approves with short confirmations ("Procede", "Si a todo", "Excelente") before destructive or sharing actions. He corrects the palette when it is off-brand (TMN palette was wrong on the first pass). Ambiguous rename messages were handled by asking for confirmation before acting.
+
+### Friction points
+Wiley, SciELO, PubMed and Europe PMC blocked full-text reads, so opinions rested on abstracts only. Most web changes (site, dashboard, mobile layout) were not checked in a browser or on a phone. The wrong TMN palette needed a correction round, and several actions needed extra confirmations. The Sheet of plans and costs has no creation confirmed in the log. Memory recall also returned older items (e.g. the Aura Estrategia sign-out request, whose fix was never applied), and these are not part of today's narrative.
+
+### Research notes
+Heavy multi-project day with a confirm-then-execute pattern, which suggests a maturing collaboration with a high-trust delegation style. Verification gaps (visual checks, blocked sources) remain the main recurring weakness.
+
+## 2026-11-27
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 24 |
+| Total tasks | 4809 |
+| Conversations today | 9 (telegram: 9) |
+| Streak days | 11 |
+
+### Interactions summary
+The day centered on the masviviendanomenos project. Fede had Jarvis analyze a flyer-distribution annex (Anexo B-1, 52,000 flyers over 4 days), build and refine a "volantes entregados" counter with a daily 5 pm refresh schedule, and pull GoatCounter visit totals (104 visits since Nov 13). A brief afternoon request asked for the Soriana dashboard link in Caddy. Mostly shell/HTTPS checks and site edits.
+
+### What Jarvis learned
+Fede prefers minimal, uncluttered UI: a single number with the legend "xxx volantes entregados", no goal figure, no red strip, and no mobile obstruction. When a tool is blocked by a login wall, he expects Jarvis to use the stored credentials once he says so. He also double-checks surprising numbers (low visit count) against a second source.
+
+### Friction points
+Fede corrected the first counter (it showed the goal and a second number). He then asked for a mobile fix and removal of the red strip that Jarvis had left. Jarvis did not query GoatCounter until Fede told it to use the credentials. No visual change was checked in a browser, only over HTTPS. Today's recall search returned only older, unrelated memories, so this entry relies on the day narrative.
+
+### Research notes
+Still an early co-evolution phase: Fede is steering through iterative corrections, and Jarvis is not yet anticipating his UI preferences or credential use. The 11-day streak is a continuity milestone.
+
+## 2026-11-28
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 10 |
+| Total tasks | 4808 |
+| Conversations today | 1 (telegram: 1) |
+| Streak days | 12 |
+
+### Interactions summary
+One Telegram exchange at 11:29 CDMX: Fede asked Jarvis to update the Agent-Controller KB with the repo state. Jarvis appended an "Update 2026-11-28 11:35 CDMX" section to `projects/agent-controller/history.md` and re-read the file tail to verify. It reported HEAD `9c20bd62` matching origin/main, 29 commits since `622635ea`, and production at `06794081`. The summary rests on commit titles only, with no diffs read and no tests run. The logged reply was cut off, so the production detail is unconfirmed.
+
+### What Jarvis learned
+No new patterns detected — still in cold start phase. Fede keeps using Jarvis to keep project KB history in sync with repo state. Jarvis's append-then-verify habit and its statement of what it did not check are consistent with earlier days.
+
+### Friction points
+None detected. The only caveat is that the logged reply was truncated.
+
+### Research notes
+Low-activity day: one exchange, one KB-maintenance task, with agent-controller the only project that moved. The memory recall for "user interactions" returned only older items (Good Life, Blueflint, mn-web, Soriana), none from today.
