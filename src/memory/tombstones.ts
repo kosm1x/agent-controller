@@ -163,6 +163,9 @@ export function silencedBy(
   return undefined;
 }
 
+/** pruneTombstones' witnesses from the last run that finished judging its candidates, for that run's database handle: tombstone id → the id of the bank row that kept it. */
+let witnessMemo: { db: object; map: Map<number, number> } | null = null;
+
 /**
  * Tombstone retention (queue 4bo (a), ruled 2026-11-08): no count cap; a
  * tombstone lives until what it silences is gone. It is deleted when both hold:
@@ -176,9 +179,21 @@ export function silencedBy(
  *
  * Recall-neutral by construction. Runs nightly inside pruneExpiredFacts'
  * transaction, after its DELETE. Mode `off` runs no statement. Never throws;
- * returns the count deleted. One bank scan (rows older than the newest
- * candidate), each row's tokens looked up in a first-token index of the
- * candidates' terms.
+ * returns the count deleted.
+ *
+ * A candidate (a tombstone whose fact row is gone) with terms is kept when a
+ * bank row is silenced by it. The run remembers that row's id (the witness;
+ * in process memory, together with the database handle of that run), and the
+ * next run, when it is on the same handle as the last one, first reads that
+ * one row again by id and bank and judges it with silencedBy: still silenced,
+ * the candidate is kept and leaves the scan. The candidates left open (no
+ * witness, or a witness that no longer holds) go through a bank scan of the
+ * rows older than the newest open candidate, each row's tokens looked up in a
+ * first-token index of the open candidates' terms; the scan stops once no open
+ * candidate is left. A witness can only keep a tombstone, not delete one. The
+ * memo is lost at a restart and replaced when the prune runs on another
+ * handle: a run with no memo for its handle has no witness, and its scan
+ * covers every candidate with terms.
  */
 export function pruneTombstones(): number {
   const mode = tombstoneMode();
@@ -194,10 +209,24 @@ export function pruneTombstones(): number {
         .all() as TombstoneRow[]
     ).map(toTombstone);
     const doomed = new Set(orphans.map((t) => t.id));
+    const witnesses = new Map<number, number>();
+    const memo = witnessMemo?.db === db ? witnessMemo.map : null;
+    const byId = memo && db.prepare("SELECT content, created_at FROM conversations WHERE id = ? AND bank = ?");
+    for (const t of orphans) {
+      const rowId = memo?.get(t.id);
+      if (!byId || rowId === undefined) continue;
+      const row = byId.get(rowId, TOMBSTONE_BANK) as { content: string; created_at: string } | undefined;
+      if (row && silencedBy(row, [t])) {
+        doomed.delete(t.id);
+        witnesses.set(t.id, rowId);
+      }
+    }
     const byFirst = new Map<string, Tombstone[]>();
     let newest = "";
+    let open = 0;
     for (const t of orphans) {
-      if (t.terms.length === 0) continue;
+      if (t.terms.length === 0 || !doomed.has(t.id)) continue;
+      open++;
       if (t.createdAt > newest) newest = t.createdAt;
       for (const run of t.terms) {
         const bucket = byFirst.get(run[0]) ?? [];
@@ -205,10 +234,10 @@ export function pruneTombstones(): number {
         byFirst.set(run[0], bucket);
       }
     }
-    if (byFirst.size > 0) {
+    if (open > 0) {
       const rows = db
-        .prepare("SELECT content, created_at FROM conversations WHERE bank = ? AND created_at < ?")
-        .iterate(TOMBSTONE_BANK, newest) as IterableIterator<{ content: string; created_at: string }>;
+        .prepare("SELECT id, content, created_at FROM conversations WHERE bank = ? AND created_at < ?")
+        .iterate(TOMBSTONE_BANK, newest) as IterableIterator<{ id: number; content: string; created_at: string }>;
       for (const row of rows) {
         const left = new Set<Tombstone>();
         for (const tok of new Set(ftsTokens(row.content))) {
@@ -217,9 +246,13 @@ export function pruneTombstones(): number {
         for (let t = silencedBy(row, [...left]); t; t = silencedBy(row, [...left])) {
           doomed.delete(t.id);
           left.delete(t);
+          witnesses.set(t.id, row.id);
+          open--;
         }
+        if (open === 0) break;
       }
     }
+    witnessMemo = { db, map: witnesses };
     if (doomed.size > 0) {
       const del = db.prepare("DELETE FROM memory_tombstones WHERE id = ?");
       writeWithRetry(() => {
