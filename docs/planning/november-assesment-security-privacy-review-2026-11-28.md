@@ -86,7 +86,7 @@ Considered and **not** recommended: asking before every call of the command tool
 No ruling needed. Each batch goes through the usual sequence: builder, separate review, docs, commit, CI.
 
 ### Batch S-A — Copies as protected as the originals
-Backup and bundle scripts write files that only the owner can read; the existing files are tightened by one operator line. The offsite pull logs in as the owner, so it is not affected (established by reading who collects the files). Status 2026-11-28: the scripts part landed as `4437ea29`.
+Backup and bundle scripts write files that only the owner can read; the existing files are tightened by one operator line. The offsite pull logs in as the owner, so it is not affected (established by reading who collects the files). Status 2026-11-28: the scripts part landed as `4437ea29`. Status 2026-12-02: the operator ran the line for the existing files; read back, both backup folders and every file directly in them are readable by the owner only.
 
 ### Batch S-B — What the agent may write and what runs later
 The write rules are extended to the places whose content is executed later; files the approval and credential logic hinges on join the protected list; one limit that is stated to the model but not enforced is settled either way. Status 2026-11-28: the batch is split into pieces built one at a time; the first five landed as `296802d3`, `39f99809`, `290575ef`, `75504dbc` and `79d0c1de`. Two of its items need a decision each; they are put after the ruling list.
