@@ -279,7 +279,7 @@ const wasRetried = (rows: Attempt[]): boolean =>
  * in flight). Re-arm for a ritual that has a failed attempt today, no
  * completed one and no re-run yet; the check re-reads the rows when it fires.
  * Not `market-morning-scan`: a boot can be hours late and its output is
- * titled "pre-mercado" — the in-process +20 min retry (08:20 ET) still runs.
+ * titled "pre-mercado" — the in-process +20 min retry (08:34 ET) still runs.
  */
 function armRetryCheckAtBoot(ritual: RitualDefinition): void {
   if (ritual.id === "market-morning-scan") return;
@@ -440,7 +440,7 @@ export function startRitualScheduler(): void {
     }
 
     // Allow per-ritual timezone override (F9 market rituals use
-    // America/New_York so 8:00 AM / 4:30 PM align with NYSE hours across DST).
+    // America/New_York so their fire times align with NYSE hours across DST).
     const tz = ritual.timezone ?? RITUALS_TIMEZONE;
     // Catch at the cron boundary: throws BEFORE the submitTask try/catch
     // inside executeRitual (alreadyRanToday DB read hitting SQLITE_BUSY,
@@ -581,10 +581,10 @@ export async function pruneOldTags(): Promise<void> {
 
 /** Autonomous improvement — detects issues, creates fix branch + PR. */
 function scheduleAutonomousImprovement(): void {
-  // 1:30 AM Tue/Thu/Sat — right after overnight tuning (1:00 AM)
+  // 1:36 AM Tue/Thu/Sat — after overnight tuning (1:08 AM)
   const job = scheduleCron(
     "autonomous-improvement",
-    "30 1 * * 2,4,6",
+    "36 1 * * 2,4,6",
     async () => {
       try {
         // SG5: Create pre-cycle snapshot tag
@@ -614,16 +614,16 @@ function scheduleAutonomousImprovement(): void {
   );
   scheduledJobs.push(job);
   console.log(
-    `[rituals] autonomous-improvement: scheduled (30 1 * * 2,4,6, tz=${RITUALS_TIMEZONE})`,
+    `[rituals] autonomous-improvement: scheduled (36 1 * * 2,4,6, tz=${RITUALS_TIMEZONE})`,
   );
 }
 
 /** Mechanical KB backup — no LLM, just pushes jarvis_files to Postgres. */
 function scheduleKbBackup(): void {
-  // 10:30 PM daily — right after nightly close
+  // 10:36 PM daily
   const job = scheduleCron(
     "kb-backup",
-    "30 22 * * *",
+    "36 22 * * *",
     async () => {
       try {
         const { syncKbToRemote } = await import("../db/kb-backup.js");
@@ -640,7 +640,7 @@ function scheduleKbBackup(): void {
   );
   scheduledJobs.push(job);
   console.log(
-    `[rituals] kb-backup: scheduled (30 22 * * *, tz=${RITUALS_TIMEZONE})`,
+    `[rituals] kb-backup: scheduled (36 22 * * *, tz=${RITUALS_TIMEZONE})`,
   );
 }
 
@@ -654,11 +654,11 @@ function scheduleKbBackup(): void {
  * never-committed days. See feedback_evolution_log_truncation.
  */
 function scheduleEvolutionLogCommit(): void {
-  // Sunday 3:00 AM MX — after Saturday's 23:59 evolution-log entry, before the
+  // Sunday 3:13 AM MX — after Saturday's 23:59 evolution-log entry, before the
   // Sunday morning rituals.
   const job = scheduleCron(
     "evolution-log-commit",
-    "0 3 * * 0",
+    "13 3 * * 0",
     async () => {
       try {
         const result = await commitEvolutionLogIfDirty();
@@ -676,7 +676,7 @@ function scheduleEvolutionLogCommit(): void {
   );
   scheduledJobs.push(job);
   console.log(
-    `[rituals] evolution-log-commit: scheduled (0 3 * * 0, tz=${RITUALS_TIMEZONE})`,
+    `[rituals] evolution-log-commit: scheduled (13 3 * * 0, tz=${RITUALS_TIMEZONE})`,
   );
 }
 
@@ -870,10 +870,10 @@ function scheduleStaleArtifactPrune(): void {
 
 /** CCP7: Memory consolidation — prune stale/duplicate memories. */
 function scheduleMemoryConsolidation(): void {
-  // 2:30 AM Tue/Thu/Sat — after overnight tuning (1:00 AM)
+  // 2:36 AM Tue/Thu/Sat — after overnight tuning (1:08 AM)
   const job = scheduleCron(
     "memory-consolidation",
-    "30 2 * * 2,4,6",
+    "36 2 * * 2,4,6",
     async () => {
       try {
         const { runConsolidation } = await import("../memory/consolidation.js");
@@ -890,16 +890,16 @@ function scheduleMemoryConsolidation(): void {
   );
   scheduledJobs.push(job);
   console.log(
-    `[rituals] memory-consolidation: scheduled (30 2 * * 2,4,6, tz=${RITUALS_TIMEZONE})`,
+    `[rituals] memory-consolidation: scheduled (36 2 * * 2,4,6, tz=${RITUALS_TIMEZONE})`,
   );
 }
 
 /** Weekly diff digest — SG1 safeguard. Summarizes autonomous activity. */
 function scheduleDiffDigest(): void {
-  // Sunday 8 PM — same timezone as weekly review
+  // Sunday 8:18 PM — same timezone as weekly review
   const job = scheduleCron(
     "diff-digest",
-    "0 20 * * 0",
+    "18 20 * * 0",
     async () => {
       try {
         const { executeDiffDigest } = await import("./diff-digest.js");
@@ -916,7 +916,7 @@ function scheduleDiffDigest(): void {
   );
   scheduledJobs.push(job);
   console.log(
-    `[rituals] diff-digest: scheduled (0 20 * * 0, tz=${RITUALS_TIMEZONE})`,
+    `[rituals] diff-digest: scheduled (18 20 * * 0, tz=${RITUALS_TIMEZONE})`,
   );
 }
 
@@ -980,13 +980,13 @@ function scheduleHindsightCostPull(): void {
 /**
  * §17 no-verdict reminder — V8.5 Phase 4.6. Mechanical (no LLM): if the
  * delivered brief is still `pending` (no whole-message sirve/descarta) by
- * 20:00 MX, send ONE reminder with the exact reply vocabulary. Send-once
+ * 20:13 MX, send ONE reminder with the exact reply vocabulary. Send-once
  * guard + zero-delivery stance live in runNoVerdictReminder.
  */
 function scheduleNoVerdictReminder(): void {
   const job = scheduleCron(
     "no-verdict-reminder",
-    "0 20 * * *",
+    "13 20 * * *",
     async () => {
       try {
         const { runNoVerdictReminder } =
@@ -1004,7 +1004,7 @@ function scheduleNoVerdictReminder(): void {
   );
   scheduledJobs.push(job);
   console.log(
-    `[rituals] no-verdict-reminder: scheduled (0 20 * * *, tz=${RITUALS_TIMEZONE})`,
+    `[rituals] no-verdict-reminder: scheduled (13 20 * * *, tz=${RITUALS_TIMEZONE})`,
   );
 }
 

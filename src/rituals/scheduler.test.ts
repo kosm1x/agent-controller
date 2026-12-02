@@ -213,15 +213,18 @@ describe("startRitualScheduler", () => {
     expect(mockSchedule.mock.calls.some((c) => c[0] === "45 2 * * *")).toBe(
       true,
     );
-    // weekly-review (re-enabled 2026-11-08) fires Sunday 20:00 MX, beside
-    // the diff digest on the same slot.
-    const sunday20 = mockSchedule.mock.calls.filter((c) => c[0] === "0 20 * * 0");
-    expect(sunday20).toHaveLength(2);
-    for (const c of sunday20) {
-      expect(c[2]).toEqual(expect.objectContaining({ timezone: "America/Mexico_City" }));
-    }
+    // weekly-review (re-enabled 2026-11-08) fires Sunday 20:16 MX, the diff
+    // digest Sunday 20:18 MX.
+    const weeklyReview = mockSchedule.mock.calls.filter((c) => c[2]?.name === "weekly-review");
+    expect(weeklyReview).toHaveLength(1);
+    expect(weeklyReview[0][0]).toBe("16 20 * * 0");
+    expect(weeklyReview[0][2]).toEqual(expect.objectContaining({ timezone: "America/Mexico_City" }));
+    const diffDigest = mockSchedule.mock.calls.filter((c) => c[2]?.name === "diff-digest");
+    expect(diffDigest).toHaveLength(1);
+    expect(diffDigest[0][0]).toBe("18 20 * * 0");
+    expect(diffDigest[0][2]).toEqual(expect.objectContaining({ timezone: "America/Mexico_City" }));
     // The §17 reminder must run in the evening, MX time (V8.5 4.6).
-    expect(mockSchedule.mock.calls.some((c) => c[0] === "0 20 * * *")).toBe(
+    expect(mockSchedule.mock.calls.some((c) => c[0] === "13 20 * * *")).toBe(
       true,
     );
   });
@@ -882,7 +885,7 @@ describe("task templates", () => {
     });
     try {
       const d = createWeeklyReview("2026-11-08").description;
-      // Run date: its narrative is written at 23:30, after the 20:00 run.
+      // Run date: its narrative is written at 23:32, after the 20:16 run.
       expect(d).toContain("contenido de logs/day-logs/2026-11-08.md");
       expect(d).toContain("⟦BEGIN DAY-LOG 2026-11-08");
       expect(d).toMatch(/2026-11-05: SIN REGISTRO/);
@@ -899,7 +902,7 @@ describe("task templates", () => {
   });
 
   // Audit R1 W1: the cap applies to a narrative block too, and to the run
-  // date's raw log (the day most likely to be long at 20:00).
+  // date's raw log (the day most likely to be long at 20:16).
   it("weekly review caps an over-long NARRATIVE and the run date's raw log", () => {
     const big = "- [10:00:00] **USER**: x\n".repeat(10_000); // 250k chars
     mockGetFile.mockImplementation((path: string) => {

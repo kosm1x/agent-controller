@@ -108,6 +108,8 @@ describe("runNoVerdictReminder", () => {
     const text = send.mock.calls[0][0];
     expect(text).toContain('"sirve"');
     expect(text).toContain('"descarta"');
+    // Both clock times name the morning brief's default start.
+    expect(text.match(/\b06:12\b/g) ?? []).toHaveLength(2);
 
     // Send-once guard: a second invocation (restart, manual run) is a no-op.
     const second = await runNoVerdictReminder({ send, now: NOW_IN_WINDOW });

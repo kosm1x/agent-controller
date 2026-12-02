@@ -36,14 +36,14 @@ import { noteJobFailure } from "../../observability/failure-counters.js";
 const S3_TIMEZONE = RITUALS_TIMEZONE;
 
 const CRON_BY_CADENCE: Record<Exclude<Cadence, "on_event">, string> = {
-  // Top of hour. Matches spec §7 "hourly: top of hour".
-  hourly: "0 * * * *",
-  // 00:00, 04:00, 08:00, 12:00, 16:00, 20:00.
-  every_4h: "0 0,4,8,12,16,20 * * *",
-  // 03:00 (low-traffic window).
-  nightly: "0 3 * * *",
-  // Sunday 04:00.
-  weekly: "0 4 * * 0",
+  // Minute 11 of every hour.
+  hourly: "11 * * * *",
+  // 00:12, 04:12, 08:12, 12:12, 16:12, 20:12.
+  every_4h: "12 0,4,8,12,16,20 * * *",
+  // 03:12 (low-traffic window).
+  nightly: "12 3 * * *",
+  // Sunday 04:13.
+  weekly: "13 4 * * 0",
 };
 
 const scheduledJobs: ScheduledTask[] = [];
@@ -110,7 +110,7 @@ export function stopS3CronJobs(): void {
  * Exported for tests + for `mc-ctl drift run <cadence>` manual triggering.
  *
  * R1-W4 concurrent-tick race: not currently mutex-protected. Two cron jobs
- * can overlap at top-of-hour (hourly + every_4h fire at 00:00 / 04:00 / etc.)
+ * can overlap (hourly + every_4h start one minute apart at 00 / 04 / etc.)
  * AND a slow tick can re-enter if it exceeds its cadence interval. The
  * read+detect+write trio `loadRecentUnbundledAlerts → detectBursts →
  * persistBurstBundle` is not transactional across phases. Worst case: two

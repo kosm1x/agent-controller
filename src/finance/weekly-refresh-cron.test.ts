@@ -32,11 +32,11 @@ describe("weekly-refresh-cron", () => {
     mockSchedule.mockClear();
   });
 
-  it("registers a daily 09:00 New York pass through scheduleCron", () => {
+  it("registers a daily 09:13 New York pass through scheduleCron", () => {
     registerWeeklyRefreshCron(log);
     expect(mockSchedule).toHaveBeenCalledWith(
       "weekly-bars-refresh",
-      "0 9 * * *",
+      "13 9 * * *",
       expect.any(Function),
       { timezone: "America/New_York" },
     );

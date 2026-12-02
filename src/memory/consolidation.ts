@@ -2,7 +2,7 @@
  * CCP7: Memory Consolidation Cycle — 4-phase overnight process.
  *
  * Reduces memory noise by pruning stale, low-tier entries.
- * Runs after overnight tuning (2:30 AM Tue/Thu/Sat).
+ * Runs after overnight tuning (2:36 AM Tue/Thu/Sat).
  *
  * Phases:
  * 1. Orient — count entries by bank/tier/age

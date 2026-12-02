@@ -18,8 +18,8 @@ import { recordRitualFailure } from "../rituals/ritual-failure.js";
 import { formatSeedResult, refreshWeeklyWatchlist } from "./watchlist-seed.js";
 
 const REFRESH_TIMEZONE = "America/New_York";
-// 09:00 New York, daily (see header).
-const REFRESH_CRON = "0 9 * * *";
+// 09:13 New York, daily (see header).
+const REFRESH_CRON = "13 9 * * *";
 
 let scheduledJob: ScheduledTask | null = null;
 

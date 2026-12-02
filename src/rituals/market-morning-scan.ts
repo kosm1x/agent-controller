@@ -1,7 +1,7 @@
 /**
  * F9 — Market morning scan ritual.
  *
- * Fires 8:00 AM America/New_York on NYSE trading days (weekdays, non-holiday).
+ * Fires 8:14 AM America/New_York on NYSE trading days (weekdays, non-holiday).
  * Surfaces pre-market intelligence: macro regime, alpha weights, ship_gate
  * status, paper portfolio mark-to-market, overnight signals. Read-only — does
  * NOT call paper_rebalance (per plan §D-A).

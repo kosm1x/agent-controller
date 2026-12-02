@@ -1,8 +1,8 @@
 /**
  * v7.7 Spine 5 Bundle 2 — Conway Pattern 2 cohort roll-up cron.
  *
- * Re-derives the self-defining cohort once per day at 05:00 Mexico City —
- * before the 06:00 morning-brief window, so V8.1's briefing reads a fresh
+ * Re-derives the self-defining cohort once per day at 05:08 Mexico City —
+ * before the 06:12 morning-brief window, so V8.1's briefing reads a fresh
  * cohort. The roll-up itself (`rollUpCohort`) is deterministic and cheap
  * (a few SQL aggregations, no LLM), so daily is ample.
  *
@@ -21,9 +21,9 @@ import { noteJobFailure } from "../observability/failure-counters.js";
 // Derive from the env-overridable canonical value — a hardcoded literal here
 // would silently split this cron from the rituals if RITUALS_TIMEZONE is set.
 const ROLLUP_TIMEZONE = RITUALS_TIMEZONE;
-// 05:00 Mexico City daily — ahead of the morning brief, offset from the
+// 05:08 Mexico City daily — ahead of the morning brief, offset from the
 // skill test sweep (02/08/14/20) to spread CPU load.
-const ROLLUP_CRON = "0 5 * * *";
+const ROLLUP_CRON = "8 5 * * *";
 
 let scheduledJob: ScheduledTask | null = null;
 

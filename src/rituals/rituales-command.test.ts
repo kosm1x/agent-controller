@@ -100,7 +100,7 @@ describe("listRitualEntries", () => {
     expect(post.next?.toISOString()).toBe("2026-08-25T18:00:00.000Z");
     const mm = entries.find((e) => e.id === "market-morning-scan")!;
     expect(mm.timezone).toBe("America/New_York");
-    expect(mm.next?.toISOString()).toBe("2026-08-25T12:00:00.000Z"); // 08:00 EDT
+    expect(mm.next?.toISOString()).toBe("2026-08-25T12:14:00.000Z"); // 08:14 EDT
     const quim = entries.find((e) => e.id === "cbd14c88-quim")!;
     expect(quim.active).toBe(false);
     expect(quim.next).toBeNull();
@@ -144,9 +144,9 @@ describe("handleRitualesCommand", () => {
   it("list renders every entry with state and the help line", () => {
     const out = handleRitualesCommand("/rituales", NOW)!;
     expect(out.startsWith("🗓 Rituales (hora MX)")).toBe(true);
-    expect(out).toContain("1. Signal intelligence — diario 06:00 → ");
+    expect(out).toContain("1. Signal intelligence — diario 06:08 → ");
     expect(out).toContain("Química Básica — Tarjeta — diario 13:00 PAUSADO");
-    expect(out).toContain("L-V 08:00 NY");
+    expect(out).toContain("L-V 08:14 NY");
     expect(out).toContain("/rituales silencio hasta <hora>");
     expect(out).not.toContain("Silencio hasta");
   });
@@ -156,7 +156,7 @@ describe("handleRitualesCommand", () => {
       "Pausado: Signal intelligence. Reanuda con /rituales reanuda Signal intelligence.",
     );
     expect(isRitualPaused("signal-intelligence")).toBe(true);
-    expect(handleRitualesCommand("/rituales", NOW)).toContain("1. Signal intelligence — diario 06:00 PAUSADO");
+    expect(handleRitualesCommand("/rituales", NOW)).toContain("1. Signal intelligence — diario 06:08 PAUSADO");
     expect(handleRitualesCommand("/rituales reanuda signal", NOW)).toBe("Reanudado: Signal intelligence.");
     expect(isRitualPaused("signal-intelligence")).toBe(false);
 

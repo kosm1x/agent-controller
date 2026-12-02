@@ -1,6 +1,6 @@
 /**
  * Daily retention cron for tasks/runs (see retention.ts for the policy).
- * 04:30 local — after the nightly backups' usual window, before the 06:00
+ * 04:36 local — after the nightly backups' usual window, before the morning
  * briefing. Same defensive shape as runners/checkpoint-prune-cron.ts: the
  * node-cron scheduler must never see an unhandled exception.
  */
@@ -14,7 +14,7 @@ import { RITUALS_TIMEZONE } from "../rituals/config.js";
 import { errMsg } from "../lib/err-msg.js";
 import { noteJobFailure } from "../observability/failure-counters.js";
 
-const RETENTION_CRON = "30 4 * * *";
+const RETENTION_CRON = "36 4 * * *";
 
 let scheduledJob: ScheduledTask | null = null;
 

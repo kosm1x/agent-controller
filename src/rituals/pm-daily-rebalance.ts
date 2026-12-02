@@ -1,7 +1,7 @@
 /**
  * PM daily rebalance ritual (F8.1c).
  *
- * Fires daily at 06:00 America/New_York (weekends included — prediction
+ * Fires daily at 07:12 in the ritual time zone (weekends included — prediction
  * markets don't follow the equity calendar). Submitted to the fast runner
  * as a scoped tool-loop:
  *

@@ -3,7 +3,7 @@
  *
  * Verdict capture is live (explicit whole-message `sirve`/`descarta`,
  * promote.ts) but the V8.1 §13 promote-rate check only accrues when the operator
- * actually rules on the 06:00 brief — an unanswered brief expires silently at
+ * actually rules on the 06:12 brief — an unanswered brief expires silently at
  * 24h and the check's ruled-only denominator never grows. This sends ONE
  * evening reminder for a delivered brief that is still `pending`, referencing
  * the brief and the exact reply vocabulary.
@@ -12,7 +12,7 @@
  * reminder now serves §13 alone — still worth sending: an unruled brief leaves
  * §13's promote-rate resting on a thinner sample.
  *
- * Mechanical (no LLM). Scheduled from the ritual scheduler at 20:00 MX —
+ * Mechanical (no LLM). Scheduled from the ritual scheduler at 20:13 MX —
  * ~14h after morning delivery, ~10h before the brief expires.
  *
  * Send-once guard: `safeguard_state['no_verdict_reminder_last_briefing_id']`
@@ -82,12 +82,12 @@ function recordRemindedBriefingId(briefingId: string): void {
  * the exact words, not a paraphrase (classifier-needs-named-action).
  */
 function composeReminder(surface: string, deliveredAt: string | null): string {
-  const surfaceLabel = surface === "morning" ? "brief de las 06:00" : surface;
+  const surfaceLabel = surface === "morning" ? "brief de las 06:12" : surface;
   // delivered_at comes from SQLite datetime('now') — already "YYYY-MM-DD HH:MM".
   const delivered = deliveredAt ? deliveredAt.slice(0, 16) : "hoy";
   return (
     `📋 Recordatorio: el ${surfaceLabel} (entregado ${delivered} UTC) sigue sin veredicto.\n` +
-    `Responde "sirve" o "descarta" antes de que expire mañana a las 06:00 — ` +
+    `Responde "sirve" o "descarta" antes de que expire mañana a las 06:12 —` +
     `cada veredicto cuenta para la tasa de promoción del gate §13.`
   );
 }

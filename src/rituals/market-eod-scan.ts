@@ -1,14 +1,14 @@
 /**
  * F9 — Market end-of-day scan ritual.
  *
- * Fires 4:30 PM America/New_York on NYSE trading days. Surfaces: day's close
+ * Fires 4:36 PM America/New_York on NYSE trading days. Surfaces: day's close
  * summary, paper equity marked at the latest weekly close, next-day setup.
  * On Fridays, appends weekly-
  * rebalance section citing ship_gate status — but does NOT auto-trigger a
  * rebalance. Delivery: final output text is broadcast by
  * `router.watchRitualTask` → `broadcastToAll` to all active channels.
  *
- * Early-close days (13:00 ET): the ritual still fires at 16:30 ET per its
+ * Early-close days (13:00 ET): the ritual still fires at 16:36 ET per its
  * cron; v1 has no cron shift (plan §D-B proposed 13:30). Today's close comes
  * from `market_quote`, whose trading-day date the prompt checks.
  */

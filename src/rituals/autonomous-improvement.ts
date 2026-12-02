@@ -1,7 +1,7 @@
 /**
  * Autonomous Improvement Ritual — v6.0 S5.
  *
- * Runs after overnight tuning (1:30 AM Tue/Thu/Sat).
+ * Runs after overnight tuning (1:36 AM Tue/Thu/Sat).
  * Detects issues → creates branch → fixes → tests → opens PR.
  * All within safety gates: 3 PRs/day, $5/cycle, scope-limited.
  */

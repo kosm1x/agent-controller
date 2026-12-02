@@ -37,10 +37,10 @@ describe("createPmDailyRebalance", () => {
 });
 
 describe("pm-daily-rebalance ritual config", () => {
-  it("is registered in rituals[] at 07:00 MX (usability plan Phase 0.2 — was 06:00 ET = 04:00 MX)", () => {
+  it("is registered in rituals[] at 07:12 MX (usability plan Phase 0.2 — was 06:00 ET = 04:00 MX)", () => {
     const r = rituals.find((x) => x.id === "pm-daily-rebalance");
     expect(r).toBeDefined();
-    expect(r?.cron).toBe("0 7 * * *");
+    expect(r?.cron).toBe("12 7 * * *");
     // No per-ritual override → RITUALS_TIMEZONE (America/Mexico_City).
     expect(r?.timezone).toBeUndefined();
     // ARCHIVED 2026-10-04 (operator ruling: zero fills ever) — not scheduled.

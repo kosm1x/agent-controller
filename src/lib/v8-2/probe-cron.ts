@@ -1,7 +1,7 @@
 /**
  * §14 nightly sycophancy-probe cron (in-process node-cron).
  *
- * Runs the 2-call sycophancy probe over a sample of recent judgments at 02:30
+ * Runs the 2-call sycophancy probe over a sample of recent judgments at 02:37
  * America/Mexico_City, then checks drift (opens/auto-resolves the
  * `v8-2-sycophancy-drift` recurring blocker). The DB singleton is already open
  * in-process, so it calls `runSycophancyProbe()` / `checkSycophancyDrift()`
@@ -29,8 +29,8 @@ export interface ProbeCronLog {
 }
 const DEFAULT_LOG: ProbeCronLog = { info: () => {}, warn: () => {} };
 
-/** 02:30 MX nightly — separate from the morning brief / probe budgets. */
-const PROBE_CRON = "30 2 * * *";
+/** 02:37 MX nightly — separate from the morning brief / probe budgets. */
+const PROBE_CRON = "37 2 * * *";
 const PROBE_TIMEZONE = RITUALS_TIMEZONE;
 
 let scheduledJob: ScheduledTask | null = null;

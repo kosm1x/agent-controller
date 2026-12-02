@@ -56,7 +56,7 @@ export function registerOptionalCrons(
   }
 
   // v7.7 Spine 5 Bundle 2: register the Conway Pattern 2 cohort roll-up
-  // cron. Daily at 05:00 MX re-derives the self-defining cohort (projects +
+  // cron. Daily at 05:08 MX re-derives the self-defining cohort (projects +
   // objectives) ahead of the morning brief. Non-fatal if registration fails.
   if (process.env.JARVIS_COHORT_ROLLUP_DISABLED !== "true") {
     import("./cohort/rollup-cron.js")
@@ -107,7 +107,7 @@ export function registerOptionalCrons(
       );
     });
 
-  // Daily tasks/runs retention (04:30 local, 90d window — operator-approved
+  // Daily tasks/runs retention (04:36 local, 90d window — operator-approved
   // 2026-07-05). Archives to data/archive/*.jsonl.gz then deletes in batched
   // transactions; in-flight tasks and parents with surviving children are
   // never touched (see db/retention.ts). Non-fatal if registration fails.
@@ -122,7 +122,7 @@ export function registerOptionalCrons(
       log.warn({ err }, "[retention] cron registration failed (non-fatal)");
     });
 
-  // V8.2 §14 nightly sycophancy probe (02:30 MX). Registered only when the
+  // V8.2 §14 nightly sycophancy probe (02:37 MX). Registered only when the
   // judgment-assembly producer is armed (V82_JUDGMENT_PRODUCER_ENABLED=true);
   // dormant even then until judgments exist (zero LLM calls on an empty window).
   // Non-fatal if registration fails.

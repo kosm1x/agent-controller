@@ -201,13 +201,13 @@ describe("registerDecayCron", () => {
     expect(mockScheduleCron).toHaveBeenCalledTimes(2);
     expect(mockScheduleCron).toHaveBeenCalledWith(
       "lesson-decay",
-      "0 2 * * 0",
+      "8 2 * * 0",
       expect.any(Function),
       { timezone: "America/Mexico_City" },
     );
     expect(mockScheduleCron).toHaveBeenCalledWith(
       "retention-nightly",
-      "0 3 * * *",
+      "8 3 * * *",
       expect.any(Function),
       { timezone: "America/Mexico_City" },
     );

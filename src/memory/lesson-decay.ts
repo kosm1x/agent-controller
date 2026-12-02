@@ -198,10 +198,10 @@ export function registerDecayCron(): void {
     return;
   }
 
-  // M1: Weekly confidence decay (Sundays 2 AM)
+  // M1: Weekly confidence decay (Sundays 2:08 AM)
   scheduleCron(
     "lesson-decay",
-    "0 2 * * 0",
+    "8 2 * * 0",
     () => {
       return runDecaySweep().catch((err) => {
         console.warn(
@@ -213,10 +213,10 @@ export function registerDecayCron(): void {
     { timezone: "America/Mexico_City" },
   );
 
-  // M2: Nightly retention scoring + S4 INDEX.md regen (daily 3 AM)
+  // M2: Nightly retention scoring + S4 INDEX.md regen (daily 3:08 AM)
   scheduleCron(
     "retention-nightly",
-    "0 3 * * *",
+    "8 3 * * *",
     () => {
       return Promise.all([
         runRetentionSweep().catch((err) => {

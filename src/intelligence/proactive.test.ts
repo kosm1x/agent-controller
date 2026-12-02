@@ -70,7 +70,7 @@ describe("proactive", () => {
       startProactiveScheduler(router);
 
       expect(cron.schedule).toHaveBeenCalledWith(
-        "0 8,12,16,20 * * *",
+        "19 8,12,16,20 * * *",
         expect.any(Function),
         expect.objectContaining({ timezone: "America/Mexico_City" }),
       );
@@ -81,7 +81,7 @@ describe("proactive", () => {
       startProactiveScheduler(router);
       const call = vi
         .mocked(cron.schedule)
-        .mock.calls.find((c) => c[0] === "0 8,12,16,20 * * *");
+        .mock.calls.find((c) => c[0] === "19 8,12,16,20 * * *");
       (call![1] as () => void)();
       const { submitTask } = await import("../dispatch/dispatcher.js");
       await vi.waitFor(() => expect(submitTask).toHaveBeenCalled());
@@ -99,7 +99,7 @@ describe("proactive", () => {
       startProactiveScheduler(router);
       const call = vi
         .mocked(cron.schedule)
-        .mock.calls.find((c) => c[0] === "0 8,12,16,20 * * *");
+        .mock.calls.find((c) => c[0] === "19 8,12,16,20 * * *");
       const before = await jobFailures("proactive-nudge");
       await expect(
         (call![1] as () => Promise<void>)(),
@@ -120,7 +120,7 @@ describe("proactive", () => {
       startProactiveScheduler(throwing);
       const call = vi
         .mocked(cron.schedule)
-        .mock.calls.find((c) => c[0] === "0 8,12,16,20 * * *");
+        .mock.calls.find((c) => c[0] === "19 8,12,16,20 * * *");
       const before = await jobFailures("proactive-nudge");
       await expect(
         (call![1] as () => Promise<void>)(),

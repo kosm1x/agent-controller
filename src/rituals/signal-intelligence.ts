@@ -1,7 +1,7 @@
 /**
  * Signal Intelligence ritual task template.
  *
- * Runs at 6:00 AM daily, before the morning briefing (7:00 AM).
+ * Runs at 6:08 AM daily, before the morning briefing (7:08 AM).
  * Scans multiple sources for relevant signals, scores them by relevance
  * to active projects and interests, and emails a structured digest.
  *

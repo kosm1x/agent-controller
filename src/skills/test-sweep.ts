@@ -31,9 +31,9 @@ import { errMsg } from "../lib/err-msg.js";
 // Derive from the env-overridable canonical value — a hardcoded literal here
 // would silently split this cron from the rituals if RITUALS_TIMEZONE is set.
 const SWEEP_TIMEZONE = RITUALS_TIMEZONE;
-// Every 6 hours starting at 02:00, 08:00, 14:00, 20:00 Mexico City.
+// Every 6 hours at 02:14, 08:14, 14:14, 20:14 Mexico City.
 // Offset from cost-ledger pulls / morning brief windows to spread CPU load.
-const SWEEP_CRON = "0 2,8,14,20 * * *";
+const SWEEP_CRON = "14 2,8,14,20 * * *";
 
 let scheduledJob: ScheduledTask | null = null;
 

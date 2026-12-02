@@ -29,8 +29,8 @@ import { noteJobFailure } from "../observability/failure-counters.js";
 // Derive from the env-overridable canonical value — a hardcoded literal here
 // would silently split this cron from the rituals if RITUALS_TIMEZONE is set.
 const PRUNE_TIMEZONE = RITUALS_TIMEZONE;
-// On the hour, every hour. Bounded staleness ~1h beyond TTL.
-const PRUNE_CRON = "0 * * * *";
+// Minute 6 of every hour. Bounded staleness ~1h beyond TTL.
+const PRUNE_CRON = "6 * * * *";
 
 let scheduledJob: ScheduledTask | null = null;
 

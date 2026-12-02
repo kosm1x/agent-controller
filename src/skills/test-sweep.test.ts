@@ -337,7 +337,7 @@ describe("registerSkillsTestSweepCron", () => {
     expect(mockScheduleCron).toHaveBeenCalledTimes(1);
     expect(mockScheduleCron).toHaveBeenCalledWith(
       "skills-test-sweep",
-      "0 2,8,14,20 * * *",
+      "14 2,8,14,20 * * *",
       expect.any(Function),
       { timezone: RITUALS_TIMEZONE },
     );

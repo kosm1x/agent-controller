@@ -21,7 +21,7 @@ import {
 
 const log = createLogger("proactive");
 
-const NUDGE_CRON = "0 8,12,16,20 * * *"; // 8AM, noon, 4PM, 8PM
+const NUDGE_CRON = "19 8,12,16,20 * * *"; // 08:19, 12:19, 16:19, 20:19
 const MAX_NUDGES_PER_DAY = 2;
 const SUPPRESS_IF_ACTIVE_MS = 3_600_000; // 1 hour
 const TIMEZONE = process.env.RITUALS_TIMEZONE ?? "America/Mexico_City";

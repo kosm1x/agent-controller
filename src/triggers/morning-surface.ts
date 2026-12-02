@@ -1,7 +1,7 @@
 /**
  * Morning-surface trigger — V8.1 Phase 7, spec §6 Trigger 2.
  *
- * A daily cron (default 06:00 America/Mexico_City) constructs a morning
+ * A daily cron (default 06:12 America/Mexico_City) constructs a morning
  * briefing via `constructBriefing` and persists it as a `proposed_briefings`
  * row with `status='pending'`. `insertProposedBriefing` supersedes any prior
  * pending morning row, so briefings never stack.

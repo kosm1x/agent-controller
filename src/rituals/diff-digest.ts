@@ -1,7 +1,7 @@
 /**
  * Weekly Diff Digest — SG1.
  *
- * Mechanical ritual (no LLM). Runs Sunday 8 PM.
+ * Mechanical ritual (no LLM). Runs Sunday 8:18 PM.
  * Queries autonomous activity from the past 7 days:
  *   - Auto-improvement tasks (PRs opened, status)
  *   - KB changes (directives, proposals, execution patterns)

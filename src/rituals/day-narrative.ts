@@ -8,8 +8,8 @@
  * Jarvis used to produce via hourly consolidation tasks.
  *
  * This ritual restores that narrative layer without sacrificing the raw
- * source. It runs once per day at 23:30 Mexico City — after skill-evolution
- * (23:00) and before evolution-log (23:59) — reads the raw day-log, and
+ * source. It runs once per day at 23:32 Mexico City — after skill-evolution
+ * (23:08) and before evolution-log (23:59) — reads the raw day-log, and
  * writes a companion narrative file to `logs/day-narratives/YYYY-MM-DD.md`.
  *
  * The raw file is never modified; narrative is purely additive. If the

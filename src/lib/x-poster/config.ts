@@ -378,9 +378,9 @@ export function isXProbeEnabled(): boolean {
   return process.env.X_PROBE_ENABLED === "true";
 }
 
-/** Probe cadence. Default daily 09:00 (MX tz applied by the cron registrar). */
+/** Probe cadence. Default daily 09:08 (MX tz applied by the cron registrar). */
 export function getXProbeCron(): string {
-  return nonEmpty(process.env.X_PROBE_CRON) ?? "0 9 * * *";
+  return nonEmpty(process.env.X_PROBE_CRON) ?? "8 9 * * *";
 }
 
 /** CreateTweet GraphQL feature flags; overridable wholesale via env (X rotates them). */

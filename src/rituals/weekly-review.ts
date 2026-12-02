@@ -11,8 +11,8 @@
  * `jarvis_file_read` of a file over 8,000 chars returns only an outline. Per
  * day the curated narrative (`logs/day-narratives/`, written nightly from the
  * full day-log) is preferred whenever it exists, else the raw day-log. At the
- * scheduled 20:00 MX run the run date has no narrative yet (day-narrative
- * runs at 23:30), so that day comes from the raw log. Seven raw logs (up to
+ * scheduled 20:16 MX run the run date has no narrative yet (day-narrative
+ * runs at 23:32), so that day comes from the raw log. Seven raw logs (up to
  * ~99k chars each) do not fit one task; each day is capped at a seventh of
  * VERBATIM_MAX_CHARS, so the whole week costs what one nightly log does.
  */

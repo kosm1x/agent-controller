@@ -26,9 +26,9 @@ import { runTriageTick, type TriageTickLog } from "./tick.js";
 import { errMsg } from "../err-msg.js";
 import { noteJobFailure } from "../../observability/failure-counters.js";
 
-/** Every 6h on the hour, MX. The throttle (one open report / 6h) prevents
+/** Every 6h at minute 13, MX. The throttle (one open report / 6h) prevents
  *  duplicate reports for the same ongoing issue between ticks. */
-const TRIAGE_CRON = "0 */6 * * *";
+const TRIAGE_CRON = "13 */6 * * *";
 const THROTTLE_HOURS = 6;
 
 let scheduledJob: ScheduledTask | null = null;

@@ -177,7 +177,7 @@ export function scheduleCanary(): void {
 
   canaryJob = scheduleCron(
     "canary",
-    "0 */4 * * *",
+    "8 */4 * * *",
     () => {
       try {
         const result = runCanaryCheck();
@@ -211,7 +211,7 @@ export function scheduleCanary(): void {
     { timezone: TIMEZONE },
   );
 
-  console.log(`[rituals] canary: scheduled (0 */4 * * *, tz=${TIMEZONE})`);
+  console.log(`[rituals] canary: scheduled (8 */4 * * *, tz=${TIMEZONE})`);
 }
 
 /** Stop the canary cron job. */

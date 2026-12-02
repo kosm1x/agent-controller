@@ -27,10 +27,10 @@ import { noteJobFailure } from "../observability/failure-counters.js";
 
 const jobs: ScheduledTask[] = [];
 
-/** Default morning-surface cron — 06:00 local. Override via V81_MORNING_BRIEF_CRON. */
-const DEFAULT_MORNING_CRON = "0 6 * * *";
+/** Default morning-surface cron — 06:12 local. Override via V81_MORNING_BRIEF_CRON. */
+const DEFAULT_MORNING_CRON = "12 6 * * *";
 /** Idle-detect poll cadence — every 30 minutes. */
-const IDLE_DETECT_CRON = "*/30 * * * *";
+const IDLE_DETECT_CRON = "9,39 * * * *";
 
 export function startTriggers(): void {
   if (process.env.V81_TRIGGERS_ENABLED === "false") {

@@ -38,11 +38,11 @@ afterEach(() => {
 });
 
 describe("registerSycophancyProbeCron", () => {
-  it("schedules at 02:30 in the rituals timezone", () => {
+  it("schedules at 02:37 in the rituals timezone", () => {
     const ok = registerSycophancyProbeCron();
     expect(ok).toBe(true);
     expect(mocks.schedule).toHaveBeenCalledWith(
-      "30 2 * * *",
+      "37 2 * * *",
       expect.any(Function),
       expect.objectContaining({
         timezone: "America/Mexico_City",
