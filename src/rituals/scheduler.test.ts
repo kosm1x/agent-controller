@@ -143,6 +143,21 @@ vi.mock("child_process", async (importOriginal) => {
   };
 });
 
+// The tag children's env helper passes through to the real one; a case can
+// switch it to throw (and switches it back in its own `finally`).
+const envHelper = vi.hoisted(() => ({ fail: false }));
+vi.mock("../lib/github-authority.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../lib/github-authority.js")>();
+  return {
+    ...actual,
+    mechanicalGitEnv: () => {
+      if (envHelper.fail) throw new Error("synthetic env helper failure");
+      return actual.mechanicalGitEnv();
+    },
+  };
+});
+
 // The evolution-log-commit cron's own work is pinned in its module's tests;
 // here the cron callback's await + failure recording is what is under test.
 const mockCommitEvolutionLog = vi.hoisted(() => vi.fn());
@@ -1438,6 +1453,91 @@ describe("createPreCycleTag (async git)", () => {
       expect.anything(),
     );
   });
+
+  it("a failing env helper is logged and does not reject", async () => {
+    envHelper.fail = true;
+    try {
+      await expect(createPreCycleTag()).resolves.toBeUndefined();
+      expect(mockExecFile).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledWith(
+        "[rituals] Failed to create pre-cycle tag:",
+        expect.objectContaining({ message: "synthetic env helper failure" }),
+      );
+    } finally {
+      envHelper.fail = false;
+    }
+  });
+
+  it("the four tag children get the helper's env: hooks off, a planted service variable absent, arguments and timeouts unchanged", async () => {
+    vi.stubEnv("SB3B_PLANTED", "plain-words");
+    vi.stubEnv("PATH", "/synthetic/bin");
+    vi.stubEnv("HOME", "/synthetic/home");
+    vi.stubEnv("LANG", "C.UTF-8");
+    vi.stubEnv("TZ", "UTC");
+    try {
+      const old = Array.from(
+        { length: 12 },
+        (_, i) => `pre-auto-2020-01-${String(12 - i).padStart(2, "0")}`,
+      );
+      mockExecFile
+        .mockReturnValueOnce("") // tag -l <name> → absent
+        .mockReturnValueOnce("") // tag -a
+        .mockReturnValueOnce(old.join("\n") + "\n"); // prune list → 2 deletes
+      await createPreCycleTag();
+      expect(childArgs(), "arguments").toEqual([
+        ["tag", "-l", tagName()],
+        ["tag", "-a", tagName(), "-m", "Pre-autonomous-improvement snapshot"],
+        ["tag", "-l", "pre-auto-*", "--sort=-version:refname"],
+        ["tag", "-d", "pre-auto-2020-01-02"],
+        ["tag", "-d", "pre-auto-2020-01-01"],
+      ]);
+      const opts = mockExecFile.mock.calls.map(
+        (c) => c[2] as { env?: Record<string, string> },
+      );
+      const at = (timeout: number) => ({
+        cwd: "/root/claude/mission-control",
+        timeout,
+        encoding: "utf-8",
+      });
+      expect(opts, "cwd and timeouts").toMatchObject([
+        at(5000),
+        at(10_000),
+        at(5000),
+        at(5000),
+        at(5000),
+      ]);
+      opts.forEach(({ env }, n) => {
+        expect(env, `child ${n}: env set`).toBeDefined();
+        // Booleans, so a failure message never prints the env object.
+        expect("SB3B_PLANTED" in env!, `child ${n}: planted variable`).toBe(
+          false,
+        );
+        // Some numbered git setting, within the count, turns hooks off.
+        const hooksOff = Object.keys(env!)
+          .map((k) => /^GIT_CONFIG_KEY_(\d+)$/.exec(k)?.[1])
+          .filter(
+            (i): i is string =>
+              i !== undefined &&
+              env![`GIT_CONFIG_KEY_${i}`] === "core.hooksPath" &&
+              env![`GIT_CONFIG_VALUE_${i}`] === "/dev/null",
+          )
+          .some((i) => Number(i) < Number(env!.GIT_CONFIG_COUNT));
+        expect(hooksOff, `child ${n}: hooks off`).toBe(true);
+        expect(env!.PATH, `child ${n}: PATH`).toBe("/synthetic/bin");
+        expect(env!.HOME, `child ${n}: HOME`).toBe("/synthetic/home");
+        expect(env!.LANG, `child ${n}: LANG`).toBe("C.UTF-8");
+        expect(env!.TZ, `child ${n}: TZ`).toBe("UTC");
+        // The agent's identity is not added.
+        expect("GIT_AUTHOR_NAME" in env!, `child ${n}: identity`).toBe(false);
+        expect("GIT_COMMITTER_NAME" in env!, `child ${n}: identity`).toBe(
+          false,
+        );
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe("pruneOldTags (async git)", () => {
@@ -1492,6 +1592,21 @@ describe("pruneOldTags (async git)", () => {
       ["tag", "-d", "pre-auto-2020-01-01"],
     ]);
   });
+
+  it("a failing env helper in the prune is logged and does not reject", async () => {
+    envHelper.fail = true;
+    try {
+      await expect(pruneOldTags()).resolves.toBeUndefined();
+      expect(mockExecFile).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledWith(
+        "[rituals] Tag pruning failed:",
+        expect.objectContaining({ message: "synthetic env helper failure" }),
+      );
+    } finally {
+      envHelper.fail = false;
+    }
+  });
 });
 
 describe("autonomous-improvement cron (async tag + task)", () => {
@@ -1530,6 +1645,19 @@ describe("autonomous-improvement cron (async tag + task)", () => {
     expect(mockSubmitTask).toHaveBeenCalledWith(
       expect.objectContaining({ title: "fix", interactive: false }),
     );
+  });
+
+  it("the improvement task is still created when the env helper fails", async () => {
+    mockCreateImprovementTask.mockResolvedValue(null);
+    envHelper.fail = true;
+    try {
+      startRitualScheduler();
+      await cronCallback("autonomous-improvement")();
+      expect(mockExecFile).not.toHaveBeenCalled();
+      expect(mockCreateImprovementTask).toHaveBeenCalledTimes(1);
+    } finally {
+      envHelper.fail = false;
+    }
   });
 });
 

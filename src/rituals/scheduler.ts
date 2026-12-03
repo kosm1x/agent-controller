@@ -38,6 +38,7 @@ import { isNyseTradingDay } from "../finance/market-calendar.js";
 import { getConfig } from "../config.js";
 import { errMsg } from "../lib/err-msg.js";
 import { nowMexIsoDate } from "../lib/timezone.js";
+import { mechanicalGitEnv } from "../lib/github-authority.js";
 
 const scheduledJobs: ScheduledTask[] = [];
 
@@ -514,10 +515,13 @@ export async function createPreCycleTag(): Promise<void> {
   const tagName = `pre-auto-${date}`;
 
   try {
+    // The base allow-list (not the service env) with repository hooks off.
+    const env = mechanicalGitEnv();
     const listP = execFileAsync("git", ["tag", "-l", tagName], {
       cwd: MC_DIR,
       timeout: 5000,
       encoding: "utf-8",
+      env,
     });
     listP.child.stdin?.end();
     const existing = (await listP).stdout.trim();
@@ -531,7 +535,7 @@ export async function createPreCycleTag(): Promise<void> {
     const tagP = execFileAsync(
       "git",
       ["tag", "-a", tagName, "-m", "Pre-autonomous-improvement snapshot"],
-      { cwd: MC_DIR, timeout: 10_000, encoding: "utf-8" },
+      { cwd: MC_DIR, timeout: 10_000, encoding: "utf-8", env },
     );
     tagP.child.stdin?.end();
     await tagP;
@@ -546,10 +550,11 @@ export async function createPreCycleTag(): Promise<void> {
 /** Prune pre-auto-* tags: keep last 10, delete any older than 30 days. */
 export async function pruneOldTags(): Promise<void> {
   try {
+    const env = mechanicalGitEnv();
     const listP = execFileAsync(
       "git",
       ["tag", "-l", "pre-auto-*", "--sort=-version:refname"],
-      { cwd: MC_DIR, timeout: 5000, encoding: "utf-8" },
+      { cwd: MC_DIR, timeout: 5000, encoding: "utf-8", env },
     );
     listP.child.stdin?.end();
     const raw = (await listP).stdout.trim();
@@ -568,6 +573,7 @@ export async function pruneOldTags(): Promise<void> {
           cwd: MC_DIR,
           timeout: 5000,
           encoding: "utf-8",
+          env,
         });
         delP.child.stdin?.end();
         await delP;
