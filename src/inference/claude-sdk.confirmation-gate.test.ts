@@ -31,6 +31,9 @@ vi.mock("../tools/registry.js", async (importOriginal) => ({
     has: (name: string) => name in reg.tiers,
     execute: reg.execute,
     getEffectiveRiskTier: (name: string) => reg.tiers[name] ?? "low",
+    // Every registered name is read-only except the command tool.
+    annotationsOf: (name: string) =>
+      name in reg.tiers ? { readOnlyHint: name !== "shell_exec" } : undefined,
   },
 }));
 
@@ -628,7 +631,7 @@ describe("wrapTool confirmation gate (claude-sdk path)", () => {
     expect(reg.execute).toHaveBeenCalledTimes(1);
   });
 
-  it("ruling 2026-10-01: schedule_task asks only when its runs would carry a high-risk tool; scheduled runs stay unattended", async () => {
+  it("ruling 2026-10-01: schedule_task asks only when its runs would carry a tool that needs approval; scheduled runs stay unattended", async () => {
     const sched = (over: Record<string, unknown>) => ({
       name: "R",
       description: "d",
@@ -703,6 +706,40 @@ describe("wrapTool confirmation gate (claude-sdk path)", () => {
       error: noConfirmBackgroundScheduleError(["gmail_send"]),
     });
     expect(reg.execute).not.toHaveBeenCalled();
+  });
+
+  it("schedule_task carrying the command tool is parked in a chat that can ask and refused from a scheduled run; that run's own command call executes", async () => {
+    reg.tiers.shell_exec = "low"; // registered, low tier, not read-only
+    const sched = {
+      name: "R",
+      description: "d",
+      cron: "0 8 * * *",
+      tools: ["web_search", "shell_exec"],
+      delivery: "telegram",
+    };
+    const ctx = fastChatRoot("t-sx-chat");
+    const parked = await inRun(OPERATOR, ctx, () => call("schedule_task", sched));
+    expect(JSON.parse(parked).error).toBe("CONFIRMATION_REQUIRED");
+    expect(ctx.getPendingConfirmation()?.toolName).toBe("schedule_task");
+
+    const cron = dispatcherCtx("t-sx-cron", false, {});
+    const refused = await inRun(BACKGROUND, cron, () =>
+      runWithExecutionContext(runnerExecutionContext("t-sx-cron", true), () =>
+        call("schedule_task", sched),
+      ),
+    );
+    expect(JSON.parse(refused)).toEqual({
+      error: noConfirmBackgroundScheduleError(["shell_exec"]),
+    });
+    expect(reg.execute).not.toHaveBeenCalled();
+
+    const ran = await inRun(BACKGROUND, cron, () =>
+      runWithExecutionContext(runnerExecutionContext("t-sx-cron", true), () =>
+        call("shell_exec", { command: "date" }),
+      ),
+    );
+    expect(JSON.parse(ran)).toEqual({ ok: true, name: "shell_exec" });
+    expect(reg.execute).toHaveBeenCalledTimes(1);
   });
 });
 

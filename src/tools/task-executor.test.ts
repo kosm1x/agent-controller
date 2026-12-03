@@ -3,7 +3,8 @@ import {
   createTaskExecutor,
   argsFingerprint,
   confirmationGate,
-  highRiskScheduledTools,
+  scheduledToolsNeedingApproval,
+  SCHEDULE_APPROVAL_EXEMPT,
   noConfirmBackgroundScheduleError,
   noConfirmApiScheduleError,
   undeclaredToolError,
@@ -14,7 +15,11 @@ import {
 } from "./task-executor.js";
 import { TaskExecutionContext } from "../inference/execution-context.js";
 import { ToolRegistry } from "./registry.js";
-import { enterRunToolContext } from "./rule-of-two.js";
+import type { ToolAnnotations } from "./types.js";
+import {
+  enterRunToolContext,
+  RULE_OF_TWO_CLASSIFICATION,
+} from "./rule-of-two.js";
 import {
   takeWriteOutcome,
   recordWriteOutcome,
@@ -402,6 +407,7 @@ describe("confirmationGate", () => {
     getEffectiveRiskTier: vi.fn().mockReturnValue(tier),
     // Every name these cases use is a registered tool.
     has: vi.fn().mockReturnValue(true),
+    annotationsOf: vi.fn(),
   });
   const interactive = askable("g");
   const background = new TaskExecutionContext("g", false);
@@ -611,18 +617,48 @@ describe("confirmationGate", () => {
 // ---------------------------------------------------------------------------
 
 describe("schedule_task escalation (ruling 2026-10-01)", () => {
-  /** Registry whose tier is per tool name: schedule_task itself stays low. */
-  const tiered = () => ({
+  /** Low-tier tools that are not read-only and not exempt. */
+  const WRITES = ["shell_exec", "git_push", "gh_create_pr", "http_fetch", "file_edit"];
+  /** The exempt names, spelled out here so a change to the set shows. */
+  const EXEMPT = [
+    "jarvis_file_write",
+    "jarvis_file_update",
+    "jarvis_file_move",
+    "jarvis_files_batch_write",
+    "memory_store",
+  ];
+  const UNREGISTERED = ["xpoz__post", "notion__create_page", "unknown_tool_xyz"];
+  /**
+   * Registry whose tier is per tool name: schedule_task itself stays low;
+   * `alsoHigh` names are rated high too.
+   */
+  const tiered = (alsoHigh: string[] = []) => ({
     getEffectiveRiskTier: vi.fn(
       (n: string): "low" | "medium" | "high" =>
-        n === "gmail_send" || n === "tweet_post" ? "high" : "low",
+        n === "gmail_send" || n === "tweet_post" || alsoHigh.includes(n)
+          ? "high"
+          : "low",
     ),
     // Registered: everything named in these tests except the `__` names
     // below that are not loaded (xpoz__post, notion__create_page) and a
     // plain unknown name (unknown_tool_xyz).
-    has: vi.fn(
-      (n: string) =>
-        !["xpoz__post", "notion__create_page", "unknown_tool_xyz"].includes(n),
+    has: vi.fn((n: string) => !UNREGISTERED.includes(n)),
+    // Not read-only: WRITES and EXEMPT; every other registered name is
+    // read-only. Destructive: the command, push and pull-request tools only.
+    annotationsOf: vi.fn((n: string): ToolAnnotations | undefined =>
+      UNREGISTERED.includes(n)
+        ? undefined
+        : {
+            readOnlyHint: !WRITES.includes(n) && !EXEMPT.includes(n),
+            destructiveHint: ["shell_exec", "git_push", "gh_create_pr"].includes(n),
+            idempotentHint: false,
+            openWorldHint: true,
+            untrustedInputHint: false,
+            sensitiveAccessHint: false,
+            ruleOfTwoTrifecta: false,
+            requiresConfirmation: false,
+            riskTier: "low",
+          },
     ),
   });
   const sched = (over: Record<string, unknown> = {}) => ({
@@ -634,7 +670,7 @@ describe("schedule_task escalation (ruling 2026-10-01)", () => {
     ...over,
   });
 
-  it("a schedule whose tools are all low-risk runs without asking, as before", () => {
+  it("a schedule whose tools are all read-only runs without asking", () => {
     expect(
       confirmationGate(tiered(), askable("s"), "schedule_task", sched()),
     ).toEqual({ action: "proceed" });
@@ -714,7 +750,7 @@ describe("schedule_task escalation (ruling 2026-10-01)", () => {
     }
     const reg = tiered();
     expect(
-      highRiskScheduledTools(reg, {
+      scheduledToolsNeedingApproval(reg, {
         tools: ["web_search", "schedule_task", "batch_decompose", "notion__create_page", "xpoz__search", "gmail_send"],
       }),
     ).toEqual(["schedule_task", "batch_decompose", "notion__create_page", "gmail_send"]);
@@ -724,7 +760,7 @@ describe("schedule_task escalation (ruling 2026-10-01)", () => {
       ["xpoz__search"],
       ["list_schedules", "schedule_task_v2", "batch"],
     ]) {
-      expect(highRiskScheduledTools(reg, { tools })).toEqual([]);
+      expect(scheduledToolsNeedingApproval(reg, { tools })).toEqual([]);
       expect(
         confirmationGate(tiered(), askable("s"), "schedule_task", sched({ tools })),
       ).toEqual({ action: "proceed" });
@@ -749,7 +785,7 @@ describe("schedule_task escalation (ruling 2026-10-01)", () => {
 
   it("re-audit 2026-10-03: ANY unregistered name is risky at creation, not only MCP-shaped `__` names", () => {
     const reg = tiered();
-    expect(highRiskScheduledTools(reg, { tools: ["web_search", "unknown_tool_xyz"] })).toEqual([
+    expect(scheduledToolsNeedingApproval(reg, { tools: ["web_search", "unknown_tool_xyz"] })).toEqual([
       "unknown_tool_xyz",
     ]);
     expect(
@@ -787,6 +823,17 @@ describe("schedule_task escalation (ruling 2026-10-01)", () => {
     ).toEqual({ action: "refuse", error: NO_CONFIRM_A2A_ERROR });
   });
 
+  it("an A2A run that cannot ask is refused with the A2A text creating a schedule whose only tool is the command tool", () => {
+    expect(
+      confirmationGate(
+        tiered(),
+        new TaskExecutionContext("s", true, { a2aOrigin: true }),
+        "schedule_task",
+        sched({ tools: ["shell_exec"] }),
+      ),
+    ).toEqual({ action: "refuse", error: NO_CONFIRM_A2A_ERROR });
+  });
+
   it("the escalation is per tool: other tools with the same args are untouched", () => {
     const args = sched({ tools: ["gmail_send"], delivery: "email" });
     for (const name of ["list_schedules", "web_search", "constructor", "toString"]) {
@@ -796,16 +843,85 @@ describe("schedule_task escalation (ruling 2026-10-01)", () => {
     }
   });
 
-  it("highRiskScheduledTools: registry tier per name, deduped, non-strings ignored", () => {
+  it("scheduledToolsNeedingApproval: registry tier per name, deduped, non-strings ignored", () => {
     const reg = tiered();
     expect(
-      highRiskScheduledTools(reg, {
+      scheduledToolsNeedingApproval(reg, {
         tools: ["gmail_send", 7, null, "tweet_post", "gmail_send", "web_search"],
         delivery: "both",
       }),
     ).toEqual(["gmail_send", "tweet_post"]);
-    expect(highRiskScheduledTools(reg, { tools: "gmail_send" })).toEqual([]);
-    expect(highRiskScheduledTools(reg, { delivery: "email" })).toEqual(["gmail_send"]);
+    expect(scheduledToolsNeedingApproval(reg, { tools: "gmail_send" })).toEqual([]);
+    expect(scheduledToolsNeedingApproval(reg, { delivery: "email" })).toEqual(["gmail_send"]);
+  });
+
+  it("the command tool, low tier, asks at creation in a chat that can ask", () => {
+    expect(
+      confirmationGate(tiered(), askable("s"), "schedule_task", sched({ tools: ["web_search", "shell_exec"] })),
+    ).toEqual({ action: "confirm" });
+  });
+
+  it("a declared push, pull-request, fetch or file-edit tool, low tier and not read-only, asks at creation", () => {
+    for (const t of ["git_push", "gh_create_pr", "http_fetch", "file_edit"]) {
+      expect(
+        confirmationGate(tiered(), askable("s"), "schedule_task", sched({ tools: ["web_search", t] })),
+      ).toEqual({ action: "confirm" });
+    }
+  });
+
+  it("read-only tools plus the five exempt names run without asking, in a chat and in the background", () => {
+    const args = sched({ tools: ["web_search", "web_read", ...EXEMPT] });
+    expect(scheduledToolsNeedingApproval(tiered(), args)).toEqual([]);
+    expect(confirmationGate(tiered(), askable("s"), "schedule_task", args)).toEqual({ action: "proceed" });
+    expect(
+      confirmationGate(tiered(), new TaskExecutionContext("s", false), "schedule_task", args),
+    ).toEqual({ action: "proceed" });
+  });
+
+  it("an exempt name the registry rates high still asks", () => {
+    const args = sched({ tools: ["web_search", "memory_store"] });
+    expect(scheduledToolsNeedingApproval(tiered(["memory_store"]), args)).toEqual(["memory_store"]);
+    expect(
+      confirmationGate(tiered(["memory_store"]), askable("s"), "schedule_task", args),
+    ).toEqual({ action: "confirm" });
+  });
+
+  it("a run that cannot ask is refused creating a schedule carrying the command tool, with the existing texts", () => {
+    const args = sched({ tools: ["web_search", "shell_exec", "memory_store"] });
+    expect(
+      confirmationGate(tiered(), new TaskExecutionContext("s", false), "schedule_task", args),
+    ).toEqual({ action: "refuse", error: noConfirmBackgroundScheduleError(["shell_exec"]) });
+    expect(
+      confirmationGate(tiered(), new TaskExecutionContext("s", true), "schedule_task", args),
+    ).toEqual({ action: "refuse", error: noConfirmApiScheduleError(["shell_exec"]) });
+    expect(
+      confirmationGate(tiered(), new TaskExecutionContext("s", true, { chatOrigin: true }), "schedule_task", args),
+    ).toEqual({ action: "refuse", error: NO_CONFIRM_IN_CHAT_ERROR });
+  });
+
+  it("a background run's own call of the command, push or file-edit tool proceeds, whatever its args hold", () => {
+    const bg = new TaskExecutionContext("s", false);
+    for (const name of ["shell_exec", "git_push", "file_edit"]) {
+      expect(
+        confirmationGate(tiered(), bg, name, sched({ tools: ["shell_exec"] })),
+      ).toEqual({ action: "proceed" });
+    }
+  });
+
+  it("scheduledToolsNeedingApproval keeps declared order and drops duplicates across the rule's three parts", () => {
+    expect(
+      scheduledToolsNeedingApproval(tiered(), {
+        tools: ["web_search", "shell_exec", "memory_store", "gmail_send", "shell_exec", "file_edit", "unknown_tool_xyz"],
+        delivery: "email",
+      }),
+    ).toEqual(["shell_exec", "gmail_send", "file_edit", "unknown_tool_xyz"]);
+  });
+
+  it("the exempt set is exactly the five listed names, each with a Rule-of-Two row", () => {
+    expect([...SCHEDULE_APPROVAL_EXEMPT].sort()).toEqual([...EXEMPT].sort());
+    for (const name of SCHEDULE_APPROVAL_EXEMPT) {
+      expect(Object.keys(RULE_OF_TWO_CLASSIFICATION)).toContain(name);
+    }
   });
 
   it("a parked schedule_task never reaches the registry (no write, so no read-back gate to fail)", async () => {
@@ -859,6 +975,7 @@ describe("undeclared high-risk tools in background sub-tasks (ruling 2026-10-03)
         ["gmail_send", "google_workspace_cli"].includes(n) ? "high" : "low",
     ),
     has: vi.fn((n: string) => n !== "xpoz__post"),
+    annotationsOf: vi.fn(),
   });
   /** A batch child of a scheduled run that declared `declared`. */
   const child = (declared: string[], interactive = false) =>

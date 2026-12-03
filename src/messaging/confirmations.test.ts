@@ -765,7 +765,10 @@ describe("renderConfirmationSummary — schedule_task (ruling 2026-10-01)", () =
   beforeEach(() => {
     toolRegistry.register(stubTool("gmail_send", true));
     toolRegistry.register(stubTool("tweet_post", true));
-    toolRegistry.register(stubTool("web_search", false));
+    toolRegistry.register({ ...stubTool("web_search", false), readOnlyHint: true });
+    // Not read-only (the stub's hint is unset): one exempt name, one not.
+    toolRegistry.register(stubTool("memory_store", false));
+    toolRegistry.register(stubTool("shell_exec", false));
   });
 
   it("names the schedule's high-risk tools and its cadence after the exact call", () => {
@@ -802,7 +805,7 @@ describe("renderConfirmationSummary — schedule_task (ruling 2026-10-01)", () =
     expect(line).not.toMatch(/[`\n]/);
   });
 
-  it("no suffix for a schedule without high-risk tools; other tools unchanged", () => {
+  it("no suffix for a schedule whose tools are all read-only; other tools unchanged", () => {
     const line = renderConfirmationSummary("schedule_task", {
       name: "R",
       cron: "0 8 * * *",
@@ -852,6 +855,18 @@ describe("renderConfirmationSummary — schedule_task (ruling 2026-10-01)", () =
     const suffix = line.slice(line.indexOf(" · usará"));
     expect(suffix).toBe(
       " · usará sin pedir confirmación: gmail_send, unloaded_0 (puede usar cualquier herramienta), unloaded_1 (puede usar cualquier herramienta), unloaded_2 (puede usar cualquier herramienta), unloaded_3 (puede usar cualquier herramienta) y 4 más (cadencia: diario 08:00)",
+    );
+  });
+
+  it("the suffix names the command tool and not an exempt name the schedule also carries", () => {
+    const line = renderConfirmationSummary("schedule_task", {
+      name: "R",
+      cron: "0 8 * * *",
+      tools: ["web_search", "memory_store", "shell_exec"],
+      delivery: "telegram",
+    });
+    expect(line).toBe(
+      'schedule_task(name: R, cron: 0 8 * * *, tools: ["web_search","memory_store","shell_exec"], delivery: telegram) · usará sin pedir confirmación: shell_exec (cadencia: diario 08:00)',
     );
   });
 

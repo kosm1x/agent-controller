@@ -27,7 +27,7 @@ import { getDatabase } from "../db/index.js";
 import { buildGwsArgv } from "../tools/builtin/google-workspace-cli.js";
 import { toolRegistry } from "../tools/registry.js";
 import {
-  highRiskScheduledTools,
+  scheduledToolsNeedingApproval,
   isToolSetCarrier,
 } from "../tools/task-executor.js";
 import { describeCron } from "../rituals/cron-next.js";
@@ -249,11 +249,11 @@ export function renderConfirmationSummary(
     parts.push(room > 0 ? clip(tail, room) : "…");
   }
   const line = oneLine(`${toolName}(${parts.join(", ")})`);
-  // Ruling 2026-10-01: a schedule's yes is asked once, so the line names the
-  // high-risk tools its runs will use unattended and how often, outside the
+  // A schedule's yes is asked once, so the line names the tools needing
+  // approval that its runs will use unattended and how often, outside the
   // capped key values (a long tools array is truncated above).
   if (toolName !== "schedule_task") return line;
-  const risky = highRiskScheduledTools(toolRegistry, args);
+  const risky = scheduledToolsNeedingApproval(toolRegistry, args);
   if (risky.length === 0) return line;
   const cadence = typeof args.cron === "string" ? describeCron(args.cron) : "?";
   return oneLine(

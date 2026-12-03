@@ -159,16 +159,33 @@ export function isUnattendedRisky(
 }
 
 /**
- * The risky tools a `schedule_task` call would hand to its unattended
- * runs: the declared `tools`, plus `gmail_send` when it delivers by email
- * (dynamic.ts adds it to every email/both run), each judged by the
- * registry's risk tier — never by the prompt text. Also risky whatever
- * their tier: a tool-set carrier, and any name that is not registered
- * (re-audit 2026-10-03: not only MCP-shaped `server__tool` names — an
- * unknown name's tier is unknown).
+ * Tools that are not marked read-only and that a schedule may carry without
+ * the operator's yes unless `isUnattendedRisky` flags them: the agent's own
+ * knowledge-base file writes and its memory store. Any other tool that is
+ * not marked read-only needs it.
  */
-export function highRiskScheduledTools(
-  registry: Pick<ToolRegistry, "getEffectiveRiskTier" | "has">,
+export const SCHEDULE_APPROVAL_EXEMPT: ReadonlySet<string> = new Set([
+  "jarvis_file_write",
+  "jarvis_file_update",
+  "jarvis_file_move",
+  "jarvis_files_batch_write",
+  "memory_store",
+]);
+
+/**
+ * The tools a `schedule_task` call would hand to its unattended runs that
+ * need the operator's yes when the schedule is created: the declared
+ * `tools`, plus `gmail_send` when it delivers by email (dynamic.ts adds it
+ * to every email/both run), each judged by the registry — never by the
+ * prompt text. A tool counts when `isUnattendedRisky` says so (high tier, a
+ * tool-set carrier, or a name that is not registered), or when the registry
+ * does not mark it read-only and it is not in SCHEDULE_APPROVAL_EXEMPT.
+ */
+export function scheduledToolsNeedingApproval(
+  registry: Pick<
+    ToolRegistry,
+    "getEffectiveRiskTier" | "has" | "annotationsOf"
+  >,
   args: Record<string, unknown>,
 ): string[] {
   const declared = Array.isArray(args.tools)
@@ -177,24 +194,35 @@ export function highRiskScheduledTools(
   if (args.delivery === "email" || args.delivery === "both") {
     declared.push("gmail_send");
   }
-  return [...new Set(declared)].filter((t) => isUnattendedRisky(registry, t));
+  return [...new Set(declared)].filter(
+    (t) =>
+      isUnattendedRisky(registry, t) ||
+      (registry.annotationsOf(t)?.readOnlyHint !== true &&
+        !SCHEDULE_APPROVAL_EXEMPT.has(t)),
+  );
 }
 
 /**
  * The reverse of CONFIRMATION_PREDICATES: a tool that is NOT high-risk asks
- * for THIS call (operator ruling 2026-10-01: a schedule carrying a high-risk
- * tool asks once, at creation; its runs stay unattended). Each entry returns
- * the risky tools it found (empty = no escalation). A Map, so only a listed
- * tool name can match.
+ * for THIS call (a schedule carrying a tool `scheduledToolsNeedingApproval`
+ * names asks once, at creation; its runs stay unattended). Each entry
+ * returns the tools it found (empty = no escalation). A Map, so only a
+ * listed tool name can match.
  */
 const CONFIRMATION_ESCALATIONS: ReadonlyMap<
   string,
   (
     args: Record<string, unknown>,
-    registry: Pick<ToolRegistry, "getEffectiveRiskTier" | "has">,
+    registry: Pick<
+      ToolRegistry,
+      "getEffectiveRiskTier" | "has" | "annotationsOf"
+    >,
   ) => string[]
 > = new Map([
-  ["schedule_task", (args, registry) => highRiskScheduledTools(registry, args)],
+  [
+    "schedule_task",
+    (args, registry) => scheduledToolsNeedingApproval(registry, args),
+  ],
 ]);
 
 /**
@@ -254,10 +282,10 @@ export type ConfirmationGateDecision =
  * Decide whether a tool call may run now.
  * - non-interactive run (scheduled, ritual, reflection): proceed — the
  *   schedule itself is the prior authorization — except a new schedule
- *   carrying a risky tool, which nobody authorized: refuse.
+ *   carrying a tool that needs approval, which nobody authorized: refuse.
  * - not high-risk (unless CONFIRMATION_ESCALATIONS says this call is — a
- *   schedule carrying a high-risk tool), a read call of a mixed tool (R2),
- *   or already unlocked: proceed.
+ *   schedule carrying a tool that needs approval), a read call of a mixed
+ *   tool (R2), or already unlocked: proceed.
  * - the context can ask (fast runner on a router-tracked operator root):
  *   confirm (ask first).
  * - anything else cannot ask — API/A2A task, non-owner sender, sub-task,
@@ -267,7 +295,10 @@ export type ConfirmationGateDecision =
  * request is never a confirmation (R3).
  */
 export function confirmationGate(
-  registry: Pick<ToolRegistry, "getEffectiveRiskTier" | "has">,
+  registry: Pick<
+    ToolRegistry,
+    "getEffectiveRiskTier" | "has" | "annotationsOf"
+  >,
   context: Pick<
     TaskExecutionContext,
     "interactive" | "isDestructiveUnlocked" | "canAskOperator" | "chatOrigin"
