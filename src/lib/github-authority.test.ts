@@ -26,7 +26,7 @@ describe("githubAuthority — GitHub children run under the agent's own account"
     expect(agentGithubEnv()).toBeNull();
   });
 
-  it("with the token: base allow-list + GH_TOKEN + an empty GH_CONFIG_DIR + helper reset, then the env helper for github.com", () => {
+  it("with the token: base allow-list + GH_TOKEN + an empty GH_CONFIG_DIR + helper reset, the env helper for github.com, then repository hooks off", () => {
     vi.stubEnv("JARVIS_GH_TOKEN", TOKEN);
     vi.stubEnv("JARVIS_GH_USER", "agent-bot");
     vi.stubEnv("CANARY_API_KEY", "canary-value-1");
@@ -40,7 +40,7 @@ describe("githubAuthority — GitHub children run under the agent's own account"
     expect(env.PATH).toBe(process.env.PATH);
     expect(env.GIT_TERMINAL_PROMPT).toBe("0");
     expect(readdirSync(env.GH_CONFIG_DIR)).toEqual([]);
-    expect(env.GIT_CONFIG_COUNT).toBe("2");
+    expect(env.GIT_CONFIG_COUNT).toBe("3");
     expect([env.GIT_CONFIG_KEY_0, env.GIT_CONFIG_VALUE_0]).toEqual([
       "credential.helper",
       "",
@@ -49,12 +49,26 @@ describe("githubAuthority — GitHub children run under the agent's own account"
       "credential.https://github.com.helper",
       AGENT_CREDENTIAL_HELPER,
     ]);
+    // Repository hooks are off in a GitHub child.
+    expect([env.GIT_CONFIG_KEY_2, env.GIT_CONFIG_VALUE_2]).toEqual([
+      "core.hooksPath",
+      "/dev/null",
+    ]);
     // Only the env NAMES are in the config, never the value.
     expect(AGENT_CREDENTIAL_HELPER).toContain('"$GH_TOKEN"');
     expect(JSON.stringify(Object.entries(env).filter(([k]) => k !== "GH_TOKEN"))).not.toContain(TOKEN);
     // Commits made by a GitHub child carry the agent identity.
     expect(env.GIT_AUTHOR_NAME).toBe("agent-bot");
     expect(env.GIT_COMMITTER_NAME).toBe("agent-bot");
+  });
+
+  it("agentGithubEnv keeps its two git config entries and no hooks setting; without the token it is null", () => {
+    vi.stubEnv("JARVIS_GH_TOKEN", TOKEN);
+    const github = agentGithubEnv();
+    expect(github?.GIT_CONFIG_COUNT).toBe("2");
+    expect(Object.values(github ?? {})).not.toContain("core.hooksPath");
+    vi.stubEnv("JARVIS_GH_TOKEN", "");
+    expect(agentGithubEnv()).toBeNull();
   });
 
   it("the commit identity is the agent's, as author AND committer, token or not", () => {

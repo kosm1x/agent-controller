@@ -23,13 +23,21 @@ import {
 /**
  * git credential helper that answers from the child's env (GH_TOKEN,
  * JARVIS_GH_USER): only the env NAMES appear in config, never the value.
- * GH_TOKEN is in the env of git and of every child git spawns, so a repo hook
- * the push runs can read it.
+ * GH_TOKEN is in the env of git and of every child git spawns.
  */
 export const AGENT_CREDENTIAL_HELPER = `!f() { test "$1" = get && printf 'username=%s\\npassword=%s\\n' "\${JARVIS_GH_USER:-x-access-token}" "$GH_TOKEN"; }; f`;
 
 /** The helper answers for github.com only: the token is never offered to another host. */
 export const AGENT_CREDENTIAL_HELPER_KEY = "credential.https://github.com.helper";
+
+/** The agent's git config: the credential-helper reset, then the agent's helper for github.com. */
+const AGENT_GIT_CONFIG = [
+  CREDENTIAL_HELPER_RESET,
+  [AGENT_CREDENTIAL_HELPER_KEY, AGENT_CREDENTIAL_HELPER],
+] as const;
+
+/** git config entry that turns repository hooks off. */
+const GIT_HOOKS_OFF = ["core.hooksPath", "/dev/null"] as const;
 
 export const GITHUB_UNAVAILABLE =
   "GitHub is unavailable: the agent's GitHub token (JARVIS_GH_TOKEN) is not configured, so nothing was sent to GitHub. GitHub operations run only under the agent's own account; the operator can configure the token.";
@@ -84,10 +92,7 @@ export function agentGithubEnv(): Record<string, string> | null {
     GH_TOKEN: token,
     ...(user ? { JARVIS_GH_USER: user } : {}),
     GIT_TERMINAL_PROMPT: "0",
-    ...gitConfigEnv([
-      CREDENTIAL_HELPER_RESET,
-      [AGENT_CREDENTIAL_HELPER_KEY, AGENT_CREDENTIAL_HELPER],
-    ]),
+    ...gitConfigEnv(AGENT_GIT_CONFIG),
   };
 }
 
@@ -97,15 +102,33 @@ export type GithubAuthority =
 
 /**
  * The full env for a child that talks to GitHub (the base allow-list, the
- * agent's identity and agentGithubEnv), or the refusal when the token is not
- * configured.
+ * agent's identity and agentGithubEnv, with repository hooks off), or the
+ * refusal when the token is not configured.
  */
 export function githubAuthority(): GithubAuthority {
   const github = agentGithubEnv();
   if (!github) return { refusal: GITHUB_UNAVAILABLE };
-  // github's git config replaces the base one; its entry 0 is the same
-  // helper reset, so the reset always comes first.
-  return { env: { ...buildChildEnv(agentCommitIdentityEnv()), ...github } };
+  // This git config replaces the base one: the helper reset first, the
+  // agent's github.com helper, then hooks off.
+  return {
+    env: {
+      ...buildChildEnv(agentCommitIdentityEnv()),
+      ...github,
+      ...gitConfigEnv([...AGENT_GIT_CONFIG, GIT_HOOKS_OFF]),
+    },
+  };
+}
+
+/**
+ * The env for a git child the service runs on its own: the base allow-list
+ * (not the service env, no GitHub token) with repository hooks off; the
+ * credential-helper reset stays entry 0.
+ */
+export function mechanicalGitEnv(): Record<string, string> {
+  return {
+    ...buildChildEnv(),
+    ...gitConfigEnv([CREDENTIAL_HELPER_RESET, GIT_HOOKS_OFF]),
+  };
 }
 
 /** Mask the agent's token in text bound for a result or a log line. */

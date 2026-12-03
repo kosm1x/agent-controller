@@ -162,6 +162,52 @@ describe("commitEvolutionLogIfDirty", () => {
     });
   });
 
+  it("every child gets the base env with repository hooks off, not the service env", async () => {
+    vi.stubEnv("SB3A_PLANTED", "plain-words");
+    vi.stubEnv("GH_TOKEN", "planted-token-value");
+    vi.stubEnv("JARVIS_GH_TOKEN", "planted-token-value");
+    vi.stubEnv("PATH", "/synthetic/bin");
+    vi.stubEnv("HOME", "/synthetic/home");
+    vi.stubEnv("LANG", "C.UTF-8");
+    vi.stubEnv("TZ", "UTC");
+    try {
+      execFileMock
+        .mockReturnValueOnce(" M docs/EVOLUTION-LOG.md\n")
+        .mockReturnValueOnce("")
+        .mockReturnValueOnce("")
+        .mockReturnValueOnce("abc1234\n");
+      await commitEvolutionLogIfDirty();
+      const envs = execFileMock.mock.calls.map(
+        (c) => (c[2] as { env?: Record<string, string> }).env,
+      );
+      expect(envs).toHaveLength(4);
+      for (const env of envs) {
+        expect(env).toBeDefined();
+        expect(env).not.toHaveProperty("SB3A_PLANTED");
+        expect(JSON.stringify(env)).not.toContain("planted-token-value");
+        expect(env!.GIT_CONFIG_COUNT).toBe("2");
+        expect([env!.GIT_CONFIG_KEY_0, env!.GIT_CONFIG_VALUE_0]).toEqual([
+          "credential.helper",
+          "",
+        ]);
+        expect([env!.GIT_CONFIG_KEY_1, env!.GIT_CONFIG_VALUE_1]).toEqual([
+          "core.hooksPath",
+          "/dev/null",
+        ]);
+        expect(env!.PATH).toBe("/synthetic/bin");
+        expect(env!.HOME).toBe("/synthetic/home");
+        expect(env!.LANG).toBe("C.UTF-8");
+        expect(env!.TZ).toBe("UTC");
+        // git resolves the commit identity itself; the agent's is not set.
+        expect(env).not.toHaveProperty("GIT_AUTHOR_NAME");
+        expect(env).not.toHaveProperty("GIT_COMMITTER_NAME");
+        expect(env).not.toHaveProperty("GH_TOKEN");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("yields the event loop: a setImmediate queued before the call runs first", async () => {
     execFileMock.mockReturnValueOnce(""); // clean
     const order: string[] = [];

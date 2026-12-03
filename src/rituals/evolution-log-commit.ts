@@ -24,6 +24,7 @@
 
 import { execFile } from "child_process";
 import { promisify } from "util";
+import { mechanicalGitEnv } from "../lib/github-authority.js";
 import { nowMexIsoDate } from "../lib/timezone.js";
 
 const MC_DIR = "/root/claude/mission-control";
@@ -50,11 +51,12 @@ export interface EvolutionLogCommitResult {
  * caller can record the ritual failure; the clean (no-op) case returns normally.
  */
 export async function commitEvolutionLogIfDirty(): Promise<EvolutionLogCommitResult> {
+  const env = mechanicalGitEnv();
   // Porcelain status scoped to the one file: empty output ⇒ nothing to commit.
   const statusP = execFileAsync(
     "git",
     ["status", "--porcelain", "--", LOG_REL],
-    { cwd: MC_DIR, timeout: 10_000, encoding: "utf-8" },
+    { cwd: MC_DIR, timeout: 10_000, encoding: "utf-8", env },
   );
   statusP.child.stdin?.end();
   const status = (await statusP).stdout.trim();
@@ -73,6 +75,7 @@ export async function commitEvolutionLogIfDirty(): Promise<EvolutionLogCommitRes
     cwd: MC_DIR,
     timeout: 10_000,
     encoding: "utf-8",
+    env,
   });
   addP.child.stdin?.end();
   await addP;
@@ -86,7 +89,7 @@ export async function commitEvolutionLogIfDirty(): Promise<EvolutionLogCommitRes
   const commitP = execFileAsync(
     "git",
     ["commit", "--no-verify", "-m", message, "--", LOG_REL],
-    { cwd: MC_DIR, timeout: 15_000, encoding: "utf-8" },
+    { cwd: MC_DIR, timeout: 15_000, encoding: "utf-8", env },
   );
   commitP.child.stdin?.end();
   await commitP;
@@ -95,6 +98,7 @@ export async function commitEvolutionLogIfDirty(): Promise<EvolutionLogCommitRes
     cwd: MC_DIR,
     timeout: 5_000,
     encoding: "utf-8",
+    env,
   });
   hashP.child.stdin?.end();
   const hash = (await hashP).stdout.trim();
