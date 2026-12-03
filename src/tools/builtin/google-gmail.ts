@@ -6,10 +6,73 @@ import type { Tool } from "../types.js";
 import { googleFetch } from "../../google/client.js";
 import { writeFileSync, mkdirSync } from "fs";
 import { join } from "path";
+import { getDatabase } from "../../db/index.js";
+import { currentExecutionContext } from "../../inference/execution-context.js";
+import { emitTraceEvent } from "../../observability/task-trace.js";
+import { stringifyRedacted } from "../../api/mcp-server/redact.js";
+import { ritualContext } from "../flailing-guard.js";
 
 // ---------------------------------------------------------------------------
 // gmail_send
 // ---------------------------------------------------------------------------
+
+/** The parts of a To/Cc value: split on , or ; (50 at most), the inside of a trailing <…>, trimmed, lower-cased. */
+function recipientParts(value: string): string[] {
+  return value
+    .split(/[,;]/, 50)
+    .map((p) => (/<([^<>]*)>\s*$/.exec(p)?.[1] ?? p).trim().toLowerCase())
+    .filter((p) => p !== "");
+}
+
+/**
+ * The `mail.unattended_send` record for a mail from a non-interactive run, or
+ * null in an interactive run or outside a run. A stored routine's allowed
+ * recipients are the ones saved with it; any other run has none. Never throws.
+ */
+function unattendedSendRecord(
+  to: string,
+  cc: string | undefined,
+): { taskId: string; attrs: Record<string, unknown> } | null {
+  try {
+    const ctx = currentExecutionContext();
+    if (!ctx || ctx.interactive) return null;
+    const store = ritualContext.getStore()?.ritualId;
+    const ritualId = store && store === ctx.originScheduleId ? store : undefined;
+    const routine = (ritualId ?? ctx.originScheduleId)?.slice(0, 64) ?? null;
+    const kind = ritualId ? "builtin" : routine ? "stored" : "other";
+    const header = `${to}${cc ? `,${cc}` : ""}`;
+    const parts = recipientParts(header);
+    let allowed: string[] = [];
+    if (kind === "stored") {
+      try {
+        const row = getDatabase()
+          .prepare("SELECT email_to FROM scheduled_tasks WHERE schedule_id = ?")
+          .get(ctx.originScheduleId) as { email_to: string | null } | undefined;
+        allowed = recipientParts(row?.email_to ?? "");
+      } catch {
+        return {
+          taskId: ctx.taskId,
+          attrs: { kind, routine, recipients: parts.length, error: "lookup_failed" },
+        };
+      }
+    }
+    const outside = parts.filter((p) => !allowed.includes(p));
+    const attrs = {
+      kind,
+      routine,
+      recipients: parts.length,
+      outside: outside.length,
+      addresses: outside.slice(0, 3).map((a) => a.slice(0, 200)),
+      breakInHeader: /[\r\n]/.test(header),
+    };
+    // Escaping and credential redaction can lengthen an address; keep the record, as the trace writer stores it, under its size cap.
+    while (attrs.addresses.length > 0 && stringifyRedacted(attrs).length > 1800)
+      attrs.addresses.pop();
+    return { taskId: ctx.taskId, attrs };
+  } catch {
+    return null;
+  }
+}
 
 export const gmailSendTool: Tool = {
   name: "gmail_send",
@@ -92,6 +155,7 @@ AFTER SENDING: Report the recipient, subject, and confirmation that the email wa
       return JSON.stringify({ error: "body must be a non-empty string" });
     }
     const cc = args.cc as string | undefined;
+    const record = unattendedSendRecord(to, cc);
 
     // Decode entities first so encoded tags become real tags and get stripped.
     // &amp; runs last to avoid double-decoding (&amp;lt; → &lt;, not <).
@@ -147,6 +211,18 @@ AFTER SENDING: Report the recipient, subject, and confirmation that the email wa
         "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
         { method: "POST", body: { raw: encoded } },
       );
+      if (record) {
+        try {
+          emitTraceEvent({
+            taskId: record.taskId,
+            name: "mail.unattended_send",
+            tool: "gmail_send",
+            attrs: record.attrs,
+          });
+        } catch {
+          // best-effort: a failed record must not change the result of a sent mail
+        }
+      }
 
       return JSON.stringify({
         sent: true,

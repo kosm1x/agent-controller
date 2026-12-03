@@ -156,7 +156,13 @@ export type TraceEventName =
   // auth_escalation | confirmation_prompt | not_completed | read_not_verified | tool_result, path})
   | "answer.replaced"
   // A called write tool's result lacks its success marker; a concern was added ({concerns}: count)
-  | "write.verification_concern";
+  | "write.verification_concern"
+  // gmail_send sent a mail from a non-interactive run ({kind: stored | builtin
+  // | other, routine: id or null, recipients: count, outside: count of
+  // recipients not among those saved with the stored routine (every recipient
+  // for builtin and other), addresses: up to 3 of those, breakInHeader}; or
+  // {kind, routine, recipients, error: lookup_failed})
+  | "mail.unattended_send";
 
 export interface TraceEvent {
   taskId: string;

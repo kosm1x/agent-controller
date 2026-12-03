@@ -116,6 +116,57 @@ describe("emitTraceEvent / getTrace", () => {
     expect(JSON.parse(row.attrs!)).toEqual({ arg_keys: ["url", "selector"] });
   });
 
+  it("stores a mail.unattended_send record so SQL reads its fields and addresses", () => {
+    const addresses = [
+      "b@other.example\n",
+      "long.".repeat(37) + "cc@site.example",
+      "d@site.example",
+    ];
+    expect(addresses[1]).toHaveLength(200);
+    emitTraceEvent({
+      taskId: "t-mail",
+      name: "mail.unattended_send",
+      tool: "gmail_send",
+      attrs: {
+        kind: "builtin",
+        routine: "ritual-1",
+        recipients: 3,
+        outside: 3,
+        addresses,
+        breakInHeader: true,
+      },
+    });
+    const db = getDatabase();
+    const row = db
+      .prepare(
+        `SELECT json_valid(attrs) AS valid, json_extract(attrs,'$.kind') AS kind,
+                json_extract(attrs,'$.outside') AS outside
+         FROM task_trace_events WHERE name = 'mail.unattended_send'`,
+      )
+      .get() as { valid: number; kind: string | null; outside: number | null };
+    expect(row.valid, "mail json_valid").toBe(1);
+    expect(row.kind, "mail $.kind").toBe("builtin");
+    expect(row.outside, "mail $.outside").toBe(3);
+    const listed = db
+      .prepare(
+        `SELECT a.value AS value
+         FROM task_trace_events t, json_each(t.attrs,'$.addresses') a
+         WHERE t.name = 'mail.unattended_send' ORDER BY a.key`,
+      )
+      .all() as { value: string }[];
+    expect(listed, "mail json_each rows").toHaveLength(3);
+    expect(listed[0].value, "mail first address unchanged").toBe(addresses[0]);
+    expect(listed.map((r) => r.value), "mail addresses unchanged").toEqual(addresses);
+    const distinct = db
+      .prepare(
+        `SELECT COUNT(DISTINCT a.value) AS n
+         FROM task_trace_events t, json_each(t.attrs,'$.addresses') a
+         WHERE t.name = 'mail.unattended_send'`,
+      )
+      .get() as { n: number };
+    expect(distinct.n, "mail COUNT(DISTINCT)").toBe(3);
+  });
+
   it("caps oversized attrs instead of storing them whole", () => {
     emitTraceEvent({
       taskId: "t-big",
