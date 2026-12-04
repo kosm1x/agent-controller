@@ -16,6 +16,13 @@ import {
 import { CB_COOLDOWN_MS } from "../config/constants.js";
 import { getConfig } from "../config.js";
 import { toolRegistry } from "../tools/registry.js";
+import { currentExecutionContext } from "../inference/execution-context.js";
+import {
+  confirmationGate,
+  noteUndeclaredRefusal,
+  NO_CONFIRM_IN_CHAT_ERROR,
+} from "../tools/task-executor.js";
+import { currentRunOrigin } from "../tools/rule-of-two.js";
 import { GoalGraph } from "./goal-graph.js";
 import { IterationBudget } from "./budget.js";
 import { GoalStatus, ErrorStrategy, parseLLMJson } from "./types.js";
@@ -34,6 +41,37 @@ import { redactSecretText } from "../lib/redact-secrets.js";
 // v7.9 Prometheus Sonnet port — see planner.ts for the rationale.
 function useSdkPath(): boolean {
   return getConfig().inferencePrimaryProvider === "claude-sdk";
+}
+
+/**
+ * Tool executor of the OpenAI-compat legs below: the confirmation gate the
+ * SDK legs get in the MCP bridge (`gateSdkToolCall`), on the run's execution
+ * context, recorded as the same `tool.gated` rows. This tool loop shows no
+ * card: a call the gate would ask about is refused. With no execution context
+ * the call is passed to the registry unchanged.
+ */
+async function gatedExecute(
+  name: string,
+  args: Record<string, unknown>,
+): Promise<string> {
+  const ctx = currentExecutionContext();
+  if (!ctx) return toolRegistry.execute(name, args);
+  const gate = confirmationGate(toolRegistry, ctx, name, args);
+  if (gate.action === "proceed") return toolRegistry.execute(name, args);
+  const origin = currentRunOrigin().source;
+  if (gate.action === "refuse" && gate.reason === "undeclared_tool") {
+    noteUndeclaredRefusal(ctx, name, origin);
+  } else {
+    emitTraceEvent({
+      taskId: ctx.taskId,
+      name: "tool.gated",
+      tool: name,
+      attrs: { decision: "refused_cannot_ask", origin },
+    });
+  }
+  return JSON.stringify({
+    error: gate.action === "refuse" ? gate.error : NO_CONFIRM_IN_CHAT_ERROR,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -500,7 +538,7 @@ export async function executeGoal(
         : inferWithTools(
             messages,
             definitions,
-            (name, args) => toolRegistry.execute(name, args),
+            gatedExecute,
             {
               maxRounds: MAX_ROUNDS_PER_GOAL,
               signal,
@@ -653,7 +691,7 @@ export async function executeGoal(
           : await inferWithTools(
               [...currentMessages, reflectionMsg],
               definitions,
-              (name, args) => toolRegistry.execute(name, args),
+              gatedExecute,
               {
                 maxRounds: MAX_ROUNDS_PER_GOAL,
                 signal,

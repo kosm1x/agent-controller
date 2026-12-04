@@ -69,6 +69,10 @@ vi.mock("../tools/registry.js", () => ({
       },
     ]),
     execute: vi.fn(async () => "tool result"),
+    // Read by the confirmation gate on the tool-loop legs.
+    has: vi.fn(() => true),
+    getEffectiveRiskTier: vi.fn(() => "low"),
+    annotationsOf: vi.fn(() => undefined),
   },
 }));
 
@@ -1358,5 +1362,161 @@ describe("executeGoal — the run's declared tool list", () => {
     await executeGoal(makeGoal(), "", ["test_tool"]);
     expect(mockInferWithTools.mock.calls[0][1]).toEqual([TEST_TOOL]);
     expect(getDefinitions).toHaveBeenCalledWith(["test_tool"]);
+  });
+});
+
+import {
+  runWithExecutionContext,
+  TaskExecutionContext,
+} from "../inference/execution-context.js";
+import {
+  NO_CONFIRM_CHANNEL_ERROR,
+  NO_CONFIRM_IN_CHAT_ERROR,
+  undeclaredToolError,
+} from "../tools/task-executor.js";
+import { currentRunOrigin, enterRunToolContext } from "../tools/rule-of-two.js";
+
+describe("executeGoal — the tool-loop legs pass the confirmation gate", () => {
+  const okResult = {
+    content: "ok",
+    messages: [{ role: "assistant" as const, content: "ok" }],
+    toolRepairs: [],
+    exitReason: "natural",
+    roundsCompleted: 1,
+    contextPressure: 0,
+    totalUsage: { prompt_tokens: 5, completion_tokens: 5 },
+  };
+  const tier = vi.mocked(toolRegistry.getEffectiveRiskTier);
+  const execute = vi.mocked(toolRegistry.execute);
+  /** Results the tool loop got back for its calls, in order. */
+  let seen: string[];
+  /** The next tool-loop call makes one call of `risky_tool` through its executor. */
+  const callOnce = () =>
+    mockInferWithTools.mockImplementationOnce(async (_m, _d, exec) => {
+      seen.push(await exec("risky_tool", {}));
+      return okResult;
+    });
+  const gatedRows = () =>
+    traceMock.emitTraceEvent.mock.calls
+      .map(([e]) => e as { name: string; taskId: string; tool?: string; attrs?: unknown })
+      .filter((e) => e.name === "tool.gated");
+  const inChatRefusal = JSON.stringify({ error: NO_CONFIRM_IN_CHAT_ERROR });
+
+  beforeEach(() => {
+    seen = [];
+    tier.mockImplementation(() => "high");
+  });
+  afterEach(() => {
+    tier.mockImplementation(() => "low");
+  });
+
+  it("a chat run's high-risk call is refused unexecuted, with the in-chat refusal and a tool.gated row", async () => {
+    callOnce();
+    const ctx = new TaskExecutionContext("t-chat", true, { chatOrigin: true });
+    await runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+    expect({ refusedInChat: seen[0] === inChatRefusal }).toEqual({ refusedInChat: true });
+    expect(execute).not.toHaveBeenCalled();
+    expect(gatedRows()).toEqual([
+      {
+        taskId: "t-chat",
+        name: "tool.gated",
+        tool: "risky_tool",
+        attrs: { decision: "refused_cannot_ask", origin: currentRunOrigin().source },
+      },
+    ]);
+  });
+
+  it("a non-interactive run's high-risk call is executed, with no tool.gated row", async () => {
+    callOnce();
+    const ctx = new TaskExecutionContext("t-sched", false);
+    await runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+    expect(seen).toEqual(["tool result"]);
+    expect(execute).toHaveBeenCalledWith("risky_tool", {});
+    expect(gatedRows()).toEqual([]);
+  });
+
+  it("a background sub-task's undeclared high-risk call is refused unexecuted, noted in the run's refusal sink, with a refused_undeclared row", async () => {
+    callOnce();
+    const ctx = new TaskExecutionContext("t-sub", false, { inheritedDeclaredTools: [] });
+    await runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+    expect({
+      undeclaredRefusal: seen[0] === JSON.stringify({ error: undeclaredToolError("risky_tool") }),
+    }).toEqual({ undeclaredRefusal: true });
+    expect(execute).not.toHaveBeenCalled();
+    expect(ctx.undeclaredRefusalSink).toEqual(["risky_tool"]);
+    expect(gatedRows()).toEqual([
+      {
+        taskId: "t-sub",
+        name: "tool.gated",
+        tool: "risky_tool",
+        attrs: { decision: "refused_undeclared", origin: currentRunOrigin().source },
+      },
+    ]);
+  });
+
+  it("with no execution context the call is passed to the registry unchanged", async () => {
+    callOnce();
+    await executeGoal(makeGoal(), "");
+    expect(seen).toEqual(["tool result"]);
+    expect(execute).toHaveBeenCalledWith("risky_tool", {});
+    expect(gatedRows()).toEqual([]);
+  });
+
+  it("the self-assessment retry leg is gated too", async () => {
+    mockInfer.mockResolvedValueOnce({
+      content: JSON.stringify({ met: false, unmetCriteria: ["criterion 1"], reasoning: "r" }),
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      provider: "mock",
+      latency_ms: 0,
+    });
+    mockInferWithTools.mockResolvedValueOnce(okResult);
+    callOnce();
+    const ctx = new TaskExecutionContext("t-retry", true, { chatOrigin: true });
+    await runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+    expect(mockInferWithTools).toHaveBeenCalledTimes(2);
+    expect({ refusedInChat: seen[0] === inChatRefusal }).toEqual({ refusedInChat: true });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("an interactive run with no chat origin gets the channel refusal, unexecuted, with a refused_cannot_ask row", async () => {
+    callOnce();
+    const ctx = new TaskExecutionContext("t-chan", true);
+    await runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+    expect({
+      channelRefusal: seen[0] === JSON.stringify({ error: NO_CONFIRM_CHANNEL_ERROR }),
+    }).toEqual({ channelRefusal: true });
+    expect(execute).not.toHaveBeenCalled();
+    expect(gatedRows()).toEqual([
+      {
+        taskId: "t-chan",
+        name: "tool.gated",
+        tool: "risky_tool",
+        attrs: { decision: "refused_cannot_ask", origin: "background" },
+      },
+    ]);
+  });
+
+  it("the refused call's row carries the origin of the run it is made in", async () => {
+    callOnce();
+    const ctx = new TaskExecutionContext("t-op", true, { chatOrigin: true });
+    const operator = { source: "operator", threadId: "thread-1" } as const;
+    await enterRunToolContext(
+      "t-op",
+      () => runWithExecutionContext(ctx, () => executeGoal(makeGoal(), "")),
+      operator,
+    );
+    expect(gatedRows().map((r) => r.attrs)).toEqual([
+      { decision: "refused_cannot_ask", origin: "operator" },
+    ]);
+  });
+
+  it("a chat run's low-risk call runs", async () => {
+    tier.mockImplementation(() => "low");
+    callOnce();
+    const ctx = new TaskExecutionContext("t-low", true, { chatOrigin: true });
+    await runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+    expect(seen).toEqual(["tool result"]);
+    expect(execute).toHaveBeenCalledWith("risky_tool", {});
+    expect(gatedRows()).toEqual([]);
   });
 });

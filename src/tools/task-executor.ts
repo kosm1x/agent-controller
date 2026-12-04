@@ -77,8 +77,9 @@ export function argsFingerprint(args: Record<string, unknown>): string {
 
 // ---------------------------------------------------------------------------
 // Confirmation gate (CCP5+CCP9) — the ONE implementation. Called by the
-// per-task executor below (openai path) and by the Claude SDK MCP bridge
-// (`wrapTool` in inference/claude-sdk.ts, the production path).
+// per-task executor below (openai path), by the Claude SDK MCP bridge
+// (`wrapTool` in inference/claude-sdk.ts, the production path) and by the
+// planner's openai-path tool executor (`gatedExecute` in prometheus/executor.ts).
 // ---------------------------------------------------------------------------
 
 /**
