@@ -95,6 +95,37 @@ const IMMUTABLE_FILES: string[] = [
   "scripts/backup-state-bundle.sh", // daily state bundle (scheduler)
   "mc-ctl", // operator admin CLI
   "vitest.config.ts", // decides which tests run (the test gate itself)
+  // Tool execution gates and the tool registry core.
+  "src/tools/task-executor.ts",
+  "src/tools/types.ts",
+  "src/tools/registry.ts",
+  "src/tools/flailing-guard.ts",
+  // Confirmation store.
+  "src/messaging/confirmations.ts",
+  // Child environment and credentials.
+  "src/lib/secret-refs.ts",
+  "src/mcp/env-deny.ts",
+  "src/lib/github-authority.ts",
+  // Inference entries.
+  "src/inference/adapter-openai.ts",
+  "src/inference/claude-sdk.ts",
+  // Sandbox and container runners.
+  "src/runners/sandbox-backend.ts",
+  "src/runners/opensandbox-backend.ts",
+  "src/runners/nanoclaw-runner.ts",
+  "src/runners/heavy-runner.ts",
+  // Tool-server start-up.
+  "src/mcp/config.ts",
+  "src/mcp/manager.ts",
+  "mcp-servers.json",
+  // Mechanical commit.
+  "src/rituals/evolution-log-commit.ts",
+  // Build, dependency and test settings.
+  "package.json",
+  "package-lock.json",
+  ".npmrc",
+  "tsconfig.json",
+  "vitest.setup-env.ts",
 ];
 
 /** Directory prefixes (relative to each checkout root) — all files under these are immutable. */

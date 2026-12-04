@@ -84,6 +84,29 @@ describe("isImmutableCorePath", () => {
       "scripts/backup-state-bundle.sh",
       "mc-ctl",
       "vitest.config.ts",
+      "src/tools/task-executor.ts",
+      "src/tools/types.ts",
+      "src/tools/registry.ts",
+      "src/tools/flailing-guard.ts",
+      "src/messaging/confirmations.ts",
+      "src/lib/secret-refs.ts",
+      "src/mcp/env-deny.ts",
+      "src/lib/github-authority.ts",
+      "src/inference/adapter-openai.ts",
+      "src/inference/claude-sdk.ts",
+      "src/runners/sandbox-backend.ts",
+      "src/runners/opensandbox-backend.ts",
+      "src/runners/nanoclaw-runner.ts",
+      "src/runners/heavy-runner.ts",
+      "src/mcp/config.ts",
+      "src/mcp/manager.ts",
+      "mcp-servers.json",
+      "src/rituals/evolution-log-commit.ts",
+      "package.json",
+      "package-lock.json",
+      ".npmrc",
+      "tsconfig.json",
+      "vitest.setup-env.ts",
     ];
 
     // The same list holds in the primary checkout, Jarvis's worktree and the
@@ -134,6 +157,14 @@ describe("isImmutableCorePath", () => {
       expect(isImmutableCorePath(`${WT}scripts/reindex-jarvis-kb.ts`).immutable).toBe(false);
       expect(isImmutableCorePath(`${WT}docs/ROADMAP.md`).immutable).toBe(false);
     });
+
+    for (const root of [MC, WT, CT]) {
+      it(`${root}src/tools/registry.test.ts, ${root}src/mcp/bridge.ts and ${root}package-lock.json.bak are not immutable`, () => {
+        expect(isImmutableCorePath(`${root}src/tools/registry.test.ts`).immutable).toBe(false);
+        expect(isImmutableCorePath(`${root}src/mcp/bridge.ts`).immutable).toBe(false);
+        expect(isImmutableCorePath(`${root}package-lock.json.bak`).immutable).toBe(false);
+      });
+    }
 
     it("does not treat a sibling directory sharing the name prefix as a checkout", () => {
       expect(
@@ -265,6 +296,13 @@ describe("holdsImmutableCorePath (recursive delete of a directory)", () => {
       expect(holdsImmutableCorePath(`${root}src/intel`).immutable).toBe(false);
       expect(holdsImmutableCorePath(`${root}docs`).immutable).toBe(false);
       expect(holdsImmutableCorePath(`${root}scripts/other`).immutable).toBe(false);
+    });
+
+    it(`refuses ${root}src/mcp naming src/mcp/env-deny.ts, and allows ${root}src/mcp/servers`, () => {
+      const held = holdsImmutableCorePath(`${root}src/mcp`);
+      expect(held.immutable).toBe(true);
+      expect(held.reason).toContain("src/mcp/env-deny.ts");
+      expect(holdsImmutableCorePath(`${root}src/mcp/servers`).immutable).toBe(false);
     });
   }
 
