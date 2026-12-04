@@ -879,6 +879,66 @@ describe("renderConfirmationSummary — schedule_task (ruling 2026-10-01)", () =
   });
 });
 
+import { scheduledToolsNeedingApproval } from "../tools/task-executor.js";
+
+describe("schedule card — the risky tools are listed strongest first", () => {
+  /** Registered, not read-only; Rule-of-Two hints set so no stub is a trifecta. */
+  const stub = (name: string, extra: Partial<Tool>): Tool => ({
+    ...stubTool(name, false),
+    untrustedInputHint: false,
+    sensitiveAccessHint: false,
+    ...extra,
+  });
+  /** Declared weakest first; `t_unknown` is not registered. */
+  const DECLARED = ["t_low_nd", "t_low_d", "t_med_rc", "t_med_d", "t_unknown", "t_high"];
+  const UNLOADED = Array.from({ length: 5 }, (_, i) => `t_unloaded_${i}`);
+  const ALL = [...DECLARED, ...UNLOADED, "t_med_nc", "t_med_rc_only", "batch_decompose"];
+  const card = (tools: string[]) =>
+    renderConfirmationSummary("schedule_task", { name: "R", cron: "0 8 * * *", tools, delivery: "telegram" });
+  /** Names the card shows, in the order it shows them. */
+  const shownOrder = (line: string) => {
+    const suffix = line.slice(line.indexOf(" · "));
+    return ALL.filter((t) => suffix.includes(`${t},`) || suffix.includes(`${t} `))
+      .sort((x, y) => suffix.indexOf(x) - suffix.indexOf(y));
+  };
+
+  beforeEach(() => {
+    toolRegistry.register(stub("t_low_nd", { destructiveHint: false }));
+    toolRegistry.register(stub("t_low_d", {}));
+    toolRegistry.register(stub("t_med_d", { riskTier: "medium" }));
+    toolRegistry.register(stub("t_med_rc", { riskTier: "medium", destructiveHint: false, requiresConfirmation: true }));
+    toolRegistry.register(stub("t_high", { requiresConfirmation: true }));
+  });
+
+  it("high tier, then carriers and unregistered names, then medium, then low; destructive before confirm-required inside a tier", () => {
+    const line = card(DECLARED);
+    expect(shownOrder(line)).toEqual(["t_high", "t_unknown", "t_med_d", "t_med_rc", "t_low_d"]);
+    expect({ restCounted: line.includes(" y 1 más ") }).toEqual({ restCounted: true });
+  });
+
+  it("a registered high-tier tool declared after five unregistered names is listed first", () => {
+    const line = card([...UNLOADED, "t_high"]);
+    expect(shownOrder(line)).toEqual(["t_high", ...UNLOADED.slice(0, 4)]);
+  });
+
+  it("scheduledToolsNeedingApproval keeps the declared order while the card lists the high-tier tool first", () => {
+    expect(scheduledToolsNeedingApproval(toolRegistry, { tools: DECLARED })).toEqual(DECLARED);
+    expect(shownOrder(card(DECLARED))[0]).toBe("t_high");
+  });
+
+  it("inside one tier, a confirm-required tool is listed before one that is not", () => {
+    toolRegistry.register(stub("t_med_nc", { riskTier: "medium" }));
+    toolRegistry.register(stub("t_med_rc_only", { riskTier: "medium", requiresConfirmation: true }));
+    expect(shownOrder(card(["t_med_nc", "t_med_rc_only"]))).toEqual(["t_med_rc_only", "t_med_nc"]);
+  });
+
+  it("an unregistered name is listed before a registered low-tier carrier that is neither destructive nor confirm-required", () => {
+    // Stays registered for the rest of this file; no later case names it.
+    toolRegistry.register(stub("batch_decompose", { destructiveHint: false }));
+    expect(shownOrder(card(["batch_decompose", "t_unknown"]))).toEqual(["t_unknown", "batch_decompose"]);
+  });
+});
+
 describe("approval expiry notice (ruling 2026-10-01)", () => {
   const tk = "telegram:999";
   const args = { to: "user5@example.com", body: "hola equipo, el reporte" };

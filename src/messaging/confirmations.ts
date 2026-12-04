@@ -265,13 +265,42 @@ export function renderConfirmationSummary(
 export const CARD_RISKY_TOOLS_MAX = 5;
 
 /**
+ * Sort key of a risky tool on the schedule card, lower first. Four groups:
+ * a registered tool whose effective tier is high (a registered carrier of
+ * high tier included); any other tool-set carrier or unregistered name;
+ * medium tier; low tier. Inside each group `destructiveHint` true comes
+ * first, then `requiresConfirmation` true; ties keep the list order (the
+ * sort is stable). An unregistered name has no annotations and counts as
+ * true for both.
+ */
+function cardStrength(t: string): number {
+  const tier = toolRegistry.getEffectiveRiskTier(t);
+  const group =
+    tier === "high"
+      ? 0
+      : isToolSetCarrier(toolRegistry, t)
+        ? 1
+        : tier === "medium"
+          ? 2
+          : 3;
+  const a = toolRegistry.annotationsOf(t);
+  return (
+    group * 4 +
+    ((a?.destructiveHint ?? true) ? 0 : 2) +
+    ((a?.requiresConfirmation ?? true) ? 0 : 1)
+  );
+}
+
+/**
  * Re-audit should-fix (2026-10-03): a tool-set carrier (`batch_decompose`,
  * `schedule_task`, a name the registry does not know) is marked "(puede usar
  * cualquier herramienta)" — its tier says nothing about what its runs reach —
- * and the list is capped so a long tools array cannot flood the card.
+ * and the list is capped so a long tools array cannot flood the card. The
+ * strongest names are shown first (`cardStrength`).
  */
 function renderRiskyToolList(risky: string[]): string {
-  const shown = risky
+  const shown = [...risky]
+    .sort((x, y) => cardStrength(x) - cardStrength(y))
     .slice(0, CARD_RISKY_TOOLS_MAX)
     .map((t) =>
       isToolSetCarrier(toolRegistry, t)
