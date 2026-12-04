@@ -13,6 +13,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { getDatabase } from "../db/index.js";
 import { getRouter } from "../messaging/index.js";
+import { mechanicalGitEnv } from "../lib/github-authority.js";
 
 const MC_DIR = "/root/claude/mission-control";
 
@@ -77,10 +78,11 @@ function queryKbChanges(): KbChange[] {
 
 async function queryJarvisCommits(): Promise<string[]> {
   try {
+    const env = mechanicalGitEnv();
     const p = execFileAsync(
       "git",
       ["log", "--oneline", "--since=7.days.ago", "--all", "--grep=jarvis/"],
-      { cwd: MC_DIR, timeout: 10_000, encoding: "utf-8" },
+      { cwd: MC_DIR, timeout: 10_000, encoding: "utf-8", env },
     );
     p.child.stdin?.end();
     const raw = (await p).stdout.trim();

@@ -54,6 +54,26 @@ vi.mock("child_process", () => {
   return { execFile: child };
 });
 
+// The journalctl child's env helper passes through to the real one; a case
+// can switch it to throw (and switches it back in its own `finally`).
+const envHelper = vi.hoisted(() => ({ fail: false }));
+vi.mock("../mcp/env-deny.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../mcp/env-deny.js")>();
+  return {
+    ...actual,
+    buildChildEnv: (extra?: Record<string, string>) => {
+      if (envHelper.fail) throw new Error("synthetic env helper failure");
+      return actual.buildChildEnv(extra);
+    },
+  };
+});
+
+// The env helper's empty login folder is named, not created.
+vi.mock("fs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("fs")>()),
+  mkdtempSync: () => "/nonexistent/mc-gh-config-test",
+}));
+
 // Minimal prepared-statement stub routed by the two queries' SQL.
 vi.mock("../db/index.js", () => ({
   getDatabase: () => ({
@@ -71,6 +91,40 @@ vi.mock("../db/index.js", () => ({
 import { detectImprovements } from "./improvement-detector.js";
 
 const rep = (line: string, n: number) => Array(n).fill(line).join("\n");
+
+/** Synthetic values planted in the process env for the env case. */
+const PLANTED: Record<string, string> = {
+  SB3C_PLANTED: "plain-words",
+  TZ: "Etc/UTC",
+  LANG: "C.UTF-8",
+  LC_ALL: "C",
+};
+
+/** Sets `values` in process.env; the returned function restores the names. */
+function plantEnv(values: Record<string, string>): () => void {
+  const saved = Object.keys(values).map((k) => [k, process.env[k]] as const);
+  Object.assign(process.env, values);
+  return () => {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+}
+
+/** Labelled checks on a child's env, so a failure prints booleans only. */
+function envChecks(env: unknown): Record<string, boolean> {
+  const e = (env ?? {}) as Record<string, string | undefined>;
+  return {
+    envIsObject: typeof env === "object" && env !== null,
+    plantedAbsent: !("SB3C_PLANTED" in e),
+    keepsPath: e.PATH !== undefined && e.PATH === process.env.PATH,
+    keepsHome: e.HOME !== undefined && e.HOME === process.env.HOME,
+    keepsTz: e.TZ === "Etc/UTC",
+    keepsLang: e.LANG === "C.UTF-8",
+    keepsLcAll: e.LC_ALL === "C",
+  };
+}
 
 const DB_ROWS = () => {
   mocks.failures = [{ error: "ECONNRESET upstream", cnt: 4 }];
@@ -93,7 +147,7 @@ beforeEach(() => {
 });
 
 describe("detectImprovements", () => {
-  it("turns journalctl guard/nudge/tool-failure lines into candidates", async () => {
+  it("turns journalctl guard/nudge/tool-failure lines into candidates; journalctl args and the options other than env unchanged", async () => {
     mocks.execFile.mockReturnValue(
       [
         rep("[fast] hallucination guard: narration detected", 3),
@@ -113,11 +167,51 @@ describe("detectImprovements", () => {
     expect(out.find((c) => c.type === "tool-failure")?.description).toBe(
       'Tool "file_read" failed 3 times',
     );
-    expect(mocks.execFile).toHaveBeenCalledWith(
+    expect(mocks.execFile.mock.calls.length).toBe(1);
+    const [cmd, args, options] = mocks.execFile.mock.calls[0] as [
+      string,
+      string[],
+      Record<string, unknown>,
+    ];
+    const { env: _env, ...rest } = options;
+    expect([cmd, args]).toEqual([
       "journalctl",
       ["-u", "mission-control", "--since", "12 hours ago", "--no-pager"],
-      { encoding: "utf-8", timeout: 10_000 },
-    );
+    ]);
+    expect(rest).toEqual({ encoding: "utf-8", timeout: 10_000 });
+  });
+
+  it("gives journalctl the base allow-list env: a planted variable absent, PATH/HOME/TZ/LANG/LC_ALL kept", async () => {
+    const restoreEnv = plantEnv(PLANTED);
+    try {
+      await detectImprovements(12);
+    } finally {
+      restoreEnv();
+    }
+    expect(mocks.execFile.mock.calls.length).toBe(1);
+    const options = mocks.execFile.mock.calls[0][2] as Record<string, unknown>;
+    expect(envChecks(options.env)).toEqual({
+      envIsObject: true,
+      plantedAbsent: true,
+      keepsPath: true,
+      keepsHome: true,
+      keepsTz: true,
+      keepsLang: true,
+      keepsLcAll: true,
+    });
+  });
+
+  it("a throwing env helper lands in the same catch: no journalctl child, db-derived candidates kept", async () => {
+    DB_ROWS();
+    envHelper.fail = true;
+    try {
+      const out = await detectImprovements();
+      expect(out.map((c) => c.type)).toEqual(["task-failure", "scope-miss"]);
+      expect(mocks.events).toEqual(["db:failures", "db:missed"]);
+      expect(mocks.execFile.mock.calls.length).toBe(0);
+    } finally {
+      envHelper.fail = false;
+    }
   });
 
   it("keeps the db queries before and after journalctl, in order", async () => {

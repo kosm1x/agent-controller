@@ -86,6 +86,34 @@ vi.mock("fs", () => ({
   mkdtempSync: vi.fn(() => "/tmp/mc-gh-config-test"),
 }));
 vi.mock("../../db/index.js", () => ({ getDatabase: vi.fn() }));
+// The children's env helpers pass through to the real ones; a case can switch
+// one to throw (and switches it back in its own `finally`). The real
+// mechanicalGitEnv builds on buildChildEnv, so the buildChildEnv switch also
+// makes the git env helper throw.
+const envHelpers = vi.hoisted(() => ({ gitFail: false, childFail: false }));
+vi.mock("../../lib/github-authority.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../lib/github-authority.js")>();
+  return {
+    ...actual,
+    mechanicalGitEnv: () => {
+      if (envHelpers.gitFail) throw new Error("synthetic env helper failure");
+      return actual.mechanicalGitEnv();
+    },
+  };
+});
+vi.mock("../../mcp/env-deny.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../mcp/env-deny.js")>();
+  return {
+    ...actual,
+    buildChildEnv: (extra?: Record<string, string>) => {
+      if (envHelpers.childFail)
+        throw new Error("synthetic env helper failure");
+      return actual.buildChildEnv(extra);
+    },
+  };
+});
 
 import { existsSync } from "fs";
 import {
@@ -114,6 +142,60 @@ const GUARD_LOG =
 const defaultChild: ChildImpl = (cmd) =>
   cmd === "git" ? "jarvis/fix/x\n" : `${ERROR_LOG}\n${GUARD_LOG}\n`;
 
+/** Synthetic values planted in the process env for the env cases. */
+const PLANTED: Record<string, string> = {
+  SB3C_PLANTED: "plain-words",
+  TZ: "Etc/UTC",
+  LANG: "C.UTF-8",
+  LC_ALL: "C",
+};
+
+/** Sets `values` in process.env; the returned function restores the names. */
+function plantEnv(values: Record<string, string>): () => void {
+  const saved = Object.keys(values).map((k) => [k, process.env[k]] as const);
+  Object.assign(process.env, values);
+  return () => {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+}
+
+/** Labelled checks on a child's env, so a failure prints booleans only. */
+function envChecks(env: unknown, git: boolean): Record<string, boolean> {
+  const e = (env ?? {}) as Record<string, string | undefined>;
+  const checks: Record<string, boolean> = {
+    envIsObject: typeof env === "object" && env !== null,
+    plantedAbsent: !("SB3C_PLANTED" in e),
+    keepsPath: e.PATH !== undefined && e.PATH === process.env.PATH,
+    keepsHome: e.HOME !== undefined && e.HOME === process.env.HOME,
+    keepsTz: e.TZ === "Etc/UTC",
+    keepsLang: e.LANG === "C.UTF-8",
+    keepsLcAll: e.LC_ALL === "C",
+  };
+  if (git) {
+    const count = Number(e.GIT_CONFIG_COUNT) || 0;
+    checks.hooksOff = Array.from({ length: count }, (_, i) => i).some(
+      (i) =>
+        e[`GIT_CONFIG_KEY_${i}`] === "core.hooksPath" &&
+        e[`GIT_CONFIG_VALUE_${i}`] === "/dev/null",
+    );
+  }
+  return checks;
+}
+/** The `env` option of a recorded execFile call. */
+const envOf = (call: unknown[]) => (call[2] as { env?: unknown }).env;
+const BASE_ENV_OK = {
+  envIsObject: true,
+  plantedAbsent: true,
+  keepsPath: true,
+  keepsHome: true,
+  keepsTz: true,
+  keepsLang: true,
+  keepsLcAll: true,
+};
+
 beforeEach(() => {
   execGroupKill.mockReset();
   execFile.mockClear();
@@ -136,7 +218,7 @@ afterEach(() => {
 });
 
 describe("jarvis_test_run — group-kill runner, same output shape", () => {
-  it("pass path: typecheck then the RELATED tests only, both via execGroupKill in the worktree (ruling 4)", async () => {
+  it("pass path: typecheck then the RELATED tests only, both via execGroupKill in the worktree; the branch read's args and options other than env unchanged (ruling 4)", async () => {
     execGroupKill
       .mockImplementationOnce(() => ok())
       .mockImplementationOnce(() =>
@@ -174,12 +256,52 @@ describe("jarvis_test_run — group-kill runner, same output shape", () => {
     const branchReads = execFile.mock.calls.filter(
       (c) => c[0] === "git" && (c[1] as string[])[0] === "branch",
     );
-    expect(branchReads).toHaveLength(1);
-    expect(branchReads[0].slice(1, 3)).toEqual([
-      ["branch", "--show-current"],
-      { cwd: WT, timeout: 5000, encoding: "utf-8" },
-    ]);
+    expect(branchReads.length).toBe(1);
+    const [, branchArgs, branchOptions] = branchReads[0] as [
+      string,
+      string[],
+      Record<string, unknown>,
+    ];
+    const { env: _env, ...branchRest } = branchOptions;
+    expect(branchArgs).toEqual(["branch", "--show-current"]);
+    expect(branchRest).toEqual({ cwd: WT, timeout: 5000, encoding: "utf-8" });
     expect(execFileSync).not.toHaveBeenCalled();
+  });
+
+  it("gives the branch read the base allow-list env: a planted variable absent, PATH/HOME/TZ/LANG/LC_ALL kept, hooks off", async () => {
+    execGroupKill.mockImplementation(() => ok("Tests  1 passed (1)"));
+    const restoreEnv = plantEnv(PLANTED);
+    try {
+      await jarvisTestRunTool.execute({});
+    } finally {
+      restoreEnv();
+    }
+    const branchReads = execFile.mock.calls.filter(
+      (c) => c[0] === "git" && (c[1] as string[])[0] === "branch",
+    );
+    expect(branchReads.length).toBe(1);
+    expect(envChecks(envOf(branchReads[0]), true)).toEqual({
+      ...BASE_ENV_OK,
+      hooksOff: true,
+    });
+  });
+
+  it("a throwing git env helper → no branch read, header shows the git-failed form, the run still goes ahead", async () => {
+    execGroupKill.mockImplementation(() => ok("Tests  1 passed (1)"));
+    envHelpers.gitFail = true;
+    try {
+      const out = await jarvisTestRunTool.execute({});
+      expect(out.split("\n")[0]).toBe(
+        "🧪 **Test Run** (branch: unknown (git failed))",
+      );
+      expect(execGroupKill).toHaveBeenCalledTimes(2);
+      const branchReads = execFile.mock.calls.filter(
+        (c) => c[0] === "git" && (c[1] as string[])[0] === "branch",
+      );
+      expect(branchReads.length).toBe(0);
+    } finally {
+      envHelpers.gitFail = false;
+    }
   });
 
   it("reject path: typecheck stderr and the failed/passed counts are reported", async () => {
@@ -458,26 +580,83 @@ describe("jarvis_diagnose — async children, same output", () => {
     "\n**Modifiable files:** src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/",
   ];
 
-  it("reports error logs, guard triggers and the branch; args/options unchanged", async () => {
+  it("reports error logs, guard triggers and the branch; child args and the options other than env unchanged", async () => {
     const out = await jarvisDiagnoseTool.execute({ hours: 3 });
     expect(out).toContain(
       "\n**Error logs:**\n  [router] ERROR boom\n  hallucination guard fired",
     );
     expect(out).toContain("\n**Guard triggers:**\n  hallucination guard fired");
     expect(out).toContain("**Current branch:** jarvis/fix/x");
-    expect(journalCalls()).toHaveLength(2);
-    for (const c of journalCalls())
-      expect(c.slice(1, 3)).toEqual([
-        ["-u", "mission-control", "--since", "3 hours ago", "--no-pager"],
-        { encoding: "utf-8", timeout: 10_000 },
+    expect(journalCalls().length).toBe(2);
+    for (const c of journalCalls()) {
+      const { env: _env, ...rest } = c[2] as Record<string, unknown>;
+      expect(c[1]).toEqual([
+        "-u",
+        "mission-control",
+        "--since",
+        "3 hours ago",
+        "--no-pager",
       ]);
+      expect(rest).toEqual({ encoding: "utf-8", timeout: 10_000 });
+    }
     const git = execFile.mock.calls.filter((c) => c[0] === "git");
-    expect(git).toHaveLength(1);
-    expect(git[0].slice(1, 3)).toEqual([
-      ["branch", "--show-current"],
-      { cwd: MC_DIR, timeout: 5000, encoding: "utf-8" },
-    ]);
+    expect(git.length).toBe(1);
+    const { env: _gitEnv, ...gitRest } = git[0][2] as Record<string, unknown>;
+    expect(git[0][1]).toEqual(["branch", "--show-current"]);
+    expect(gitRest).toEqual({ cwd: MC_DIR, timeout: 5000, encoding: "utf-8" });
     expect(execFileSync).not.toHaveBeenCalled();
+  });
+
+  it("gives each child the base allow-list env: a planted variable absent, PATH/HOME/TZ/LANG/LC_ALL kept, hooks off for git", async () => {
+    const restoreEnv = plantEnv(PLANTED);
+    try {
+      await jarvisDiagnoseTool.execute({ hours: 3 });
+    } finally {
+      restoreEnv();
+    }
+    const journal = journalCalls();
+    const git = execFile.mock.calls.filter((c) => c[0] === "git");
+    expect({
+      journalCount: journal.length,
+      gitCount: git.length,
+    }).toEqual({ journalCount: 2, gitCount: 1 });
+    expect({
+      errorLogRead: envChecks(envOf(journal[0]), false),
+      guardLogRead: envChecks(envOf(journal[1]), false),
+      branchRead: envChecks(envOf(git[0]), true),
+    }).toEqual({
+      errorLogRead: BASE_ENV_OK,
+      guardLogRead: BASE_ENV_OK,
+      branchRead: { ...BASE_ENV_OK, hooksOff: true },
+    });
+  });
+
+  it("a throwing git env helper → no git child, the branch falls back to HEAD", async () => {
+    envHelpers.gitFail = true;
+    try {
+      const out = await jarvisDiagnoseTool.execute({});
+      expect(out).toContain("**Current branch:** HEAD");
+      expect(out).toContain("  [router] ERROR boom");
+      const git = execFile.mock.calls.filter((c) => c[0] === "git");
+      expect(git.length).toBe(0);
+    } finally {
+      envHelpers.gitFail = false;
+    }
+  });
+
+  it("a throwing child env helper → no journalctl child, the journal fallback line, the branch falls back to HEAD", async () => {
+    envHelpers.childFail = true;
+    try {
+      const out = await jarvisDiagnoseTool.execute({});
+      expect(out).toContain("\n**Error logs:** Could not read journalctl");
+      expect(out).not.toContain("**Guard triggers:**");
+      expect(out).toContain("**Current branch:** HEAD");
+      expect(journalCalls().length).toBe(0);
+      const git = execFile.mock.calls.filter((c) => c[0] === "git");
+      expect(git.length).toBe(0);
+    } finally {
+      envHelpers.childFail = false;
+    }
   });
 
   it("yields the event loop: a queued setImmediate runs before it settles", async () => {

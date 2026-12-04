@@ -14,6 +14,7 @@ import { getDatabase } from "../../db/index.js";
 import { toMexTime } from "../../lib/timezone.js";
 import { execGroupKill } from "./shell.js";
 import { buildChildEnv } from "../../mcp/env-deny.js";
+import { mechanicalGitEnv } from "../../lib/github-authority.js";
 import { SELF_IMPROVEMENT_ALLOWED } from "./write-boundary.js";
 import { MC_CONTAINER_ROOT, MC_WORKTREE_ROOT } from "./immutable-core.js";
 import {
@@ -67,6 +68,7 @@ async function currentBranch(cwd: string): Promise<string | null> {
       cwd,
       timeout: 5000,
       encoding: "utf-8",
+      env: mechanicalGitEnv(),
     });
     p.child.stdin?.end();
     return (await p).stdout.trim();
@@ -162,7 +164,7 @@ Core infrastructure (adapter.ts, runners/, db/) stays human-only.`,
         ],
         // execFile always pipes stdin/stdout/stderr (no `stdio` option),
         // so journalctl stderr is captured as before, never echoed.
-        { encoding: "utf-8", timeout: 10_000 },
+        { encoding: "utf-8", timeout: 10_000, env: buildChildEnv() },
       );
       p.child.stdin?.end();
       const { stdout: rawLogs } = await p;
@@ -237,7 +239,7 @@ Core infrastructure (adapter.ts, runners/, db/) stays human-only.`,
         ],
         // execFile always pipes stdin/stdout/stderr (no `stdio` option),
         // so journalctl stderr is captured as before, never echoed.
-        { encoding: "utf-8", timeout: 10_000 },
+        { encoding: "utf-8", timeout: 10_000, env: buildChildEnv() },
       );
       p.child.stdin?.end();
       const { stdout: rawGuardLogs } = await p;

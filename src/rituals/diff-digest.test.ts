@@ -62,7 +62,68 @@ vi.mock("../messaging/index.js", () => ({
   }),
 }));
 
+// The git child's env helper passes through to the real one; a case can
+// switch it to throw (and switches it back in its own `finally`).
+const envHelper = vi.hoisted(() => ({ fail: false }));
+vi.mock("../lib/github-authority.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../lib/github-authority.js")>();
+  return {
+    ...actual,
+    mechanicalGitEnv: () => {
+      if (envHelper.fail) throw new Error("synthetic env helper failure");
+      return actual.mechanicalGitEnv();
+    },
+  };
+});
+
+// The env helper's empty login folder is named, not created.
+vi.mock("fs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("fs")>()),
+  mkdtempSync: () => "/nonexistent/mc-gh-config-test",
+}));
+
 import { executeDiffDigest } from "./diff-digest.js";
+
+/** Synthetic values planted in the process env for the env case. */
+const PLANTED: Record<string, string> = {
+  SB3C_PLANTED: "plain-words",
+  TZ: "Etc/UTC",
+  LANG: "C.UTF-8",
+  LC_ALL: "C",
+};
+
+/** Sets `values` in process.env; the returned function restores the names. */
+function plantEnv(values: Record<string, string>): () => void {
+  const saved = Object.keys(values).map((k) => [k, process.env[k]] as const);
+  Object.assign(process.env, values);
+  return () => {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+}
+
+/** Labelled checks on a child's env, so a failure prints booleans only. */
+function envChecks(env: unknown): Record<string, boolean> {
+  const e = (env ?? {}) as Record<string, string | undefined>;
+  const count = Number(e.GIT_CONFIG_COUNT) || 0;
+  return {
+    envIsObject: typeof env === "object" && env !== null,
+    plantedAbsent: !("SB3C_PLANTED" in e),
+    keepsPath: e.PATH !== undefined && e.PATH === process.env.PATH,
+    keepsHome: e.HOME !== undefined && e.HOME === process.env.HOME,
+    keepsTz: e.TZ === "Etc/UTC",
+    keepsLang: e.LANG === "C.UTF-8",
+    keepsLcAll: e.LC_ALL === "C",
+    hooksOff: Array.from({ length: count }, (_, i) => i).some(
+      (i) =>
+        e[`GIT_CONFIG_KEY_${i}`] === "core.hooksPath" &&
+        e[`GIT_CONFIG_VALUE_${i}`] === "/dev/null",
+    ),
+  };
+}
 
 describe("diff-digest", () => {
   beforeEach(() => {
@@ -227,16 +288,60 @@ describe("diff-digest", () => {
   });
   it("passes the same git log args, cwd, timeout and encoding", async () => {
     await executeDiffDigest();
-    expect(mockAll.execFile).toHaveBeenCalledOnce();
-    expect(mockAll.execFile).toHaveBeenCalledWith(
+    expect(mockAll.execFile.mock.calls.length).toBe(1);
+    const [cmd, args, options] = mockAll.execFile.mock.calls[0] as [
+      string,
+      string[],
+      Record<string, unknown>,
+    ];
+    const { env: _env, ...rest } = options;
+    expect([cmd, args]).toEqual([
       "git",
       ["log", "--oneline", "--since=7.days.ago", "--all", "--grep=jarvis/"],
-      {
-        cwd: "/root/claude/mission-control",
-        timeout: 10_000,
-        encoding: "utf-8",
-      },
-    );
+    ]);
+    expect(rest).toEqual({
+      cwd: "/root/claude/mission-control",
+      timeout: 10_000,
+      encoding: "utf-8",
+    });
+  });
+
+  it("gives git log the base allow-list env: a planted variable absent, PATH/HOME/TZ/LANG/LC_ALL kept, hooks off", async () => {
+    const restoreEnv = plantEnv(PLANTED);
+    try {
+      await executeDiffDigest();
+    } finally {
+      restoreEnv();
+    }
+    expect(mockAll.execFile.mock.calls.length).toBe(1);
+    const options = mockAll.execFile.mock.calls[0][2] as Record<
+      string,
+      unknown
+    >;
+    expect(envChecks(options.env)).toEqual({
+      envIsObject: true,
+      plantedAbsent: true,
+      keepsPath: true,
+      keepsHome: true,
+      keepsTz: true,
+      keepsLang: true,
+      keepsLcAll: true,
+      hooksOff: true,
+    });
+  });
+
+  it("treats a throwing git env helper like a failing git log: no git child, digest sent without commits", async () => {
+    envHelper.fail = true;
+    try {
+      const result = await executeDiffDigest();
+      expect(result.sent).toBe(true);
+      expect(result.sections).toBe(0);
+      const html = mockAll.broadcastToAll.mock.calls[0][0] as string;
+      expect(html).not.toContain("Git Commits");
+      expect(mockAll.execFile.mock.calls.length).toBe(0);
+    } finally {
+      envHelper.fail = false;
+    }
   });
 
   it("does not settle synchronously — git log is delivered on a later tick", async () => {

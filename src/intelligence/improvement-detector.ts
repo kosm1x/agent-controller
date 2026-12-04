@@ -10,6 +10,7 @@
 import { getDatabase } from "../db/index.js";
 import { execFile } from "child_process";
 import { promisify } from "util";
+import { buildChildEnv } from "../mcp/env-deny.js";
 
 const MC_DIR = "/root/claude/mission-control";
 
@@ -81,7 +82,7 @@ export async function detectImprovements(
         `${hoursBack} hours ago`,
         "--no-pager",
       ],
-      { encoding: "utf-8", timeout: 10_000 },
+      { encoding: "utf-8", timeout: 10_000, env: buildChildEnv() },
     );
     p.child.stdin?.end();
     const logs = (await p).stdout;
