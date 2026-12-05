@@ -44,6 +44,10 @@ import {
   MARKED_TOOLS_NOT_ASKED_IN_CHAT,
   UNMARKED_TOOLS_ASKED_IN_CHAT,
 } from "./task-executor.js";
+import {
+  READABLE_FIELDS,
+  READABLE_VERB,
+} from "../messaging/confirmation-format.js";
 
 /** Every host-defined tool the live registry can hold (all env-gated groups included). */
 async function allHostTools(): Promise<Tool[]> {
@@ -687,5 +691,46 @@ describe("Confirmation mark in chat — the two name sets against the registrati
       [...UNMARKED_TOOLS_ASKED_IN_CHAT].filter((n) => !unmarked.has(n)),
       "a tool in UNMARKED_TOOLS_ASKED_IN_CHAT that gained the mark or is not registered: take it off that set",
     ).toEqual([]);
+  });
+});
+
+describe("Confirmation card readable line — the tables against the registrations", () => {
+  it("every tool of the verb table is registered and every argument of its field list is one of its parameters", async () => {
+    const byName = new Map((await allHostTools()).map((t) => [t.name, t]));
+    const tools = Object.keys(READABLE_VERB);
+    const missingTools = tools.filter((n) => !byName.has(n));
+    const missingArgs = tools
+      .filter((n) => byName.has(n))
+      .flatMap((n) => {
+        const params = byName.get(n)!.definition.function.parameters as {
+          properties?: Record<string, unknown>;
+        };
+        const props = params.properties ?? {};
+        return (READABLE_FIELDS[n] ?? [])
+          .filter(([arg]) => !Object.hasOwn(props, arg))
+          .map(([arg]) => `${n}.${arg}`);
+      });
+    // Each recipient parameter of a listed tool must be in its field list.
+    const missingRecipients = tools
+      .filter((n) => byName.has(n))
+      .flatMap((n) => {
+        const params = byName.get(n)!.definition.function.parameters as {
+          properties?: Record<string, unknown>;
+        };
+        const props = params.properties ?? {};
+        const listed = new Set((READABLE_FIELDS[n] ?? []).map(([arg]) => arg));
+        return ["to", "cc", "bcc", "email", "attendees"]
+          .filter((arg) => Object.hasOwn(props, arg) && !listed.has(arg))
+          .map((arg) => `${n}.${arg}`);
+      });
+    expect(
+      {
+        size: tools.length,
+        missingTools: missingTools.length,
+        missingArgs: missingArgs.length,
+        missingRecipients: missingRecipients.length,
+      },
+      `missing: ${[...missingTools, ...missingArgs, ...missingRecipients].join(", ")}`,
+    ).toEqual({ size: 28, missingTools: 0, missingArgs: 0, missingRecipients: 0 });
   });
 });

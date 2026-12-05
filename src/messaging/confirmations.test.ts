@@ -9,6 +9,16 @@ import {
   clearPendingConfirmation,
   detectConfirmationResponse,
 } from "./confirmations.js";
+import {
+  CONFIRM_CARD_MAX,
+  READABLE_CAP,
+  READABLE_FIELDS,
+  READABLE_VALUE_CAP,
+  READABLE_VERB,
+  partialReplyRefusal,
+  renderConfirmationCard,
+  renderReadableLine,
+} from "./confirmation-format.js";
 
 describe("pendingConfirmations", () => {
   const tk = "whatsapp:group@g.us:sender@s.whatsapp.net";
@@ -1745,5 +1755,308 @@ describe("tool_approvals.task_id (v11): the card's task survives a restart", () 
     const p = getPendingConfirmation(tk);
     expect(p?.toolName).toBe("gmail_send");
     expect(p?.taskId).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The card's readable line: a Spanish sentence above the unchanged summary.
+// ---------------------------------------------------------------------------
+
+describe("confirmation card: the readable line", () => {
+  const ch = (code: number) => String.fromCharCode(code);
+  const DOT = ch(0xb7);
+  const LINE_SEP = ch(0x2028);
+  const RLO = ch(0x202e);
+  const join = (...parts: string[]) => parts.join(` ${DOT} `);
+
+  it("an unlisted tool and a string item render byte for byte as before", () => {
+    const gws = { toolName: "google_workspace_cli", args: { a: 1 }, summary: "gws-sum" };
+    const two = renderConfirmationCard([gws, "plain-sum"]).split("\n");
+    expect({
+      unlistedNull: renderReadableLine("google_workspace_cli", { a: 1 }) === null,
+      singleItem: renderConfirmationCard([gws]) === "🔐 Si confirmas, se ejecutará exactamente: `gws-sum`",
+      singleString: renderConfirmationCard(["gws-sum"]) === "🔐 Si confirmas, se ejecutará exactamente: `gws-sum`",
+      twoLines: two.length,
+      twoFirst: two[1] === "1. `gws-sum`",
+      twoSecond: two[2] === "2. `plain-sum`",
+      twoLast: two[3] === partialReplyRefusal(2),
+    }).toEqual({
+      unlistedNull: true,
+      singleItem: true,
+      singleString: true,
+      twoLines: 4,
+      twoFirst: true,
+      twoSecond: true,
+      twoLast: true,
+    });
+  });
+
+  it("the summary stays byte for byte, in the card and in the stored item", () => {
+    const tk = "telegram:5151";
+    initDatabase(":memory:");
+    _resetPendingConfirmationsForTests();
+    try {
+      const args = { to: "user1@example.com", subject: "Resumen", body: "x" };
+      const literal = 'gmail_send(to: user1@example.com, subject: Resumen, {"body":"x"})';
+      const summary = renderConfirmationSummary("gmail_send", args);
+      storePendingConfirmationList(tk, [{ toolName: "gmail_send", args, summary }]);
+      const card = renderConfirmationCard([{ toolName: "gmail_send", args, summary }]);
+      expect({
+        summary: summary === literal,
+        stored: getPendingConfirmation(tk)?.items[0].summary === literal,
+        cardKeepsToday: card.endsWith(`\n🔐 Si confirmas, se ejecutará exactamente: \`${literal}\``),
+        cardLines: card.split("\n").length,
+      }).toEqual({ summary: true, stored: true, cardKeepsToday: true, cardLines: 2 });
+    } finally {
+      _resetPendingConfirmationsForTests();
+      closeDatabase();
+    }
+  });
+
+  it("a value cannot break the line, end the inline code, hold the separator or a listed look-alike, or hide text with control or format characters", () => {
+    const LOOK = [0x387, 0x2022, 0x2219, 0x22c5, 0x30fb, 0xff65].map(ch);
+    const args = {
+      to: `user2@example.com\nasunto: falso\r${LINE_SEP}x`,
+      subject: `S \`fin\` ${DOT} texto: f ${RLO}z`,
+      body: LOOK.join(""),
+    };
+    const r = renderReadableLine("gmail_send", args)!;
+    const item = (summary: string) => ({ toolName: "gmail_send", args, summary });
+    const single = renderConfirmationCard([item("sum-1")]).split("\n");
+    const two = renderConfirmationCard([item("sum-1"), item("sum-2")]).split("\n");
+    const last = partialReplyRefusal(2);
+    expect({
+      rawBreak: /[\r\n]/.test(r) || r.includes(LINE_SEP),
+      backtick: r.includes("`"),
+      rlo: r.includes(RLO),
+      lineClipped: r.endsWith("…"),
+      greekAnoTeleia: r.includes(LOOK[0]),
+      bullet: r.includes(LOOK[1]),
+      bulletOperator: r.includes(LOOK[2]),
+      dotOperator: r.includes(LOOK[3]),
+      katakanaMiddleDot: r.includes(LOOK[4]),
+      halfwidthKatakanaMiddleDot: r.includes(LOOK[5]),
+      separators: r.split(` ${DOT} `).length - 1,
+      dots: r.split(DOT).length - 1,
+      singleLines: single.length,
+      singleFirstIsCode: single[0] === `\`${r}\``,
+      twoLines: two.length,
+      twoLastIsRefusal: two.at(-1) === last,
+      forgedRefusal: two.slice(0, -1).some((l) => l.startsWith(last.slice(0, 12))),
+    }).toEqual({
+      rawBreak: false,
+      backtick: false,
+      rlo: false,
+      lineClipped: false,
+      greekAnoTeleia: false,
+      bullet: false,
+      bulletOperator: false,
+      dotOperator: false,
+      katakanaMiddleDot: false,
+      halfwidthKatakanaMiddleDot: false,
+      separators: 3,
+      dots: 3,
+      singleLines: 2,
+      singleFirstIsCode: true,
+      twoLines: 6,
+      twoLastIsRefusal: true,
+      forgedRefusal: false,
+    });
+  });
+
+  it("the target stays on the line, clipped, when the values are long", () => {
+    const to = Array.from({ length: 10 }, (_, i) => `user${i}-${"a".repeat(20)}@example.com`).join(", ");
+    const mail = renderReadableLine("gmail_send", { to, subject: "S", body: "b".repeat(2000) })!;
+    const paths = Array.from({ length: 40 }, (_, i) => `notas/archivo-${i}.md`);
+    const batch = renderReadableLine("jarvis_files_batch_delete", { paths })!;
+    expect({
+      mailTarget: mail.startsWith(join(READABLE_VERB.gmail_send, "para: user0-")),
+      mailClipped: mail.endsWith("…"),
+      mailWithinCap: mail.length <= READABLE_CAP,
+      batchTarget: batch.startsWith(join(READABLE_VERB.jarvis_files_batch_delete, "rutas: (40 en total) notas/archivo-0.md, ")),
+      batchClipped: batch.endsWith("…"),
+      batchWithinCap: batch.length <= READABLE_CAP,
+    }).toEqual({
+      mailTarget: true,
+      mailClipped: true,
+      mailWithinCap: true,
+      batchTarget: true,
+      batchClipped: true,
+      batchWithinCap: true,
+    });
+  });
+
+  it("eight items with readable lines at the cap keep the card inside its limit", () => {
+    const long = "x".repeat(200);
+    const items = Array.from({ length: 8 }, (_, i) => ({
+      toolName: "gmail_send",
+      args: { to: `user${i}-${long}@example.com`, subject: long, body: long },
+      summary: `s${i}-`.padEnd(900, "y"),
+    }));
+    const lines = renderConfirmationCard(items).split("\n");
+    const readable = items.map((it) => renderReadableLine(it.toolName, it.args)!);
+    const shown = items.map((_, i) => lines[2 + 2 * i].length - 5);
+    expect({
+      withinLimit: lines.join("\n").length <= CONFIRM_CARD_MAX,
+      lines: lines.length,
+      lastIsRefusal: lines.at(-1) === partialReplyRefusal(8),
+      readableAtCap: readable.every((r) => r.length === READABLE_CAP),
+      readableUncut: readable.every((r, i) => lines[1 + 2 * i] === `${i + 1}. \`${r}\``),
+      shortestSummary: Math.min(...shown),
+    }).toEqual({
+      withinLimit: true,
+      lines: 18,
+      lastIsRefusal: true,
+      readableAtCap: true,
+      readableUncut: true,
+      shortestSummary: 241,
+    });
+  });
+
+  it("Telegram keeps the readable line literal inside inline code", () => {
+    const args = { to: "a*b*user3@example.com", subject: "**negrita** _cursiva_" };
+    const r = renderReadableLine("gmail_send", args)!;
+    const html = formatForTelegram(
+      renderConfirmationCard([{ toolName: "gmail_send", args, summary: "sum-3" }]),
+    ).join("");
+    expect({
+      readableInCode: html.includes(`<code>${r}</code>`),
+      boldOrItalic: /<[ib]>/.test(html),
+    }).toEqual({ readableInCode: true, boldOrItalic: false });
+  });
+
+  it("every tool of the verb table: verb, then its target, then each given label with its value, inside the caps", () => {
+    const tools = Object.keys(READABLE_VERB);
+    const results = tools.map((tool) => {
+      const fields = READABLE_FIELDS[tool];
+      const verb = READABLE_VERB[tool];
+      const short = renderReadableLine(tool, Object.fromEntries(fields.map(([n], i) => [n, `v${i}`]))) ?? "";
+      const long = renderReadableLine(tool, Object.fromEntries(fields.map(([n], i) => [n, `v${i}-`.padEnd(300, "z")]))) ?? "";
+      return {
+        tool,
+        verbFirst: short.startsWith(verb),
+        targetFirst: short.startsWith(join(verb, `${fields[0][1]}: v0`)),
+        everyLabel: fields.every(([, label], i) => short.includes(`${DOT} ${label}: v${i}`)),
+        noBacktickOrBreak: !/[`\r\n]/.test(short) && !/[`\r\n]/.test(long),
+        withinCap: short.length <= READABLE_CAP && long.length <= READABLE_CAP,
+        longTargetFirst: long.startsWith(join(verb, `${fields[0][1]}: v0-z`)),
+      };
+    });
+    expect({
+      sameKeys: Object.keys(READABLE_FIELDS).sort().join() === [...tools].sort().join(),
+      results,
+    }).toEqual({
+      sameKeys: true,
+      results: tools.map((tool) => ({
+        tool,
+        verbFirst: true,
+        targetFirst: true,
+        everyLabel: true,
+        noBacktickOrBreak: true,
+        withinCap: true,
+        longTargetFirst: true,
+      })),
+    });
+  });
+
+  it("a boolean renders as sí or no, a number as its digits, a string list joined or with its total", () => {
+    const del = (force: boolean) =>
+      renderReadableLine("wp_delete", { site: "https://site.example", id: 42, force });
+    const three = ["user1@example.com", "user2@example.com", "user3@example.com"];
+    const forty = Array.from({ length: 40 }, (_, i) => `user${i}@example.com`);
+    const value40 = renderReadableLine("calendar_create", { attendees: forty })!.split(` ${DOT} `)[1].slice("invitados: ".length);
+    expect({
+      forceTrue: del(true) === join(READABLE_VERB.wp_delete, "sitio: https://site.example", "permanente: sí", "elemento: 42"),
+      forceFalse: del(false) === join(READABLE_VERB.wp_delete, "sitio: https://site.example", "permanente: no", "elemento: 42"),
+      threeJoined:
+        renderReadableLine("calendar_create", { attendees: three }) ===
+        join(READABLE_VERB.calendar_create, `invitados: ${three.join(", ")}`),
+      fortyTotalThenFirst: value40.startsWith("(40 en total) user0@example.com, user1@example.com, "),
+      fortyClipped: value40.endsWith("…"),
+      fortyWithinValueCap: value40.length <= READABLE_VALUE_CAP,
+    }).toEqual({
+      forceTrue: true,
+      forceFalse: true,
+      threeJoined: true,
+      fortyTotalThenFirst: true,
+      fortyClipped: true,
+      fortyWithinValueCap: true,
+    });
+  });
+
+  it("a long list keeps its total on the line of every list tool", () => {
+    const forty = Array.from({ length: 40 }, (_, i) => `lista/elemento-${String(i).padStart(2, "0")}-abcdefghijkl`);
+    const listArgs: ReadonlyArray<readonly [string, string]> = [
+      ["calendar_create", "attendees"],
+      ["jarvis_files_batch_delete", "paths"],
+    ];
+    const listTools = listArgs.map(([tool, arg]) => {
+      const line = renderReadableLine(tool, { [arg]: forty }) ?? "";
+      return {
+        tool,
+        listed: READABLE_FIELDS[tool].some(([name]) => name === arg),
+        holdsTotal: line.includes("(40 en total)"),
+        withinCap: line.length <= READABLE_CAP,
+      };
+    });
+    expect({ fortyChars: forty.every((s) => s.length === 30), listTools }).toEqual({
+      fortyChars: true,
+      listTools: [
+        { tool: "calendar_create", listed: true, holdsTotal: true, withinCap: true },
+        { tool: "jarvis_files_batch_delete", listed: true, holdsTotal: true, withinCap: true },
+      ],
+    });
+  });
+
+  it("the calendar change tool shows its status right after the event", () => {
+    const line = renderReadableLine("calendar_update", {
+      title: "Revisión",
+      start: "2026-01-02T10:00:00",
+      status: "cancelled",
+      event_id: "evt-1",
+    })!;
+    expect({
+      statusAfterEvent: line.startsWith(join(READABLE_VERB.calendar_update, "evento: evt-1", "estado: cancelled", "")),
+      separators: line.split(` ${DOT} `).length - 1,
+    }).toEqual({ statusAfterEvent: true, separators: 4 });
+  });
+
+  it("the site delete and plugin tools show the kind of action right after the site", () => {
+    const site = "https://site.example";
+    const del = renderReadableLine("wp_delete", { type: "post", id: 7, force: true, site });
+    const plugin = renderReadableLine("wp_plugins", { slug: "plugin-uno", plugin: "Plugin Uno", action: "deactivate", site });
+    expect({
+      deleteOrder: del === join(READABLE_VERB.wp_delete, `sitio: ${site}`, "permanente: sí", "elemento: 7", "tipo: post"),
+      pluginOrder:
+        plugin ===
+        join(READABLE_VERB.wp_plugins, `sitio: ${site}`, "acción: deactivate", "plugin: Plugin Uno", "identificador: plugin-uno"),
+    }).toEqual({ deleteOrder: true, pluginOrder: true });
+  });
+
+  it("each value is escaped before it is clipped", () => {
+    const line = renderReadableLine("gdrive_delete", { file_id: "`".repeat(120) })!;
+    const value = line.slice(join(READABLE_VERB.gdrive_delete, "archivo: ").length);
+    expect({
+      valueLength: value.length,
+      endsWithClip: value.endsWith("…"),
+      rawBacktick: value.includes("`"),
+      startsEscaped: value.startsWith("\\u0060\\u0060"),
+    }).toEqual({ valueLength: READABLE_VALUE_CAP, endsWithClip: true, rawBacktick: false, startsEscaped: true });
+  });
+
+  it("a list joined to exactly the value cap stays whole; one character more carries the total", () => {
+    const items = (last: number) => ["a".repeat(30), "b".repeat(30), "c".repeat(30), "d".repeat(last)];
+    const value = (list: string[]) =>
+      renderReadableLine("calendar_create", { attendees: list })!.slice(
+        join(READABLE_VERB.calendar_create, "invitados: ").length,
+      );
+    const at120 = items(24);
+    const at121 = items(25);
+    expect({
+      joined120: at120.join(", ").length,
+      joined121: at121.join(", ").length,
+      whole120: value(at120) === at120.join(", "),
+      total121: value(at121).startsWith("(4 en total) "),
+    }).toEqual({ joined120: 120, joined121: 121, whole120: true, total121: true });
   });
 });

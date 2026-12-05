@@ -10698,6 +10698,12 @@ describe("confirmation gate → router: store, confirm, continue (2026-09-29)", 
       `🔐 Si confirmas, se ejecutará exactamente: \`${summary}\``,
     );
     expect(sent).not.toContain("[object Object]");
+    // The card's readable line names the action above the technical line.
+    const verbAt = sent.indexOf("Enviar un correo");
+    expect({
+      hasVerb: verbAt >= 0,
+      verbBeforeSummary: verbAt < sent.indexOf(`\`${summary}\``),
+    }).toEqual({ hasVerb: true, verbBeforeSummary: true });
     // The same rendering is what tool_approvals.summary stores.
     expect(getPendingConfirmation(tk)?.summary).toBe(summary);
   });

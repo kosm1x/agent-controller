@@ -238,6 +238,181 @@ function formatGwsConfirmationResult(
   return line;
 }
 
+/** A card item as the router builds it: the gated call plus its summary. */
+export type CardItem = PendingCall & { summary: string };
+
+/** Caps of the readable line: each value, then the whole line. */
+export const READABLE_VALUE_CAP = 120;
+export const READABLE_CAP = 160;
+
+/**
+ * What a listed tool's call does, as a Spanish verb phrase for the person who
+ * answers the card. A tool not listed here gets no readable line.
+ */
+export const READABLE_VERB: Readonly<Record<string, string>> = {
+  gmail_send: "Enviar un correo",
+  tweet_post: "Publicar en X",
+  wp_publish: "Publicar en WordPress",
+  wp_media_upload: "Subir una imagen a WordPress",
+  wp_delete: "Borrar en WordPress",
+  wp_plugins: "Cambiar un plugin de WordPress",
+  gdrive_create: "Crear un archivo en Drive",
+  gdrive_share: "Compartir un archivo de Drive",
+  gdrive_delete: "Borrar un archivo de Drive",
+  gdrive_move: "Mover un archivo de Drive",
+  gdrive_upload: "Subir un archivo a Drive",
+  calendar_create: "Crear un evento",
+  calendar_update: "Cambiar o cancelar un evento",
+  gdocs_write: "Agregar texto al final de un documento",
+  gdocs_replace: "Reemplazar todo el contenido de un documento",
+  gtasks_create: "Crear una tarea",
+  gemini_upload: "Subir un archivo a Gemini",
+  hf_generate: "Generar con Hugging Face",
+  video_create: "Crear un video",
+  video_html_compose: "Componer un video desde HTML",
+  file_delete: "Borrar un archivo",
+  jarvis_file_delete: "Borrar un archivo de la base de conocimiento",
+  jarvis_files_batch_delete: "Borrar varios archivos de la base de conocimiento",
+  run_schedule: "Ejecutar ahora una tarea programada",
+  delete_schedule: "Borrar una tarea programada",
+  jarvis_apply_proposal: "Aplicar una propuesta de directiva",
+  kb_ingest_pdf_structured: "Importar un PDF a la base de conocimiento",
+  memory_forget: "Olvidar recuerdos",
+};
+
+/**
+ * The arguments the readable line shows per listed tool, with their labels,
+ * in line order: a target or recipient first when the tool has one. An
+ * argument not listed here shows only on the technical line.
+ */
+export const READABLE_FIELDS: Readonly<
+  Record<string, ReadonlyArray<readonly [string, string]>>
+> = {
+  gmail_send: [["to", "para"], ["cc", "copia"], ["subject", "asunto"], ["body", "texto"]],
+  tweet_post: [["account", "cuenta"], ["reply_to_id", "en respuesta a"], ["text", "texto"]],
+  wp_publish: [
+    ["site", "sitio"],
+    ["post_id", "entrada"],
+    ["status", "estado"],
+    ["title", "título"],
+    ["slug", "enlace"],
+    ["content_file", "desde el archivo"],
+    ["content", "texto"],
+  ],
+  wp_media_upload: [["site", "sitio"], ["filename", "archivo"], ["image_url", "desde"]],
+  wp_delete: [["site", "sitio"], ["force", "permanente"], ["id", "elemento"], ["type", "tipo"]],
+  wp_plugins: [
+    ["site", "sitio"],
+    ["action", "acción"],
+    ["plugin", "plugin"],
+    ["slug", "identificador"],
+  ],
+  gdrive_create: [["name", "nombre"], ["type", "tipo"]],
+  gdrive_share: [["file_id", "archivo"], ["email", "con"], ["role", "permiso"]],
+  gdrive_delete: [["file_id", "archivo"]],
+  gdrive_move: [["file_id", "archivo"], ["new_parent_id", "a la carpeta"]],
+  gdrive_upload: [
+    ["file_id", "reemplaza el archivo"],
+    ["parent_folder_id", "en la carpeta"],
+    ["name", "nombre"],
+    ["content_file", "desde el archivo"],
+  ],
+  calendar_create: [
+    ["attendees", "invitados"],
+    ["title", "título"],
+    ["start", "inicio"],
+    ["end", "fin"],
+  ],
+  calendar_update: [
+    ["event_id", "evento"],
+    ["status", "estado"],
+    ["title", "título"],
+    ["start", "inicio"],
+    ["end", "fin"],
+  ],
+  gdocs_write: [["document_id", "documento"], ["content_file", "desde el archivo"], ["text", "texto"]],
+  gdocs_replace: [["document_id", "documento"], ["content_file", "desde el archivo"], ["text", "texto"]],
+  gtasks_create: [["title", "título"]],
+  gemini_upload: [["source", "origen"]],
+  hf_generate: [["task", "tipo"], ["prompt", "instrucción"]],
+  video_create: [["topic", "tema"]],
+  video_html_compose: [["html_path", "archivo"]],
+  file_delete: [["path", "ruta"]],
+  jarvis_file_delete: [["path", "ruta"]],
+  jarvis_files_batch_delete: [["paths", "rutas"]],
+  run_schedule: [["schedule_id", "tarea"]],
+  delete_schedule: [["schedule_id", "tarea"]],
+  jarvis_apply_proposal: [["proposal_slug", "propuesta"]],
+  kb_ingest_pdf_structured: [["pdf_path", "archivo"]],
+  memory_forget: [
+    ["subject", "tema"],
+    ["predicate", "relación"],
+    ["correction_path", "corrección"],
+    ["reason", "motivo"],
+  ],
+};
+
+function clipTo(s: string, cap: number): string {
+  return s.length > cap ? `${safeSlice(s, cap - 1)}…` : s;
+}
+
+/**
+ * A value kept on its line: a line break or tab becomes a space; a backtick,
+ * the field separator, the listed look-alikes of that separator and any other
+ * control or format character become their `\uXXXX` text. So a value cannot
+ * end the inline code, hold the separator or one of its listed look-alikes,
+ * or hide or reorder text through control or format characters.
+ */
+function readableEscape(s: string): string {
+  return s
+    .replace(/[\r\n\t\v\f\x85\p{Zl}\p{Zp}]/gu, " ")
+    .replace(
+      /[`\xb7\u{387}\u{2022}\u{2219}\u{22c5}\u{30fb}\u{ff65}\p{Cc}\p{Cf}]/gu,
+      (c) => `\\u${c.codePointAt(0)!.toString(16).padStart(4, "0")}`,
+    );
+}
+
+function readableValue(v: unknown): string | null {
+  if (v === undefined || v === null || v === "") return null;
+  if (Array.isArray(v) && v.length === 0) return null;
+  if (typeof v === "boolean") return v ? "sí" : "no";
+  if (typeof v === "number") return String(v);
+  if (Array.isArray(v) && v.every((x) => typeof x === "string")) {
+    const items = v.map(readableEscape);
+    const all = items.join(", ");
+    if (all.length <= READABLE_VALUE_CAP) return all;
+    const total = `(${items.length} en total) `;
+    const room = READABLE_VALUE_CAP - total.length - 1;
+    let shown = "";
+    for (const item of items) {
+      const next = shown ? `${shown}, ${item}` : item;
+      if (next.length > room) break;
+      shown = next;
+    }
+    return `${total}${shown || safeSlice(items[0], room)}…`;
+  }
+  const text = typeof v === "string" ? v : (JSON.stringify(v) ?? String(v));
+  return clipTo(readableEscape(text), READABLE_VALUE_CAP);
+}
+
+/**
+ * The card's readable line for a listed tool: its verb phrase, then each
+ * listed argument that is present as `label: value`, joined by a middle dot
+ * and clipped to READABLE_CAP. Null for any other tool.
+ */
+export function renderReadableLine(
+  toolName: string,
+  args: Record<string, unknown>,
+): string | null {
+  if (!Object.hasOwn(READABLE_VERB, toolName) || !Object.hasOwn(READABLE_FIELDS, toolName)) return null;
+  const parts = [READABLE_VERB[toolName]];
+  for (const [name, label] of READABLE_FIELDS[toolName]) {
+    const value = readableValue(args[name]);
+    if (value !== null) parts.push(`${label}: ${value}`);
+  }
+  return clipTo(parts.join(" · "), READABLE_CAP);
+}
+
 /** Queue 4l: the card line stays well inside one Telegram message (4096). */
 export const CONFIRM_CARD_MAX = 3500;
 
@@ -245,21 +420,38 @@ export const CONFIRM_CARD_MAX = 3500;
  * W1 (audit 2026-09-30) + queue 4l: the card line(s) under the reply, from
  * the harness summaries of the STORED args, in run order. One item keeps the
  * pre-4l wording; N items are numbered, each clipped further only when the
- * whole card would pass CONFIRM_CARD_MAX.
+ * whole card would pass CONFIRM_CARD_MAX. An item of a tool with a readable
+ * line shows that line, in inline code, above its summary; the readable line
+ * is never clipped here, its room comes off the summaries.
  */
-export function renderConfirmationCard(summaries: readonly string[]): string {
+export function renderConfirmationCard(
+  items: readonly (string | CardItem)[],
+): string {
+  const summaries = items.map((it) => (typeof it === "string" ? it : it.summary));
+  const readable = items.map((it) =>
+    typeof it === "string" ? null : renderReadableLine(it.toolName, it.args),
+  );
   if (summaries.length === 1) {
-    return `🔐 Si confirmas, se ejecutará exactamente: \`${summaries[0]}\``;
+    const only = `🔐 Si confirmas, se ejecutará exactamente: \`${summaries[0]}\``;
+    return readable[0] ? `\`${readable[0]}\`\n${only}` : only;
   }
   const head = `🔐 Si confirmas, se ejecutarán exactamente (${summaries.length}):`;
   const tail = partialReplyRefusal(summaries.length);
-  const line = (s: string, i: number) => `${i + 1}. \`${s}\``;
+  const line = (s: string, i: number) =>
+    readable[i]
+      ? `${i + 1}. \`${readable[i]}\`\n   \`${s}\``
+      : `${i + 1}. \`${s}\``;
   const full = [head, ...summaries.map(line), tail].join("\n");
   if (full.length <= CONFIRM_CARD_MAX) return full;
+  const readableRoom = readable.reduce(
+    (n, r) => n + (r ? r.length + 6 : 0),
+    0,
+  );
   const room = Math.max(
     20,
     Math.floor(
-      (CONFIRM_CARD_MAX - head.length - tail.length) / summaries.length,
+      (CONFIRM_CARD_MAX - head.length - tail.length - readableRoom) /
+        summaries.length,
     ) - 8,
   );
   return [

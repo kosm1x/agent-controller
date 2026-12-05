@@ -3462,7 +3462,7 @@ export class MessageRouter {
           : [];
       const confirmLine =
         confirmItems.length > 0
-          ? renderConfirmationCard(confirmItems.map((c) => c.summary))
+          ? renderConfirmationCard(confirmItems)
           : null;
       const resultText =
         (gradedDown && !isBackground
