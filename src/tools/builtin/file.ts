@@ -30,6 +30,7 @@ import { isEvictedPath } from "../../lib/eviction.js";
 import { currentRunTaskId } from "../rule-of-two.js";
 import { declareReadbackGate, sha8 } from "../../lib/v8-4/readback.js";
 import { realResolve, realResolveParent } from "./write-guard.js";
+import { recordProjectWrite } from "./project-write-count.js";
 
 /** Hard cap on a single `file_read` payload — protects against pathological
  *  slice requests (e.g. lines='1-100000' on a giant log). */
@@ -306,11 +307,13 @@ AFTER WRITING: Report the file path written.`,
     if (!writeCheck.allowed) {
       return JSON.stringify({ error: writeCheck.reason });
     }
-    const kbRel = kbRegistryPath(realResolve(path));
+    const real = realResolve(path);
+    const kbRel = kbRegistryPath(real);
 
     try {
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, content, "utf-8");
+      recordProjectWrite("file_write", "write", real);
       // The disk write already happened: a registry failure rides on the
       // success JSON rather than an {error} that invites a blind retry.
       let registryError: string | undefined;
@@ -464,6 +467,7 @@ CAUTION: This is irreversible. Verify the path is correct before calling.`,
       const type = stats.isDirectory() ? "directory" : "file";
 
       rmSync(absPath, { recursive: true, force: true });
+      recordProjectWrite("file_delete", "delete", absPath, kbRoot);
 
       return JSON.stringify({
         deleted: absPath,

@@ -2922,8 +2922,9 @@ function checkRepoEnv(command: string, sanitized: string): string | null {
  * Validate a shell command before execution.
  * Returns { allowed: true } or { allowed: false, reason }.
  * `opts.cwd`: the directory the command's shell starts in (default process.cwd()); relative write targets resolve against it.
+ * `opts.writeTargets`: when given, each resolved path this call hands to the write boundary is appended to it in order (a path can appear more than once); checks started from inside this call append nothing.
  */
-export function validateShellCommand(command: string, opts: { reentry?: boolean; cwd?: string } = {}): {
+export function validateShellCommand(command: string, opts: { reentry?: boolean; cwd?: string; writeTargets?: string[] } = {}): {
   allowed: boolean;
   reason?: string;
 } {
@@ -2948,7 +2949,7 @@ export function validateShellCommand(command: string, opts: { reentry?: boolean;
   }
 }
 
-function validateCommandText(command: string, opts: { reentry?: boolean; cwd?: string }): {
+function validateCommandText(command: string, opts: { reentry?: boolean; cwd?: string; writeTargets?: string[] }): {
   allowed: boolean;
   reason?: string;
 } {
@@ -3128,6 +3129,7 @@ function validateCommandText(command: string, opts: { reentry?: boolean; cwd?: s
     // A removal (`op: "delete"`, what mv moves away) does not follow its last component: mv moves a link.
     // An unknown name's directory is followed: the file lands where the link points.
     const targetPath = op === "delete" && !unknownName ? realResolveParent(value) : realResolve(value);
+    opts.writeTargets?.push(targetPath);
     // The shared write boundary (same decision as file_write / file_edit /
     // file_delete), then shell_exec's own text rules below; a removal is never an append.
     const verdict = checkWriteBoundary(targetPath, op ?? "write", getJarvisKbRoot());

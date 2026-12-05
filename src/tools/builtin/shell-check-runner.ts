@@ -145,9 +145,10 @@ function endWorker(kind: "deadline" | "failure", reason: string, cause?: string)
  * The verdict of the command text check for `command`. In worker mode the
  * deadline, a worker that fails, and a full queue each reject with an Error
  * whose message is one of the three reasons above; a throw inside the check
- * rejects with an Error carrying its message.
+ * rejects with an Error carrying its message. `opts.writeTargets` is filled
+ * only by the in-thread check; in worker mode it stays empty.
  */
-export async function checkShellCommand(command: string, opts: { cwd?: string } = {}): Promise<ShellVerdict> {
+export async function checkShellCommand(command: string, opts: { cwd?: string; writeTargets?: string[] } = {}): Promise<ShellVerdict> {
   if (!armed) return validateShellCommand(command, opts);
   const maxWaiting = armed.maxWaiting;
   return new Promise<ShellVerdict>((resolve, reject) => {

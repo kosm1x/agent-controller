@@ -21,6 +21,7 @@ import { scrubSecrets, secretEnvForCommand } from "../../lib/secret-refs.js";
 import { noStoredLoginEnv } from "../../mcp/env-deny.js";
 import { agentGithubEnv, redactAgentToken } from "../../lib/github-authority.js";
 import { currentRunTaskId } from "../rule-of-two.js";
+import { recordShellWrites } from "./project-write-count.js";
 
 /**
  * Async command runner. Uses child_process.exec (not execSync) so it does NOT
@@ -370,7 +371,8 @@ RESTRICTIONS:
     }
 
     // Validate command before execution
-    const validation = await checkShellCommand(command);
+    const writeTargets: string[] = [];
+    const validation = await checkShellCommand(command, { writeTargets });
     if (!validation.allowed) {
       // Redact before logging: the journal must never hold plaintext keys that
       // an `export FOO_KEY="…"` command carried into shell_exec (H6).
@@ -446,6 +448,7 @@ RESTRICTIONS:
           : safeOut;
 
       recordCall(command, 0);
+      recordShellWrites(writeTargets, 0);
       const result: { stdout: string; exit_code: number; stderr?: string } = {
         stdout: trimmed,
         exit_code: 0,
@@ -479,6 +482,7 @@ RESTRICTIONS:
           ? error.code
           : (error.status ?? 1);
       recordCall(command, exitCode);
+      recordShellWrites(writeTargets, exitCode);
 
       const baseStderr = error.stderr ?? error.message ?? "";
       const stderr = timedOut

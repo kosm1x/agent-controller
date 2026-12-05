@@ -35,6 +35,7 @@ import {
 import { errMsg } from "../../lib/err-msg.js";
 import { currentRunTaskId } from "../rule-of-two.js";
 import { declareReadbackGate, sha8 } from "../../lib/v8-4/readback.js";
+import { recordProjectWrite } from "./project-write-count.js";
 
 /**
  * Left-to-right non-overlapping matches of `needle` in `hay` (the same
@@ -207,6 +208,7 @@ RULES:
 
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, newContent, "utf-8");
+      recordProjectWrite("file_edit", "edit", resolved);
 
       // The disk write already happened: report a registry failure on the
       // success JSON, since an {error} would make the model retry an edit

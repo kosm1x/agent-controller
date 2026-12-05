@@ -162,7 +162,16 @@ export type TraceEventName =
   // recipients not among those saved with the stored routine (every recipient
   // for builtin and other), addresses: up to 3 of those, breakInHeader}; or
   // {kind, routine, recipients, error: lookup_failed})
-  | "mail.unattended_send";
+  | "mail.unattended_send"
+  // file_write / file_edit / file_delete wrote, or shell_exec ran a command
+  // with write targets, inside a run ({kind: chat | unattended | other, op:
+  // write | edit | delete | shell, place: other | own | outside; project and
+  // sub: folder names below the projects root, only for place other; first:
+  // the first record of the run context; batch: how many records (one per
+  // file-tool write, one per command (project, sub) pair) one overflow record
+  // stands for; shell only: targets, exit}); never a path, a file name or
+  // content
+  | "write.project_folder";
 
 export interface TraceEvent {
   taskId: string;
