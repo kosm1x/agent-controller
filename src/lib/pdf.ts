@@ -14,6 +14,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { promisify } from "node:util";
+import { buildChildEnv } from "../mcp/env-deny.js";
 import { safeFetch } from "./url-safety.js";
 
 const DEFAULT_MAX_CHARS = 50_000;
@@ -38,7 +39,7 @@ async function pdftotext(pdfPath: string, pages?: string): Promise<string> {
     const { stdout } = await execFileAsync(
       "pdftotext",
       ["-q", "-enc", "UTF-8", ...range, "--", pdfPath, "-"],
-      { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 },
+      { timeout: 30_000, maxBuffer: 64 * 1024 * 1024, env: buildChildEnv() },
     );
     text += stdout;
   }

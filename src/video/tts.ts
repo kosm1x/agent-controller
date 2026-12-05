@@ -17,6 +17,7 @@ import { join } from "path";
 import { promisify } from "util";
 import type { VideoScene } from "./types.js";
 import { errMsg } from "../lib/err-msg.js";
+import { buildChildEnv } from "../mcp/env-deny.js";
 
 // Async children (MCEventLoopBlock): each sync edge-tts/ffmpeg/ffprobe call
 // held the service's event loop for its whole run (up to 30 s). stdin is
@@ -42,7 +43,7 @@ export async function probeAudioDuration(filePath: string): Promise<number> {
     const p = execFileAsync(
       "ffprobe",
       ["-v", "quiet", "-print_format", "json", "-show_format", filePath],
-      { timeout: 10_000, encoding: "utf-8" },
+      { timeout: 10_000, encoding: "utf-8", env: buildChildEnv() },
     );
     p.child.stdin?.end();
     const { stdout: output } = await p;

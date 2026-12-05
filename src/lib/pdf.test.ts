@@ -16,8 +16,28 @@ vi.mock("node:child_process", async () => {
   };
 });
 
+// The child env helper runs for real unless a case sets `envHelper.fail`, which
+// makes it throw. Its temp-folder call is replaced so no folder is created;
+// every other fs export is the real one.
+const envHelper = vi.hoisted(() => ({ fail: false }));
+vi.mock("../mcp/env-deny.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../mcp/env-deny.js")>();
+  return {
+    ...actual,
+    buildChildEnv: (...args: Parameters<typeof actual.buildChildEnv>) => {
+      if (envHelper.fail) throw new Error("buildChildEnv failed");
+      return actual.buildChildEnv(...args);
+    },
+  };
+});
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>();
+  return { ...actual, mkdtempSync: () => "/nonexistent/mc-gh-config-test" };
+});
+
 // Mock fs/promises partially — keep real mkdtemp/rm, mock readdir/readFile for control
 const { extractPdfToMarkdown, extractPdfFromUrl } = await import("./pdf.js");
+import { CHILD_ENV_BASE, NO_STORED_LOGIN_NAMES } from "../mcp/env-deny.js";
 
 const mockFetch = vi.fn();
 vi.stubGlobal("fetch", mockFetch);
@@ -162,12 +182,73 @@ describe("extractPdfToMarkdown", () => {
         await dirsRemoved();
       });
 
+      it("pdftotext env: only allow-listed names, PATH/LANG/LC_ALL kept; argv, timeout and maxBuffer unchanged", async () => {
+        const saved = { LANG: process.env.LANG, LC_ALL: process.env.LC_ALL };
+        process.env.CHILD_ENV_TEST_PLANTED = "plain-words";
+        process.env.LANG = "planted-lang-literal";
+        process.env.LC_ALL = "planted-lc-all-literal";
+        try {
+          convertWrites("");
+          pdftotextReturns("Clean text");
+
+          expect(await extractPdfToMarkdown("/tmp/deck.pdf")).toBe("Clean text");
+
+          expect(mockPdftotext.mock.calls.length).toBe(1);
+          const [file, args, execOpts] = mockPdftotext.mock.calls[0];
+          const { env, ...rest } = execOpts as {
+            env?: Record<string, string>;
+          } & Record<string, unknown>;
+          expect(file).toBe("pdftotext");
+          expect(args).toEqual(["-q", "-enc", "UTF-8", "--", "/tmp/deck.pdf", "-"]);
+          expect(rest).toEqual({ timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
+          expect({
+            envIsObject: typeof env === "object" && env !== null,
+            plantedAbsent: env?.CHILD_ENV_TEST_PLANTED === undefined,
+            keepsPath: env?.PATH === process.env.PATH,
+            pathIsSet: typeof process.env.PATH === "string",
+            keepsLang: env?.LANG === "planted-lang-literal",
+            keepsLcAll: env?.LC_ALL === "planted-lc-all-literal",
+          }).toEqual({
+            envIsObject: true,
+            plantedAbsent: true,
+            keepsPath: true,
+            pathIsSet: true,
+            keepsLang: true,
+            keepsLcAll: true,
+          });
+          const allowed = new Set([...CHILD_ENV_BASE, ...NO_STORED_LOGIN_NAMES]);
+          expect(Object.keys(env ?? {}).filter((k) => !allowed.has(k))).toEqual([]);
+        } finally {
+          delete process.env.CHILD_ENV_TEST_PLANTED;
+          for (const [name, value] of Object.entries(saved)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+          }
+        }
+      });
+
+      it("env helper throws → pdftotext not called, the tiny pass result is returned", async () => {
+        convertWrites("", "Tiny text");
+        pdftotextReturns("must not be used");
+        envHelper.fail = true;
+        try {
+          const result = await extractPdfToMarkdown("/tmp/deck.pdf");
+
+          expect(mockPdftotext.mock.calls.length).toBe(0);
+          expect(mockConvert).toHaveBeenCalledTimes(2);
+          expect(mockConvert.mock.calls[1][1].contentSafetyOff).toBe("tiny");
+          expect(result).toBe("Tiny text");
+        } finally {
+          envHelper.fail = false;
+        }
+      });
+
       it("ODL non-empty → pdftotext never called", async () => {
         convertWrites("Real text");
 
         await extractPdfToMarkdown("/tmp/text.pdf");
 
-        expect(mockPdftotext).not.toHaveBeenCalled();
+        expect(mockPdftotext.mock.calls.length).toBe(0);
       });
 
       it("pdftotext ENOENT → tiny pass used", async () => {
@@ -245,7 +326,7 @@ describe("extractPdfToMarkdown", () => {
           pages: "1;rm",
         });
 
-        expect(mockPdftotext).not.toHaveBeenCalled();
+        expect(mockPdftotext.mock.calls.length).toBe(0);
         expect(mockConvert.mock.calls[1][1].contentSafetyOff).toBe("tiny");
         expect(mockConvert.mock.calls[1][1].pages).toBe("1;rm");
         expect(result).toBe("Tiny text");
@@ -258,7 +339,7 @@ describe("extractPdfToMarkdown", () => {
 
           const result = await extractPdfToMarkdown("/tmp/deck.pdf", { pages });
 
-          expect(mockPdftotext).not.toHaveBeenCalled();
+          expect(mockPdftotext.mock.calls.length).toBe(0);
           expect(result).toBe("Tiny text");
         },
       );
@@ -296,7 +377,7 @@ describe("extractPdfToMarkdown", () => {
 
         const result = await extractPdfToMarkdown("/tmp/deck.pdf", { pages });
 
-        expect(mockPdftotext).not.toHaveBeenCalled();
+        expect(mockPdftotext.mock.calls.length).toBe(0);
         expect(mockConvert.mock.calls[1][1].contentSafetyOff).toBe("tiny");
         expect(result).toBe("Tiny text");
       });
