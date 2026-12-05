@@ -1550,4 +1550,59 @@ describe("executeGoal — the tool-loop legs pass the confirmation gate", () => 
       annotations.mockImplementation(() => undefined);
     }
   });
+
+  it("a chat run's call of a marked medium tool and of the unmarked upload tool each run, with no tool.gated row", async () => {
+    tier.mockImplementation((n) => (n === "video_create" ? "medium" : "low"));
+    const annotations = vi.mocked(toolRegistry.annotationsOf);
+    annotations.mockImplementation(
+      (n) =>
+        (n === "video_create"
+          ? { requiresConfirmation: true, riskTier: "medium" }
+          : undefined) as unknown as ReturnType<typeof toolRegistry.annotationsOf>,
+    );
+    try {
+      mockInferWithTools.mockImplementationOnce(async (_m, _d, exec) => {
+        seen.push(await exec("video_create", { topic: "t" }));
+        seen.push(await exec("gemini_upload", { source: "doc-1.pdf" }));
+        return okResult;
+      });
+      const ctx = new TaskExecutionContext("t-mark", true, { chatOrigin: true });
+      await runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+      expect(seen).toEqual(["tool result", "tool result"]);
+      expect(execute).toHaveBeenCalledWith("video_create", { topic: "t" });
+      expect(execute).toHaveBeenCalledWith("gemini_upload", { source: "doc-1.pdf" });
+      expect(gatedRows()).toEqual([]);
+    } finally {
+      annotations.mockImplementation(() => undefined);
+    }
+  });
+
+  it("in a context that can ask and is not unattended, the wrapper's call of a marked medium tool is not executed and gets the in-chat refusal", async () => {
+    tier.mockImplementation((n) => (n === "video_create" ? "medium" : "low"));
+    const annotations = vi.mocked(toolRegistry.annotationsOf);
+    annotations.mockImplementation(
+      (n) =>
+        (n === "video_create"
+          ? { requiresConfirmation: true, riskTier: "medium" }
+          : undefined) as unknown as ReturnType<typeof toolRegistry.annotationsOf>,
+    );
+    try {
+      mockInferWithTools.mockImplementationOnce(async (_m, _d, exec) => {
+        seen.push(await exec("video_create", { topic: "t" }));
+        return okResult;
+      });
+      const ctx = new TaskExecutionContext("t-mark-ask", true, {
+        routerRoot: true,
+        canAskOperator: true,
+        chatOrigin: true,
+      });
+      await runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+      expect({
+        executed: execute.mock.calls.length,
+        refusedInChat: seen.length === 1 && seen[0] === inChatRefusal,
+      }).toEqual({ executed: 0, refusedInChat: true });
+    } finally {
+      annotations.mockImplementation(() => undefined);
+    }
+  });
 });

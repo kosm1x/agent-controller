@@ -40,6 +40,10 @@ import {
   ruleOfTwoState,
   taskRunTools,
 } from "./rule-of-two.js";
+import {
+  MARKED_TOOLS_NOT_ASKED_IN_CHAT,
+  UNMARKED_TOOLS_ASKED_IN_CHAT,
+} from "./task-executor.js";
 
 /** Every host-defined tool the live registry can hold (all env-gated groups included). */
 async function allHostTools(): Promise<Tool[]> {
@@ -647,5 +651,41 @@ describe("Outward ask — OUTWARD_TOOLS and NOT_OUTSIDE_CONTENT", () => {
     ).toEqual([...OUTSIDE_READERS].sort());
     for (const n of NOT_OUTSIDE_CONTENT)
       expect(resolveRuleOfTwo({ name: n }).untrustedInput, n).toBe(true);
+  });
+});
+
+describe("Confirmation mark in chat — the two name sets against the registrations", () => {
+  /** The host tools with the mark and a tier below high that ask in chat. */
+  const MARKED_ASKING = [
+    "gemini_audio_overview",
+    "hf_generate",
+    "video_compose_manifest",
+    "video_create",
+    "video_html_compose",
+    "wp_media_upload",
+    "wp_plugins",
+  ];
+
+  it("the marked host tools below high, minus the set that does not ask, are the seven; each set names registered tools of its kind", async () => {
+    const tools = await allHostTools();
+    const marked = new Set<string>();
+    const unmarked = new Set<string>();
+    for (const t of tools) {
+      const a = getToolAnnotations(t);
+      if (!a.requiresConfirmation) unmarked.add(t.name);
+      else if (a.riskTier !== "high") marked.add(t.name);
+    }
+    expect(
+      [...marked].filter((n) => !MARKED_TOOLS_NOT_ASKED_IN_CHAT.has(n)).sort(),
+      "a host tool that gained the mark below high asks in chat by default: add it to MARKED_ASKING in this test, or to MARKED_TOOLS_NOT_ASKED_IN_CHAT (src/tools/task-executor.ts) if it must not ask; a tool in MARKED_ASKING that lost the mark or became high: take it off MARKED_ASKING",
+    ).toEqual(MARKED_ASKING);
+    expect(
+      [...MARKED_TOOLS_NOT_ASKED_IN_CHAT].filter((n) => !marked.has(n)),
+      "a tool in MARKED_TOOLS_NOT_ASKED_IN_CHAT that lost the mark, became high or is not registered: take it off that set",
+    ).toEqual([]);
+    expect(
+      [...UNMARKED_TOOLS_ASKED_IN_CHAT].filter((n) => !unmarked.has(n)),
+      "a tool in UNMARKED_TOOLS_ASKED_IN_CHAT that gained the mark or is not registered: take it off that set",
+    ).toEqual([]);
   });
 });

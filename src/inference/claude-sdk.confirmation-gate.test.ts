@@ -19,6 +19,8 @@ vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
 
 const reg = vi.hoisted(() => ({
   tiers: {} as Record<string, "low" | "medium" | "high">,
+  /** Registered names that carry the confirmation mark. */
+  marked: new Set<string>(),
   execute: vi.fn(async (name: string) => JSON.stringify({ ok: true, name })),
 }));
 vi.mock("../tools/registry.js", async (importOriginal) => ({
@@ -38,6 +40,7 @@ vi.mock("../tools/registry.js", async (importOriginal) => ({
         ? {
             readOnlyHint: name !== "shell_exec",
             untrustedInputHint: name === "web_read",
+            ...(reg.marked.has(name) ? { requiresConfirmation: true } : {}),
           }
         : undefined,
   },
@@ -183,6 +186,7 @@ beforeEach(() => {
   scrub.throws = null;
   reg.execute.mockClear();
   emitTraceMock.mockReset();
+  reg.marked.clear();
   reg.tiers = {
     wp_delete: "high",
     gmail_send: "high",
@@ -325,6 +329,71 @@ describe("wrapTool confirmation gate (claude-sdk path)", () => {
     expect(emitTraceMock).not.toHaveBeenCalledWith(
       expect.objectContaining({ name: "tool.gated" }),
     );
+  });
+
+  it("the unmarked upload tool asks unexecuted with one row and no reason where the run can ask; with no context and in the dispatcher's context it runs with no row", async () => {
+    reg.tiers.gemini_upload = "low";
+    const ctx = fastChatRoot("t-up");
+    const text = await inRun(OPERATOR, ctx, () =>
+      call("gemini_upload", { source: "doc-1.pdf" }),
+    );
+    expect(JSON.parse(text).error).toBe("CONFIRMATION_REQUIRED");
+    expect(reg.execute).not.toHaveBeenCalled();
+    expect(ctx.getPendingConfirmation()?.toolName).toBe("gemini_upload");
+    expect(
+      emitTraceMock.mock.calls.filter(([e]) => e.name === "tool.gated"),
+    ).toEqual([
+      [
+        {
+          taskId: "t-up",
+          name: "tool.gated",
+          tool: "gemini_upload",
+          attrs: { decision: "confirmation_required", origin: "operator" },
+        },
+      ],
+    ]);
+    emitTraceMock.mockReset();
+    for (const runCtx of [
+      null,
+      dispatcherCtx("t-up-d", true, { chatOrigin: true }),
+    ]) {
+      const run = await inRun(OPERATOR, runCtx, () =>
+        call("gemini_upload", { source: "doc-1.pdf" }),
+      );
+      expect(JSON.parse(run)).toEqual({ ok: true, name: "gemini_upload" });
+    }
+    expect(reg.execute).toHaveBeenCalledTimes(2);
+    expect(emitTraceMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ name: "tool.gated" }),
+    );
+  });
+
+  it("a marked medium tool asks unexecuted where the run can ask: one pending entry and one row with no reason", async () => {
+    reg.tiers.video_create = "medium";
+    reg.marked.add("video_create");
+    const ctx = fastChatRoot("t-mark");
+    const text = await inRun(OPERATOR, ctx, () =>
+      call("video_create", { topic: "t" }),
+    );
+    expect(JSON.parse(text).error).toBe("CONFIRMATION_REQUIRED");
+    expect({
+      executed: reg.execute.mock.calls.length,
+      pendingTools: ctx.getPendingConfirmation()?.items.map((i) => i.toolName),
+    }).toEqual({ executed: 0, pendingTools: ["video_create"] });
+    const rows = emitTraceMock.mock.calls.filter(
+      ([e]) => e.name === "tool.gated",
+    );
+    expect(rows).toEqual([
+      [
+        {
+          taskId: "t-mark",
+          name: "tool.gated",
+          tool: "video_create",
+          attrs: { decision: "confirmation_required", origin: "operator" },
+        },
+      ],
+    ]);
+    expect("reason" in rows[0][0].attrs).toBe(false);
   });
 
   it("two outward calls after one outside read make ONE card; a later refusal row has no reason", async () => {

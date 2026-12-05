@@ -179,6 +179,36 @@ export const SCHEDULE_APPROVAL_EXEMPT: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Tools that carry the confirmation mark under a tier that is not high: for
+ * these the mark alone does not ask in chat, and the other rules of the gate
+ * apply to them unchanged.
+ */
+export const MARKED_TOOLS_NOT_ASKED_IN_CHAT: ReadonlySet<string> = new Set([
+  "gemini_image",
+  "calendar_create",
+  "calendar_update",
+]);
+
+/** Tools without the confirmation mark that ask in chat as a marked tool does. */
+export const UNMARKED_TOOLS_ASKED_IN_CHAT: ReadonlySet<string> = new Set([
+  "gemini_upload",
+]);
+
+/**
+ * Whether `name` asks for its confirmation mark: the registry marks it as
+ * needing confirmation and it is not in MARKED_TOOLS_NOT_ASKED_IN_CHAT, or it
+ * is in UNMARKED_TOOLS_ASKED_IN_CHAT.
+ */
+function asksInChatForMark(
+  registry: Pick<ToolRegistry, "annotationsOf">,
+  name: string,
+): boolean {
+  return registry.annotationsOf(name)?.requiresConfirmation === true
+    ? !MARKED_TOOLS_NOT_ASKED_IN_CHAT.has(name)
+    : UNMARKED_TOOLS_ASKED_IN_CHAT.has(name);
+}
+
+/**
  * The tools a `schedule_task` call would hand to its unattended runs that
  * need the operator's yes when the schedule is created: the declared
  * `tools`, plus `gmail_send` when it delivers by email (dynamic.ts adds it
@@ -309,8 +339,12 @@ function readOutsideContent(
  *   and is not unattended, and a tool that takes outside content reached the
  *   registry earlier in the run's tool session (readOutsideContent): handled
  *   like a high-risk call below, and an ask carries `reason: "outside_read"`.
+ * - not high-risk, a context that can ask and is not unattended, and a tool
+ *   that asks for its confirmation mark (asksInChatForMark): handled
+ *   like a high-risk call below, with no reason unless the bullet above
+ *   applies too.
  * - not high-risk (unless CONFIRMATION_ESCALATIONS says this call is — a
- *   schedule carrying a tool that needs approval — or the bullet above
+ *   schedule carrying a tool that needs approval — or a bullet above
  *   applies), a read call of a mixed tool (R2), or already unlocked: proceed.
  * - the context can ask (fast runner on a router-tracked operator root):
  *   confirm (ask first).
@@ -365,17 +399,16 @@ export function confirmationGate(
   if (registry.getEffectiveRiskTier(name) !== "high") {
     escalated = CONFIRMATION_ESCALATIONS.get(name)?.(args, registry) ?? [];
     if (!escalated.length) {
+      const canAskHere = context.canAskOperator && !context.unattended;
+      const outsideRead =
+        canAskHere && OUTWARD_TOOLS.has(name) && readOutsideContent(registry);
       if (
-        !(
-          context.canAskOperator &&
-          !context.unattended &&
-          OUTWARD_TOOLS.has(name) &&
-          readOutsideContent(registry)
-        )
+        !outsideRead &&
+        !(canAskHere && asksInChatForMark(registry, name))
       ) {
         return { action: "proceed" };
       }
-      reason = "outside_read";
+      if (outsideRead) reason = "outside_read";
     }
   }
   const predicate = CONFIRMATION_PREDICATES[name];
@@ -460,7 +493,7 @@ export function createTaskExecutor(
     name: string,
     args: Record<string, unknown>,
   ): Promise<string> => {
-    // CCP5+CCP9: HIGH-risk tools (requiresConfirmation) require user approval.
+    // CCP5+CCP9: a call the gate asks about ("confirm") requires user approval.
     // Multi-turn confirmation flow: tool returns CONFIRMATION_REQUIRED →
     // LLM asks user → task completes → pending stored → user confirms →
     // router executes directly on next message. Pattern from Executor.

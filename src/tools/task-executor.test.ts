@@ -5,6 +5,8 @@ import {
   confirmationGate,
   scheduledToolsNeedingApproval,
   SCHEDULE_APPROVAL_EXEMPT,
+  MARKED_TOOLS_NOT_ASKED_IN_CHAT,
+  UNMARKED_TOOLS_ASKED_IN_CHAT,
   noConfirmBackgroundScheduleError,
   noConfirmApiScheduleError,
   undeclaredToolError,
@@ -419,7 +421,7 @@ describe("confirmationGate", () => {
   const gws = (args: Record<string, unknown>) =>
     confirmationGate(reg("high"), interactive, "google_workspace_cli", args);
 
-  it("proceeds for low- and medium-risk tools", () => {
+  it("a low tool and a medium tool without the mark proceed", () => {
     for (const tier of ["low", "medium"] as const) {
       expect(
         confirmationGate(reg(tier), interactive, "web_search", {}),
@@ -800,6 +802,161 @@ describe("confirmationGate — an outward call after a read of outside content",
       pendingTools: items.map((i) => i.toolName),
       executed: execute.mock.calls.length,
     }).toEqual({ pendingTools: ["gdocs_replace", "git_push"], executed: 0 });
+  });
+});
+
+describe("confirmationGate — the confirmation mark under a tier below high", () => {
+  /** Marked, medium: these ask in a chat run that can ask. */
+  const MARKED_ASK = [
+    "wp_media_upload",
+    "wp_plugins",
+    "video_create",
+    "video_compose_manifest",
+    "video_html_compose",
+    "hf_generate",
+    "gemini_audio_overview",
+  ];
+  /** Marked, medium: these stay as they are. */
+  const MARKED_STAY = ["gemini_image", "calendar_create", "calendar_update"];
+  /** Unmarked, no tier: this one asks. */
+  const UNMARKED_ASK = ["gemini_upload"];
+  const ASK = [...MARKED_ASK, ...UNMARKED_ASK];
+  const tool = (name: string, extra: Partial<Tool> = {}): Tool => ({
+    name,
+    readOnlyHint: false,
+    definition: {
+      type: "function",
+      function: { name, description: "x", parameters: { type: "object" } },
+    },
+    execute: async () => '{"ok": true}',
+    ...extra,
+  });
+  /** The registrations' fields, on stand-in tools with the real names. */
+  const registry = () => {
+    const r = new ToolRegistry();
+    for (const n of [...MARKED_ASK, ...MARKED_STAY])
+      r.register(tool(n, { requiresConfirmation: true, riskTier: "medium" }));
+    r.register(tool("gemini_upload"));
+    r.register(tool("wp_publish", { riskTier: "medium" }));
+    r.register(tool("web_search", { readOnlyHint: true }));
+    r.register(tool("web_read", { readOnlyHint: true }));
+    return r;
+  };
+  const gate = (
+    name: string,
+    ctx: Parameters<typeof confirmationGate>[1] = askable("m"),
+  ) => confirmationGate(registry(), ctx, name, {});
+
+  it("the set of marked tools that do not ask and the set of unmarked tools that ask hold these names", () => {
+    expect([...MARKED_TOOLS_NOT_ASKED_IN_CHAT].sort()).toEqual(
+      [...MARKED_STAY].sort(),
+    );
+    expect([...UNMARKED_TOOLS_ASKED_IN_CHAT]).toEqual(UNMARKED_ASK);
+  });
+
+  it("each of the eight asks with no reason in a chat run that can ask", () => {
+    for (const name of ASK) {
+      const decision = gate(name);
+      expect(decision, name).toEqual({ action: "confirm" });
+      expect("reason" in decision, name).toBe(false);
+    }
+  });
+
+  it("the marked tools in the set that does not ask proceed in a chat run that can ask", () => {
+    expect(Object.fromEntries(MARKED_STAY.map((n) => [n, gate(n)]))).toEqual({
+      gemini_image: { action: "proceed" },
+      calendar_create: { action: "proceed" },
+      calendar_update: { action: "proceed" },
+    });
+  });
+
+  it("a medium tool without the mark and a low tool proceed in a chat run that can ask", () => {
+    const r = registry();
+    expect(r.getEffectiveRiskTier("wp_publish")).toBe("medium");
+    expect(gate("wp_publish")).toEqual({ action: "proceed" });
+    expect(gate("web_search")).toEqual({ action: "proceed" });
+  });
+
+  it("an interactive context that cannot ask proceeds for the ten marked medium tools and the upload tool", () => {
+    for (const ctx of [
+      new TaskExecutionContext("m", true, { chatOrigin: true }),
+      new TaskExecutionContext("m", true, { chatOrigin: true, routerRoot: true }),
+      new TaskExecutionContext("m", true, { a2aOrigin: true }),
+      new TaskExecutionContext("m", true),
+    ]) {
+      for (const name of [...ASK, ...MARKED_STAY]) {
+        expect(gate(name, ctx), name).toEqual({ action: "proceed" });
+      }
+    }
+  });
+
+  it("an unattended context with the can-ask fact proceeds for the ten marked medium tools and the upload tool", () => {
+    const ctx = new TaskExecutionContext("m", true, {
+      routerRoot: true,
+      canAskOperator: true,
+      chatOrigin: true,
+      unattended: true,
+    });
+    for (const name of [...ASK, ...MARKED_STAY]) {
+      expect(gate(name, ctx), name).toEqual({ action: "proceed" });
+    }
+  });
+
+  it("a non-interactive context proceeds for the ten marked medium tools and the upload tool, with or without declared tools", () => {
+    for (const ctx of [
+      new TaskExecutionContext("m", false),
+      new TaskExecutionContext("m", false, { inheritedDeclaredTools: [] }),
+      new TaskExecutionContext("m", false, { canAskOperator: true }),
+    ]) {
+      for (const name of [...ASK, ...MARKED_STAY]) {
+        expect(gate(name, ctx), name).toEqual({ action: "proceed" });
+      }
+    }
+  });
+
+  it("after an outside read an outward tool of the eight and an outward tool of the set that does not ask each ask with the outside-read reason", () => {
+    const after = (name: string) =>
+      enterRunToolContext("run-m", () => {
+        recordRunTool("web_read");
+        return gate(name);
+      });
+    const asked = { action: "confirm", reason: "outside_read" };
+    expect(after("wp_media_upload"), "wp_media_upload").toEqual(asked);
+    expect(after("calendar_create"), "calendar_create").toEqual(asked);
+    expect(after("calendar_update"), "calendar_update").toEqual(asked);
+  });
+
+  it("after an outside read a tool of the eight that is not outward asks with no reason", () => {
+    const decision = enterRunToolContext("run-m", () => {
+      recordRunTool("web_read");
+      return gate("video_create");
+    });
+    expect(decision).toEqual({ action: "confirm" });
+    expect("reason" in decision).toBe(false);
+  });
+
+  it("the tool loop puts one call of a tool of the eight after an outside read on the card once and does not execute it", async () => {
+    const r = registry();
+    const execute = vi.spyOn(r, "execute");
+    const ctx = askable("m-loop");
+    const exec = createTaskExecutor(r, ctx);
+    const text = await enterRunToolContext("run-m-loop", () => {
+      recordRunTool("web_read");
+      return exec("wp_media_upload", { image_url: "https://site.example/a.png" });
+    });
+    expect(JSON.parse(text).error).toBe("CONFIRMATION_REQUIRED");
+    expect({
+      pendingTools: ctx.getPendingConfirmation()?.items.map((i) => i.toolName),
+      executed: execute.mock.calls.length,
+    }).toEqual({ pendingTools: ["wp_media_upload"], executed: 0 });
+  });
+
+  it("the schedule card's tool list holds the eight and the three marked tools that do not ask", () => {
+    expect(
+      scheduledToolsNeedingApproval(registry(), {
+        tools: [...ASK, ...MARKED_STAY],
+      }),
+    ).toEqual([...ASK, ...MARKED_STAY]);
   });
 });
 
