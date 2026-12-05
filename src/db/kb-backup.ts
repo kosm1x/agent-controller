@@ -50,7 +50,6 @@ export function stripNulBytes(s: unknown): string {
 
 interface BackupResult {
   pushed: number;
-  unchanged: number;
   errors: number;
   duration_ms: number;
 }
@@ -64,7 +63,7 @@ export async function syncKbToRemote(): Promise<BackupResult> {
   const apiKey = getApiKey();
   if (!apiKey) {
     console.warn("[kb-backup] COMMIT_DB_KEY not configured, skipping sync");
-    return { pushed: 0, unchanged: 0, errors: 0, duration_ms: 0 };
+    return { pushed: 0, errors: 0, duration_ms: 0 };
   }
 
   const start = Date.now();
@@ -74,7 +73,6 @@ export async function syncKbToRemote(): Promise<BackupResult> {
   // Order is path ASC (was priority, path); it sets which rows share each batch of 20.
   const paths = listFilePaths();
   let pushed = 0;
-  let unchanged = 0;
   let errors = 0;
 
   // Batch upsert in chunks of 20
@@ -146,10 +144,10 @@ export async function syncKbToRemote(): Promise<BackupResult> {
 
   const duration = Date.now() - start;
   console.log(
-    `[kb-backup] Sync complete: ${pushed} pushed, ${unchanged} unchanged, ${errors} errors (${duration}ms)`,
+    `[kb-backup] Sync complete: ${pushed} pushed, ${errors} errors (${duration}ms)`,
   );
 
-  return { pushed, unchanged, errors, duration_ms: duration };
+  return { pushed, errors, duration_ms: duration };
 }
 
 /**
@@ -227,6 +225,7 @@ export async function restoreKbFromRemote(): Promise<{
       tags: string;
       qualifier: string;
       priority: number;
+      updated_at?: string | null;
     }>;
 
     let restored = 0;
@@ -242,6 +241,9 @@ export async function restoreKbFromRemote(): Promise<{
           tags,
           row.qualifier,
           row.priority,
+          null,
+          [],
+          { updatedAt: row.updated_at },
         );
         restored++;
       } catch {

@@ -556,6 +556,118 @@ describe("upsertFile — Drive hand-off carries the row's updated_at", () => {
   });
 });
 
+describe("upsertFile — the updatedAt option stores a given date", () => {
+  const SHAPE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+  const SYNTHETIC = [
+    "2020-01-02 03:04:05",
+    "2021-02-03 04:05:06",
+    "2020-05-06 07:08:09",
+    "2020-07-08 09:10:11",
+  ];
+  const stored = (p: string) =>
+    getDatabase()
+      .prepare("SELECT updated_at, user_edit_time FROM jarvis_files WHERE path = ?")
+      .get(p) as { updated_at: string | null; user_edit_time: string | null };
+  // The database's own clock, read just before a call: no JS clock in this block.
+  const dbNow = () =>
+    (getDatabase().prepare("SELECT datetime('now') AS n").get() as { n: string }).n;
+  const lastDriveDate = () => {
+    const calls = driveSync.syncToDrive.mock.calls;
+    return (calls[calls.length - 1]?.[3] as { updatedAt?: string } | undefined)?.updatedAt;
+  };
+  const isWriteTime = (value: string | null, before: string) =>
+    typeof value === "string" &&
+    !SYNTHETIC.includes(value) &&
+    SHAPE.test(value) &&
+    value >= before;
+
+  it("insert with an offset date stores the UTC text, an update stores the second date, Drive gets the row's date", () => {
+    driveSync.syncToDrive.mockClear();
+    const p = "knowledge/restore/dated.md";
+    const before = dbNow();
+    upsertFile(p, "T", "x", [], "reference", 50, null, [], {
+      updatedAt: "2020-01-02T05:04:05+02:00",
+    });
+    const inserted = stored(p).updated_at;
+    expect(inserted === "2020-01-02 03:04:05", "insert stores the UTC text").toBe(true);
+    expect(lastDriveDate() === inserted, "Drive gets the inserted date").toBe(true);
+    expect(
+      isWriteTime(stored(p).user_edit_time, before),
+      "user-edit time is the write time after the dated insert",
+    ).toBe(true);
+
+    upsertFile(p, "T", "y", [], "reference", 50, null, [], {
+      updatedAt: "2021-02-03 04:05:06",
+    });
+    const updated = stored(p).updated_at;
+    expect(updated === "2021-02-03 04:05:06", "update stores the second date").toBe(true);
+    expect(lastDriveDate() === updated, "Drive gets the updated date").toBe(true);
+    expect(
+      isWriteTime(stored(p).user_edit_time, before),
+      "user-edit time is the write time after the dated update",
+    ).toBe(true);
+  });
+
+  it("the skipUserEdit branch stores the date and leaves the user-edit time as it was", () => {
+    const p = "knowledge/restore/sync.md";
+    upsertFile(p, "T", "x");
+    getDatabase()
+      .prepare("UPDATE jarvis_files SET user_edit_time = ? WHERE path = ?")
+      .run("2020-07-08 09:10:11", p);
+    upsertFile(p, "T", "y", [], "reference", 50, null, [], {
+      skipUserEdit: true,
+      updatedAt: "2020-05-06T07:08:09Z",
+    });
+    const row = stored(p);
+    expect(row.updated_at === "2020-05-06 07:08:09", "skipUserEdit stores the date").toBe(true);
+    expect(row.user_edit_time === "2020-07-08 09:10:11", "user-edit time unchanged by the call").toBe(
+      true,
+    );
+  });
+
+  it("a value that does not start with a date and a time gets the write time", () => {
+    const cases: Array<[string, unknown]> = [
+      ["undefined", undefined],
+      ["null", null],
+      ["empty", ""],
+      ["now", "now"],
+      ["free-text", "last tuesday"],
+      ["digits-only", "2459000"],
+      ["number", 2459000],
+      ["date-only", "2020-01-02"],
+    ];
+    for (const [name, value] of cases) {
+      const p = `knowledge/restore/r4-${name}.md`;
+      const before = dbNow();
+      upsertFile(p, "T", "x", [], "reference", 50, null, [], {
+        updatedAt: value as string,
+      });
+      // soft: every row is judged, so a failure names each row that broke
+      expect.soft(isWriteTime(stored(p).updated_at, before), `${name}: write-time date`).toBe(true);
+    }
+  });
+
+  it("an update without the option replaces a stored date with the write time", () => {
+    const p = "knowledge/restore/redate.md";
+    upsertFile(p, "T", "x", [], "reference", 50, null, [], {
+      updatedAt: "2020-01-02 03:04:05",
+    });
+    expect(stored(p).updated_at === "2020-01-02 03:04:05", "dated first").toBe(true);
+    const before = dbNow();
+    upsertFile(p, "T", "y");
+    expect(isWriteTime(stored(p).updated_at, before), "the date is replaced by the write time").toBe(
+      true,
+    );
+  });
+
+  it("a plain three-argument call stores a write-time date", () => {
+    const p = "knowledge/restore/plain.md";
+    const before = dbNow();
+    upsertFile(p, "T", "x");
+    expect(isWriteTime(stored(p).updated_at, before), "write-time date").toBe(true);
+  });
+});
+
 describe("mailbox-password store rule on KB writes", () => {
   const PW = "FakeTestPassWordXYZ2345";
   const P = PASSWORD_WITHHELD_PLACEHOLDER;

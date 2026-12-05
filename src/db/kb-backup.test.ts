@@ -221,6 +221,68 @@ describe("syncKbToRemote — per-row blast-radius containment", () => {
     expect(result).toMatchObject({ pushed: 0, errors: 0 });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  // The push sends every row with no compare, so it cannot know which rows
+  // were unchanged: the result and the log line carry pushed, errors and the duration only.
+  function syncLine(logSpy: MockInstance): string {
+    const lines = logSpy.mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.startsWith("[kb-backup] Sync complete:"));
+    return lines.length === 1 ? lines[0]! : `sync lines: ${lines.length}`;
+  }
+
+  it("a run that pushes every row reports pushed, errors and the duration only", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    mockListFilePaths.mockReturnValue(["a.md", "b.md", "c.md"]);
+    mockGetFile.mockImplementation((path: string) => fileRow(path));
+
+    const result = await syncKbToRemote();
+    const line = syncLine(logSpy);
+
+    expect(result.pushed).toBe(3);
+    expect(result.errors).toBe(0);
+    expect("unchanged" in result, "result has no unchanged field").toBe(false);
+    expect(
+      line.startsWith("[kb-backup] Sync complete: 3 pushed, 0 errors ("),
+      "log line holds pushed then errors",
+    ).toBe(true);
+    expect(line.includes("unchanged"), "log line has no unchanged count").toBe(false);
+  });
+
+  it("a run with a failed batch counts its rows as errors in the result and the log line", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // 25 paths = batches of 20 and 5; the first batch is refused.
+    const paths = Array.from({ length: 25 }, (_, i) => `p/${i}.md`);
+    mockListFilePaths.mockReturnValue(paths);
+    mockGetFile.mockImplementation((path: string) => fileRow(path));
+    fetchSpy.mockResolvedValueOnce(new Response("refused", { status: 500 }));
+
+    const result = await syncKbToRemote();
+    const line = syncLine(logSpy);
+
+    expect(result.pushed).toBe(5);
+    expect(result.errors).toBe(20);
+    expect("unchanged" in result, "result has no unchanged field").toBe(false);
+    expect(
+      line.startsWith("[kb-backup] Sync complete: 5 pushed, 20 errors ("),
+      "log line holds pushed then errors",
+    ).toBe(true);
+    expect(line.includes("unchanged"), "log line has no unchanged count").toBe(false);
+  });
+
+  it("the early return without a key carries pushed, errors and duration only", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    delete process.env.COMMIT_DB_KEY;
+
+    const result = await syncKbToRemote();
+
+    expect(
+      Object.keys(result).sort().join(",") === "duration_ms,errors,pushed",
+      "early-return fields are pushed, errors, duration_ms",
+    ).toBe(true);
+    expect(result.pushed + result.errors + result.duration_ms).toBe(0);
+  });
 });
 
 describe("deleteBackupRow — one row by exact path, true only on a success status", () => {
@@ -329,9 +391,66 @@ describe("restoreKbFromRemote — every fetched row goes through upsertFile", ()
     const result = await restoreKbFromRemote();
 
     expect(result).toEqual({ restored: 1, errors: 1 });
-    expect(mockUpsertFile.mock.calls).toEqual([
-      ["ok.md", "t-ok.md", "body", ["a"], "default", 5],
-      ["bad.md", "t-bad.md", "body", ["a"], "default", 5],
-    ]);
+    const calls = mockUpsertFile.mock.calls;
+    expect(calls.length).toBe(2);
+    const upsertedAs = (i: number, path: string): boolean => {
+      const c = calls[i]!;
+      return (
+        c.length === 9 &&
+        c[0] === path &&
+        c[1] === `t-${path}` &&
+        c[2] === "body" &&
+        JSON.stringify(c[3]) === '["a"]' &&
+        c[4] === "default" &&
+        c[5] === 5 &&
+        c[6] === null &&
+        Array.isArray(c[7]) &&
+        c[7].length === 0 &&
+        (c[8] as { updatedAt?: unknown } | undefined)?.updatedAt === undefined
+      );
+    };
+    expect(upsertedAs(0, "ok.md"), "ok.md upserted with its fields").toBe(true);
+    expect(upsertedAs(1, "bad.md"), "bad.md upserted with its fields").toBe(true);
+  });
+
+  it("hands each row's backup date to the upsert; a row without a date hands none", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const row = (path: string) => ({
+      path,
+      title: `t-${path}`,
+      content: "body",
+      tags: "[]",
+      qualifier: "default",
+      priority: 5,
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify([
+          { ...row("dated.md"), updated_at: "2020-03-04T05:06:07+00:00" },
+          row("undated.md"),
+        ]),
+        { status: 200 },
+      ),
+    );
+
+    const result = await restoreKbFromRemote();
+
+    expect(result).toEqual({ restored: 2, errors: 0 });
+    const calls = mockUpsertFile.mock.calls;
+    expect(calls.length).toBe(2);
+    const optsOf = (i: number) =>
+      calls[i]![8] as { updatedAt?: unknown } | undefined;
+    expect(
+      calls[0]![0] === "dated.md" &&
+        optsOf(0)?.updatedAt === "2020-03-04T05:06:07+00:00",
+      "the dated row hands its backup date",
+    ).toBe(true);
+    expect(
+      calls[1]![0] === "undated.md" &&
+        optsOf(1) !== undefined &&
+        optsOf(1)!.updatedAt === undefined,
+      "the undated row hands no date",
+    ).toBe(true);
   });
 });

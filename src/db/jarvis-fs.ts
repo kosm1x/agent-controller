@@ -98,6 +98,13 @@ export interface JarvisFile {
 export interface UpsertFileOptions {
   /** When true, do not bump user_edit_time (use for sync-driven writes). */
   skipUserEdit?: boolean;
+  /**
+   * Store this date as updated_at instead of the write time (a restore from
+   * the remote backup). It is stored through SQLite datetime(), so an offset
+   * becomes UTC. A missing value, or one that does not start with a date and
+   * a time, or one SQLite cannot read, gets the write time.
+   */
+  updatedAt?: string | null;
 }
 
 export interface JarvisFileSummary {
@@ -242,17 +249,22 @@ export function upsertFile(
   // mirror, the vector copy and the Drive copy all get the withheld text.
   content = withholdForStore(asText(content));
   title = withholdForStore(title);
+  const updatedAt =
+    typeof opts.updatedAt === "string" &&
+    /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(opts.updatedAt)
+      ? opts.updatedAt
+      : null;
   const db = getDatabase();
   // Sync-driven writes (skipUserEdit=true) must not bump user_edit_time.
   // Real user edits (default) bump both updated_at and user_edit_time.
   if (opts.skipUserEdit) {
     db.prepare(
       `INSERT INTO jarvis_files (id, path, title, content, tags, qualifier, condition, priority, related_to, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(datetime(?), datetime('now')))
        ON CONFLICT(path) DO UPDATE SET
          id = excluded.id, title = excluded.title, content = excluded.content,
          tags = excluded.tags, qualifier = excluded.qualifier, condition = excluded.condition,
-         priority = excluded.priority, related_to = excluded.related_to, updated_at = datetime('now')`,
+         priority = excluded.priority, related_to = excluded.related_to, updated_at = excluded.updated_at`,
     ).run(
       path,
       path,
@@ -263,16 +275,17 @@ export function upsertFile(
       condition,
       priority,
       JSON.stringify(relatedTo),
+      updatedAt,
     );
   } else {
     db.prepare(
       `INSERT INTO jarvis_files (id, path, title, content, tags, qualifier, condition, priority, related_to, updated_at, user_edit_time)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(datetime(?), datetime('now')), datetime('now'))
        ON CONFLICT(path) DO UPDATE SET
          id = excluded.id, title = excluded.title, content = excluded.content,
          tags = excluded.tags, qualifier = excluded.qualifier, condition = excluded.condition,
          priority = excluded.priority, related_to = excluded.related_to,
-         updated_at = datetime('now'), user_edit_time = datetime('now')`,
+         updated_at = excluded.updated_at, user_edit_time = datetime('now')`,
     ).run(
       path,
       path,
@@ -283,6 +296,7 @@ export function upsertFile(
       condition,
       priority,
       JSON.stringify(relatedTo),
+      updatedAt,
     );
   }
   mirrorToDisk(path, content);
