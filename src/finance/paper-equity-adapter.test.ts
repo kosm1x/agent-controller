@@ -25,12 +25,17 @@ import { isFill, isOrderReject, isEquityPosition } from "./venue-types.js";
 
 /** Build a mock DataLayer whose getWeekly returns a synthetic bar. */
 function mockDataLayer(
-  quotesBySymbol: Record<string, { close: number; asOf: string }>,
+  quotesBySymbol: Record<
+    string,
+    { close: number; asOf: string; stale?: true }
+  >,
 ): DataLayer {
   return {
-    async getWeekly(
-      symbol: string,
-    ): Promise<{ bars: MarketBar[]; provider: "alpha_vantage" }> {
+    async getWeekly(symbol: string): Promise<{
+      bars: MarketBar[];
+      provider: "alpha_vantage";
+      stale?: true;
+    }> {
       const q = quotesBySymbol[symbol];
       if (!q) return { bars: [], provider: "alpha_vantage" };
       const bar: MarketBar = {
@@ -44,7 +49,9 @@ function mockDataLayer(
         provider: "alpha_vantage",
         interval: "weekly",
       };
-      return { bars: [bar], provider: "alpha_vantage" };
+      return q.stale
+        ? { bars: [bar], provider: "alpha_vantage", stale: q.stale }
+        : { bars: [bar], provider: "alpha_vantage" };
     },
   } as unknown as DataLayer;
 }
@@ -337,5 +344,186 @@ describe("PaperEquityAdapter.getPositions + getBalance", () => {
     expect(fills.length).toBe(1);
     expect(fills[0]!.symbol).toBe("AAPL");
     expect(fills[0]!.side).toBe("buy");
+  });
+});
+
+describe("PaperEquityAdapter — a price the data layer marks stale (no provider answered)", () => {
+  beforeEach(() => {
+    db = freshDb();
+  });
+
+  const MARKED = { close: 200, asOf: LAST_BAR, stale: true as const };
+
+  it("refuses a buy on a marked price: no fill, cash and positions unchanged", async () => {
+    const adapter = new PaperEquityAdapter({
+      clock: new FixedClock(NOW),
+      dataLayer: mockDataLayer({ AAPL: MARKED }),
+    });
+    const result = await adapter.placeOrder({
+      clientOrderId: "coid-1",
+      symbol: "AAPL",
+      side: "buy",
+      quantity: 10,
+      type: "market",
+      timeInForce: "day",
+    });
+    expect({
+      rejected: isOrderReject(result),
+      reason: isOrderReject(result) ? result.reason : null,
+      fills: (await adapter.getFills()).length,
+      cash: (await adapter.getBalance()).cash,
+      positions: (await adapter.getPositions()).length,
+    }).toEqual({
+      rejected: true,
+      reason: "stale_price",
+      fills: 0,
+      cash: 100_000,
+      positions: 0,
+    });
+  });
+
+  it("refuses a sell on a marked price: shares, fills and cash unchanged", async () => {
+    const fresh = new PaperEquityAdapter({
+      clock: new FixedClock(NOW),
+      dataLayer: mockDataLayer({ AAPL: { close: 200, asOf: LAST_BAR } }),
+    });
+    await fresh.placeOrder({
+      clientOrderId: "buy-1",
+      symbol: "AAPL",
+      side: "buy",
+      quantity: 10,
+      type: "market",
+      timeInForce: "day",
+    });
+    const cashBefore = (await fresh.getBalance()).cash;
+    const marked = new PaperEquityAdapter({
+      clock: new FixedClock(NOW),
+      dataLayer: mockDataLayer({ AAPL: MARKED }),
+    });
+    const result = await marked.placeOrder({
+      clientOrderId: "sell-1",
+      symbol: "AAPL",
+      side: "sell",
+      quantity: 5,
+      type: "market",
+      timeInForce: "day",
+    });
+    expect({
+      rejected: isOrderReject(result),
+      reason: isOrderReject(result) ? result.reason : null,
+      shares: (await marked.getPositions())[0]!.shares,
+      fills: (await marked.getFills()).length,
+      cashUnchanged: (await marked.getBalance()).cash === cashBefore,
+    }).toEqual({
+      rejected: true,
+      reason: "stale_price",
+      shares: 10,
+      fills: 1,
+      cashUnchanged: true,
+    });
+  });
+
+  it("reads still return a marked price: quote and position valuation", async () => {
+    const fresh = new PaperEquityAdapter({
+      clock: new FixedClock(NOW),
+      dataLayer: mockDataLayer({ AAPL: { close: 200, asOf: LAST_BAR } }),
+    });
+    await fresh.placeOrder({
+      clientOrderId: "buy-1",
+      symbol: "AAPL",
+      side: "buy",
+      quantity: 10,
+      type: "market",
+      timeInForce: "day",
+    });
+    const marked = new PaperEquityAdapter({
+      clock: new FixedClock(NOW),
+      dataLayer: mockDataLayer({ AAPL: { ...MARKED, close: 220 } }),
+    });
+    const quote = await marked.getMarketData("AAPL").catch(() => null);
+    const pos = (await marked.getPositions())[0]!;
+    expect({
+      price: quote?.price ?? null,
+      source: quote?.source ?? null,
+      marketValue: pos.marketValue,
+      positionStale: pos.stale,
+    }).toEqual({
+      price: 220,
+      source: "weekly_close",
+      marketValue: 2200,
+      positionStale: false,
+    });
+  });
+
+  it("a marked bar past the 35-day bound still fails on the age check first", async () => {
+    const adapter = new PaperEquityAdapter({
+      clock: new FixedClock(NOW),
+      dataLayer: mockDataLayer({
+        AAPL: { close: 200, asOf: "2026-02-13T16:00:00-05:00", stale: true },
+      }),
+    });
+    const result = await adapter.placeOrder({
+      clientOrderId: "coid-1",
+      symbol: "AAPL",
+      side: "buy",
+      quantity: 1,
+      type: "market",
+      timeInForce: "day",
+    });
+    const readErr = await adapter
+      .getMarketData("AAPL")
+      .then(() => "")
+      .catch((e: Error) => e.message);
+    const tradeErr = await adapter
+      .getMarketData("AAPL", { refuseStale: true })
+      .then(() => "")
+      .catch((e: Error) => e.message);
+    expect({
+      rejected: isOrderReject(result),
+      reason: isOrderReject(result) ? result.reason : null,
+      readFailsOnAge: /stale quote for AAPL \(last bar /.test(readErr),
+      tradeFailsOnAge: /stale quote for AAPL \(last bar /.test(tradeErr),
+      fills: (await adapter.getFills()).length,
+    }).toEqual({
+      rejected: true,
+      reason: "stale_price",
+      readFailsOnAge: true,
+      tradeFailsOnAge: true,
+      fills: 0,
+    });
+  });
+
+  it("the option decides: a marked price is returned without refuseStale", async () => {
+    const adapter = new PaperEquityAdapter({
+      clock: new FixedClock(NOW),
+      dataLayer: mockDataLayer({ AAPL: MARKED }),
+    });
+    const withFalse = await adapter
+      .getMarketData("AAPL", { refuseStale: false })
+      .catch(() => null);
+    const withEmpty = await adapter
+      .getMarketData("AAPL", {})
+      .catch(() => null);
+    expect({
+      priceWithFalse: withFalse?.price ?? null,
+      priceWithEmpty: withEmpty?.price ?? null,
+    }).toEqual({ priceWithFalse: 200, priceWithEmpty: 200 });
+  });
+
+  it("an unmarked price is returned with refuseStale", async () => {
+    const adapter = new PaperEquityAdapter({
+      clock: new FixedClock(NOW),
+      dataLayer: mockDataLayer({ AAPL: { close: 200, asOf: LAST_BAR } }),
+    });
+    const quote = await adapter
+      .getMarketData("AAPL", { refuseStale: true })
+      .catch(() => null);
+    expect({
+      price: quote?.price ?? null,
+      source: quote?.source ?? null,
+    }).toEqual({
+      price: 200,
+      source: "weekly_close",
+    });
   });
 });

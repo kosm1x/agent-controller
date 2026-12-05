@@ -77,7 +77,10 @@ export class PaperEquityAdapter implements VenueAdapter {
     initAccount(this.account, opts.initialCash ?? DEFAULT_INITIAL_CASH);
   }
 
-  async getMarketData(symbol: string): Promise<MarketQuote> {
+  async getMarketData(
+    symbol: string,
+    opts: { refuseStale?: boolean } = {},
+  ): Promise<MarketQuote> {
     const result = await this.dataLayer.getWeekly(symbol, { lookback: 1 });
     const last = result.bars[result.bars.length - 1];
     if (!last) {
@@ -88,6 +91,13 @@ export class PaperEquityAdapter implements VenueAdapter {
     if (age > PAPER_QUOTE_STALE_MS) {
       throw new Error(
         `paper_equity: stale quote for ${symbol} (last bar ${last.timestamp}, age ${Math.round(age / 86400000)}d)`,
+      );
+    }
+    // The data layer marks stored rows it handed back because no provider
+    // answered; a trade refuses that price, reads still show it.
+    if (opts.refuseStale && result.stale) {
+      throw new Error(
+        `paper_equity: stale quote for ${symbol} (stored bar ${last.timestamp}, no provider answered)`,
       );
     }
     return {
@@ -117,7 +127,7 @@ export class PaperEquityAdapter implements VenueAdapter {
 
     let quote: MarketQuote;
     try {
-      quote = await this.getMarketData(order.symbol);
+      quote = await this.getMarketData(order.symbol, { refuseStale: true });
     } catch (err) {
       return {
         clientOrderId: order.clientOrderId,

@@ -24,12 +24,14 @@ import type { DataLayer } from "./data-layer.js";
 import type { MarketBar } from "./types.js";
 
 function mockDataLayer(
-  quotes: Record<string, { close: number; asOf: string }>,
+  quotes: Record<string, { close: number; asOf: string; stale?: true }>,
 ): DataLayer {
   return {
-    async getWeekly(
-      symbol: string,
-    ): Promise<{ bars: MarketBar[]; provider: "alpha_vantage" }> {
+    async getWeekly(symbol: string): Promise<{
+      bars: MarketBar[];
+      provider: "alpha_vantage";
+      stale?: true;
+    }> {
       const q = quotes[symbol];
       if (!q) return { bars: [], provider: "alpha_vantage" };
       const bar: MarketBar = {
@@ -43,7 +45,9 @@ function mockDataLayer(
         provider: "alpha_vantage",
         interval: "weekly",
       };
-      return { bars: [bar], provider: "alpha_vantage" };
+      return q.stale
+        ? { bars: [bar], provider: "alpha_vantage", stale: q.stale }
+        : { bars: [bar], provider: "alpha_vantage" };
     },
   } as unknown as DataLayer;
 }
@@ -409,5 +413,46 @@ describe("runRebalance (integration with PaperEquityAdapter)", () => {
     expect(result.stalePositionsAborted).toBe(true);
     expect(result.staleSymbols).toContain("AAPL");
     expect(result.fills.length).toBe(0);
+  });
+
+  it("refuses orders on a price the data layer marks stale: no fill, cash unchanged", async () => {
+    const adapter = new PaperEquityAdapter({
+      clock: new FixedClock(NOW),
+      dataLayer: mockDataLayer({
+        AAPL: { close: 200, asOf: LAST_BAR, stale: true },
+      }),
+    });
+    const result = await runRebalance({
+      adapter,
+      targetWeights: { AAPL: 0.5 },
+      alphaRunId: "a",
+      backtestRunId: "b",
+      regime: null,
+      shipBlocked: false,
+      overrideShip: false,
+    });
+    const count = (table: string) =>
+      (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number })
+        .n;
+    expect({
+      ordersPlanned: result.ordersPlanned,
+      fills: result.fills.length,
+      fillRows: count("paper_fills"),
+      cashUnchanged: result.cashAfter === result.cashBefore,
+      rejects: result.rejects.length,
+      staleRejects: result.rejects.filter((r) => r.reason === "stale_price")
+        .length,
+      aborted: result.stalePositionsAborted,
+      thesisRows: count("trade_theses"),
+    }).toEqual({
+      ordersPlanned: 1,
+      fills: 0,
+      fillRows: 0,
+      cashUnchanged: true,
+      rejects: 1,
+      staleRejects: 1,
+      aborted: false,
+      thesisRows: 1,
+    });
   });
 });
