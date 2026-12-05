@@ -171,7 +171,15 @@ export type TraceEventName =
   // file-tool write, one per command (project, sub) pair) one overflow record
   // stands for; shell only: targets, exit}); never a path, a file name or
   // content
-  | "write.project_folder";
+  | "write.project_folder"
+  // One call of detectImprovements finished, under the fixed task id
+  // "improvement-detector" (no task row) ({hours, signal_hours: the read-back
+  // window, found: candidates before the cut, handed: candidates returned,
+  // suppressed: read-back tools left out because a task of the last 7 days
+  // has the title the routine would give their candidate, unverified:
+  // read-back groups left out because their stored name is not a string or
+  // has no registered verifier}); numbers only
+  | "improvement.scanned";
 
 export interface TraceEvent {
   taskId: string;

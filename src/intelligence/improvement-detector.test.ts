@@ -13,6 +13,17 @@ const mocks = vi.hoisted(() => ({
   stdinEnd: vi.fn(),
   failures: [] as Array<{ error: string; cnt: number }>,
   missed: [] as Array<{ error: string; cnt: number }>,
+  readbacks: [] as Array<{ tool: unknown; cnt: number }>,
+  readbackThrows: false,
+  // Titles a recent task has, the title query's args, and the 1-based call
+  // of the title query that throws (0: none).
+  triedTitles: [] as string[],
+  triedArgs: [] as unknown[][],
+  triedThrowAt: 0,
+  // Names the tool registry holds, and tools with a read-back verifier.
+  registered: [] as string[],
+  readbackTools: [] as string[],
+  emit: vi.fn(),
   events: [] as string[],
 }));
 
@@ -74,7 +85,7 @@ vi.mock("fs", async (importOriginal) => ({
   mkdtempSync: () => "/nonexistent/mc-gh-config-test",
 }));
 
-// Minimal prepared-statement stub routed by the two queries' SQL.
+// Minimal prepared-statement stub routed by each query's SQL.
 vi.mock("../db/index.js", () => ({
   getDatabase: () => ({
     prepare: (sql: string) => {
@@ -82,13 +93,51 @@ vi.mock("../db/index.js", () => ({
         mocks.events.push("db:missed");
         return { all: () => mocks.missed };
       }
+      if (sql.includes("FROM task_gates")) {
+        mocks.events.push("db:readbacks");
+        return {
+          all: () => {
+            if (mocks.readbackThrows) throw new Error("synthetic query failure");
+            return mocks.readbacks;
+          },
+        };
+      }
+      if (sql.includes("title = ?")) {
+        mocks.events.push("db:tried");
+        return {
+          get: (...args: unknown[]) => {
+            mocks.triedArgs.push(args);
+            if (mocks.triedArgs.length === mocks.triedThrowAt) {
+              throw new Error("synthetic query failure");
+            }
+            return mocks.triedTitles.includes(args[0] as string)
+              ? { 1: 1 }
+              : undefined;
+          },
+        };
+      }
       mocks.events.push("db:failures");
       return { all: () => mocks.failures };
     },
   }),
 }));
 
-import { detectImprovements } from "./improvement-detector.js";
+vi.mock("../tools/registry.js", () => ({
+  toolRegistry: { has: (name: string) => mocks.registered.includes(name) },
+}));
+vi.mock("../lib/v8-4/readback.js", () => ({
+  hasReadback: (tool: string) => mocks.readbackTools.includes(tool),
+}));
+vi.mock("../observability/task-trace.js", () => ({
+  emitTraceEvent: mocks.emit,
+}));
+
+import {
+  ROUTINE_TITLE_ACTION_CHARS,
+  ROUTINE_TITLE_PREFIX,
+  detectImprovements,
+  formatCandidates,
+} from "./improvement-detector.js";
 
 const rep = (line: string, n: number) => Array(n).fill(line).join("\n");
 
@@ -143,6 +192,13 @@ beforeEach(() => {
   mocks.execFile.mockReturnValue("");
   mocks.failures = [];
   mocks.missed = [];
+  mocks.readbacks = [];
+  mocks.readbackThrows = false;
+  mocks.triedTitles = [];
+  mocks.triedArgs = [];
+  mocks.triedThrowAt = 0;
+  mocks.registered = ["file_read"];
+  mocks.readbackTools = [];
   mocks.events = [];
 });
 
@@ -207,7 +263,7 @@ describe("detectImprovements", () => {
     try {
       const out = await detectImprovements();
       expect(out.map((c) => c.type)).toEqual(["task-failure", "scope-miss"]);
-      expect(mocks.events).toEqual(["db:failures", "db:missed"]);
+      expect(mocks.events).toEqual(["db:failures", "db:missed", "db:readbacks"]);
       expect(mocks.execFile.mock.calls.length).toBe(0);
     } finally {
       envHelper.fail = false;
@@ -216,7 +272,12 @@ describe("detectImprovements", () => {
 
   it("keeps the db queries before and after journalctl, in order", async () => {
     await detectImprovements();
-    expect(mocks.events).toEqual(["db:failures", "journalctl", "db:missed"]);
+    expect(mocks.events).toEqual([
+      "db:failures",
+      "journalctl",
+      "db:missed",
+      "db:readbacks",
+    ]);
   });
 
   it("keeps db-derived candidates when journalctl fails", async () => {
@@ -281,5 +342,175 @@ describe("detectImprovements", () => {
   it("closes the journalctl child's stdin right after spawn", async () => {
     await detectImprovements();
     expect(mocks.stdinEnd).toHaveBeenCalledOnce();
+  });
+});
+
+describe("candidate text and the read-back kind", () => {
+  it("U1 keeps a read-back tool only when a verifier is registered for it", async () => {
+    mocks.readbackTools = ["synthetic_write"];
+    mocks.readbacks = [
+      { tool: "unverified_write", cnt: 4 },
+      { tool: null, cnt: 4 },
+      { tool: "synthetic_write", cnt: 3 },
+    ];
+    const out = await detectImprovements();
+    expect(out).toEqual([
+      {
+        type: "tool-failure",
+        description: "Read-back failed for synthetic_write: 3 times in 72h",
+        frequency: 3,
+        severity: "medium",
+        suggestedAction:
+          "Check the synthetic_write write handler and its read-back verifier",
+      },
+    ]);
+    expect({ unverified: mocks.emit.mock.calls[0]![0].attrs.unverified }).toEqual(
+      { unverified: 2 },
+    );
+  });
+
+  it("read-back severity is high from five, medium from three, low below", async () => {
+    mocks.readbackTools = ["w5", "w4", "w3", "w2"];
+    mocks.readbacks = [
+      { tool: "w5", cnt: 5 },
+      { tool: "w4", cnt: 4 },
+      { tool: "w3", cnt: 3 },
+      { tool: "w2", cnt: 2 },
+    ];
+    const out = await detectImprovements();
+    expect(out.map((c) => ({ count: c.frequency, severity: c.severity }))).toEqual([
+      { count: 5, severity: "high" },
+      { count: 4, severity: "medium" },
+      { count: 3, severity: "medium" },
+      { count: 2, severity: "low" },
+    ]);
+  });
+
+  it("a throwing read-back query leaves the other candidates and the scan record", async () => {
+    mocks.failures = [{ error: "e", cnt: 2 }];
+    mocks.readbackThrows = true;
+    await expect(detectImprovements()).resolves.toMatchObject([
+      { type: "task-failure", frequency: 2 },
+    ]);
+    expect({ emitCalls: mocks.emit.mock.calls.length }).toEqual({ emitCalls: 1 });
+  });
+
+  it("a throwing title query stops the read-back kind and keeps the candidate already added", async () => {
+    mocks.readbackTools = ["first_write", "second_write", "third_write"];
+    mocks.readbacks = [
+      { tool: "first_write", cnt: 3 },
+      { tool: "second_write", cnt: 2 },
+      { tool: "third_write", cnt: 2 },
+    ];
+    mocks.triedThrowAt = 2;
+    const out = await detectImprovements();
+    expect(out.map((c) => c.description)).toEqual([
+      "Read-back failed for first_write: 3 times in 72h",
+    ]);
+    expect({ titleQueries: mocks.triedArgs.length }).toEqual({ titleQueries: 2 });
+    expect({ emitCalls: mocks.emit.mock.calls.length }).toEqual({ emitCalls: 1 });
+  });
+
+  it("U4 a planted free-text marker reaches no candidate and no formatted line", async () => {
+    const MARK = "PLANTED-MARKER-7Q";
+    mocks.failures = [{ error: `boom ${MARK}`, cnt: 3 }];
+    mocks.readbacks = [{ tool: MARK, cnt: 3 }];
+    mocks.execFile.mockReturnValue(
+      rep(
+        `[fast] ${MARK} Failed tool calls (excluded from ledger): [file_read, ${MARK}]`,
+        3,
+      ),
+    );
+    const out = await detectImprovements();
+    expect(out.map((c) => c.type).sort()).toEqual([
+      "task-failure",
+      "tool-failure",
+    ]);
+    expect(formatCandidates(out)).not.toContain(MARK);
+  });
+
+  it("U5 leaves out a read-back tool whose routine title a recent task has, asks with that title, and counts it", async () => {
+    mocks.readbackTools = ["synthetic_write", "other_write"];
+    mocks.readbacks = [
+      { tool: "synthetic_write", cnt: 3 },
+      { tool: "other_write", cnt: 2 },
+    ];
+    const title =
+      ROUTINE_TITLE_PREFIX +
+      "Check the synthetic_write write handler and its read-back verifier".slice(
+        0,
+        ROUTINE_TITLE_ACTION_CHARS,
+      );
+    mocks.triedTitles = [title];
+    const out = await detectImprovements();
+    expect(out.map((c) => c.description)).toEqual([
+      "Read-back failed for other_write: 2 times in 72h",
+    ]);
+    expect(mocks.triedArgs[0]).toEqual([title]);
+    expect(mocks.emit.mock.calls[0]![0].attrs).toEqual({
+      hours: 24,
+      signal_hours: 72,
+      found: 1,
+      handed: 1,
+      suppressed: 1,
+      unverified: 0,
+    });
+  });
+
+  it("U6 records one scan event of numbers per call, also with no candidates, after the cut", async () => {
+    expect(await detectImprovements(12)).toEqual([]);
+    expect(mocks.emit).toHaveBeenCalledTimes(1);
+    expect(mocks.emit).toHaveBeenCalledWith({
+      taskId: "improvement-detector",
+      name: "improvement.scanned",
+      attrs: {
+        hours: 12,
+        signal_hours: 72,
+        found: 0,
+        handed: 0,
+        suppressed: 0,
+        unverified: 0,
+      },
+    });
+
+    mocks.emit.mockClear();
+    mocks.failures = Array.from({ length: 6 }, (_, i) => ({
+      error: `e${i}`,
+      cnt: 2,
+    }));
+    expect(await detectImprovements(12)).toHaveLength(5);
+    expect(mocks.emit).toHaveBeenCalledTimes(1);
+    expect(mocks.emit.mock.calls[0]![0].attrs).toMatchObject({
+      found: 6,
+      handed: 5,
+    });
+  });
+
+  it("U7 input 1's candidate holds none of the stored error text, the title-forming field included", async () => {
+    const MARK = "PLANTED-ERROR-TEXT";
+    mocks.failures = [{ error: `${MARK} upstream reset`, cnt: 2 }];
+    const out = await detectImprovements(24);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.description).toBe(
+      "Recurring task failure: 2 failed tasks with one identical error in 24h",
+    );
+    // The routine's task title is formed from this field.
+    expect(out[0]!.suggestedAction).toBe(
+      "Investigate the recurring task failure",
+    );
+    expect(JSON.stringify(out)).not.toContain(MARK);
+  });
+
+  it("U8 input 4 keeps a registered tool name and drops an unregistered one", async () => {
+    mocks.execFile.mockReturnValue(
+      rep(
+        "[fast] Failed tool calls (excluded from ledger): [file_read, not_a_tool]",
+        3,
+      ),
+    );
+    const out = await detectImprovements();
+    expect(out.map((c) => c.description)).toEqual([
+      'Tool "file_read" failed 3 times',
+    ]);
   });
 });

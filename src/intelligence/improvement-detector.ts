@@ -1,8 +1,12 @@
 /**
  * Improvement Detector — v6.0 S5.
  *
- * Scans task outcomes, error logs, and guard triggers for recurring
- * patterns that suggest code changes. Returns ranked candidates.
+ * Reads recurring failed tasks, the service journal (guard, tool-skip and
+ * failed-tool lines), tasks that missed their required tools, failed write
+ * read-backs, and the titles of recent tasks (to leave out a read-back tool
+ * when a task of the last 7 days has the title the routine would give its
+ * candidate); returns candidates ranked by frequency × severity. Each call
+ * records one `improvement.scanned` trace event of counts.
  *
  * Called by the autonomous improvement ritual.
  */
@@ -11,6 +15,9 @@ import { getDatabase } from "../db/index.js";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { buildChildEnv } from "../mcp/env-deny.js";
+import { emitTraceEvent } from "../observability/task-trace.js";
+import { hasReadback } from "../lib/v8-4/readback.js";
+import { toolRegistry } from "../tools/registry.js";
 
 const MC_DIR = "/root/claude/mission-control";
 
@@ -34,6 +41,37 @@ export const RECURRING_FAILURES_SQL = `SELECT error, COUNT(*) as cnt FROM tasks
          ORDER BY cnt DESC
          LIMIT 5`;
 
+/** Window of the read-back kind; the other inputs use the caller's hours. */
+const READBACK_WINDOW_HOURS = 72;
+
+// A read-back gate is a `manual` row whose check_cmd is `readback:` followed
+// by JSON naming the tool; json_valid keeps one malformed row from failing
+// the whole query.
+export const READBACK_FAILURES_SQL = `SELECT json_extract(substr(check_cmd, 10), '$.tool') AS tool,
+                COUNT(*) AS cnt FROM task_gates
+         WHERE check_kind = 'manual'
+           AND check_cmd LIKE 'readback:%'
+           AND json_valid(substr(check_cmd, 10))
+           AND state = 'failed'
+           AND created_at > datetime('now', ? || ' hours')
+         GROUP BY 1
+         HAVING cnt >= 2
+         ORDER BY cnt DESC
+         LIMIT 5`;
+
+// The autonomous improvement routine titles its task with this prefix and
+// the first ROUTINE_TITLE_ACTION_CHARS characters of the top candidate's
+// suggested action. That file imports this one, so the two values are
+// repeated here; a test holds them against its title line.
+export const ROUTINE_TITLE_PREFIX = "🤖 Auto-improvement: ";
+export const ROUTINE_TITLE_ACTION_CHARS = 50;
+
+/** A task of the last 7 days with exactly this title. */
+export const RECENTLY_TRIED_SQL = `SELECT 1 FROM tasks
+         WHERE created_at > datetime('now', '-7 days')
+           AND title = ?
+         LIMIT 1`;
+
 export interface ImprovementCandidate {
   type: "scope-miss" | "guard-trigger" | "tool-failure" | "task-failure";
   description: string;
@@ -50,21 +88,24 @@ export async function detectImprovements(
   hoursBack: number = 24,
 ): Promise<ImprovementCandidate[]> {
   const candidates: ImprovementCandidate[] = [];
+  let suppressed = 0;
+  let unverified = 0;
   const db = getDatabase();
 
-  // 1. Recurring task failures (same error pattern)
+  // 1. Recurring task failures (same error pattern). The stored error is
+  // free text from the run, so the candidate carries only its count.
   try {
     const failures = db
       .prepare(RECURRING_FAILURES_SQL)
-      .all(`-${hoursBack}`) as Array<{ error: string; cnt: number }>;
+      .all(`-${hoursBack}`) as Array<{ cnt: number }>;
 
     for (const f of failures) {
       candidates.push({
         type: "task-failure",
-        description: f.error.slice(0, 200),
+        description: `Recurring task failure: ${f.cnt} failed tasks with one identical error in ${hoursBack}h`,
         frequency: f.cnt,
         severity: f.cnt >= 5 ? "high" : f.cnt >= 3 ? "medium" : "low",
-        suggestedAction: `Investigate recurring failure: "${f.error.slice(0, 80)}"`,
+        suggestedAction: "Investigate the recurring task failure",
       });
     }
   } catch {
@@ -134,6 +175,8 @@ export async function detectImprovements(
         if (match && match.length >= 2) {
           const tools = match[match.length - 1].slice(1, -1);
           for (const t of tools.split(", ")) {
+            // Only a name the registry holds is kept; the line is free text.
+            if (!toolRegistry.has(t)) continue;
             toolCounts.set(t, (toolCounts.get(t) ?? 0) + 1);
           }
         }
@@ -188,15 +231,67 @@ export async function detectImprovements(
     /* non-fatal */
   }
 
+  // 6. Failed write read-backs per tool. The name comes from a stored row and
+  // is kept only when a read-back verifier is registered for it. A tool is
+  // left out when a task of the last 7 days has the title the routine would
+  // give its candidate.
+  try {
+    const readbacks = db
+      .prepare(READBACK_FAILURES_SQL)
+      .all(`-${READBACK_WINDOW_HOURS}`) as Array<{
+      tool: unknown;
+      cnt: number;
+    }>;
+
+    for (const r of readbacks) {
+      if (typeof r.tool !== "string" || !hasReadback(r.tool)) {
+        unverified++;
+        continue;
+      }
+      const suggestedAction = `Check the ${r.tool} write handler and its read-back verifier`;
+      const title =
+        ROUTINE_TITLE_PREFIX +
+        suggestedAction.slice(0, ROUTINE_TITLE_ACTION_CHARS);
+      if (db.prepare(RECENTLY_TRIED_SQL).get(title) !== undefined) {
+        suppressed++;
+        continue;
+      }
+      candidates.push({
+        type: "tool-failure",
+        description: `Read-back failed for ${r.tool}: ${r.cnt} times in ${READBACK_WINDOW_HOURS}h`,
+        frequency: r.cnt,
+        severity: r.cnt >= 5 ? "high" : r.cnt >= 3 ? "medium" : "low",
+        suggestedAction,
+      });
+    }
+  } catch {
+    // best-effort: a failed read-back or title query stops the read-back kind; candidates already added stay
+  }
+
   // Rank by severity weight × frequency
   const severityWeight = { high: 3, medium: 2, low: 1 };
-  return candidates
+  const ranked = candidates
     .sort(
       (a, b) =>
         b.frequency * severityWeight[b.severity] -
         a.frequency * severityWeight[a.severity],
     )
     .slice(0, 5);
+
+  // Written also when nothing was found; the writer catches its own errors.
+  emitTraceEvent({
+    taskId: "improvement-detector",
+    name: "improvement.scanned",
+    attrs: {
+      hours: hoursBack,
+      signal_hours: READBACK_WINDOW_HOURS,
+      found: candidates.length,
+      handed: ranked.length,
+      suppressed,
+      unverified,
+    },
+  });
+  return ranked;
 }
 
 /**
