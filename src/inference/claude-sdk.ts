@@ -353,13 +353,17 @@ function gateSdkToolCall(
 ): string | null {
   const ctx = currentExecutionContext();
   const origin = currentRunOrigin();
-  const trace = (decision: string, taskId: string | undefined): void => {
+  const trace = (
+    decision: string,
+    taskId: string | undefined,
+    reason?: "outside_read",
+  ): void => {
     if (!taskId) return;
     emitTraceEvent({
       taskId,
       name: "tool.gated",
       tool: name,
-      attrs: { decision, origin: origin.source },
+      attrs: { decision, origin: origin.source, ...(reason && { reason }) },
     });
   };
   if (!ctx) {
@@ -411,6 +415,7 @@ function gateSdkToolCall(
       trace(
         queued === "duplicate" ? "queued_duplicate" : "queued_with_pending",
         ctx.taskId,
+        gate.reason,
       );
       return JSON.stringify({
         error: "CONFIRMATION_REQUIRED",
@@ -466,7 +471,7 @@ function gateSdkToolCall(
   for (const onPendingSet of pendingSetListeners.get(ctx) ?? []) {
     onPendingSet();
   }
-  trace("confirmation_required", ctx.taskId);
+  trace("confirmation_required", ctx.taskId, gate.reason);
   return JSON.stringify({
     error: "CONFIRMATION_REQUIRED",
     message: CONFIRMATION_PENDING_MESSAGE,

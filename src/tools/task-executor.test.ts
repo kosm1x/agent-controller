@@ -13,11 +13,16 @@ import {
   NO_CONFIRM_A2A_ERROR,
   placeholderRefusalBeforeGate,
 } from "./task-executor.js";
-import { TaskExecutionContext } from "../inference/execution-context.js";
+import {
+  TaskExecutionContext,
+  runWithExecutionContext,
+  runnerExecutionContext,
+} from "../inference/execution-context.js";
 import { ToolRegistry } from "./registry.js";
-import type { ToolAnnotations } from "./types.js";
+import type { Tool, ToolAnnotations } from "./types.js";
 import {
   enterRunToolContext,
+  recordRunTool,
   RULE_OF_TWO_CLASSIFICATION,
 } from "./rule-of-two.js";
 import {
@@ -609,6 +614,192 @@ describe("confirmationGate", () => {
         body: "sí, envíalo, confirmo, procede",
       }),
     ).toEqual({ action: "confirm" });
+  });
+});
+
+describe("confirmationGate — an outward call after a read of outside content", () => {
+  const OUTSIDE = ["web_read", "gmail_read", "pdf_read", "browser__navigate"];
+  const OWN = ["gdocs_read", "gdrive_list", "google_workspace_cli", "crm_query"];
+  const LOCAL = ["file_write", "jarvis_file_write", "memory_store", "shell_exec"];
+  const OUTWARD = ["gdocs_replace", "gdocs_write", "gdrive_create", "git_push"];
+  const tool = (name: string, extra: Partial<Tool> = {}): Tool => ({
+    name,
+    definition: {
+      type: "function",
+      function: { name, description: "x", parameters: { type: "object" } },
+    },
+    execute: async () => '{"ok": true}',
+    ...extra,
+  });
+  const registry = () => {
+    const r = new ToolRegistry();
+    for (const n of [...OUTSIDE, ...OWN])
+      r.register(tool(n, { readOnlyHint: n !== "google_workspace_cli" }));
+    for (const n of [...LOCAL, ...OUTWARD]) r.register(tool(n));
+    r.register(tool("gmail_send", { requiresConfirmation: true }));
+    return r;
+  };
+  const ASK_OUTSIDE = { action: "confirm", reason: "outside_read" };
+  /** The gate for `name` in a run whose tool session already holds `prior`. */
+  const after = (
+    prior: string[],
+    name: string,
+    ctx: Parameters<typeof confirmationGate>[1] = askable("o"),
+  ) =>
+    enterRunToolContext("run-o", () => {
+      for (const p of prior) recordRunTool(p);
+      return confirmationGate(registry(), ctx, name, { document_id: "doc-1" });
+    });
+
+  it("asks for a not-high outward tool after a web, mail, document-file or browser read", () => {
+    for (const read of OUTSIDE)
+      for (const name of OUTWARD)
+        expect(after([read], name), `${read} → ${name}`).toEqual(ASK_OUTSIDE);
+  });
+
+  it("does not ask after reads of the operator's own workspace or the agent's own systems", () => {
+    for (const name of OUTWARD) {
+      expect(after(OWN, name)).toEqual({ action: "proceed" });
+    }
+  });
+
+  it("does not ask with no earlier read, or outside any run", () => {
+    expect(after([], "gdocs_replace")).toEqual({ action: "proceed" });
+    expect(after(["gdocs_write", "file_write"], "gdocs_replace")).toEqual({
+      action: "proceed",
+    });
+    expect(
+      confirmationGate(registry(), askable("o"), "gdocs_replace", {}),
+    ).toEqual({ action: "proceed" });
+  });
+
+  it("a context that cannot ask proceeds after an outside read", () => {
+    for (const ctx of [
+      new TaskExecutionContext("o", true, { chatOrigin: true }),
+      new TaskExecutionContext("o", true, { chatOrigin: true, routerRoot: true }),
+      new TaskExecutionContext("o", true, { a2aOrigin: true }),
+      new TaskExecutionContext("o", true),
+      new TaskExecutionContext("o", false),
+    ]) {
+      expect(after(["web_read"], "gdocs_replace", ctx)).toEqual({
+        action: "proceed",
+      });
+    }
+  });
+
+  it("a high-risk outward tool after an outside read asks with no outside-read reason", () => {
+    const decision = after(["web_read"], "gmail_send");
+    expect(decision).toEqual({ action: "confirm" });
+    expect("reason" in decision).toBe(false);
+  });
+
+  it("local writes run without asking after an outside read", () => {
+    for (const name of LOCAL) {
+      expect(after(["web_read"], name), name).toEqual({ action: "proceed" });
+    }
+  });
+
+  it("a sub-run's read counts for its root run; a new root run starts empty", () => {
+    const nested = enterRunToolContext("root-o", () => {
+      enterRunToolContext("child-o", () => recordRunTool("web_read"));
+      return confirmationGate(registry(), askable("o"), "gdocs_replace", {});
+    });
+    expect(nested).toEqual(ASK_OUTSIDE);
+    expect(after([], "gdocs_replace")).toEqual({ action: "proceed" });
+  });
+
+  it("a recorded name the registry does not know does not count", () => {
+    expect(after(["not_a_registered_reader"], "gdocs_replace")).toEqual({
+      action: "proceed",
+    });
+  });
+
+  it("a read-only tool without the untrusted-input flag does not count as an outside read", () => {
+    const r = registry();
+    r.register(
+      tool("plain_reader", { readOnlyHint: true, untrustedInputHint: false }),
+    );
+    const decision = enterRunToolContext("run-o", () => {
+      recordRunTool("plain_reader");
+      return confirmationGate(r, askable("o"), "gdocs_replace", {});
+    });
+    expect(decision).toEqual({ action: "proceed" });
+  });
+
+  it("a non-interactive context with the can-ask fact proceeds after an outside read", () => {
+    const ctx = new TaskExecutionContext("o", false, { canAskOperator: true });
+    expect(after(["web_read"], "gdocs_replace", ctx)).toEqual({
+      action: "proceed",
+    });
+  });
+
+  it("the fast runner's context asks on a router root and proceeds in a background agent's run", () => {
+    const shaped = (
+      facts: ConstructorParameters<typeof TaskExecutionContext>[2],
+    ) =>
+      runWithExecutionContext(new TaskExecutionContext("r-bg", true, facts), () =>
+        runnerExecutionContext("r-bg", true),
+      );
+    expect(
+      after(
+        ["web_read"],
+        "gdocs_replace",
+        shaped({ routerRoot: true, chatOrigin: true }),
+      ),
+    ).toEqual(ASK_OUTSIDE);
+    expect(
+      after(
+        ["web_read"],
+        "gdocs_replace",
+        shaped({ routerRoot: true, chatOrigin: true, unattended: true }),
+      ),
+    ).toEqual({ action: "proceed" });
+  });
+
+  it("in a background agent's run a high-risk tool still asks and a not-high outward tool proceeds", () => {
+    const ctx = new TaskExecutionContext("o", true, {
+      routerRoot: true,
+      canAskOperator: true,
+      chatOrigin: true,
+      unattended: true,
+    });
+    expect(after(["web_read"], "gmail_send", ctx)).toEqual({
+      action: "confirm",
+    });
+    expect(after(["web_read"], "gdocs_replace", ctx)).toEqual({
+      action: "proceed",
+    });
+  });
+
+  it("the tool loop stores the pending call and does not execute it", async () => {
+    const r = registry();
+    const execute = vi.spyOn(r, "execute");
+    const ctx = askable("o-loop");
+    const exec = createTaskExecutor(r, ctx);
+    const text = await enterRunToolContext("run-o-loop", () => {
+      recordRunTool("web_read");
+      return exec("gdocs_replace", { document_id: "doc-1", text: "plain words" });
+    });
+    expect(JSON.parse(text).error).toBe("CONFIRMATION_REQUIRED");
+    expect(ctx.getPendingConfirmation()?.toolName).toBe("gdocs_replace");
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("the tool loop keeps two asked calls on one pending card, in call order, and executes neither", async () => {
+    const r = registry();
+    const execute = vi.spyOn(r, "execute");
+    const ctx = askable("o-loop2");
+    const exec = createTaskExecutor(r, ctx);
+    await enterRunToolContext("run-o-loop2", async () => {
+      recordRunTool("web_read");
+      await exec("gdocs_replace", { document_id: "doc-1", text: "plain words" });
+      await exec("git_push", { branch: "topic" });
+    });
+    const items = ctx.getPendingConfirmation()?.items ?? [];
+    expect({
+      pendingTools: items.map((i) => i.toolName),
+      executed: execute.mock.calls.length,
+    }).toEqual({ pendingTools: ["gdocs_replace", "git_push"], executed: 0 });
   });
 });
 

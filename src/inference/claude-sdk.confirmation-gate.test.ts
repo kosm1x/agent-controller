@@ -31,9 +31,15 @@ vi.mock("../tools/registry.js", async (importOriginal) => ({
     has: (name: string) => name in reg.tiers,
     execute: reg.execute,
     getEffectiveRiskTier: (name: string) => reg.tiers[name] ?? "low",
-    // Every registered name is read-only except the command tool.
+    // Every registered name is read-only except the command tool; web_read is
+    // the one registered name that takes outside content.
     annotationsOf: (name: string) =>
-      name in reg.tiers ? { readOnlyHint: name !== "shell_exec" } : undefined,
+      name in reg.tiers
+        ? {
+            readOnlyHint: name !== "shell_exec",
+            untrustedInputHint: name === "web_read",
+          }
+        : undefined,
   },
 }));
 
@@ -83,6 +89,7 @@ import {
 import {
   enterRunToolContext,
   outsideRunToolContext,
+  recordRunTool,
   type RunOrigin,
 } from "../tools/rule-of-two.js";
 import {
@@ -280,6 +287,116 @@ describe("wrapTool confirmation gate (claude-sdk path)", () => {
       name: "tool.gated",
       tool: "gmail_send",
       attrs: { decision: "queued_with_pending", origin: "operator" },
+    });
+  });
+
+  it("after an outside read an outward call asks unexecuted with the reason on its row; in the dispatcher's context it runs with no row", async () => {
+    reg.tiers.web_read = "low";
+    reg.tiers.gdocs_replace = "low";
+    const ctx = fastChatRoot("t-out");
+    const text = await inRun(OPERATOR, ctx, () => {
+      recordRunTool("web_read");
+      return call("gdocs_replace", { document_id: "doc-1", text: "plain words" });
+    });
+    expect(JSON.parse(text).error).toBe("CONFIRMATION_REQUIRED");
+    expect(reg.execute).not.toHaveBeenCalled();
+    expect(ctx.getPendingConfirmation()?.toolName).toBe("gdocs_replace");
+    expect(emitTraceMock).toHaveBeenLastCalledWith({
+      taskId: "t-out",
+      name: "tool.gated",
+      tool: "gdocs_replace",
+      attrs: {
+        decision: "confirmation_required",
+        origin: "operator",
+        reason: "outside_read",
+      },
+    });
+    // The dispatcher's chat context cannot ask: the same call runs, no row.
+    emitTraceMock.mockReset();
+    const run = await inRun(
+      OPERATOR,
+      dispatcherCtx("t-out-d", true, { chatOrigin: true }),
+      () => {
+        recordRunTool("web_read");
+        return call("gdocs_replace", { document_id: "doc-1" });
+      },
+    );
+    expect(JSON.parse(run)).toEqual({ ok: true, name: "gdocs_replace" });
+    expect(emitTraceMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ name: "tool.gated" }),
+    );
+  });
+
+  it("two outward calls after one outside read make ONE card; a later refusal row has no reason", async () => {
+    reg.tiers.web_read = "low";
+    reg.tiers.gdocs_replace = "low";
+    reg.tiers.git_push = "low";
+    const ctx = fastChatRoot("t-out2");
+    const [first, second, third] = await inRun(OPERATOR, ctx, async () => {
+      recordRunTool("web_read");
+      return [
+        await call("gdocs_replace", { document_id: "doc-1" }),
+        await call("git_push", { remote: "origin" }),
+        await call("web_search", { q: "x" }),
+      ];
+    });
+    const rows = emitTraceMock.mock.calls
+      .map(([e]) => e as { name: string; attrs: Record<string, unknown> })
+      .filter((e) => e.name === "tool.gated")
+      .map((e) => e.attrs);
+    const facts = {
+      firstAsks: JSON.parse(first).error === "CONFIRMATION_REQUIRED",
+      secondAsks: JSON.parse(second).error === "CONFIRMATION_REQUIRED",
+      oneCardWithBoth:
+        JSON.stringify(ctx.getPendingConfirmation()?.items.map((c) => c.toolName)) ===
+        JSON.stringify(["gdocs_replace", "git_push"]),
+      nothingExecuted: reg.execute.mock.calls.length === 0,
+      thirdRefused: typeof JSON.parse(third).error === "string",
+      decisions: rows.map((a) => `${String(a.decision)}:${String(a.reason)}`),
+    };
+    expect(facts).toEqual({
+      firstAsks: true,
+      secondAsks: true,
+      oneCardWithBoth: true,
+      nothingExecuted: true,
+      thirdRefused: true,
+      decisions: [
+        "confirmation_required:outside_read",
+        "queued_with_pending:outside_read",
+        "refused_turn_ended:undefined",
+      ],
+    });
+  });
+
+  it("past the card's limit an outward call after an outside read is refused as already pending, with no reason on its row", async () => {
+    reg.tiers.web_read = "low";
+    reg.tiers.gdocs_replace = "low";
+    reg.tiers.git_push = "low";
+    const ctx = fastChatRoot("t-out-cap");
+    await inRun(OPERATOR, ctx, async () => {
+      recordRunTool("web_read");
+      for (let i = 1; i <= CONFIRMATION_LIST_MAX; i++) {
+        await call("gdocs_replace", { document_id: `doc-${i}` });
+      }
+      await call("git_push", { remote: "origin" });
+    });
+    const last = emitTraceMock.mock.lastCall?.[0] as {
+      tool: string;
+      attrs: Record<string, unknown>;
+    };
+    expect({
+      cardFull:
+        ctx.getPendingConfirmation()?.items.length === CONFIRMATION_LIST_MAX,
+      rowIsPushAlreadyPending:
+        last.tool === "git_push" &&
+        last.attrs.decision === "refused_already_pending",
+      rowHasNoReason: !("reason" in last.attrs),
+      notExecuted: reg.execute.mock.calls.length === 0,
+    }).toEqual({
+      cardFull: true,
+      rowIsPushAlreadyPending: true,
+      rowHasNoReason: true,
+      notExecuted: true,
     });
   });
 

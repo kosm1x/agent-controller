@@ -18,6 +18,11 @@ import { emitTraceEvent } from "../observability/task-trace.js";
 import { resolveRenderedPlaceholders } from "../lib/secret-refs.js";
 import { traceSecretRefRefused } from "../lib/secret-ref-trace.js";
 import { recordMutationFromResult } from "../db/task-mutations.js";
+import {
+  NOT_OUTSIDE_CONTENT,
+  OUTWARD_TOOLS,
+  priorRunTools,
+} from "./rule-of-two.js";
 
 import { existsSync } from "fs";
 
@@ -276,17 +281,37 @@ export const NO_CONFIRM_A2A_ERROR =
 
 export type ConfirmationGateDecision =
   | { action: "proceed" }
-  | { action: "confirm" }
+  | { action: "confirm"; reason?: "outside_read" }
   | { action: "refuse"; error: string; reason?: "undeclared_tool" };
+
+/**
+ * True when a tool that reached the registry earlier in this run's tool
+ * session takes outside content: it carries the untrusted-input flag and is
+ * not in NOT_OUTSIDE_CONTENT. False outside a run and for a name the registry
+ * does not know.
+ */
+function readOutsideContent(
+  registry: Pick<ToolRegistry, "annotationsOf">,
+): boolean {
+  return (priorRunTools() ?? []).some(
+    (n) =>
+      !NOT_OUTSIDE_CONTENT.has(n) &&
+      registry.annotationsOf(n)?.untrustedInputHint === true,
+  );
+}
 
 /**
  * Decide whether a tool call may run now.
  * - non-interactive run (scheduled, ritual, reflection): proceed — the
  *   schedule itself is the prior authorization — except a new schedule
  *   carrying a tool that needs approval, which nobody authorized: refuse.
+ * - not high-risk, an outward tool (OUTWARD_TOOLS), a context that can ask
+ *   and is not unattended, and a tool that takes outside content reached the
+ *   registry earlier in the run's tool session (readOutsideContent): handled
+ *   like a high-risk call below, and an ask carries `reason: "outside_read"`.
  * - not high-risk (unless CONFIRMATION_ESCALATIONS says this call is — a
- *   schedule carrying a tool that needs approval), a read call of a mixed
- *   tool (R2), or already unlocked: proceed.
+ *   schedule carrying a tool that needs approval — or the bullet above
+ *   applies), a read call of a mixed tool (R2), or already unlocked: proceed.
  * - the context can ask (fast runner on a router-tracked operator root):
  *   confirm (ask first).
  * - anything else cannot ask — API/A2A task, non-owner sender, sub-task,
@@ -304,7 +329,12 @@ export function confirmationGate(
     TaskExecutionContext,
     "interactive" | "isDestructiveUnlocked" | "canAskOperator" | "chatOrigin"
   > &
-    Partial<Pick<TaskExecutionContext, "a2aOrigin" | "inheritedDeclaredTools">>,
+    Partial<
+      Pick<
+        TaskExecutionContext,
+        "a2aOrigin" | "inheritedDeclaredTools" | "unattended"
+      >
+    >,
   name: string,
   args: Record<string, unknown>,
 ): ConfirmationGateDecision {
@@ -331,9 +361,22 @@ export function confirmationGate(
       : { action: "proceed" };
   }
   let escalated: string[] = [];
+  let reason: "outside_read" | undefined;
   if (registry.getEffectiveRiskTier(name) !== "high") {
     escalated = CONFIRMATION_ESCALATIONS.get(name)?.(args, registry) ?? [];
-    if (!escalated.length) return { action: "proceed" };
+    if (!escalated.length) {
+      if (
+        !(
+          context.canAskOperator &&
+          !context.unattended &&
+          OUTWARD_TOOLS.has(name) &&
+          readOutsideContent(registry)
+        )
+      ) {
+        return { action: "proceed" };
+      }
+      reason = "outside_read";
+    }
   }
   const predicate = CONFIRMATION_PREDICATES[name];
   if (predicate && !predicate(args)) return { action: "proceed" };
@@ -353,7 +396,7 @@ export function confirmationGate(
             : NO_CONFIRM_CHANNEL_ERROR,
     };
   }
-  return { action: "confirm" };
+  return reason ? { action: "confirm", reason } : { action: "confirm" };
 }
 
 /**
@@ -442,11 +485,20 @@ export function createTaskExecutor(
         recordFailedWrite(name, args, refused);
         return refused;
       }
-      // Store the pending operation so the router can execute it on confirmation
-      context.setPendingConfirmation(name, args);
+      // Store the pending operation so the router can execute it on
+      // confirmation; a later ask in the same run joins the same card. A
+      // repeat of a call already on the card and an ask past the card's
+      // limit are not added.
+      if (context.getPendingConfirmation()) {
+        context.addPendingConfirmation(name, args);
+      } else {
+        context.setPendingConfirmation(name, args);
+      }
       log.info(
         { tool: name, taskId: context.taskId },
-        "high-risk tool requires confirmation — pausing for user approval",
+        gate.reason
+          ? "outward tool after an outside read requires confirmation — pausing for user approval"
+          : "high-risk tool requires confirmation — pausing for user approval",
       );
       return JSON.stringify({
         error: "CONFIRMATION_REQUIRED",

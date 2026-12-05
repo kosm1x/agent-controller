@@ -32,6 +32,8 @@ import {
   registerRecordMcpRuleOfTwo,
   ruleOfTwoMcpPrefixes,
   isTrifectaByName,
+  NOT_OUTSIDE_CONTENT,
+  OUTWARD_TOOLS,
   priorRunTools,
   recordRunTool,
   resolveRuleOfTwo,
@@ -569,5 +571,81 @@ describe("Rule of Two — run-level composition (Layer 2)", () => {
     });
     // Inside `a`, `a` is already recorded (recorded before dispatch) but `b` is not.
     expect(seen).toEqual([["a"], ["a", "b"]]);
+  });
+});
+
+describe("Outward ask — OUTWARD_TOOLS and NOT_OUTSIDE_CONTENT", () => {
+  /** Every host tool that is not read-only and not in OUTWARD_TOOLS. */
+  const NOT_OUTWARD = [
+    "diagram_generate", "dashboard_generate", "skill_save", "alpha_run", "file_convert",
+    "learning_plan_create", "learning_plan_advance", "learning_plan_quiz",
+    "learning_plan_explain_back", "learning_plan_summarize",
+    "infographic_generate", "market_chart_patterns", "jarvis_propose_directive",
+    "jarvis_apply_proposal", "vps_deploy", "vps_backup",
+    "memory_store", "memory_reflect", "memory_forget", "backtest_run", "file_write",
+    "file_delete", "paper_rebalance", "batch_decompose",
+    "market_watchlist_add", "market_watchlist_reseed", "market_watchlist_remove",
+    "submit_report", "user_fact_set", "user_fact_delete", "project_update",
+    "knowledge_map_expand", "market_chart_render", "pm_alpha_run", "git_commit",
+    "jarvis_file_write", "jarvis_file_update", "jarvis_file_delete", "jarvis_file_move",
+    "jarvis_files_batch_write", "jarvis_files_batch_delete",
+    "file_edit", "shell_exec", "evolution_deactivate_skill", "schedule_task",
+    "run_schedule", "delete_schedule",
+    "kb_ingest_pdf_structured", "kb_batch_insert", "jarvis_test_run", "pm_paper_rebalance",
+    "hf_generate", "hf_spaces", "gemini_image", "ads_creative_gen",
+    "video_create", "video_tts", "video_image", "video_background_download",
+    "video_transition_preview", "video_compose_manifest", "video_job_cancel",
+    "video_job_cleanup", "video_html_compose",
+    "ads_audit", "ads_brand_dna", "ai_overview_track", "seo_schema_generate",
+    "seo_llms_txt_generate", "screenshot_element", "gemini_research",
+    "http_fetch", "jarvis_dev", "skill_run",
+  ];
+  /** Every host tool that takes outside content (untrusted-input flag, not excluded). */
+  const OUTSIDE_READERS = [
+    "web_search", "web_read", "exa_search", "jina_search", "expand_read", "rss_read",
+    "http_fetch", "gemini_research", "screenshot_element", "gmail_search", "gmail_read",
+    "tweet_probe", "tweet_mentions", "prediction_markets", "whale_trades", "email_verify",
+    "seo_content_brief", "seo_keyword_research", "seo_meta_generate", "seo_page_audit",
+    "seo_robots_audit", "ads_audit", "ads_brand_dna", "ai_overview_track",
+    "seo_llms_txt_generate", "seo_schema_generate", "pdf_read", "gdrive_download",
+    "kb_ingest_pdf_structured",
+  ];
+
+  it("every host tool that is not read-only is classified outward or not; both lists name real tools", async () => {
+    const tools = await allHostTools();
+    const names = new Set(tools.map((t) => t.name));
+    const writes = tools
+      .filter((t) => !getToolAnnotations(t).readOnlyHint)
+      .map((t) => t.name);
+    const unclassified = writes.filter(
+      (n) => !OUTWARD_TOOLS.has(n) && !NOT_OUTWARD.includes(n),
+    );
+    expect(
+      unclassified,
+      "classify each tool listed: add it to OUTWARD_TOOLS (src/tools/rule-of-two.ts) if its calls act outside the host, else to NOT_OUTWARD in this test",
+    ).toEqual([]);
+    expect(writes.filter((n) => OUTWARD_TOOLS.has(n)).sort()).toEqual(
+      [...OUTWARD_TOOLS].sort(),
+    );
+    expect(NOT_OUTWARD.filter((n) => OUTWARD_TOOLS.has(n))).toEqual([]);
+    expect(
+      [...NOT_OUTWARD, ...NOT_OUTSIDE_CONTENT].filter((n) => !names.has(n)),
+    ).toEqual([]);
+  });
+
+  it("the host tools that take outside content are the counted readers", async () => {
+    const readers = (await allHostTools())
+      .filter(
+        (t) =>
+          getToolAnnotations(t).untrustedInputHint &&
+          !NOT_OUTSIDE_CONTENT.has(t.name),
+      )
+      .map((t) => t.name);
+    expect(
+      readers.sort(),
+      "classify each new reader: add it to NOT_OUTSIDE_CONTENT (src/tools/rule-of-two.ts) if it reads the operator's own workspace or the agent's own systems, else to OUTSIDE_READERS in this test",
+    ).toEqual([...OUTSIDE_READERS].sort());
+    for (const n of NOT_OUTSIDE_CONTENT)
+      expect(resolveRuleOfTwo({ name: n }).untrustedInput, n).toBe(true);
   });
 });

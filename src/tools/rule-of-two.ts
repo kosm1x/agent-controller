@@ -293,6 +293,31 @@ export const RULE_OF_TWO_CLASSIFICATION: Readonly<
 };
 
 /**
+ * Tools with the untrusted-input flag whose calls do not make a later
+ * outward call ask: readers of the operator's own workspace or of the
+ * agent's own systems, and the dispatchers that reach them.
+ */
+export const NOT_OUTSIDE_CONTENT: ReadonlySet<string> = new Set([
+  "gdrive_list", "calendar_list", "gdocs_read", "gdocs_read_full",
+  "gsheets_read", "gslides_read", "google_workspace_cli",
+  "crm_query", "intel_query", "intel_alert_history",
+  "vps_logs", "jarvis_diagnose", "jarvis_dev", "skill_run", "wp_raw_api",
+]);
+
+/**
+ * Tools whose calls act outside the host: they send, publish, share, upload,
+ * create, change or delete something there.
+ */
+export const OUTWARD_TOOLS: ReadonlySet<string> = new Set([
+  "gmail_send", "tweet_post", "wp_publish", "wp_media_upload", "wp_delete",
+  "wp_settings", "wp_plugins", "wp_raw_api", "gdrive_create", "gdrive_share",
+  "gdrive_delete", "gdrive_move", "gdrive_upload", "calendar_create",
+  "calendar_update", "gdocs_write", "gdocs_replace", "gsheets_write",
+  "gslides_create", "gtasks_create", "google_workspace_cli", "git_push",
+  "gh_create_pr", "gh_repo_create", "gemini_upload", "gemini_audio_overview",
+]);
+
+/**
  * Per-tool overrides for MCP-namespaced names (`serverId__tool`) that differ
  * from their server's prefix default. Checked BEFORE the prefix table.
  * `rule-of-two.test.ts` pins these against the live MCP name fixture.

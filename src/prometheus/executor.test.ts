@@ -1374,7 +1374,11 @@ import {
   NO_CONFIRM_IN_CHAT_ERROR,
   undeclaredToolError,
 } from "../tools/task-executor.js";
-import { currentRunOrigin, enterRunToolContext } from "../tools/rule-of-two.js";
+import {
+  currentRunOrigin,
+  enterRunToolContext,
+  recordRunTool,
+} from "../tools/rule-of-two.js";
 
 describe("executeGoal — the tool-loop legs pass the confirmation gate", () => {
   const okResult = {
@@ -1518,5 +1522,32 @@ describe("executeGoal — the tool-loop legs pass the confirmation gate", () => 
     expect(seen).toEqual(["tool result"]);
     expect(execute).toHaveBeenCalledWith("risky_tool", {});
     expect(gatedRows()).toEqual([]);
+  });
+
+  it("a chat run's not-high outward call after an outside read runs, with no tool.gated row", async () => {
+    tier.mockImplementation(() => "low");
+    const annotations = vi.mocked(toolRegistry.annotationsOf);
+    annotations.mockImplementation(
+      (n) =>
+        (n === "web_read"
+          ? { untrustedInputHint: true }
+          : undefined) as unknown as ReturnType<typeof toolRegistry.annotationsOf>,
+    );
+    try {
+      mockInferWithTools.mockImplementationOnce(async (_m, _d, exec) => {
+        seen.push(await exec("gdocs_replace", { document_id: "doc-1" }));
+        return okResult;
+      });
+      const ctx = new TaskExecutionContext("t-out", true, { chatOrigin: true });
+      await enterRunToolContext("t-out", () => {
+        recordRunTool("web_read");
+        return runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+      });
+      expect(seen).toEqual(["tool result"]);
+      expect(execute).toHaveBeenCalledWith("gdocs_replace", { document_id: "doc-1" });
+      expect(gatedRows()).toEqual([]);
+    } finally {
+      annotations.mockImplementation(() => undefined);
+    }
   });
 });
