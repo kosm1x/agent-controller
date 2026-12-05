@@ -571,10 +571,12 @@ export class ToolRegistry {
 
     // CCP5: Audit trail for risk-tiered tools. Blocking is handled by
     // task-executor (single responsibility — prevents dual-gate bugs).
+    // The line holds the tool, its tier and the length of the serialised
+    // arguments, never their content.
     const riskTier = this.getEffectiveRiskTier(name);
     if (riskTier === "high" || riskTier === "medium") {
       log.warn(
-        { tool: name, riskTier, args: JSON.stringify(args).slice(0, 200) },
+        { tool: name, riskTier, argsChars: JSON.stringify(args).length },
         "destructive tool called",
       );
     }

@@ -1034,10 +1034,21 @@ describe("the tool seam (ToolRegistry.executeDirect)", () => {
     expect(out).not.toContain(COOKIE);
     expect(out).toContain(secretPlaceholder(N.cookie));
     expect(args).toEqual(snapshot);
-    // The risk-tier audit log line records the reference form.
+    // The risk-tier audit log line holds the tool, its tier and the length of
+    // the caller's serialised arguments (the reference form), not their content.
     const logged = JSON.stringify(logWarn.mock.calls);
-    expect(logged).toContain(`{{${N.cookie}}}`);
-    expect(logged).not.toContain(COOKIE);
+    const lines = logWarn.mock.calls.filter((c) => c[1] === "destructive tool called");
+    expect({
+      storedValueLogged: logged.includes(COOKIE),
+      referenceLogged: logged.includes(`{{${N.cookie}}}`),
+      lineCount: lines.length,
+      argsCharsMatches: lines[0]?.[0]?.argsChars === JSON.stringify(args).length,
+    }).toEqual({
+      storedValueLogged: false,
+      referenceLogged: false,
+      lineCount: 1,
+      argsCharsMatches: true,
+    });
   });
 
   it("combined audit SF2: each refusal at the seam is a tool.secret_ref_refused trace event keyed by the run", async () => {
