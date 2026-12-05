@@ -18,6 +18,7 @@ import { promisify } from "util";
 import type { VideoScene } from "./types.js";
 import { errMsg } from "../lib/err-msg.js";
 import { buildChildEnv } from "../mcp/env-deny.js";
+import { childFailureKind } from "../lib/child-failure.js";
 
 // Async children (MCEventLoopBlock): each sync edge-tts/ffmpeg/ffprobe call
 // held the service's event loop for its whole run (up to 30 s). stdin is
@@ -50,7 +51,10 @@ export async function probeAudioDuration(filePath: string): Promise<number> {
     const meta = JSON.parse(output);
     const duration = parseFloat(meta.format?.duration ?? "0");
     return Number.isFinite(duration) ? duration : 0;
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[tts] no duration from ffprobe (${childFailureKind(err)}); using 0`,
+    );
     return 0;
   }
 }

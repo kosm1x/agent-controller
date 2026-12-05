@@ -7,7 +7,7 @@
  * only the promisified execFile answers, with a synthetic value.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const mocks = vi.hoisted(() => {
   const refused: string[] = [];
@@ -18,11 +18,13 @@ const mocks = vi.hoisted(() => {
       throw new Error(`refused: no child process in this test (${name})`);
     };
   const calls: unknown[][] = [];
-  const answer = { stdout: "" };
+  const answer = { stdout: "", reject: undefined as unknown };
   const promisified = (...args: unknown[]) => {
     calls.push(args);
     return Object.assign(
-      Promise.resolve({ stdout: answer.stdout, stderr: "" }),
+      answer.reject !== undefined
+        ? Promise.reject(answer.reject)
+        : Promise.resolve({ stdout: answer.stdout, stderr: "" }),
       { child: { stdin: { end: () => undefined } } },
     );
   };
@@ -70,6 +72,7 @@ beforeEach(() => {
   mocks.refused.length = 0;
   mocks.calls.length = 0;
   mocks.answer.stdout = "";
+  mocks.answer.reject = undefined;
   mocks.envHelper.fail = false;
 });
 
@@ -136,5 +139,114 @@ describe("probeAudioDuration — child env", () => {
 
     expect(mocks.calls.length).toBe(0);
     expect(mocks.refused).toEqual([]);
+  });
+});
+
+describe("probeAudioDuration — one fixed log line when no duration is read", () => {
+  // The words the self-repair diagnosis keeps from the journal.
+  const SELF_REPAIR_KEEPS = /error|FAIL|halluc|BLOCKED/i;
+  const line = (kind: string) =>
+    `[tts] no duration from ffprobe (${kind}); using 0`;
+  const spyWarn = () => vi.spyOn(console, "warn").mockImplementation(() => {});
+  const warnFacts = (warn: ReturnType<typeof spyWarn>, expected: string) => {
+    const first = warn.mock.calls[0]?.[0];
+    return {
+      warnCalls: warn.mock.calls.length,
+      oneArgument: warn.mock.calls[0]?.length === 1,
+      textIsExact: first === expected,
+      noPlantedWord: typeof first === "string" && !first.includes("planted"),
+      notKeptBySelfRepair:
+        typeof first === "string" && !SELF_REPAIR_KEEPS.test(first),
+    };
+  };
+  const logged = {
+    warnCalls: 1,
+    oneArgument: true,
+    textIsExact: true,
+    noPlantedWord: true,
+    notKeptBySelfRepair: true,
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("probe times out → resolves 0 with one line of kind 'timeout'", async () => {
+    const warn = spyWarn();
+    mocks.answer.reject = Object.assign(
+      new Error("Command failed: /tmp/planted-name.mp3"),
+      {
+        code: null,
+        killed: true,
+        signal: "SIGTERM",
+        cmd: "ffprobe -v quiet /tmp/planted-name.mp3",
+        stdout: "planted output",
+        stderr: "planted stderr",
+      },
+    );
+
+    const result = await probeAudioDuration("/tmp/planted-name.mp3");
+
+    expect({
+      ...warnFacts(warn, line("timeout")),
+      resultIsZero: result === 0,
+      noRefusedCall: mocks.refused.length === 0,
+    }).toEqual({ ...logged, resultIsZero: true, noRefusedCall: true });
+  });
+
+  it("env helper throws → resolves 0 with one line of kind 'other', no probe call", async () => {
+    const warn = spyWarn();
+    mocks.envHelper.fail = true;
+    mocks.answer.stdout = JSON.stringify({ format: { duration: "2.5" } });
+
+    const result = await probeAudioDuration(AUDIO);
+
+    expect({
+      ...warnFacts(warn, line("other")),
+      resultIsZero: result === 0,
+      probeCalls: mocks.calls.length,
+      noRefusedCall: mocks.refused.length === 0,
+    }).toEqual({
+      ...logged,
+      resultIsZero: true,
+      probeCalls: 0,
+      noRefusedCall: true,
+    });
+  });
+
+  it("probe answers a duration → no line", async () => {
+    const warn = spyWarn();
+    mocks.answer.stdout = JSON.stringify({ format: { duration: "2.5" } });
+
+    const result = await probeAudioDuration(AUDIO);
+
+    expect({
+      warnCalls: warn.mock.calls.length,
+      resultIsAnswer: result === 2.5,
+    }).toEqual({ warnCalls: 0, resultIsAnswer: true });
+  });
+
+  it("probe answers {} → resolves 0, no line", async () => {
+    const warn = spyWarn();
+    mocks.answer.stdout = "{}";
+
+    const result = await probeAudioDuration(AUDIO);
+
+    expect({
+      warnCalls: warn.mock.calls.length,
+      resultIsZero: result === 0,
+    }).toEqual({ warnCalls: 0, resultIsZero: true });
+  });
+
+  it("probe answers text that is not JSON → resolves 0 with one line of kind 'unreadable-answer'", async () => {
+    const warn = spyWarn();
+    mocks.answer.stdout = "planted words, not json";
+
+    const result = await probeAudioDuration(AUDIO);
+
+    expect({
+      ...warnFacts(warn, line("unreadable-answer")),
+      resultIsZero: result === 0,
+    }).toEqual({ ...logged, resultIsZero: true });
   });
 });

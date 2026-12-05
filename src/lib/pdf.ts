@@ -15,6 +15,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { promisify } from "node:util";
 import { buildChildEnv } from "../mcp/env-deny.js";
+import { childFailureKind } from "./child-failure.js";
 import { safeFetch } from "./url-safety.js";
 
 const DEFAULT_MAX_CHARS = 50_000;
@@ -94,7 +95,12 @@ export async function extractPdfToMarkdown(
     // off (hidden-text and off-page stay on as a prompt-injection defence). A
     // failed retry keeps the empty result: callers report an image-only PDF.
     if (!content.trim()) {
-      const text = await pdftotext(pdfPath, opts?.pages).catch(() => "");
+      const text = await pdftotext(pdfPath, opts?.pages).catch((err) => {
+        console.warn(
+          `[pdf] no text from pdftotext (${childFailureKind(err)}); trying the tiny-filter pass`,
+        );
+        return "";
+      });
       content = text.trim() ? text : await runPass("tiny").catch(() => content);
     }
 

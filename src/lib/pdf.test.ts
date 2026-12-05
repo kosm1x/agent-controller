@@ -394,6 +394,164 @@ describe("extractPdfToMarkdown", () => {
           "z".repeat(40) + "\n\n...(truncated, 300 total chars)",
         );
       });
+
+      describe("one fixed log line when pdftotext does not answer", () => {
+        // The words the self-repair diagnosis keeps from the journal.
+        const SELF_REPAIR_KEEPS = /error|FAIL|halluc|BLOCKED/i;
+        const line = (kind: string) =>
+          `[pdf] no text from pdftotext (${kind}); trying the tiny-filter pass`;
+        const planted = (fields: Record<string, unknown>) =>
+          Object.assign(new Error("Command failed: /tmp/planted-name.pdf"), {
+            cmd: "pdftotext -q -- /tmp/planted-name.pdf -",
+            spawnargs: ["-q", "--", "/tmp/planted-name.pdf", "-"],
+            path: "/tmp/planted-name.pdf",
+            stdout: "planted output",
+            stderr: "planted stderr",
+            ...fields,
+          });
+        const spyWarn = () =>
+          vi.spyOn(console, "warn").mockImplementation(() => {});
+        const warnFacts = (
+          warn: ReturnType<typeof spyWarn>,
+          expected: string,
+        ) => {
+          const first = warn.mock.calls[0]?.[0];
+          return {
+            warnCalls: warn.mock.calls.length,
+            oneArgument: warn.mock.calls[0]?.length === 1,
+            textIsExact: first === expected,
+            noPlantedWord:
+              typeof first === "string" && !first.includes("planted"),
+            notKeptBySelfRepair:
+              typeof first === "string" && !SELF_REPAIR_KEEPS.test(first),
+          };
+        };
+        const logged = {
+          warnCalls: 1,
+          oneArgument: true,
+          textIsExact: true,
+          noPlantedWord: true,
+          notKeptBySelfRepair: true,
+        };
+
+        it("program missing → one line with kind 'missing', then today's tiny-pass result", async () => {
+          const warn = spyWarn();
+          convertWrites("", "Tiny text");
+          mockPdftotext.mockRejectedValueOnce(
+            planted({ code: "ENOENT", syscall: "spawn pdftotext" }),
+          );
+
+          const result = await extractPdfToMarkdown(
+            "/tmp/planted-name.pdf",
+          ).catch(() => "rejected");
+
+          expect({
+            ...warnFacts(warn, line("missing")),
+            resultIsToday: result === "Tiny text",
+            convertCalls: mockConvert.mock.calls.length,
+            secondIsTiny: mockConvert.mock.calls[1]?.[1].contentSafetyOff === "tiny",
+          }).toEqual({
+            ...logged,
+            resultIsToday: true,
+            convertCalls: 2,
+            secondIsTiny: true,
+          });
+        });
+
+        it("env helper throws → one line with kind 'other', then today's tiny-pass result", async () => {
+          const warn = spyWarn();
+          convertWrites("", "Tiny text");
+          envHelper.fail = true;
+          try {
+            const result = await extractPdfToMarkdown(
+              "/tmp/planted-name.pdf",
+            ).catch(() => "rejected");
+
+            expect({
+              ...warnFacts(warn, line("other")),
+              resultIsToday: result === "Tiny text",
+              extractorCalls: mockPdftotext.mock.calls.length,
+              convertCalls: mockConvert.mock.calls.length,
+              secondIsTiny:
+                mockConvert.mock.calls[1]?.[1].contentSafetyOff === "tiny",
+            }).toEqual({
+              ...logged,
+              resultIsToday: true,
+              extractorCalls: 0,
+              convertCalls: 2,
+              secondIsTiny: true,
+            });
+          } finally {
+            envHelper.fail = false;
+          }
+        });
+
+        it("pdftotext answers text → no line", async () => {
+          const warn = spyWarn();
+          convertWrites("");
+          pdftotextReturns("Clean text");
+
+          const result = await extractPdfToMarkdown("/tmp/deck.pdf");
+
+          expect({
+            warnCalls: warn.mock.calls.length,
+            resultIsText: result === "Clean text",
+          }).toEqual({ warnCalls: 0, resultIsText: true });
+        });
+
+        it("pdftotext answers only whitespace → no line, the tiny pass result", async () => {
+          const warn = spyWarn();
+          convertWrites("", "Tiny text");
+          pdftotextReturns(" \n\f\n");
+
+          const result = await extractPdfToMarkdown("/tmp/deck.pdf");
+
+          expect({
+            warnCalls: warn.mock.calls.length,
+            resultIsTiny: result === "Tiny text",
+          }).toEqual({ warnCalls: 0, resultIsTiny: true });
+        });
+
+        it("invalid pages (pdftotext not started) → no line", async () => {
+          const warn = spyWarn();
+          convertWrites("", "Tiny text");
+
+          const result = await extractPdfToMarkdown("/tmp/deck.pdf", {
+            pages: "1;rm",
+          });
+
+          expect({
+            warnCalls: warn.mock.calls.length,
+            extractorCalls: mockPdftotext.mock.calls.length,
+            resultIsTiny: result === "Tiny text",
+          }).toEqual({ warnCalls: 0, extractorCalls: 0, resultIsTiny: true });
+        });
+
+        it("second range exits non-zero → one line with kind 'exit 1', today's tiny-pass result", async () => {
+          const warn = spyWarn();
+          convertWrites("", "Tiny text");
+          pdftotextReturns("one");
+          mockPdftotext.mockRejectedValueOnce(
+            planted({ code: 1, killed: false, signal: null }),
+          );
+
+          const result = await extractPdfToMarkdown("/tmp/planted-name.pdf", {
+            pages: "1,3",
+          }).catch(() => "rejected");
+
+          expect({
+            ...warnFacts(warn, line("exit 1")),
+            resultIsToday: result === "Tiny text",
+            extractorCalls: mockPdftotext.mock.calls.length,
+            convertCalls: mockConvert.mock.calls.length,
+          }).toEqual({
+            ...logged,
+            resultIsToday: true,
+            extractorCalls: 2,
+            convertCalls: 2,
+          });
+        });
+      });
     });
 
     it("empty first pass → retries with contentSafetyOff 'tiny' and returns that text", async () => {
