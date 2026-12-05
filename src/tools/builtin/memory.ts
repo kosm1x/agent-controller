@@ -8,8 +8,9 @@
  * Governance: memory_store counts stores per task id and refuses one past
  * MAX_STORES_PER_TASK while setMemoryTaskContext has set a task id. No caller
  * outside the tests sets one, so this counter does not limit stores in the
- * service; the task executor (src/tools/task-executor.ts) keeps its own
- * per-task store limit.
+ * service; the limit that applies there is the run's execution-context
+ * counter, applied through the helper in src/tools/task-executor.ts by the
+ * tool loop and by the SDK bridge.
  */
 
 import type { Tool } from "../types.js";

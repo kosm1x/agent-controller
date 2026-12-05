@@ -102,6 +102,8 @@ import {
   noConfirmBackgroundScheduleError,
   undeclaredToolError,
   placeholderRefusalBeforeGate,
+  createTaskExecutor,
+  memoryStoreLimitRefusal,
 } from "../tools/task-executor.js";
 import {
   takeWriteOutcome,
@@ -1203,6 +1205,245 @@ describe("wrapTool external guard (jarvis-pull on the claude-sdk path)", () => {
       call("memory_search", { query: "x" }),
     );
     expect(JSON.parse(text)).toEqual({ ok: true, name: "memory_search" });
+  });
+});
+
+// The tool loop's per-task memory_store limit on the SDK path: the one shared
+// helper (memoryStoreLimitRefusal), on the run's execution context.
+describe("wrapTool memory_store limit (claude-sdk path)", () => {
+  const SAVE = "memory_store";
+  beforeEach(() => {
+    reg.tiers.memory_store = "low";
+  });
+  /** `fn` in run `runId` with `ctx` entered; the run id differs from the context id on purpose. */
+  const inRunAs = <T>(
+    runId: string,
+    ctx: TaskExecutionContext,
+    fn: () => Promise<T>,
+  ): Promise<T> =>
+    enterRunToolContext(runId, () => runWithExecutionContext(ctx, fn), OPERATOR);
+  const save = (i: number) => call(SAVE, { content: `fact ${i}` });
+  const ranOk = (text: string): boolean =>
+    text === JSON.stringify({ ok: true, name: SAVE });
+  const executedFor = (name: string): number =>
+    reg.execute.mock.calls.filter((c) => c[0] === name).length;
+  const gateRows = (): number =>
+    emitTraceMock.mock.calls.filter(
+      (c) => (c[0] as { name?: string }).name === "tool.gated",
+    ).length;
+  /** The tool loop's refusal for a context at its limit (real executor, stub registry). */
+  const toolLoopRefusal = async (): Promise<string> => {
+    const ctx = new TaskExecutionContext("loop-ref");
+    for (let i = 0; i < ctx.getMemoryStoreLimit(); i++) ctx.tryMemoryStore();
+    const stub = {
+      execute: vi.fn(async () => "{}"),
+      getEffectiveRiskTier: () => "low",
+      has: () => true,
+      annotationsOf: () => undefined,
+    } as unknown as Parameters<typeof createTaskExecutor>[0];
+    return createTaskExecutor(stub, ctx)(SAVE, { content: "x" });
+  };
+
+  it("saves one to five run; a sixth and a seventh are refused unexecuted", async () => {
+    const refusal = await toolLoopRefusal();
+    const ctx = fastChatRoot("ctx-ms1");
+    const texts: string[] = [];
+    type Raw = {
+      handler: (
+        a: Record<string, unknown>,
+      ) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+    };
+    const raw = await inRunAs("run-ms1", ctx, async () => {
+      for (let i = 0; i < 5; i++) texts.push(await save(i));
+      const sixth = await (
+        wrapToolCached(makeTool(SAVE)) as unknown as Raw
+      ).handler({ content: "fact 5" });
+      texts.push(sixth.content[0].text);
+      texts.push(await save(6));
+      return sixth;
+    });
+    takeWriteOutcome("run-ms1");
+    expect({
+      fiveRan: texts.slice(0, 5).every(ranOk),
+      sixthRefused: texts[5] === refusal,
+      seventhRefused: texts[6] === refusal,
+      sixthFlagged: raw.isError === true,
+      executed: executedFor(SAVE),
+      counted: ctx.getMemoryStoreCount(),
+    }).toEqual({
+      fiveRan: true,
+      sixthRefused: true,
+      seventhRefused: true,
+      sixthFlagged: false,
+      executed: 5,
+      counted: 5,
+    });
+  });
+
+  it("the refusal is the tool loop's own, built by the one shared helper", async () => {
+    const refusal = await toolLoopRefusal();
+    const ctx = fastChatRoot("ctx-ms2");
+    let sixth = "";
+    await inRun(OPERATOR, ctx, async () => {
+      for (let i = 0; i < 6; i++) sixth = await save(i);
+    });
+    takeWriteOutcome("ctx-ms2");
+    const atLimit = new TaskExecutionContext("ctx-ms2b");
+    for (let i = 0; i < 5; i++) atLimit.tryMemoryStore();
+    const direct = memoryStoreLimitRefusal(atLimit, SAVE, {});
+    expect({
+      sameAsToolLoop: sixth === refusal,
+      sameAsHelper: sixth === direct,
+      onlyErrorKey:
+        Object.keys(JSON.parse(sixth) as object).join(",") === "error",
+    }).toEqual({ sameAsToolLoop: true, sameAsHelper: true, onlyErrorKey: true });
+  });
+
+  it("two refusals in a run leave one failed write and no hidden failure", async () => {
+    await inRunAs("run-ms3", fastChatRoot("ctx-ms3"), async () => {
+      for (let i = 0; i < 7; i++) await save(i);
+    });
+    const hidden = takeHiddenWriteFailures("run-ms3");
+    const outcome = takeWriteOutcome("run-ms3");
+    expect({
+      hiddenNone: hidden === undefined,
+      recorded: outcome !== undefined,
+      failed: outcome?.ok === false,
+      byTool: outcome?.tool === SAVE,
+    }).toEqual({ hiddenNone: true, recorded: true, failed: true, byTool: true });
+  });
+
+  it("a second context starts at zero", async () => {
+    const first = fastChatRoot("ctx-ms4a");
+    await inRun(OPERATOR, first, async () => {
+      for (let i = 0; i < 6; i++) await save(i);
+    });
+    takeWriteOutcome("ctx-ms4a");
+    const second = fastChatRoot("ctx-ms4b");
+    const text = await inRun(OPERATOR, second, () => save(0));
+    expect({
+      secondRan: ranOk(text),
+      executed: executedFor(SAVE),
+      firstCount: first.getMemoryStoreCount(),
+      secondCount: second.getMemoryStoreCount(),
+    }).toEqual({ secondRan: true, executed: 6, firstCount: 5, secondCount: 1 });
+  });
+
+  it("no execution context: no limit, inside a run or outside one", async () => {
+    const inside: string[] = [];
+    await inRun(OPERATOR, null, async () => {
+      for (let i = 0; i < 7; i++) inside.push(await save(i));
+    });
+    const outside: string[] = [];
+    for (let i = 0; i < 7; i++) outside.push(await save(i));
+    expect({
+      insideRan: inside.every(ranOk),
+      outsideRan: outside.every(ranOk),
+      executed: executedFor(SAVE),
+    }).toEqual({ insideRan: true, outsideRan: true, executed: 14 });
+  });
+
+  it("a save after a pending card is refused by the gate and not counted", async () => {
+    const ctx = fastChatRoot("ctx-ms6");
+    let text = "";
+    await inRun(OPERATOR, ctx, async () => {
+      await call("wp_delete", { id: 7 });
+      text = await save(0);
+    });
+    expect({
+      ran: ranOk(text),
+      executed: executedFor(SAVE),
+      counted: ctx.getMemoryStoreCount(),
+    }).toEqual({ ran: false, executed: 0, counted: 0 });
+  });
+
+  it("a save refused by the external guard is not counted", async () => {
+    const ctx = new TaskExecutionContext("ctx-ms7", true, {}, ["web_search"]);
+    const text = await inRun(BACKGROUND, ctx, () => save(0));
+    expect({
+      ran: ranOk(text),
+      executed: executedFor(SAVE),
+      counted: ctx.getMemoryStoreCount(),
+    }).toEqual({ ran: false, executed: 0, counted: 0 });
+  });
+
+  it("a limit refusal writes no tool.gated row and no gated-call record", async () => {
+    const ctx = fastChatRoot("ctx-ms8");
+    await inRun(OPERATOR, ctx, async () => {
+      for (let i = 0; i < 7; i++) await save(i);
+    });
+    takeWriteOutcome("ctx-ms8");
+    expect({
+      gateRows: gateRows(),
+      gatedCalls: ctx.getGatedCalls().length,
+      executed: executedFor(SAVE),
+    }).toEqual({ gateRows: 0, gatedCalls: 0, executed: 5 });
+  });
+
+  it("calls to another tool never touch the count", async () => {
+    const ctx = fastChatRoot("ctx-ms9");
+    const texts: string[] = [];
+    await inRun(OPERATOR, ctx, async () => {
+      for (let i = 0; i < 5; i++)
+        texts.push(await call("web_search", { q: `q${i}` }));
+      for (let i = 0; i < 5; i++) texts.push(await save(i));
+    });
+    expect({
+      othersRan: texts
+        .slice(0, 5)
+        .every((t) => t === JSON.stringify({ ok: true, name: "web_search" })),
+      savesRan: texts.slice(5).every(ranOk),
+      executed: reg.execute.mock.calls.length,
+      counted: ctx.getMemoryStoreCount(),
+    }).toEqual({ othersRan: true, savesRan: true, executed: 10, counted: 5 });
+  });
+
+  it("the refusal is recorded through the real failed-write recorder and read back by the completion consumer's reader", async () => {
+    const refusal = await toolLoopRefusal();
+    await inRunAs("run-ms10", fastChatRoot("ctx-ms10"), async () => {
+      for (let i = 0; i < 6; i++) await save(i);
+    });
+    const outcome = takeWriteOutcome("run-ms10");
+    const byCtx = takeWriteOutcome("ctx-ms10");
+    expect({
+      toolEqual: outcome?.tool === SAVE,
+      failed: outcome?.ok === false,
+      textEqual:
+        outcome?.error === (JSON.parse(refusal) as { error: string }).error,
+      notUnderContextId: byCtx === undefined,
+    }).toEqual({
+      toolEqual: true,
+      failed: true,
+      textEqual: true,
+      notUnderContextId: true,
+    });
+  });
+
+  it("a throwing count check returns what a throwing registry call returns", async () => {
+    type Raw = {
+      handler: (
+        a: Record<string, unknown>,
+      ) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+    };
+    const raw = (name: string) =>
+      (wrapToolCached(makeTool(name)) as unknown as Raw).handler({});
+    const ctx = fastChatRoot("ctx-ms11");
+    vi.spyOn(ctx, "tryMemoryStore").mockImplementation(() => {
+      throw new Error("count unavailable");
+    });
+    const limitThrow = await inRun(OPERATOR, ctx, () => raw(SAVE));
+    reg.execute.mockImplementationOnce(async () => {
+      throw new Error("count unavailable");
+    });
+    const registryThrow = await inRun(OPERATOR, fastChatRoot("ctx-ms11b"), () =>
+      raw("web_search"),
+    );
+    expect({
+      sameText: limitThrow.content[0].text === registryThrow.content[0].text,
+      sameFlag: limitThrow.isError === registryThrow.isError,
+      flagged: limitThrow.isError === true,
+      executed: reg.execute.mock.calls.length,
+    }).toEqual({ sameText: true, sameFlag: true, flagged: true, executed: 1 });
   });
 });
 

@@ -481,6 +481,26 @@ export function placeholderRefusalBeforeGate(
 }
 
 /**
+ * The per-task memory_store limit, counted on the run's execution context:
+ * null when the call may run (a memory_store call is then counted), else the
+ * refusal, recorded as a failed write of the current run (nothing outside a
+ * run). Used by the tool loop below and by the SDK bridge (claude-sdk.ts
+ * `wrapTool`).
+ */
+export function memoryStoreLimitRefusal(
+  context: Pick<TaskExecutionContext, "tryMemoryStore" | "getMemoryStoreLimit">,
+  name: string,
+  args: Record<string, unknown>,
+): string | null {
+  if (name !== "memory_store" || context.tryMemoryStore()) return null;
+  const refused = JSON.stringify({
+    error: `Memory store limit reached (${context.getMemoryStoreLimit()}/task): nothing was stored. Further memory_store calls in this task are refused too.`,
+  });
+  recordFailedWrite(name, args, refused);
+  return refused;
+}
+
+/**
  * Create a per-task executor that delegates to toolRegistry but uses the
  * task's own execution context for destructive lock checks and memory
  * rate limiting.
@@ -544,17 +564,8 @@ export function createTaskExecutor(
     }
 
     // Memory store rate limiting via context
-    if (name === "memory_store") {
-      if (!context.tryMemoryStore()) {
-        // The refusal goes to `recordFailedWrite` (a failed write of the
-        // current run; nothing outside a run), then is returned.
-        const refused = JSON.stringify({
-          error: `Memory store limit reached (${context.getMemoryStoreLimit()}/task): nothing was stored. Further memory_store calls in this task are refused too.`,
-        });
-        recordFailedWrite(name, args, refused);
-        return refused;
-      }
-    }
+    const memoryRefused = memoryStoreLimitRefusal(context, name, args);
+    if (memoryRefused !== null) return memoryRefused;
 
     // v6.4 H2: Pre-flight verification on critical tools.
     // Check preconditions BEFORE execution to prevent cryptic failures.

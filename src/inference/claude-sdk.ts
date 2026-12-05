@@ -72,6 +72,7 @@ import {
 } from "../tools/external-tool-guard.js";
 import {
   confirmationGate,
+  memoryStoreLimitRefusal,
   placeholderRefusalBeforeGate,
   NO_CONFIRM_IN_CHAT_ERROR,
   noteUndeclaredRefusal,
@@ -518,6 +519,14 @@ function wrapTool(t: Tool) {
             return { content: [{ type: "text", text: refusal }] };
           }
           args = externalToolArgs(t.name, args);
+        }
+        // The per-task memory_store limit on the run's context; no context, no limit.
+        const runCtx = currentExecutionContext();
+        const memoryRefused = runCtx
+          ? memoryStoreLimitRefusal(runCtx, t.name, args)
+          : null;
+        if (memoryRefused !== null) {
+          return { content: [{ type: "text", text: memoryRefused }] };
         }
         const raw = await toolRegistry.execute(
           t.name,
