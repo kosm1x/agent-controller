@@ -1120,7 +1120,7 @@ function scheduleModelLoginWatch(): void {
       try {
         const { runModelLoginWatch } = await import("./model-login-watch.js");
         const summary = await runModelLoginWatch();
-        if (summary.state !== "ok") {
+        if (summary.state !== "ok" || summary.sent) {
           console.log(
             `[rituals] model-login-watch: state=${summary.state} sent=${summary.sent}`,
           );

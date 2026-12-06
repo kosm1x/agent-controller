@@ -321,6 +321,28 @@ describe("model-login-watch wiring", () => {
       }),
     );
   });
+
+  it("prints its line when a message went out in state ok (a confirmed new login), not otherwise", async () => {
+    mockConfig.inferencePrimaryProvider = "claude-sdk";
+    mockRunModelLoginWatch
+      .mockResolvedValueOnce({ state: "ok", sent: true })
+      .mockResolvedValueOnce({ state: "ok", sent: false });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      startRitualScheduler();
+      const tick = loginWatchCall()?.[1] as () => Promise<void>;
+      await tick();
+      await tick();
+      expect(log).toHaveBeenCalledWith(
+        "[rituals] model-login-watch: state=ok sent=true",
+      );
+      expect(log).not.toHaveBeenCalledWith(
+        "[rituals] model-login-watch: state=ok sent=false",
+      );
+    } finally {
+      log.mockRestore();
+    }
+  });
 });
 
 describe("stopRitualScheduler", () => {
