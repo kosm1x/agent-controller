@@ -302,3 +302,165 @@ function priorityBadgeKeys(source: string): string[] {
       return key[1];
     });
 }
+
+/**
+ * The values of the task list's status filter, in order. Throws when the list
+ * or an entry has a shape the pattern does not read.
+ */
+function statusFilterValues(source: string): string[] {
+  const list = source.match(/const statuses = \[([^\]]*)\]/);
+  if (!list) throw new Error("no status filter list in renderTaskList");
+  return list[1]
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const value = entry.match(/^"([a-z_]*)"$/);
+      if (!value) throw new Error(`a status filter entry has a shape the check does not read: ${entry}`);
+      return value[1];
+    });
+}
+
+/**
+ * The status colour map and the fallback colour of `statusBadge`. Throws when
+ * either is missing or a map entry has a shape the pattern does not read.
+ */
+function statusBadgeColours(source: string): { colours: Record<string, string>; fallback: string } {
+  const map = source.match(/const STATUS_COLORS = \{([^}]*)\}/);
+  const fallback = source.match(
+    /function statusBadge\(status\) \{\s*const color = STATUS_COLORS\[status\] \|\| "(#[0-9a-f]{6})";/,
+  );
+  if (!map || !fallback) throw new Error("no status colour map or fallback in statusBadge");
+  const colours: Record<string, string> = {};
+  for (const entry of map[1].split(",").map((e) => e.trim()).filter(Boolean)) {
+    const pair = entry.match(/^([a-z_]+): "(#[0-9a-f]{6})"$/);
+    if (!pair) throw new Error(`a status colour entry has a shape the check does not read: ${entry}`);
+    colours[pair[1]] = pair[2];
+  }
+  return { colours, fallback: fallback[1] };
+}
+
+/**
+ * The statuses the tasks table allows. Throws when the check is missing or an
+ * entry has a shape the pattern does not read.
+ */
+function taskStatuses(schema: string): string[] {
+  const check = schema.match(
+    /CREATE TABLE IF NOT EXISTS tasks \([^;]*?\n\s*status\s+TEXT\b[^\n]*CHECK\(status IN \(([^)]*)\)\)/,
+  );
+  if (!check) throw new Error("no status check in the tasks table");
+  return check[1].split(",").map((entry) => {
+    const value = entry.trim().match(/^'([a-z_]+)'$/);
+    if (!value) throw new Error(`a tasks status entry has a shape the check does not read: ${entry}`);
+    return value[1];
+  });
+}
+
+function filterFacts(values: string[], statuses: string[]) {
+  return {
+    concernsRightAfterCompleted:
+      values.includes("completed") && values[values.indexOf("completed") + 1] === "completed_with_concerns",
+    everyValueIsATaskStatus: values.filter(Boolean).every((value) => statuses.includes(value)),
+    appearsOnce: values.filter((v) => v === "completed_with_concerns").length === 1,
+  };
+}
+
+function colourFacts({ colours, fallback }: { colours: Record<string, string>; fallback: string }) {
+  const concerns = colours.completed_with_concerns;
+  return {
+    hasConcernsColour: concerns !== undefined,
+    differsFromCompleted: concerns !== undefined && concerns !== colours.completed,
+    differsFromFallback: concerns !== undefined && concerns !== fallback,
+    differsFromEveryOtherStatus:
+      concerns !== undefined &&
+      Object.entries(colours).every(([k, v]) => k === "completed_with_concerns" || v !== concerns),
+  };
+}
+
+// A task that completed with concerns gets its own badge colour and its own
+// filter entry; the filter offers only statuses the tasks table allows.
+describe("dashboard task status filter and badge colours", () => {
+  const SOURCE = readFileSync(
+    fileURLToPath(new URL("../../../public/dashboard/components.js", import.meta.url)),
+    "utf8",
+  );
+  const SCHEMA = readFileSync(fileURLToPath(new URL("../../db/schema.sql", import.meta.url)), "utf8");
+
+  it("the status filter offers completed_with_concerns right after completed, and only statuses the tasks table allows", () => {
+    expect(filterFacts(statusFilterValues(SOURCE), taskStatuses(SCHEMA))).toEqual({
+      concernsRightAfterCompleted: true,
+      everyValueIsATaskStatus: true,
+      appearsOnce: true,
+    });
+  });
+
+  it("completed_with_concerns has its own badge colour, unlike completed and the fallback", () => {
+    expect(colourFacts(statusBadgeColours(SOURCE))).toEqual({
+      hasConcernsColour: true,
+      differsFromCompleted: true,
+      differsFromFallback: true,
+      differsFromEveryOtherStatus: true,
+    });
+  });
+
+  it("the checks see a misplaced entry, an unknown status, a reused colour and a missing one", () => {
+    const filter = 'const statuses = [\n  "",\n  "completed",\n  "failed",\n  "completed_with_concerns",\n  "done",\n];';
+    expect(filterFacts(statusFilterValues(filter), taskStatuses(SCHEMA))).toEqual({
+      concernsRightAfterCompleted: false,
+      everyValueIsATaskStatus: false,
+      appearsOnce: true,
+    });
+    const twice =
+      'const statuses = [\n  "",\n  "completed",\n  "completed_with_concerns",\n  "failed",\n  "completed_with_concerns",\n];';
+    expect(filterFacts(statusFilterValues(twice), taskStatuses(SCHEMA))).toEqual({
+      concernsRightAfterCompleted: true,
+      everyValueIsATaskStatus: true,
+      appearsOnce: false,
+    });
+    const badge = (entry: string) =>
+      `const STATUS_COLORS = {\n  completed: "#22c55e",\n${entry}};\n\nfunction statusBadge(status) {\n  const color = STATUS_COLORS[status] || "#6b7280";`;
+    expect(colourFacts(statusBadgeColours(badge('  completed_with_concerns: "#22c55e",\n')))).toEqual({
+      hasConcernsColour: true,
+      differsFromCompleted: false,
+      differsFromFallback: true,
+      differsFromEveryOtherStatus: false,
+    });
+    expect(colourFacts(statusBadgeColours(badge('  completed_with_concerns: "#6b7280",\n')))).toEqual({
+      hasConcernsColour: true,
+      differsFromCompleted: true,
+      differsFromFallback: false,
+      differsFromEveryOtherStatus: true,
+    });
+    expect(colourFacts(statusBadgeColours(badge("")))).toEqual({
+      hasConcernsColour: false,
+      differsFromCompleted: false,
+      differsFromFallback: false,
+      differsFromEveryOtherStatus: false,
+    });
+    expect(
+      colourFacts(statusBadgeColours(badge('  failed: "#ef4444",\n  completed_with_concerns: "#ef4444",\n'))),
+    ).toEqual({
+      hasConcernsColour: true,
+      differsFromCompleted: true,
+      differsFromFallback: true,
+      differsFromEveryOtherStatus: false,
+    });
+  });
+
+  it("a filter, colour or schema entry the patterns cannot read fails loudly", () => {
+    expect(() => statusFilterValues('const statuses = ["", pending];')).toThrow(/shape the check does not read/);
+    expect(() =>
+      statusBadgeColours(
+        'const STATUS_COLORS = {\n  "completed": "#22c55e",\n};\nfunction statusBadge(status) {\n  const color = STATUS_COLORS[status] || "#6b7280";',
+      ),
+    ).toThrow(/shape the check does not read/);
+    expect(() =>
+      taskStatuses("CREATE TABLE IF NOT EXISTS tasks (\n  status TEXT CHECK(status IN ('pending', done))\n);"),
+    ).toThrow(/shape the check does not read/);
+    expect(() =>
+      taskStatuses(
+        "CREATE TABLE IF NOT EXISTS tasks (\n  title TEXT\n);\nCREATE TABLE IF NOT EXISTS runs (\n  status TEXT CHECK(status IN ('running'))\n);",
+      ),
+    ).toThrow(/no status check in the tasks table/);
+  });
+});

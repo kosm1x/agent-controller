@@ -50,6 +50,7 @@ const STATUS_COLORS = {
   queued: "#6b7280",
   running: "#3b82f6",
   completed: "#22c55e",
+  completed_with_concerns: "#d97706",
   failed: "#ef4444",
   cancelled: "#9ca3af",
 };
@@ -192,6 +193,7 @@ export function renderTaskList(
     "queued",
     "running",
     "completed",
+    "completed_with_concerns",
     "failed",
     "cancelled",
   ];
