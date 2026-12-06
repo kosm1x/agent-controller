@@ -4057,3 +4057,157 @@ None detected. The only caveat is that the logged reply was truncated.
 
 ### Research notes
 Low-activity day: one exchange, one KB-maintenance task, with agent-controller the only project that moved. The memory recall for "user interactions" returned only older items (Good Life, Blueflint, mn-web, Soriana), none from today.
+
+## 2026-11-29
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 9 |
+| Total tasks | 4776 |
+| Conversations today | 0 (none) |
+| Streak days | 0 |
+
+### Interactions summary
+Quiet day: the day narrative records no USER/JARVIS interactions, and no topics were raised by Fede. The 9 tasks processed were not tied to any conversation. The memory recall returned only older exchanges (Good Life preview, Blueflint site, mn-web push, Soriana meeting points), none of which are dated today, so they are not counted as today's activity.
+
+### What Jarvis learned
+No new patterns detected — still in cold start phase.
+
+### Friction points
+None detected.
+
+### Research notes
+A zero-conversation day with a streak of 0 is a data point on usage cadence: the agent's activity continues (9 tasks) without operator engagement. No milestone crossed; no project showed meaningful movement today.
+
+## 2026-11-30
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 15 |
+| Total tasks | 4731 |
+| Conversations today | 2 (telegram: 2) |
+| Streak days | 1 |
+
+### Interactions summary
+A short day with two Telegram exchanges. Fede asked Jarvis to update the Agent-Controller KB from the repo. Jarvis appended an "Update 2026-11-30 10:20 CDMX" section to `projects/agent-controller/history.md`: 7 commits, 40 files, +1,766/-105 lines since the previous update. Fede then asked for the GoatCounter visit count. Jarvis reported 139 visits (138 on `/`, 1 on `/test`), up 35 from 104 on 27 Nov.
+
+### What Jarvis learned
+No new patterns detected — still in cold start phase. The recurring routine of KB sync from repo state plus a quick analytics check continues. Jarvis stated its own limits, saying it did not read diffs or run tests.
+
+### Friction points
+None detected. The day-log cuts off the tail of the 10:15 reply, so the end of that response is unconfirmed.
+
+### Research notes
+Low-volume, routine-maintenance day (KB upkeep and a metrics lookup), consistent with the early phase of co-evolution. The memory recall for "user interactions" returned only earlier-day items, not today's, so this entry rests on the day narrative.
+
+## 2026-12-01
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 40 |
+| Total tasks | 4738 |
+| Conversations today | 28 (telegram: 28) |
+| Streak days | 2 |
+
+### Interactions summary
+Fede moved through many topics: the alex.contabilidad@eurekams.net mailbox (IMAP check, confirmed test send, Outlook diagnosis), Barter Agency / PE27 (open items and three "starting decisions" written to the KB), masviviendanomenos (GoatCounter visits, flyer counter, new visit counter on the site), The Good Life (Excel vs KB comparison, v2 video check, v1 deletion) and a TV Azteca PDF integrated into the TV market KB file. Most-used tools were IMAP/mail, KB file read/write, and shell/file operations.
+
+### What Jarvis learned
+Fede corrected Jarvis on Barter (10:28): Azteca would accept a lower rate because of opportunity cost, so the first starting decision was revised. Fede also confirms destructive actions explicitly ("Confirmo y borra el bak", "Si a todo") and cancels requests already done elsewhere (flyer counter).
+
+### Friction points
+Jarvis could not update the flyer counter because `gdrive_download` was unavailable; Fede cancelled it as already updated. The shell blocks `rm`, so deleting The Good Life v1 took two steps and two confirmations. The mail "sent but not delivered" issue was not found server-side (suspected Outlook client), so it is unresolved.
+
+### Research notes
+Heavy context-switching (5+ projects in one day) with Fede steering by explicit "change of focus" cues and correcting Jarvis's modelling assumptions. Projects touched: pe27 / Barter, the-good-life, eurekams. Streak is at 2 days.
+
+## 2026-12-02
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 36 |
+| Total tasks | 4735 |
+| Conversations today | 22 (telegram: 22) |
+| Streak days | 3 |
+
+### Interactions summary
+The day centered on a new project, "Blindaje Patrimonial" (partnership with BlueFlint). Fede had Jarvis open it from two .docx files, produce a Google Doc of questions and risks (v2 with a marketing-and-sales role section), and draft a "preventive asset defense" concept and pitch doc. Other topics were closing the Alex mail thread, an Agent-Controller KB update, the masviviendanomenos visit counter (GoatCounter 4 h cache), a hardware-store quote, and diagnosing and manually publishing the @mexiconecesario tweet. File reads, Google Doc creation and edits, KB writes and a script run were the most used tools.
+
+### What Jarvis learned
+Fede defines his role in a project early (marketing and sales) and expects it recorded in the KB and reflected in deliverables. He confirms pending edits with a short "Sí" and closes threads with "Excelente". He picks the minimal option (leave the counter as is) when offered choices.
+
+### Friction points
+Jarvis first said the Blindaje Patrimonial documents had not arrived. They were two separate messages, and Fede had to insist before Jarvis verified both files. The doc correction waited on a confirmation and needed a "Sí". The CDMX hardware quote could not be completed with real vendors. The scheduled tweet run timed out at 30 s, and Jarvis has no tool to edit the schedule, so the tweet was posted manually.
+
+### Research notes
+The day shows continued trust in delegation: a whole new project was opened, scoped and documented in one day. A recurring pattern is that attachments arriving as separate messages get misread, which is worth tracking as a co-evolution friction. Memory recall for "user interactions" returned only older entries (late Nov to 1 Dec), so today's account rests on the narrative.
+
+## 2026-12-03
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 19 |
+| Total tasks | 4671 |
+| Conversations today | 5 (telegram: 5) |
+| Streak days | 4 |
+
+### Interactions summary
+Fede opened the new project `red-reparto-final` (last-mile delivery network for Rappi/DiDi couriers, with map, optimized routes and a better pay scheme) and walked through its open questions one by one. He then had the Agent-Controller KB updated (history.md update, repo HEAD matches origin/main) and reviewed and updated the Blindaje Patrimonial README (BlueFlint partnership, pitch summary). Work was mostly KB file reads and appends.
+
+### What Jarvis learned
+Fede likes to go through open questions one at a time, with context and a recommendation. He uses "update the KB/README" as a routine closing step for projects. Memory recall returned only older items (Dec 1 and earlier), so nothing in it adds to today's narrative.
+
+### Friction points
+`jarvis_file_update` can only append, so an obsolete header line remained in the Blindaje Patrimonial README. Jarvis offered a full rewrite, and the log shows no reply from Fede. Several responses are cut off in the day-log, so their outcomes are unconfirmed.
+
+### Research notes
+Still in the routine-use phase, with a 4-day streak. The new project `red-reparto-final` is a milestone for the day, and Fede's habit of keeping the KB in sync with each project is consolidating.
+
+## 2026-12-04
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 18 |
+| Total tasks | 4586 |
+| Conversations today | 4 (telegram: 4) |
+| Streak days | 5 |
+
+### Interactions summary
+Fede worked on three blocks: removing the visitor counter from the masviviendanomenos site (with a question about per-flyer reporting via GoatCounter), publishing Williams Radar Journal W49, and completing W47/W48. Jarvis mostly used file edits, git commit/push and curl verification. Commits: b30f205 (W49) and 46c9e19 (W47/W48); GoatCounter was added to routes /01 to /13.
+
+### What Jarvis learned
+Fede reverses decisions quickly: the visit counter requested on Dec 1 was removed today, while the flyers-delivered counter and GoatCounter stayed. Jarvis also found that the /NN routes only redirected and would have counted every visit under "/", so a task's literal wording can hide a measurement gap. Recall surfaced only older interactions (Dec 1 counter work, Aura Estrategia sign-out), nothing new for today.
+
+### Friction points
+None detected. Verification was HTML/curl only, with no browser check. Some log details are truncated (the GoatCounter condition, why W47 returned 404).
+
+### Research notes
+Continued operational phase, with a 5-day streak and a steady rhythm of short directive requests and Jarvis execution. The williams-radar-journal project is listed as archived but was actively used today, so its status label no longer matches how it is used.
+
+## 2026-12-05
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 29 |
+| Total tasks | 4574 |
+| Conversations today | 19 (telegram: 19) |
+| Streak days | 6 |
+
+### Interactions summary
+Fede worked in three blocks: two Agent-Controller KB syncs (00:50, 17:15), a GoatCounter check for masviviendanomenos (303 total visits, 0 on any flyer page, plus a synthetic sample Sheet clearly marked as invented), and the TMN model (slide analysis, a Google Slides version, a Caddy-published diagram, a PNG export, a Drive upload and pasting the diagram into Slides). The most used tools were Google Slides, Drive and Sheets, shell and Caddy publishing, and KB appends.
+
+### What Jarvis learned
+Fede iterates on visual output quickly and approved the diagram with "Excelente". He asked for the TMN palette (white background, navy #111827, red #E53E3E). Jarvis also reported results with explicit caveats about what it had not verified.
+
+### Friction points
+Tool approvals expired unanswered three times (Drive upload, and Slides paste twice), so Fede had to repeat "Si" several times; the final action ran at 22:05. Flyer visits are still not registering in GoatCounter, and even the incognito test visit to flyer 07 did not appear in the total. Jarvis did not visually verify its outputs: no KB re-read, no check of Slides accents, and no browser or PNG view.
+
+### Research notes
+Still a trust-calibration phase: the agent reports its own verification gaps openly, and the main bottleneck is the approval-timeout mechanism rather than comprehension. The GoatCounter flyer tracking remains an open item across days.
