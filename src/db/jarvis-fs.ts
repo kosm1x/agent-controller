@@ -23,6 +23,9 @@ import {
 import { errMsg } from "../lib/err-msg.js";
 import { scrubSecrets } from "../lib/secret-refs.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
+// Side-effect import: installs the seen check that withholdForStore uses, so a note
+// written through this module withholds passwords in the open database's seen table.
+import "../lib/v8-4/mailbox-passwords.js";
 import { isLiveDatabaseFile, LIVE_DB_PATH, openDbFile } from "./live-db.js";
 import { DEFAULT_MIRROR_DIR, explicitMirrorDir } from "./kb-root.js";
 
