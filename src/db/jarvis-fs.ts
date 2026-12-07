@@ -249,6 +249,8 @@ export function upsertFile(
   // mirror, the vector copy and the Drive copy all get the withheld text.
   content = withholdForStore(asText(content));
   title = withholdForStore(title);
+  condition =
+    typeof condition === "string" ? withholdForStore(condition) : condition;
   const updatedAt =
     typeof opts.updatedAt === "string" &&
     /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(opts.updatedAt)

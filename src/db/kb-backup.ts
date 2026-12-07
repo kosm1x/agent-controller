@@ -220,6 +220,7 @@ export type RestoreAction = "create" | "change" | "same";
  * or leave it the same. Title and content are compared after the store rule,
  * as the write would store them; tags, qualifier and priority as values. The
  * date is not compared, so a note that differs only in its date is `same`.
+ * A compared condition goes through the store rule as well.
  * For a row without details (no related list) the condition and related list
  * are not compared, because the local note keeps its own. Throws when the
  * row's tags or related list cannot be read.
@@ -241,7 +242,11 @@ export function restoreAction(
     return "change";
   }
   if (details === null) return "same";
-  return details.condition !== (local.condition ?? null) ||
+  const condition =
+    typeof details.condition === "string"
+      ? withholdForStore(details.condition)
+      : details.condition;
+  return condition !== (local.condition ?? null) ||
     JSON.stringify(details.relatedTo) !==
       JSON.stringify(parseTagsSafe(local.related_to))
     ? "change"

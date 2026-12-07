@@ -1282,6 +1282,30 @@ describe("restoreAction and detailsFor", () => {
     }
   });
 
+  it("compares the condition after the store rule too; a null condition is not handed to it", () => {
+    mockWithhold.mockClear();
+    mockWithhold.mockImplementation((t: string) => (typeof t === "string" ? t.replaceAll("bluefinch", "[held]") : t));
+    try {
+      expect({
+        heldSame: restoreAction(
+          row({ condition: "coding bluefinch", related_to: '["notes/y.md"]' }),
+          local({ condition: "coding [held]" }),
+        ),
+        rawDiffers: restoreAction(
+          row({ condition: "coding bluefinch", related_to: '["notes/y.md"]' }),
+          local({ condition: "coding bluefinch" }),
+        ),
+        nullSame: restoreAction(
+          row({ condition: null, related_to: '["notes/y.md"]' }),
+          local({ condition: null }),
+        ),
+        nullNotAsked: mockWithhold.mock.calls.every((c) => c[0] !== null),
+      }).toEqual({ heldSame: "same", rawDiffers: "change", nullSame: "same", nullNotAsked: true });
+    } finally {
+      mockWithhold.mockImplementation((t: string) => t);
+    }
+  });
+
   it("unreadable tags or related list throw, also for a note that does not exist yet", () => {
     const throws = (f: () => unknown): boolean => {
       try {

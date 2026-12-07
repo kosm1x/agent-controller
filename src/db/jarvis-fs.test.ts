@@ -719,4 +719,41 @@ describe("mailbox-password store rule on KB writes", () => {
     expect(getFile(path)!.content).toBe(`antes: ${P}\n\nnueva línea`);
     expect(readFileSync(join(testKbDir, path), "utf-8")).not.toContain(PW);
   });
+
+  it("upsertFile: a condition holding the value is withheld in the row, the vector copy and the Drive copy", () => {
+    const path = "workspace/notes/condition-rule.md";
+    upsertFile(path, "N", "x", [], "conditional", 50, `coding ${PW}`);
+    const want = `coding ${P}`;
+    expect({
+      row: getFile(path)!.condition,
+      vector: pgvector.calls[0]![6],
+      drive: driveSync.syncToDrive.mock.calls[0]![3].condition,
+    }).toEqual({ row: want, vector: want, drive: want });
+  });
+
+  it("upsertFile: a condition without the value is stored as given; null and empty stay; nothing is warned", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const plain = `coding ${"Q".repeat(20)} only`;
+      upsertFile("workspace/notes/c-plain.md", "N", "x", [], "conditional", 50, plain);
+      upsertFile("workspace/notes/c-null.md", "N", "x", [], "conditional", 50, null);
+      upsertFile("workspace/notes/c-empty.md", "N", "x", [], "conditional", 50, "");
+      expect({
+        plain: getFile("workspace/notes/c-plain.md")!.condition,
+        none: getFile("workspace/notes/c-null.md")!.condition,
+        empty: getFile("workspace/notes/c-empty.md")!.condition,
+        vector: pgvector.calls.map((c) => c[6]),
+        warned: warn.mock.calls.length,
+      }).toEqual({ plain, none: null, empty: "", vector: [plain, null, ""], warned: 0 });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("upsertFile: a later sync write of an existing note withholds its condition too", () => {
+    const path = "workspace/notes/condition-update.md";
+    upsertFile(path, "N", "x", [], "conditional", 50, "coding");
+    upsertFile(path, "N", "x", [], "conditional", 50, `coding ${PW}`, [], { skipUserEdit: true });
+    expect(getFile(path)!.condition).toBe(`coding ${P}`);
+  });
 });
