@@ -2,11 +2,15 @@
  * Skill discovery — detects recurring tool patterns in task outcomes
  * and proposes new skills when a sequence appears 3+ times.
  *
- * Rate-limited: at most one proposal per 24 hours.
- * Proposals are logged and optionally broadcast via messaging.
- * Does NOT auto-save — the user or LLM must confirm via skill_save.
+ * Rate-limited: at most one proposal per 24 hours while the process runs (a
+ * restart resets it), and a tool set proposed in the last 14 days is not
+ * proposed again.
+ * A proposal is logged, stored in memory, and written by a background task
+ * whose answer is sent to the operator as a message. Nothing is saved here
+ * (operator ruling 2026-12-09): the operator saves a skill by naming it in chat.
  */
 
+import { getDatabase } from "../db/index.js";
 import { queryOutcomes } from "../db/task-outcomes.js";
 import { listSkills } from "../db/skills.js";
 import { getMemoryService } from "../memory/index.js";
@@ -14,6 +18,10 @@ import { getMemoryService } from "../memory/index.js";
 const MIN_OCCURRENCES = 3;
 const MIN_TOOLS_IN_SEQUENCE = 2;
 const RATE_LIMIT_MS = 86_400_000; // 24 hours
+/** A tool set proposed within this many days is not proposed again. */
+const DEDUPE_DAYS = 14;
+/** The routine id the proposal task is delivered under. */
+const PROPOSAL_RITUAL_ID = "skill-proposal";
 
 let lastProposalTime = 0;
 
@@ -62,8 +70,9 @@ export async function detectRecurringPatterns(): Promise<void> {
       }
     }
 
-    // Find sequences meeting threshold
-    const existingSkills = listSkills({ active: true });
+    // Find sequences meeting threshold. Switched-off skills count too: one
+    // stays off for automatic routines (operator ruling 2026-12-05).
+    const existingSkills = listSkills();
     const existingToolSets = new Set(
       existingSkills.map((s) => {
         try {
@@ -80,6 +89,7 @@ export async function detectRecurringPatterns(): Promise<void> {
 
       const tools = key.split("|");
       const name = generateSkillName(tools);
+      if (proposedRecently(name, tools)) continue;
 
       await proposeSkill(name, tools, data.count, data.titles);
       lastProposalTime = Date.now();
@@ -96,7 +106,24 @@ function generateSkillName(tools: string[]): string {
   return simplified.join(" + ");
 }
 
-/** Propose a skill — log it, store in Hindsight, and submit a task to auto-save. */
+/**
+ * Whether a proposal task for this tool set was created in the last
+ * DEDUPE_DAYS days (same title and the same `Tools:` line).
+ */
+function proposedRecently(name: string, tools: string[]): boolean {
+  const rows = getDatabase()
+    .prepare(
+      `SELECT description FROM tasks WHERE title = ? AND created_at >= datetime('now', '-${DEDUPE_DAYS} days')`,
+    )
+    .all(`Auto-skill: ${name}`) as Array<{ description: string | null }>;
+  const toolsLine = `Tools: ${tools.join(", ")}`;
+  return rows.some((r) => (r.description ?? "").split("\n").includes(toolsLine));
+}
+
+/**
+ * Propose a skill — log it, store it in memory, and submit a task that writes
+ * the proposal; its answer is sent to the operator.
+ */
 async function proposeSkill(
   name: string,
   tools: string[],
@@ -112,7 +139,7 @@ async function proposeSkill(
     await memory.retain(
       `Skill proposal: "${name}". Tools: ${tools.join(", ")}. ` +
         `Detected ${occurrences} times in last 14 days. ` +
-        `Consider saving with skill_save if this is a recurring workflow.`,
+        `Shown to the operator as a candidate skill; this routine does not save it.`,
       {
         bank: "mc-operational",
         tags: ["skill-proposal"],
@@ -123,10 +150,10 @@ async function proposeSkill(
     // Best-effort
   }
 
-  // Submit a task to evaluate and auto-save the skill
+  // Submit a task that writes the proposal, delivered as a routine
   try {
     const { submitTask } = await import("../dispatch/dispatcher.js");
-    await submitTask({
+    const { taskId } = await submitTask({
       title: `Auto-skill: ${name}`,
       interactive: false, // background (W-E): no operator to confirm
       description: `A recurring tool pattern was detected (${occurrences}x in 14 days).
@@ -134,29 +161,34 @@ Tools: ${tools.join(", ")}
 Related tasks: ${titles.join(", ") || "N/A"}
 
 Instructions:
-1. Use skill_list to check whether a skill with the same purpose already exists. Its rows show each skill's name and description, not its tools; its query parameter lists only the skills whose name, description or trigger contains the text you give. To see the tools of a skill that looks similar, use skill_load with its name. (No active saved procedure lists exactly these tools: that was checked before this task was created.)
-2. If no similar skill exists, use skill_save. ALL of these params are REQUIRED
-   (each maps to a NOT NULL column — omitting one makes the save fail):
+1. Use skill_list to check whether a skill with the same purpose already exists. Its rows show each skill's name and description, not its tools; its query parameter lists only the skills whose name, description or trigger contains the text you give. To see the tools of a skill that looks similar, use skill_load with its name. (No saved procedure, active or switched off, lists exactly these tools: that was checked before this task was created.)
+2. If no similar skill exists, write the proposal as your final answer. It is sent to the operator as one message; keep it under 250 words:
    - name: a short snake_case name for this workflow
-   - description: ONE sentence describing what the skill does
-   - trigger: natural-language description of the request that should activate it
-   - steps: an ORDERED ARRAY of step descriptions (one string per step)
+   - in one or two lines, what the skill does and the request it would be used for
+   - steps: the ordered steps, one line each
    - tools: ${JSON.stringify(tools)}
-3. If a similar skill already exists, do nothing
+   - a last line telling the operator that to save it, they tell Jarvis to save the skill with this exact name
+3. If a similar skill already exists, write one line as your final answer: the name of that skill and that no new skill is proposed.
 
-Be conservative — only save genuinely reusable workflows.`,
-      // MUST be "fast" (a HOST runner), NOT "auto". The task's ACTION is a host
-      // DB write (skill_save/skill_list → getDatabase() = host mc.db), but its
-      // DESCRIPTION names the detected coding tool-pattern (e.g. "file edit + git
-      // commit + git push"), so "auto" lets the classifier match \bgit\b and route
-      // it to the mission-control-only nanoclaw SANDBOX — where skill_save/skill_list
-      // aren't registered and mc.db is a throwaway /tmp copy, so the skill can NEVER
-      // persist (0 skills saved 2026-06-28..07-06, all runs failed/no-op). Explicit
-      // "fast" pins it to the in-process host runner. See feedback_skill_discovery_host_tool_misroute.
+Be conservative — only propose genuinely reusable workflows.`,
+      // MUST be "fast" (a HOST runner), NOT "auto". The task reads the host
+      // mc.db (skill_list/skill_load → getDatabase()), but its DESCRIPTION
+      // names the detected coding tool-pattern (e.g. "file edit + git commit +
+      // git push"), so "auto" lets the classifier match \bgit\b and route it to
+      // the mission-control-only nanoclaw SANDBOX — where skill_list isn't
+      // registered and mc.db is a throwaway /tmp copy (0 skills saved
+      // 2026-06-28..07-06, all runs failed/no-op, when this task still saved).
+      // Explicit "fast" pins it to the in-process host runner. See
+      // feedback_skill_discovery_host_tool_misroute.
       agentType: "fast",
-      tools: ["skill_save", "skill_list", "skill_load"],
+      tools: ["skill_list", "skill_load"],
       tags: ["internal", "skill-suggestion"],
+      ritualId: PROPOSAL_RITUAL_ID,
     });
+    const { getRouter } = await import("../messaging/index.js");
+    const router = getRouter();
+    if (!router) console.log("[skill-discovery] no router: proposal task not delivered");
+    router?.watchRitualTask(taskId, PROPOSAL_RITUAL_ID);
   } catch {
     // Best-effort — skill proposal still logged to Hindsight above
   }
