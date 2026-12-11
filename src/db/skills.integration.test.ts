@@ -107,9 +107,32 @@ describe("saveSkill / getSkill", () => {
     expect((rows[0] as { updated_at: string }).updated_at).not.toBe(OLD);
   });
 
-  it.todo(
-    "a second save of a deactivated skill reactivates it, as the deactivate tool's description says",
-  );
+  // Operator ruling 2026-12-05: only an explicit save brings a switched-off
+  // skill back, and it comes back with fresh use and success counts.
+  it("a second save of a deactivated skill switches it on with fresh use and success counts", () => {
+    const id = saveSkill(input("triage"));
+    setUsage(id, 7, 5);
+    deactivateSkill(id);
+    expect(getSkill(id)?.active).toBe(0);
+    const again = saveSkill(input("triage", { description: "back again" }));
+    expect(again).toBe(id);
+    const rows = db.prepare("SELECT * FROM skills").all();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      skill_id: id,
+      description: "back again",
+      active: 1,
+      use_count: 0,
+      success_count: 0,
+    });
+  });
+
+  it("a second save of an active skill leaves it on", () => {
+    const id = saveSkill(input("triage"));
+    setUsage(id, 7, 5);
+    saveSkill(input("triage", { description: "again" }));
+    expect(getSkill(id)).toMatchObject({ active: 1, use_count: 7, success_count: 5 });
+  });
 });
 
 describe("listSkills", () => {

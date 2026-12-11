@@ -55,8 +55,9 @@ const log = createLogger("skills:lifecycle");
 export interface SkillSaveOptions {
   /**
    * Who is writing this skill. Drives `skill_versions.created_by`.
-   * Default 'operator'. `discovery` is set by `skill-discovery.ts`;
-   * `refiner` is set by a future Phase 4 producer agent.
+   * Default 'operator'. `skillRevise` defaults it to `refiner`, and the
+   * note tool's SKILL.md registration (`registerSkillFile`) passes
+   * `refiner`; no production caller passes `discovery`.
    */
   createdBy?: Exclude<CreatedBy, "boot-scan">;
 
@@ -187,6 +188,13 @@ export async function skillSave(
       });
       if (recorded.kind === "inserted") {
         pointSkillAtVersion(skillId, parsed.frontmatter, recorded.versionId);
+        // Operator ruling 2026-12-05: a saved version switches a switched-off
+        // skill back on with fresh use and success counts.
+        getDatabase()
+          .prepare(
+            "UPDATE skills SET active = 1, use_count = 0, success_count = 0 WHERE skill_id = ? AND active = 0",
+          )
+          .run(skillId);
       }
       return recorded;
     })();

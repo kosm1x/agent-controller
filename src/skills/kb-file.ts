@@ -300,6 +300,15 @@ export async function registerSkillFile(
         message: `version ${version} of "${name}" is already registered with this body. Raise \`version\` to change the skill.`,
       });
     }
+    // Operator ruling 2026-12-05: an identical re-save is a save, so it
+    // switches a switched-off skill back on with fresh use and success counts.
+    if (registered) {
+      getDatabase()
+        .prepare(
+          "UPDATE skills SET active = 1, use_count = 0, success_count = 0 WHERE skill_id = ? AND active = 0",
+        )
+        .run(registered.skillId);
+    }
     if (registered && !isCertified()) {
       const refusal = retryRefusal(registered.versionId);
       if (refusal) return { ok: true, skill: info("unchanged", undefined, refusal) };

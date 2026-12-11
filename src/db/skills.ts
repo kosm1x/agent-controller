@@ -34,7 +34,11 @@ export interface SkillRow {
   updated_at: string;
 }
 
-/** Save or update a skill. Returns the skill_id. */
+/**
+ * Save or update a skill. Returns the skill_id. A save of a switched-off skill
+ * switches it on with fresh use and success counts (operator ruling
+ * 2026-12-05); an active skill keeps its counts.
+ */
 export function saveSkill(input: SkillInput): string {
   const db = getDatabase();
   const skillId = randomUUID();
@@ -48,6 +52,9 @@ export function saveSkill(input: SkillInput): string {
        steps = excluded.steps,
        tools = excluded.tools,
        source = excluded.source,
+       use_count = CASE WHEN skills.active = 0 THEN 0 ELSE skills.use_count END,
+       success_count = CASE WHEN skills.active = 0 THEN 0 ELSE skills.success_count END,
+       active = 1,
        updated_at = datetime('now')`,
   ).run(
     skillId,

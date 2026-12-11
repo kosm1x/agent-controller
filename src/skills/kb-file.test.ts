@@ -136,6 +136,31 @@ describe("jarvis_file_write on skills/<name>/SKILL.md", () => {
     expect(loaded.skill.body).toContain("Decodificar la marca");
   });
 
+  // Operator ruling 2026-12-05: a save brings a switched-off skill back with
+  // fresh use and success counts; an identical re-save is a save.
+  it("an identical re-save switches a switched-off skill on with fresh counts; an active one keeps them", async () => {
+    mockInfer.mockResolvedValueOnce(pass);
+    await write(PATH, skillFile());
+    const counts = () =>
+      getDatabase()
+        .prepare("SELECT active, use_count, success_count FROM skills WHERE name = ?")
+        .get("ogilvy-slogan");
+    const set = (active: number) =>
+      getDatabase()
+        .prepare("UPDATE skills SET active = ?, use_count = 7, success_count = 5 WHERE name = ?")
+        .run(active, "ogilvy-slogan");
+
+    set(0);
+    const again = await write(PATH, skillFile());
+    expect((again.skill as { status: string }).status).toBe("unchanged");
+    expect(counts()).toEqual({ active: 1, use_count: 0, success_count: 0 });
+
+    set(1);
+    await write(PATH, skillFile());
+    expect(counts()).toEqual({ active: 1, use_count: 7, success_count: 5 });
+    expect(mockInfer).toHaveBeenCalledTimes(1);
+  });
+
   it("leaves the next boot scan a no-op for a registered file", async () => {
     mockInfer.mockResolvedValueOnce(pass);
     await write(PATH, skillFile());

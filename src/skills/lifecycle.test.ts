@@ -265,6 +265,52 @@ describe("skillSave — version conflicts", () => {
   });
 });
 
+// Operator ruling 2026-12-05: a new version saved over a switched-off skill
+// switches it back on with fresh use and success counts; an active skill
+// keeps its counts.
+describe("skillSave — a new version and the skill's switch", () => {
+  const bumped: ParsedSkillFile = {
+    frontmatter: { ...FIXTURE.frontmatter, version: "1.1.0" },
+    body: FIXTURE.body + "\n\n# Second version",
+  };
+  const row = () =>
+    getDatabase()
+      .prepare("SELECT active, use_count, success_count FROM skills WHERE name = ?")
+      .get("echo-skill") as { active: number; use_count: number; success_count: number };
+  const setRow = (active: number) =>
+    getDatabase()
+      .prepare("UPDATE skills SET active = ?, use_count = 7, success_count = 5 WHERE name = ?")
+      .run(active, "echo-skill");
+
+  it("switches a switched-off skill on and resets its use and success counts", async () => {
+    mockInfer.mockResolvedValue(passVerdict);
+    await skillSave(FIXTURE);
+    setRow(0);
+    const result = await skillSave(bumped);
+    expect(result.ok).toBe(true);
+    expect(row()).toEqual({ active: 1, use_count: 0, success_count: 0 });
+  });
+
+  it("an active skill keeps its counts", async () => {
+    mockInfer.mockResolvedValue(passVerdict);
+    await skillSave(FIXTURE);
+    setRow(1);
+    const result = await skillSave(bumped);
+    expect(result.ok).toBe(true);
+    expect(row()).toEqual({ active: 1, use_count: 7, success_count: 5 });
+  });
+
+  it("a refused save leaves a switched-off skill off", async () => {
+    mockInfer.mockResolvedValueOnce(passVerdict);
+    await skillSave(FIXTURE);
+    setRow(0);
+    mockInfer.mockResolvedValueOnce(failVerdict);
+    const result = await skillSave(bumped);
+    expect(result.ok).toBe(false);
+    expect(row()).toEqual({ active: 0, use_count: 7, success_count: 5 });
+  });
+});
+
 describe("skillRevise", () => {
   it("defaults createdBy to 'refiner'", async () => {
     mockInfer.mockResolvedValueOnce(passVerdict);
