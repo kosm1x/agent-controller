@@ -5,6 +5,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { createHash } from "crypto";
+import Database from "better-sqlite3";
 import client from "prom-client";
 
 // ---------------------------------------------------------------------------
@@ -134,7 +136,9 @@ import {
   LONG_ANSWER_PERSIST_MIN_CHARS,
   _announcedCancelCountForTests,
   _activeAbortCountForTests,
+  SCHEDULE_TEXT_SQL,
 } from "./dispatcher.js";
+import { RUN_TEXT_HASH_SQL } from "../rituals/complaints-proposals.js";
 import { isLedgerLine } from "../lib/v8-4/ledger-lines.js";
 import { recordRitualFailure } from "../rituals/scheduler.js";
 import { createTaskExecutor, undeclaredToolError } from "../tools/task-executor.js";
@@ -295,6 +299,116 @@ describe("submitTask", () => {
 
     const args = mockRun.mock.calls[0][0];
     expect(args.metadata).toBeNull();
+  });
+});
+
+describe("submitTask records the schedule text hash", () => {
+  const STORED_SQL = SCHEDULE_TEXT_SQL;
+  const base = mockPrepare.getMockImplementation()!;
+  const notRead = () => logMock.warn.mock.calls.filter((c) => c[1] === "scheduleTextHash: stored text not read");
+  /** The stored-text lookup: by schedule id; a throw stands for a missing table. */
+  const storedGet = vi.fn();
+  const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+  const metadataOf = () => JSON.parse(mockRun.mock.calls[0][0].metadata as string);
+
+  beforeEach(() => {
+    storedGet.mockReset();
+    mockPrepare.mockImplementation((sql: string) =>
+      sql === STORED_SQL ? { run: mockRun, get: storedGet, all: mockAll } : base(sql),
+    );
+  });
+  afterEach(() => {
+    mockPrepare.mockImplementation(base);
+  });
+
+  it("stores the sha256 of the schedule's stored text, read by the first schedule tag; the tags are unchanged", async () => {
+    storedGet.mockImplementation((id: string) => (id === "sch-a" ? { description: "Revisa el día — ñ" } : undefined));
+    const tags = ["scheduled", "schedule:sch-a", "schedule:sch-b"];
+    await submitTask({ title: "Scheduled run", description: "[date] Revisa el día — ñ", interactive: false, tags: [...tags] });
+    expect(storedGet).toHaveBeenCalledTimes(1);
+    expect(storedGet).toHaveBeenCalledWith("sch-a");
+    const meta = metadataOf();
+    expect(meta.scheduleTextHash).toBe(sha("Revisa el día — ñ"));
+    expect(meta.scheduleTextHash).not.toBe(sha("schedule:sch-a"));
+    expect(meta.tags).toEqual(tags);
+    expect(vi.mocked(classify).mock.calls[0][0].tags).toEqual(tags);
+  });
+
+  it("records nothing without a schedule tag, or for an empty id, and does not read", async () => {
+    await submitTask({ title: "Ritual", description: "d", ritualId: "r1", tags: ["ritual"] });
+    await submitTask({ title: "Empty id", description: "d", tags: ["schedule:", "schedule:sch-a"] });
+    expect(storedGet).not.toHaveBeenCalled();
+    for (const call of mockRun.mock.calls.filter((c) => typeof c[0]?.metadata === "string")) {
+      expect(JSON.parse(call[0].metadata)).not.toHaveProperty("scheduleTextHash");
+    }
+  });
+
+  it("records nothing when the row is missing or its text is not a string", async () => {
+    storedGet.mockReturnValueOnce(undefined).mockReturnValueOnce({ description: null });
+    for (const title of ["No row", "Null text"]) {
+      mockRun.mockClear();
+      await submitTask({ title, description: "d", tags: ["schedule:sch-gone"] });
+      expect(metadataOf()).toEqual({ tags: ["schedule:sch-gone"] });
+    }
+  });
+
+  it("a missing table or a throwing read does not fail the submission, records nothing and logs one warning", async () => {
+    logMock.warn.mockClear();
+    mockPrepare.mockImplementation((sql: string) => {
+      if (sql === STORED_SQL) throw new Error("no such table: scheduled_tasks");
+      return base(sql);
+    });
+    const r = await submitTask({ title: "No table", description: "d", tags: ["schedule:sch-a"] });
+    expect(r.taskId).toBeDefined();
+    expect(metadataOf()).toEqual({ tags: ["schedule:sch-a"] });
+    expect(notRead()).toEqual([[{ err: "no such table: scheduled_tasks" }, "scheduleTextHash: stored text not read"]]);
+
+    mockPrepare.mockImplementation((sql: string) =>
+      sql === STORED_SQL ? { run: mockRun, get: storedGet, all: mockAll } : base(sql),
+    );
+    storedGet.mockImplementation(() => {
+      throw new Error("disk I/O error");
+    });
+    mockRun.mockClear();
+    const r2 = await submitTask({ title: "Read throws", description: "d", tags: ["schedule:sch-a"] });
+    expect(r2.taskId).toBeDefined();
+    expect(metadataOf()).toEqual({ tags: ["schedule:sch-a"] });
+    expect(notRead()).toHaveLength(2);
+    expect(notRead()[1][0]).toEqual({ err: "disk I/O error" });
+  });
+
+  it("real SQLite: the dispatcher's lookup reads the stored text and the loader's hash query reads the key back", async () => {
+    // Minimal columns, not the real schema: only the columns the two queries read.
+    const mem = new Database(":memory:");
+    try {
+      mem.exec(
+        "CREATE TABLE scheduled_tasks (schedule_id TEXT PRIMARY KEY, description TEXT); CREATE TABLE tasks (task_id TEXT PRIMARY KEY, metadata TEXT);",
+      );
+      const text = "Revisa el día — ñ";
+      mem.prepare("INSERT INTO scheduled_tasks VALUES (?, ?)").run("sch-a", text);
+      expect(mem.prepare(SCHEDULE_TEXT_SQL).get("sch-a")).toEqual({ description: text });
+      expect(mem.prepare(SCHEDULE_TEXT_SQL).get("sch-none")).toBeUndefined();
+
+      // The dispatcher's lookup runs against the real table.
+      mockPrepare.mockImplementation((sql: string) =>
+        sql === STORED_SQL ? { run: mockRun, get: vi.fn((id: string) => mem.prepare(sql).get(id)), all: mockAll } : base(sql),
+      );
+      const r = await submitTask({ title: "Scheduled run", description: "d", tags: ["schedule:sch-a"] });
+      const metadata = mockRun.mock.calls[0][0].metadata as string;
+      expect(JSON.parse(metadata).scheduleTextHash).toBe(sha(text));
+
+      const insert = mem.prepare("INSERT INTO tasks VALUES (?, ?)");
+      insert.run(r.taskId, metadata);
+      insert.run("t-no-key", JSON.stringify({ tags: ["schedule:sch-a"] }));
+      insert.run("t-number", JSON.stringify({ scheduleTextHash: 7 }));
+      insert.run("t-not-json", "{not json");
+      const hash = mem.prepare(RUN_TEXT_HASH_SQL);
+      expect(hash.get(r.taskId)).toEqual({ hash: sha(text) });
+      for (const id of ["t-no-key", "t-number", "t-not-json"]) expect(hash.get(id)).toEqual({ hash: null });
+      expect(hash.get("t-missing")).toBeUndefined();
+    } finally {
+      mem.close();
+    }
   });
 });
 

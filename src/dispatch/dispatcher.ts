@@ -5,7 +5,7 @@
  * concurrency control, and status updates. All state is persisted to SQLite.
  */
 
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { getDatabase } from "../db/index.js";
 import { getEventBus } from "../lib/event-bus.js";
 import { classify } from "./classifier.js";
@@ -530,6 +530,39 @@ function getForeignProjectNames(db: ReturnType<typeof getDatabase>): string[] {
   }
 }
 
+/** The stored text of a schedule, by its id. */
+export const SCHEDULE_TEXT_SQL =
+  "SELECT description FROM scheduled_tasks WHERE schedule_id = ?";
+
+/**
+ * sha256 hex of the stored text of the schedule named by the first
+ * `schedule:<id>` tag (read as src/complaints/query.ts reads it), kept in
+ * the task's metadata so the weekly complaints proposals can count the runs
+ * made under a schedule's current text. Undefined when there is no such tag
+ * or no stored text, and when the read throws (a missing table included;
+ * logged as one warning).
+ */
+function scheduleTextHash(
+  db: ReturnType<typeof getDatabase>,
+  tags: string[] | undefined,
+): string | undefined {
+  try {
+    const id = tags
+      ?.find((t) => t.startsWith("schedule:"))
+      ?.slice("schedule:".length);
+    if (!id) return undefined;
+    const row = db
+      .prepare(SCHEDULE_TEXT_SQL)
+      .get(id) as { description: unknown } | undefined;
+    return typeof row?.description === "string"
+      ? createHash("sha256").update(row.description, "utf8").digest("hex")
+      : undefined;
+  } catch (err) {
+    log.warn({ err: errMsg(err) }, "scheduleTextHash: stored text not read");
+    return undefined;
+  }
+}
+
 /**
  * Submit a new task. Classifies it, persists it, and dispatches to the
  * appropriate runner asynchronously.
@@ -581,6 +614,7 @@ export async function submitTask(submission: TaskSubmission): Promise<{
     projectSlug: submission.projectSlug,
     projectSource: submission.projectSource,
   });
+  const textHash = scheduleTextHash(db, submission.tags);
 
   // Insert task. retry_count defaults to 0 for fresh submissions; the
   // required-tool retry in `dispatchWithSlot` and `attemptSubtaskRetry` in
@@ -626,6 +660,7 @@ export async function submitTask(submission: TaskSubmission): Promise<{
             ...(submission.tools && { tools: submission.tools }),
             ...(submission.ritualId && { ritualId: submission.ritualId }),
             ...(submission.threadId && { threadId: submission.threadId }),
+            ...(textHash && { scheduleTextHash: textHash }),
           })
         : null,
     retryCount: submission.retryCount ?? 0,

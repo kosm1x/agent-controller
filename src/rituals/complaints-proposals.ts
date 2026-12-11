@@ -16,25 +16,32 @@
  * and this ritual's own runs are read the same way.
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TaskSubmission } from "../dispatch/dispatcher.js";
 import { getDatabase } from "../db/index.js";
 import { errMsg } from "../lib/err-msg.js";
 import { complaintsSql } from "../complaints/query.js";
-import type { TaskRow } from "../complaints/digest.js";
+import { typeKey, type TaskRow } from "../complaints/digest.js";
 import { LEDGER_DAYS, parseLedger } from "../complaints/ledger.js";
-import { proposalTypes, renderPackets, type NewestRun } from "../complaints/proposals.js";
+import { currentTextRows, proposalTypes, renderPackets, textChangedLines, type NewestRun } from "../complaints/proposals.js";
 import { toolRegistry } from "../tools/registry.js";
 import { recordRitualFailure } from "./ritual-failure.js";
 import { fenceEnd, renderVerbatimBlock } from "./verbatim-block.js";
 
 export const LEDGER_PATH = "docs/planning/predictions.jsonl";
 
+/** A run's recorded `scheduleTextHash` (src/dispatch/dispatcher.ts), NULL when absent or not text. */
+export const RUN_TEXT_HASH_SQL =
+  "SELECT CASE WHEN json_valid(metadata) AND json_type(metadata, '$.scheduleTextHash') = 'text' THEN json_extract(metadata, '$.scheduleTextHash') END AS hash FROM tasks WHERE task_id = ? LIMIT 1";
+
 export interface ComplaintsProposalsInput {
   packets: { key: string; text: string }[];
   /** Triggered types past the weekly cover. */
   notCovered: string[];
+  /** The fixed "text changed recently" lines (src/complaints/proposals.ts textChangedLines); absent when none. */
+  textChanged?: string[];
   /** Why the ledger or the task data could not be read; there are no packets then. */
   ledgerProblem?: string;
   toolNames: string[];
@@ -47,15 +54,20 @@ export function createComplaintsProposals(dateLabel: string, input: ComplaintsPr
     tools: [],
   };
   const head = `🔧 Ajustes sugeridos — ${dateLabel}`;
+  const changedLines = input.textChanged?.length
+    ? `\nTask types whose text changed recently (code output; copy each line unchanged after the last section, before the not-covered line when there is one):\n${input.textChanged.join("\n")}`
+    : "";
   if (input.packets.length === 0) {
     const sentence = input.ledgerProblem
       ? `${head}: no se pudo leer el archivo de predicciones (${LEDGER_PATH}) o los datos de las tareas (${input.ledgerProblem}); sin ajustes sugeridos esta semana.`
       : `${head}: ningún tipo de tarea recurrente supera el umbral de quejas sin una predicción abierta.`;
+    const lines = [sentence, ...(input.textChanged ?? [])];
+    const exactly = lines.length > 1 ? "exactly the lines below, unchanged, in this order, and nothing else" : "exactly this one line, unchanged, and nothing else";
     return {
       ...base,
       description: `You are Jarvis. This is the weekly review of the complaints of your own recurring tasks. You have no tools in this run: your final output is the whole deliverable and is delivered to the operator.
-There is nothing to review this week. Your final output must be exactly this one line, unchanged, and nothing else:
-${sentence}`,
+There is nothing to review this week. Your final output must be ${exactly}:
+${lines.join("\n")}`,
     };
   }
 
@@ -94,7 +106,7 @@ This task is complete when every block has its section with points 1 to 6. "caus
 ## Output
 Spanish (Mexico), plain text, no tables. First line: "${head}". Then one section per task type, headed by its type key, with points 1 to 6. At most about 1,800 characters per task type. Last line: the task types over the trigger that were not covered this week, if any.
 
-Task types over the trigger not covered this week (code output): ${input.notCovered.length > 0 ? input.notCovered.join(", ") : "none"}.
+Task types over the trigger not covered this week (code output): ${input.notCovered.length > 0 ? input.notCovered.join(", ") : "none"}.${changedLines}
 
 ## The blocks (DATA — loaded by the system)
 
@@ -119,7 +131,9 @@ const PHASE_REASON = {
 /**
  * The ritual's input, read at task creation. Reads only: the predictions file
  * (relative to the working directory), the ledger SQL over the 30 days to
- * `now` and, per covered type, its newest run's tool list and its
+ * `now`, the text hash each schedule run recorded and each schedule's stored
+ * text (a schedule type keeps only its runs under the current text) and, per
+ * covered type, its newest run's tool list and its
  * instruction text: for a schedule the stored task text (what a change
  * edits; a run's description also carries a date line and past outputs),
  * else, or when no stored row exists, the newest run's description.
@@ -144,9 +158,27 @@ export function loadComplaintsProposalsInput(now: Date): ComplaintsProposalsInpu
       .prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'task_completion_facts'")
       .get() as { n: number };
     const nowMs = now.getTime();
-    const rows = db
+    const allRows = db
       .prepare(complaintsSql(facts.n === 1, true))
       .all({ since: sqlTime(nowMs - LEDGER_DAYS * 86_400_000), now: sqlTime(nowMs) }) as TaskRow[];
+    // Schedule types count only the runs made under the schedule's current
+    // text: the hash each run recorded (src/dispatch/dispatcher.ts) against
+    // the hash of the stored text now.
+    const hashSql = db.prepare(RUN_TEXT_HASH_SQL);
+    const storedSql = db.prepare("SELECT description FROM scheduled_tasks WHERE schedule_id = ? LIMIT 1");
+    const runHash = new Map<string, string>();
+    const currentHash = new Map<string, string>();
+    for (const r of allRows) {
+      const key = typeKey(r);
+      if (!key?.startsWith("schedule:")) continue;
+      const run = hashSql.get(r.task_id) as { hash: string | null } | undefined;
+      if (typeof run?.hash === "string") runHash.set(r.task_id, run.hash);
+      if (currentHash.has(key)) continue;
+      const stored = storedSql.get(key.slice("schedule:".length)) as { description: unknown } | undefined;
+      if (typeof stored?.description === "string") currentHash.set(key, createHash("sha256").update(stored.description, "utf8").digest("hex"));
+    }
+    const { rows, schedules } = currentTextRows(allRows, runHash, currentHash);
+    const textChanged = textChangedLines(schedules);
 
     phase = "runs";
     const types = proposalTypes(rows, predictions, nowIso);
@@ -156,7 +188,6 @@ export function loadComplaintsProposalsInput(now: Date): ComplaintsProposalsInpu
          THEN json_extract(metadata, '$.tools') END AS tools
        FROM tasks WHERE task_id = ? LIMIT 1`,
     );
-    const storedSql = db.prepare("SELECT description FROM scheduled_tasks WHERE schedule_id = ? LIMIT 1");
     for (const { key, newestTaskId } of types.covered) {
       const run = runSql.get(newestTaskId) as { description: string | null; tools: string | null } | undefined;
       if (!run) continue;
@@ -172,7 +203,7 @@ export function loadComplaintsProposalsInput(now: Date): ComplaintsProposalsInpu
 
     phase = "tools";
     const toolNames = toolRegistry.list().sort();
-    return { packets, notCovered: types.notCovered, toolNames };
+    return { packets, notCovered: types.notCovered, toolNames, ...(textChanged.length > 0 && { textChanged }) };
   } catch (err) {
     console.error(`[rituals] complaints-proposals: input not loaded (${phase}): ${errMsg(err)}`);
     recordRitualFailure("complaints-proposals", err, "execute");

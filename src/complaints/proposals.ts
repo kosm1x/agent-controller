@@ -19,6 +19,8 @@ import type { Guard, Prediction } from "./ledger.js";
 const DAYS = 30;
 const LAST = 7;
 const MIN = 5;
+/** Runs under its current text a schedule type needs to be judged (a ritual type needs LAST). */
+export const SCHEDULE_MIN_RUNS = 5;
 /** Types covered per week; the rest are listed as not covered. */
 export const COVERED_MAX = 3;
 export const INSTRUCTION_MAX_CHARS = 6_000;
@@ -49,10 +51,56 @@ export interface ProposalTypes {
   notCovered: string[];
 }
 
-const digestOpts = (now: string, type?: string): DigestOptions => ({ now, days: DAYS, last: LAST, min: MIN, type });
+const digestOpts = (now: string, type?: string): DigestOptions => ({ now, days: DAYS, last: LAST, min: MIN, type, scheduleMinRuns: SCHEDULE_MIN_RUNS });
 const sorted = (rows: TaskRow[]): TaskRow[] =>
   [...rows].sort((a, b) => cmp(a.created_at, b.created_at) || cmp(a.task_id, b.task_id));
 const collapse = (s: string): string => s.replace(/\s+/g, " ").trim();
+
+/** A schedule type in the window: its runs under the current text, and whether a run under another recorded text is there. */
+export interface ScheduleText {
+  key: string;
+  current: number;
+  changed: boolean;
+}
+
+/**
+ * Schedule-type rows are kept only when the run's recorded text hash
+ * (`runHash`, by task id) equals the hash of the schedule's stored text now
+ * (`currentHash`, by type key). A run with no recorded hash, and every run of
+ * a schedule with no stored text, is not under the current text. Ritual-type
+ * rows pass unchanged. `schedules` is sorted by key.
+ */
+export function currentTextRows(
+  rows: TaskRow[],
+  runHash: Map<string, string>,
+  currentHash: Map<string, string>,
+): { rows: TaskRow[]; schedules: ScheduleText[] } {
+  const per = new Map<string, ScheduleText>();
+  for (const r of rows) {
+    const key = typeKey(r);
+    if (!key?.startsWith("schedule:")) continue;
+    const s = per.get(key) ?? { key, current: 0, changed: false };
+    const run = runHash.get(r.task_id);
+    const now = currentHash.get(key);
+    if (now !== undefined && run === now) s.current++;
+    else if (now !== undefined && run !== undefined) s.changed = true;
+    per.set(key, s);
+  }
+  const kept = rows.filter((r) => {
+    const key = typeKey(r);
+    if (!key?.startsWith("schedule:")) return true;
+    const now = currentHash.get(key);
+    return now !== undefined && runHash.get(r.task_id) === now;
+  });
+  return { rows: kept, schedules: [...per.values()].sort((a, b) => cmp(a.key, b.key)) };
+}
+
+/** The fixed line of each schedule whose text changed in the window and that has fewer than SCHEDULE_MIN_RUNS runs under the new one. */
+export function textChangedLines(schedules: ScheduleText[]): string[] {
+  return schedules
+    .filter((s) => s.changed && s.current < SCHEDULE_MIN_RUNS)
+    .map((s) => `${s.key}: text changed recently — ${s.current} of ${SCHEDULE_MIN_RUNS} runs under the current text`);
+}
 
 /** Types the digest marks triggered that have no open ledger row, this ritual's own type left out. */
 export function proposalTypes(rows: TaskRow[], predictions: Prediction[], now: string): ProposalTypes {
@@ -148,7 +196,7 @@ export function renderPackets(
     }
 
     const run = newest[key];
-    out.push("", run?.stored ? "== stored instruction text of the task (the current text; older runs in the digest may have had a different one)" : `== instruction text of the newest run (${newestTaskId.slice(0, 8)}); parts of it are data computed for that run`);
+    out.push("", run?.stored ? "== stored instruction text of the task (the current text; the digest holds only runs made under this text)" : `== instruction text of the newest run (${newestTaskId.slice(0, 8)}); parts of it are data computed for that run`);
     out.push(run ? instructionText(run.description) : "not available");
 
     out.push("", "== tools the task is given");

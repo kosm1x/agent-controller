@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +24,7 @@ vi.mock("../complaints/proposals.js", async (importOriginal) => {
   };
 });
 
+import { complaintsSql } from "../complaints/query.js";
 import { declaredToolSetForRun } from "../inference/adapter-openai.js";
 import { runWithExecutionContext, TaskExecutionContext } from "../inference/execution-context.js";
 import { detectsHallucinatedExecution } from "../runners/hallucination-guard.js";
@@ -59,13 +61,23 @@ const asSchedule = (r: TaskRow[]): TaskRow[] =>
 /** A run's assembled description: a date line before the task text and past outputs after it. */
 const RUN_TEXT = "[date line]\nRun the check.\nReport it.\n\n## PAST OUTPUTS\nold output";
 
+/** The text hash the dispatcher records for a run of a schedule (sha256 hex of its stored text). */
+const sha = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
+
 let dir: string;
 let rows: TaskRow[];
 let bound: unknown;
 let storedText: Record<string, string>;
+/** The text hash recorded in each run's metadata, by task id (absent: none recorded). */
+let runHash: Record<string, string>;
+let prepared: string[];
 function fakeDb(): void {
   mockPrepare.mockImplementation((sql: string) => {
+    prepared.push(sql);
     if (sql.includes("sqlite_master")) return { get: () => ({ n: 0 }) };
+    if (sql.includes("scheduleTextHash")) {
+      return { get: (id: string) => ({ hash: id in runHash ? runHash[id] : null }) };
+    }
     if (sql.startsWith("WITH base AS")) {
       return {
         all: (params: unknown) => {
@@ -95,6 +107,8 @@ beforeEach(() => {
   rows = sevenConcerns("alpha");
   bound = undefined;
   storedText = {};
+  runHash = {};
+  prepared = [];
   renderFails.on = false;
   mockPrepare.mockReset();
   mockRecordFailure.mockReset();
@@ -199,6 +213,44 @@ describe("createComplaintsProposals", () => {
     expect(detectsHallucinatedExecution(`${proposal}\n\n✅ Envié el cambio y lo registré en el archivo.`, [])).toBe(true);
   });
 
+  it("lists the text-changed lines after the not-covered list, before the blocks; none, no change to the text", () => {
+    const line = "schedule:s-two: text changed recently — 3 of 5 runs under the current text";
+    const t = createComplaintsProposals("2026-11-30", { ...input, textChanged: [line] });
+    const firstFence = t.description.search(/^⟦BEGIN/m);
+    expect(t.description.slice(0, firstFence)).toContain(
+      `Task types over the trigger not covered this week (code output): ritual:delta.\nTask types whose text changed recently (code output; copy each line unchanged after the last section, before the not-covered line when there is one):\n${line}\n\n## The blocks`,
+    );
+    expect(detectsHallucinatedExecution(line, [])).toBe(false);
+    expect(createComplaintsProposals("2026-11-30", { ...input, textChanged: [] }).description).toBe(createComplaintsProposals("2026-11-30", input).description);
+  });
+
+  it("with no packets, the output is the fixed sentence then the text-changed lines, exactly; none, no change to the text", () => {
+    const lines = [
+      "schedule:s-one: text changed recently — 2 of 5 runs under the current text",
+      "schedule:s-two: text changed recently — 0 of 5 runs under the current text",
+    ];
+    const empty = { packets: [], notCovered: [], toolNames: [] };
+    const t = createComplaintsProposals("2026-11-30", { ...empty, textChanged: lines });
+    expect(t.description).toBe(
+      `You are Jarvis. This is the weekly review of the complaints of your own recurring tasks. You have no tools in this run: your final output is the whole deliverable and is delivered to the operator.
+There is nothing to review this week. Your final output must be exactly the lines below, unchanged, in this order, and nothing else:
+🔧 Ajustes sugeridos — 2026-11-30: ningún tipo de tarea recurrente supera el umbral de quejas sin una predicción abierta.
+${lines.join("\n")}`,
+    );
+    expect(t.description).not.toContain("exactly this one line");
+    expect(t.description).not.toContain("Task types whose text changed recently");
+    expect(t.description).not.toContain("⟦BEGIN");
+    expect(createComplaintsProposals("2026-11-30", empty).description).toBe(
+      `You are Jarvis. This is the weekly review of the complaints of your own recurring tasks. You have no tools in this run: your final output is the whole deliverable and is delivered to the operator.
+There is nothing to review this week. Your final output must be exactly this one line, unchanged, and nothing else:
+🔧 Ajustes sugeridos — 2026-11-30: ningún tipo de tarea recurrente supera el umbral de quejas sin una predicción abierta.`,
+    );
+    expect(createComplaintsProposals("2026-11-30", { ...empty, textChanged: [] }).description).toBe(createComplaintsProposals("2026-11-30", empty).description);
+    // With a ledger problem the lines still follow the sentence.
+    const withProblem = { ...empty, ledgerProblem: "línea 2: not a JSON object", textChanged: lines };
+    expect(createComplaintsProposals("2026-11-30", withProblem).description.endsWith(`\n${lines.join("\n")}`)).toBe(true);
+  });
+
   it("with no packets asks for the one fixed sentence", () => {
     const t = createComplaintsProposals("2026-11-30", { packets: [], notCovered: [], toolNames: [] });
     expect(t.description).toContain(
@@ -248,17 +300,85 @@ describe("loadComplaintsProposalsInput", () => {
     writeLedger("");
     rows = asSchedule(rows);
     storedText = { "s-one": "Stored task text.\nSecond line." };
+    for (const r of rows) runHash[r.task_id] = sha(storedText["s-one"]);
     const text = loadComplaintsProposalsInput(NOW).packets[0].text;
-    expect(text).toContain("== stored instruction text of the task (the current text; older runs in the digest may have had a different one)\nStored task text.\nSecond line.\n\n== tools the task is given\ntool_a\n");
+    expect(text).toContain("== stored instruction text of the task (the current text; the digest holds only runs made under this text)\nStored task text.\nSecond line.\n\n== tools the task is given\ntool_a\n");
     expect(text).not.toContain("[date line]");
     expect(text).not.toContain("PAST OUTPUTS");
   });
 
-  it("a schedule with no stored row falls back to its newest run's description", () => {
+  it("a schedule with no stored row has no current text: its runs are left out, no packet and no line", () => {
     writeLedger("");
     rows = asSchedule(rows);
-    const text = loadComplaintsProposalsInput(NOW).packets[0].text;
-    expect(text).toContain(`== instruction text of the newest run (s-one-6); parts of it are data computed for that run\n${RUN_TEXT}\n`);
+    for (const r of rows) runHash[r.task_id] = sha("a text that is gone");
+    expect(loadComplaintsProposalsInput(NOW)).toEqual({ packets: [], notCovered: [], toolNames: ["tool_a", "tool_b", "tool_c"] });
+  });
+
+  it("runs recorded before the hash existed never count: no packet and no line", () => {
+    writeLedger("");
+    rows = asSchedule(rows);
+    storedText = { "s-one": "Stored task text." };
+    expect(loadComplaintsProposalsInput(NOW)).toEqual({ packets: [], notCovered: [], toolNames: ["tool_a", "tool_b", "tool_c"] });
+  });
+
+  it("the filter runs before the trigger: old-text runs that alone would trigger give no packet, and the line", () => {
+    writeLedger("");
+    // Seven runs under the old text, all concerns, then two clean runs under the current text.
+    const clean = asSchedule(sevenConcerns("x"))
+      .slice(0, 2)
+      .map((r, i) => ({ ...r, task_id: `s-one-new-${i}`, status: "completed", concern_detail: null, created_at: `2026-11-2${7 + i} 18:00:00` }));
+    rows = [...asSchedule(rows), ...clean];
+    storedText = { "s-one": "Current text." };
+    for (const r of rows) runHash[r.task_id] = sha(r.task_id.startsWith("s-one-new") ? "Current text." : "Old text.");
+    const input = loadComplaintsProposalsInput(NOW);
+    expect(input).toEqual({
+      packets: [],
+      notCovered: [],
+      toolNames: ["tool_a", "tool_b", "tool_c"],
+      textChanged: ["schedule:s-one: text changed recently — 2 of 5 runs under the current text"],
+    });
+    // A week with no packets still shows the line.
+    expect(createComplaintsProposals("2026-11-30", input).description.endsWith(
+      "\nschedule:s-one: text changed recently — 2 of 5 runs under the current text",
+    )).toBe(true);
+  });
+
+  it("the digest, baseline and guards of a packet see only the runs under the current text", () => {
+    writeLedger("");
+    // Seven clean runs under the old text, then five concerns under the current one.
+    const old = asSchedule(rows).map((r, i) => ({ ...r, task_id: `s-one-old-${i}`, status: "completed", concern_detail: null, guard_tools: '{"tool_old":1}' }));
+    const current = asSchedule(rows)
+      .slice(0, 5)
+      .map((r, i) => ({ ...r, task_id: `s-one-${i + 2}`, created_at: `2026-11-27 1${i}:00:00`, completed_at: `2026-11-27 1${i}:01:00` }));
+    rows = [...old, ...current];
+    storedText = { "s-one": "Current text." };
+    for (const r of rows) runHash[r.task_id] = sha(r.task_id.includes("old") ? "Old text." : "Current text.");
+    const input = loadComplaintsProposalsInput(NOW);
+    expect(input.textChanged).toBeUndefined();
+    expect(input.packets.map((p) => p.key)).toEqual(["schedule:s-one"]);
+    const text = input.packets[0].text;
+    expect(text).toContain("  runs 5  concerns 5  failed 0\n  last 7: [CCCCC]  complaints 5/5  TRIGGER yes\n");
+    expect(text).toContain("baseline: 5 of 5 runs ended with concerns in the 30 days to 2026-11-30; last 7: 5 of 5\n");
+    expect(text).not.toContain("tool_old");
+  });
+
+  it("reads the run hashes with its own query; every other SQL text is unchanged", () => {
+    writeLedger("");
+    rows = asSchedule(rows);
+    storedText = { "s-one": "Stored task text." };
+    for (const r of rows) runHash[r.task_id] = sha("Stored task text.");
+    expect(loadComplaintsProposalsInput(NOW).packets).toHaveLength(1);
+    expect([...new Set(prepared)].sort()).toEqual(
+      [
+        "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'task_completion_facts'",
+        complaintsSql(false, true),
+        `SELECT description, CASE WHEN json_valid(metadata) AND json_type(metadata, '$.tools') = 'array'
+         THEN json_extract(metadata, '$.tools') END AS tools
+       FROM tasks WHERE task_id = ? LIMIT 1`,
+        "SELECT description FROM scheduled_tasks WHERE schedule_id = ? LIMIT 1",
+        "SELECT CASE WHEN json_valid(metadata) AND json_type(metadata, '$.scheduleTextHash') = 'text' THEN json_extract(metadata, '$.scheduleTextHash') END AS hash FROM tasks WHERE task_id = ? LIMIT 1",
+      ].sort(),
+    );
   });
 
   it("a ritual never reads a stored task text", () => {

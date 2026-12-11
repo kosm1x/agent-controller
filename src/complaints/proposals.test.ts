@@ -1,7 +1,19 @@
 import { describe, expect, it } from "vitest";
-import type { TaskRow } from "./digest.js";
+import { buildDigest, renderDigest, type TaskRow } from "./digest.js";
 import { parseLedger, type Prediction } from "./ledger.js";
-import { guardCandidates, instructionText, PREDICTION, proposalTypes, renderPackets, SELF_KEY, NOT_A_GUARD, type NewestRun } from "./proposals.js";
+import {
+  currentTextRows,
+  guardCandidates,
+  instructionText,
+  PREDICTION,
+  proposalTypes,
+  renderPackets,
+  SCHEDULE_MIN_RUNS,
+  SELF_KEY,
+  NOT_A_GUARD,
+  textChangedLines,
+  type NewestRun,
+} from "./proposals.js";
 
 const NOW = "2026-11-25T12:00:00.000Z";
 const STATUS: Record<string, string> = { ".": "completed", C: "completed_with_concerns", F: "failed", R: "running" };
@@ -199,7 +211,7 @@ describe("packets", () => {
 
   it("names a stored task text as such", () => {
     const [p] = renderPackets(sched, [], "", { "schedule:s-one": { description: "Stored text.", tools: [], stored: true } }, NOW);
-    expect(p.text).toContain("\n== stored instruction text of the task (the current text; older runs in the digest may have had a different one)\nStored text.\n\n== tools the task is given\nnone\n");
+    expect(p.text).toContain("\n== stored instruction text of the task (the current text; the digest holds only runs made under this text)\nStored text.\n\n== tools the task is given\nnone\n");
     expect(p.text).not.toContain("newest run");
   });
 
@@ -211,7 +223,7 @@ describe("packets", () => {
       [long, `${"y".repeat(6_000)}\n[cut at 6,000 characters: the rest of the instruction text is not shown]`],
     ]) {
       const [p] = renderPackets(sched, [], "", { "schedule:s-one": { description, tools: [], stored: true } }, NOW);
-      expect(p.text).toContain(`(the current text; older runs in the digest may have had a different one)\n${want}\n\n== tools the task is given`);
+      expect(p.text).toContain(`(the current text; the digest holds only runs made under this text)\n${want}\n\n== tools the task is given`);
       expect(p.text).not.toContain("⟦");
     }
   });
@@ -222,5 +234,120 @@ describe("packets", () => {
     const c = renderPackets([...rows.slice(3), ...rows.slice(0, 3)], ledger.predictions, ledger.src, newest, NOW);
     expect(b).toEqual(a);
     expect(c).toEqual(a);
+  });
+});
+
+describe("runs under the current text (schedule types)", () => {
+  /** One run of schedule `id` per day from 2026-11-10 on. */
+  const sched = (id: string, letters: string, name: string | null = "one"): TaskRow[] =>
+    [...letters].map((c, i) =>
+      row({
+        task_id: `${id}-${String(i).padStart(2, "0")}`,
+        ritual_id: null,
+        schedule_id: id,
+        schedule_name: name,
+        status: STATUS[c],
+        created_at: `2026-11-${String(10 + i).padStart(2, "0")} 12:00:00`,
+        completed_at: `2026-11-${String(10 + i).padStart(2, "0")} 12:01:00`,
+      }),
+    );
+  /** The recorded hashes of `rows` by task id, in row order. */
+  const runHash = (rows: TaskRow[], hashes: (string | undefined)[]): Map<string, string> =>
+    new Map(rows.flatMap((r, i) => (hashes[i] === undefined ? [] : [[r.task_id, hashes[i]] as [string, string]])));
+  const ids = (rows: TaskRow[]): string[] => rows.map((r) => r.task_id);
+
+  it("a run with no recorded hash never counts as under the current text, and gets no line", () => {
+    const rows = sched("s-one", "CCCCCCC");
+    const f = currentTextRows(rows, new Map(), new Map([["schedule:s-one", "new"]]));
+    expect(f.rows).toEqual([]);
+    expect(f.schedules).toEqual([{ key: "schedule:s-one", current: 0, changed: false }]);
+    expect(textChangedLines(f.schedules)).toEqual([]);
+  });
+
+  it("mixed old and new hashes: only the new ones are kept, and the schedule is marked changed", () => {
+    const rows = sched("s-one", "CCCCC..");
+    const hashes = ["old", "old", "old", undefined, "new", "new", "new"];
+    const f = currentTextRows(rows, runHash(rows, hashes), new Map([["schedule:s-one", "new"]]));
+    expect(ids(f.rows)).toEqual(["s-one-04", "s-one-05", "s-one-06"]);
+    expect(f.schedules).toEqual([{ key: "schedule:s-one", current: 3, changed: true }]);
+    expect(textChangedLines(f.schedules)).toEqual(["schedule:s-one: text changed recently — 3 of 5 runs under the current text"]);
+    expect(SCHEDULE_MIN_RUNS).toBe(5);
+  });
+
+  it("the line goes away at 5 runs under the current text, and is never there for a schedule with only unknown runs", () => {
+    const rows = sched("s-one", "CCCCCCC");
+    const five = currentTextRows(rows, runHash(rows, ["old", "old", "new", "new", "new", "new", "new"]), new Map([["schedule:s-one", "new"]]));
+    expect(five.schedules).toEqual([{ key: "schedule:s-one", current: 5, changed: true }]);
+    expect(textChangedLines(five.schedules)).toEqual([]);
+    const unknownAndCurrent = currentTextRows(rows, runHash(rows, [undefined, undefined, undefined, "new", "new"]), new Map([["schedule:s-one", "new"]]));
+    expect(unknownAndCurrent.schedules).toEqual([{ key: "schedule:s-one", current: 2, changed: false }]);
+    expect(textChangedLines(unknownAndCurrent.schedules)).toEqual([]);
+  });
+
+  it("a schedule with no stored row has no current text: its runs are left out and it gets no line", () => {
+    const rows = sched("s-gone", "CCCCCCC");
+    const f = currentTextRows(rows, runHash(rows, Array(7).fill("h")), new Map());
+    expect(f.rows).toEqual([]);
+    expect(f.schedules).toEqual([{ key: "schedule:s-gone", current: 0, changed: false }]);
+    expect(textChangedLines(f.schedules)).toEqual([]);
+  });
+
+  it("ritual rows pass unchanged, in their order, whatever is recorded for them", () => {
+    const rituals = runs("alpha", "CC.CC");
+    const rows = [...rituals, ...sched("s-one", "CC")];
+    const f = currentTextRows(rows, new Map([["alpha-00", "x"], ["s-one-00", "new"], ["s-one-01", "old"]]), new Map([["schedule:s-one", "new"]]));
+    expect(f.rows.slice(0, 5)).toEqual(rituals);
+    expect(ids(f.rows)).toEqual([...ids(rituals), "s-one-00"]);
+    expect(f.schedules.map((s) => s.key)).toEqual(["schedule:s-one"]);
+  });
+
+  it("lines are sorted by key, carry no schedule name, and are byte-identical under shuffled rows", () => {
+    const rows = [...sched("s-b", "CC", "bee name"), ...sched("s-a", "CCC", "first name")];
+    const hashes = new Map([["s-b-00", "old"], ["s-b-01", "nb"], ["s-a-00", "old"], ["s-a-01", "na"], ["s-a-02", "na"]]);
+    const current = new Map([["schedule:s-a", "na"], ["schedule:s-b", "nb"]]);
+    const want = [
+      "schedule:s-a: text changed recently — 2 of 5 runs under the current text",
+      "schedule:s-b: text changed recently — 1 of 5 runs under the current text",
+    ];
+    for (const order of [rows, [...rows].reverse(), [...rows.slice(2), ...rows.slice(0, 2)]]) {
+      const f = currentTextRows(order, hashes, current);
+      expect(textChangedLines(f.schedules)).toEqual(want);
+      expect(ids(f.rows).sort()).toEqual(["s-a-01", "s-a-02", "s-b-01"]);
+    }
+  });
+
+  it("a schedule type is judged from 5 runs, among all of them under 7; a ritual type still needs 7", () => {
+    const covered = (rows: TaskRow[]): string[] => proposalTypes(rows, [], NOW).covered.map((c) => c.key);
+    expect(covered(sched("s-one", "CCCC"))).toEqual([]);
+    expect(covered(sched("s-one", "CCCCC"))).toEqual(["schedule:s-one"]);
+    expect(covered(sched("s-one", "CC..CC"))).toEqual([]);
+    expect(covered(sched("s-one", "C.CCCC"))).toEqual(["schedule:s-one"]);
+    // Seven or more: the last 7, as before.
+    expect(covered(sched("s-one", "CCCCC....."))).toEqual([]);
+    expect(covered(sched("s-one", "...CCCCC.."))).toEqual(["schedule:s-one"]);
+    // Ritual types keep the rule of 7 runs.
+    expect(covered(runs("alpha", "CCCCC"))).toEqual([]);
+    expect(covered(runs("alpha", "CCCCCC"))).toEqual([]);
+    expect(covered(runs("alpha", "CCCCCCC"))).toEqual(["ritual:alpha"]);
+  });
+
+  it("the digest names the floor a type missed: 5 for a schedule when set, 7 for a ritual and when unset", () => {
+    const opts = { now: NOW, days: 30, last: 7, min: 5 };
+    const rows = [...sched("s-one", "CCCC"), ...runs("alpha", "CCCC")];
+    const withFloor = buildDigest(rows, { ...opts, scheduleMinRuns: SCHEDULE_MIN_RUNS });
+    expect(withFloor.scheduleMinRuns).toBe(5);
+    const text = renderDigest(withFloor);
+    expect(text).toContain("schedule:s-one  one\n  runs 4  concerns 4  failed 0\n  last 7: [CCCC]  complaints 4/4  TRIGGER no (too few runs: 4 < 5)\n");
+    expect(text).toContain("ritual:alpha  alpha\n  runs 4  concerns 4  failed 0\n  last 7: [CCCC]  complaints 4/4  TRIGGER no (too few runs: 4 < 7)\n");
+    const without = buildDigest(rows, opts);
+    expect(without).not.toHaveProperty("scheduleMinRuns");
+    expect(renderDigest(without)).toContain("schedule:s-one  one\n  runs 4  concerns 4  failed 0\n  last 7: [CCCC]  complaints 4/4  TRIGGER no (too few runs: 4 < 7)\n");
+  });
+
+  it("a packet of a schedule with 5 runs shows its trigger and the baseline over those 5", () => {
+    const [p] = renderPackets(sched("s-one", "CCCCC"), [], "", {}, NOW);
+    expect(p.key).toBe("schedule:s-one");
+    expect(p.text).toContain("  last 7: [CCCCC]  complaints 5/5  TRIGGER yes\n");
+    expect(p.text).toContain("baseline: 5 of 5 runs ended with concerns in the 30 days to 2026-11-25; last 7: 5 of 5\n");
   });
 });

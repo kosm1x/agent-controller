@@ -48,6 +48,8 @@ export interface DigestOptions {
   min: number;
   /** Only this type key, when set. */
   type?: string;
+  /** Runs a schedule type needs to be judged, when set; else N, as for a ritual type. */
+  scheduleMinRuns?: number;
 }
 
 /** Mean calls attempted per run (tool.called events) in clean and concern runs. */
@@ -107,6 +109,8 @@ export interface Digest {
   days: number;
   last: number;
   min: number;
+  /** DigestOptions.scheduleMinRuns; present only when it was set. */
+  scheduleMinRuns?: number;
   types: TypeDigest[];
 }
 
@@ -126,6 +130,10 @@ function parseJson(text: string | null): unknown {
     return null;
   }
 }
+
+/** Runs a type needs to be judged: `scheduleMinRuns` for a schedule type when set, else `last`. */
+const minRuns = (key: string, o: { last: number; scheduleMinRuns?: number }): number =>
+  key.startsWith("schedule:") && o.scheduleMinRuns !== undefined ? o.scheduleMinRuns : o.last;
 
 export function typeKey(r: TaskRow): string | null {
   if (r.ritual_id) return `ritual:${r.ritual_id}`;
@@ -207,7 +215,7 @@ function buildRuns(lastRuns: TaskRow[]): BuildRuns[] {
 function digestType(key: string, runs: TaskRow[], opts: DigestOptions, facts: boolean): TypeDigest {
   const lastRuns = runs.slice(-opts.last);
   const complaintsLastN = lastRuns.filter(isComplaint).length;
-  const tooFewRuns = runs.length < opts.last;
+  const tooFewRuns = runs.length < minRuns(key, opts);
 
   const audited = runs.filter((r) => r.has_audit === 1);
   const figureRuns = new Map<string, number>();
@@ -282,7 +290,8 @@ export function buildDigest(rows: TaskRow[], opts: DigestOptions): Digest {
   const types = [...groups]
     .map(([key, runs]) => digestType(key, runs, opts, facts))
     .sort((a, b) => b.complaintsLastN - a.complaintsLastN || cmp(a.key, b.key));
-  return { now: opts.now, days: opts.days, last: opts.last, min: opts.min, types };
+  const floor = opts.scheduleMinRuns === undefined ? {} : { scheduleMinRuns: opts.scheduleMinRuns };
+  return { now: opts.now, days: opts.days, last: opts.last, min: opts.min, ...floor, types };
 }
 
 const fmt = (x: number): string => x.toFixed(1);
@@ -295,7 +304,7 @@ export function renderDigest(d: Digest): string {
   for (const t of d.types) {
     out.push("", `${t.key}  ${t.name}`);
     out.push(`  runs ${t.runs}  concerns ${t.concerns}  failed ${t.failed}`);
-    const trig = t.tooFewRuns ? `no (too few runs: ${t.runs} < ${d.last})` : t.trigger ? "yes" : "no";
+    const trig = t.tooFewRuns ? `no (too few runs: ${t.runs} < ${minRuns(t.key, d)})` : t.trigger ? "yes" : "no";
     out.push(`  last ${d.last}: [${t.strip}]  complaints ${t.complaintsLastN}/${Math.min(t.runs, d.last)}  TRIGGER ${trig}`);
     const u = t.unverified;
     let line = `  unverified figures: ${u.runsWithUnverified}/${u.runsWithAudit} audited runs`;
