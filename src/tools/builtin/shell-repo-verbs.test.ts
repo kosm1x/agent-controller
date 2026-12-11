@@ -122,7 +122,11 @@ describe("a -C folder named like one of the five verbs is judged as that verb", 
 });
 
 describe("git maintenance is allowed as `run` and refused otherwise", () => {
-  it.each(["git maintenance run", "git maintenance run --task=gc --quiet", "git -C /root/claude/proj-a maintenance run"])(
+  it.each([
+    "cd /root/claude/proj-a && git maintenance run",
+    "git -C /root/claude/proj-a maintenance run --task=gc --quiet",
+    "git -C /root/claude/proj-a maintenance run",
+  ])(
     "%s is allowed",
     allowed,
   );
@@ -135,6 +139,18 @@ describe("git maintenance is allowed as `run` and refused otherwise", () => {
     "git maintenance --quiet run",
     "git -c a.b=c maintenance start",
   ])("%s is refused", (cmd) => refusedWith(cmd, MAINTENANCE_REASON));
+  it.each([
+    "git maintenance run",
+    "git maintenance run --task=gc --quiet",
+    "git -C /root/claude/mission-control maintenance run",
+    "cd /root/claude/mission-control && git maintenance run",
+  ])("%s is refused in the primary checkout", (cmd) =>
+    refusedWith(cmd, "mutating git (`maintenance run`) on the primary mission-control checkout is blocked"),
+  );
+  it.each(["git -C /root/claude/mission-control-jarvis maintenance run", "cd /root/claude/mission-control-jarvis && git maintenance run"])(
+    "%s is refused in the jarvis worktree",
+    (cmd) => refusedWith(cmd, "mutating git (`maintenance run`) on the jarvis worktree (/root/claude/mission-control-jarvis) is blocked"),
+  );
 });
 
 describe("git remote reads are allowed and its other sub-verbs are refused with the remote text", () => {
@@ -198,7 +214,7 @@ describe("the dashed binaries are judged as their verb", () => {
   it("git-clone with -c is refused", () =>
     refusedWith(`/usr/lib/git-core/git-clone -c core.hooksPath=/tmp/site-b/h ${URL}`, SETUP_REASON));
   it("git-maintenance start is refused", () => refusedWith("/usr/lib/git-core/git-maintenance start", MAINTENANCE_REASON));
-  it("git-maintenance run is allowed", () => allowed("/usr/lib/git-core/git-maintenance run"));
+  it("git-maintenance run is allowed", () => allowed("cd /root/claude/proj-a && /usr/lib/git-core/git-maintenance run"));
   it("git-remote rm is refused", () => refusedAsRemote("/usr/lib/git-core/git-remote rm origin"));
   it("git-remote rm written without a path is refused", () => refusedAsRemote("git-remote rm origin"));
 });

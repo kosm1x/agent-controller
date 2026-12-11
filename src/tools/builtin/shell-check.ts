@@ -2639,6 +2639,94 @@ export function checkPackageManagerMutation(
 }
 
 /**
+ * Write options of verbs whose listing forms stay allowed; a long option counts by its exact name or by a prefix of
+ * its name that is not an option of GIT_EXACT_READS.
+ */
+const GIT_REF_OPTIONS: Record<string, { write: string[]; writeShort: string; listShort: string }> = {
+  tag: { write: ["--delete", "--force", "--annotate", "--sign", "--local-user", "--message", "--file"], writeShort: "dfasumF", listShort: "lnv" },
+  fetch: {
+    write: ["--update-head-ok", "--set-upstream", "--upload-pack", "--refmap", "--stdin", "--prune-tags", "--force"],
+    writeShort: "uPf",
+    listShort: "",
+  },
+  branch: {
+    write: ["--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream", "--edit-description"],
+    writeShort: "dDmMcCfu",
+    listShort: "lar",
+  },
+  notes: { write: [], writeShort: "", listShort: "" },
+};
+/** Allowed options whose name begins a write option's name. */
+const GIT_EXACT_READS = new Set(["--prune"]);
+/**
+ * Options after which a tag or branch word is a pattern, a commit or a tag to verify, not a name to create; a following
+ * word that starts with `-` is not their value.
+ */
+const GIT_LIST_OPTIONS = new Set(["--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--all", "--remotes", "--verify"]);
+/** Options that take the next word as their value when it is not joined by `=`. */
+const GIT_VALUE_OPTIONS = new Set([
+  "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format", "--set-upstream-to", "-u", "--ref",
+  "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "-o", "--server-option", "-j", "--jobs", "--negotiation-tip",
+  "--recurse-submodules-default", "--filter", "--cleanup",
+]);
+const GIT_NOTES_READS = new Set(["list", "show", "get-ref"]);
+/** A `-c` / `--config-env` key that changes how refs are fetched or objects are pruned, or loads another config file. */
+const GIT_REF_CONFIG_RE = /^(?:remote|fetch|gc|maintenance|include|includeif)\./i;
+
+/**
+ * The ref-changing form of `git <sub> <args>` (for example `branch -D`), or null: update-ref, gc, `maintenance run`,
+ * a tag or branch write option or bare name, a notes sub-verb other than a read, and a fetch write option or a
+ * refspec after the repository word that holds `:` or starts with `+`. In the jarvis worktree a branch form is
+ * allowed when it names branches (two for a rename or copy) and every name starts with `jarvis/` and holds no `..`.
+ */
+function gitRefWrite(sub: string, args: string[], workCopy: boolean): string | null {
+  if (sub === "update-ref" || sub === "gc") return sub;
+  if (sub === "maintenance") return args[0] === "run" ? "maintenance run" : null;
+  const spec = GIT_REF_OPTIONS[sub];
+  if (!spec) return null;
+  let write: string | null = null;
+  let list = false;
+  let namesAll = false; // a branch delete, rename, copy or upstream form: every word is a branch name
+  let twoNames = false; // a branch rename or copy: with one name it renames or copies the current branch
+  let endOfOptions = false;
+  const words: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const x = args[k]!;
+    if (REDIRECTION_RE.test(x)) {
+      k += redirectionSpan(args, k) - 1;
+    } else if (endOfOptions || !x.startsWith("-") || x === "-") {
+      words.push(x);
+    } else if (x === "--") {
+      endOfOptions = true;
+    } else {
+      const long = x.startsWith("--");
+      const name = long ? x.split("=")[0]! : x;
+      const short = long ? [] : [...x.slice(1).split(/\d/)[0]!]; // `-n5`: the digits are a value
+      const hits = long
+        ? spec.write.filter((w) => w === name || (w.startsWith(name) && !GIT_EXACT_READS.has(name)))
+        : short.filter((c) => spec.writeShort.includes(c)).map((c) => `-${c}`);
+      if (hits.length > 0) {
+        write ??= `${sub} ${long ? name : hits[0]}`;
+        namesAll ||= hits.some((h) => h !== "--force" && h !== "-f");
+        twoNames ||= hits.some((h) => /^-(?:[mMcC]|-move|-copy)$/.test(h));
+      }
+      list ||= GIT_LIST_OPTIONS.has(name) || short.some((c) => spec.listShort.includes(c));
+      const next = args[k + 1];
+      if (GIT_VALUE_OPTIONS.has(name) && !x.includes("=") && next !== undefined && !(next.startsWith("-") && GIT_LIST_OPTIONS.has(name))) k++;
+    }
+  }
+  if (sub === "notes") return words[0] === undefined || GIT_NOTES_READS.has(words[0]) ? null : `notes ${words[0]}`;
+  if (sub === "fetch") {
+    const refspec = words.slice(1).find((w) => w.includes(":") || w.startsWith("+"));
+    return write ?? (refspec === undefined ? null : `fetch ${refspec}`);
+  }
+  if (!list && words.length > 0) write ??= `${sub} ${words[0]}`; // a bare name creates a tag or a branch
+  if (write === null || sub === "tag" || !workCopy) return write;
+  const names = namesAll ? words : words.slice(0, 1);
+  return names.length >= (twoNames ? 2 : 1) && names.every((n) => n.startsWith("jarvis/") && !n.includes("..")) ? null : write;
+}
+
+/**
  * P1 (2026-07-12): mutating git on the PRIMARY mission-control checkout is
  * blocked at the shell layer too — it is shared with live operator sessions
  * (Jarvis's staging/checkouts contaminated two operator commits and flipped
@@ -2649,6 +2737,9 @@ export function checkPackageManagerMutation(
  * A segment is blocked when a mutating git subcommand targets the primary:
  * via `-C /root/claude/mission-control`, a `cd` to it earlier in the COMMAND,
  * or NO repo path at all (shell_exec's default cwd IS the primary checkout).
+ * The forms gitRefWrite returns, and a GIT_REF_CONFIG_RE key in a `-c` or
+ * `--config-env` value, are blocked there and in the jarvis worktree, which
+ * shares refs, tags and objects with it (repository chosen the same way).
  *
  * @internal exported for tests
  */
@@ -2663,15 +2754,19 @@ export function checkPrimaryMcGitMutation(
   const gitIdx = tokens.findIndex((t) => t.replace(/^.*\//, "") === "git");
   if (gitIdx === -1) return null;
 
-  // Locate the subcommand (skip -C <path> and -c key=val option pairs).
+  // Locate the subcommand (skip -C <path>, -c key=val and --config-env option pairs; note a GIT_REF_CONFIG_RE key).
   let i = gitIdx + 1;
   let explicitRepo: string | null = null;
+  let configWrite: string | null = null;
   while (i < tokens.length) {
     if (tokens[i] === "-C") {
       explicitRepo = tokens[i + 1] ?? null;
       i += 2;
-    } else if (tokens[i] === "-c") {
-      i += 2;
+    } else if (tokens[i] === "-c" || tokens[i] === "--config-env" || tokens[i]?.startsWith("--config-env=")) {
+      const joined = tokens[i]!.startsWith("--config-env=");
+      const key = (joined ? tokens[i]!.slice("--config-env=".length) : (tokens[i + 1] ?? "")).split("=")[0]!.replace(/^["']+/, "");
+      if (GIT_REF_CONFIG_RE.test(key)) configWrite ??= `-c ${key}`;
+      i += joined ? 1 : 2;
     } else if (tokens[i]?.startsWith("-")) {
       i++;
     } else {
@@ -2679,13 +2774,16 @@ export function checkPrimaryMcGitMutation(
     }
   }
   const sub = tokens[i];
-  if (!sub || !GIT_MUTATING_RE.test(sub)) return null;
+  if (!sub) return null;
 
   const PRIMARY = "/root/claude/mission-control";
+  const WORK_COPY = PRIMARY + "-jarvis";
   const targetsPrimary = (p: string | null): boolean =>
     p !== null &&
     (p === PRIMARY || p.startsWith(PRIMARY + "/")) &&
     !p.startsWith(PRIMARY + "-jarvis");
+  const targetsWorkCopy = (p: string | null): boolean =>
+    p !== null && (p === WORK_COPY || p.startsWith(WORK_COPY + "/"));
 
   // Explicit -C wins; otherwise the last `cd <path>` in the full command;
   // otherwise the default cwd — which IS the primary checkout.
@@ -2694,13 +2792,19 @@ export function checkPrimaryMcGitMutation(
     const cds = [...fullCommand.matchAll(/\bcd\s+(\S+)/g)];
     repo = cds.length > 0 ? cds[cds.length - 1][1] : PRIMARY;
   }
-  if (!targetsPrimary(repo)) return null;
-
-  return (
-    `mutating git (\`${sub}\`) on the primary mission-control checkout is blocked — ` +
-    `it is shared with operator sessions. Use the jarvis worktree ` +
-    `(/root/claude/mission-control-jarvis, jarvis_dev bootstraps it) or the git_* tools.`
-  );
+  const workCopy = targetsWorkCopy(repo);
+  if (!workCopy && !targetsPrimary(repo)) return null;
+  if (!workCopy && GIT_MUTATING_RE.test(sub)) {
+    return (
+      `mutating git (\`${sub}\`) on the primary mission-control checkout is blocked — ` +
+      `it is shared with operator sessions. Use the jarvis worktree ` +
+      `(/root/claude/mission-control-jarvis, jarvis_dev bootstraps it) or the git_* tools.`
+    );
+  }
+  const write = configWrite ?? gitRefWrite(sub, tokens.slice(i + 1), workCopy);
+  if (write === null) return null;
+  const place = workCopy ? `jarvis worktree (${WORK_COPY})` : "primary mission-control checkout";
+  return `mutating git (\`${write}\`) on the ${place} is blocked — it changes refs, tags or objects shared with operator sessions; no tool offers it.`;
 }
 
 /**

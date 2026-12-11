@@ -106,7 +106,7 @@ const ALLOWED = [
   "git -C /root/claude/mission-control-jarvis merge --no-ff x",
   "git grep -c merge",
   "git log -c",
-  "git branch -c a b",
+  "git -C /root/claude/proj-a branch -c a b",
   "git ls-files -c",
   "bash -c 'git status'",
   `grep -r "gh pr merge" docs`,
