@@ -56,6 +56,13 @@ export const DAY_LOG_MANAGED =
  * self-improvement instructions (jarvis-self-repair.ts,
  * rituals/autonomous-improvement.ts). Kept in this protected file so the
  * instructions have one source.
+ *
+ * GUIDANCE ONLY (operator ruling 2026-12-03): no code compares a write to
+ * this list. What may be changed is decided by checkWriteBoundary and the
+ * protected list in immutable-core.ts, so a path named here can still be
+ * refused there. Instruction sentences that promise more than the protected
+ * list allows are corrected with the other model-visible texts, which ride
+ * the eval gate.
  */
 export const SELF_IMPROVEMENT_ALLOWED: readonly string[] = [
   "src/tools/",
