@@ -16,6 +16,7 @@
  */
 
 import { errMsg } from "../lib/err-msg.js";
+import { maskOthersPii } from "../lib/pii-mask.js";
 import { scrubOutboundText } from "./outbound-scrub.js";
 
 // ---------------------------------------------------------------------------
@@ -133,10 +134,12 @@ export async function generateEmbeddings(texts: string[]): Promise<number[][]> {
   // Ruling 3c (audit round 4): the text leaves for a model API — stored
   // credential values are replaced by their placeholders first (before the
   // cut, so a cut cannot split a value). No index and no last-good index →
-  // nothing is sent (this function never throws).
+  // nothing is sent (this function never throws). Other people's addresses
+  // and labelled long numbers are masked too (`maskOthersPii`), also before
+  // the cut; the caller's text (cache key, stored rows) is unchanged.
   let clean: string[];
   try {
-    clean = texts.map((t) => scrubOutboundText(t));
+    clean = texts.map((t) => maskOthersPii(scrubOutboundText(t)));
   } catch (err) {
     console.warn("[embeddings] secret index unavailable, not sent:", errMsg(err));
     return texts.map(() => []);

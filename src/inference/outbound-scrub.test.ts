@@ -522,6 +522,88 @@ describe("other model-bound requests", () => {
     }
   });
 
+  describe("embeddings: other people's addresses and labelled long numbers are masked", () => {
+    const prevAllow = process.env.JME_REDACT_ALLOW_EMAILS;
+    beforeEach(() => {
+      process.env.EMBEDDING_PROVIDER = "openai";
+      process.env.EMBEDDING_URL = "http://127.0.0.1:9/v1";
+      process.env.EMBEDDING_KEY = "test";
+      delete process.env.JME_REDACT_ALLOW_EMAILS;
+    });
+    afterEach(() => {
+      delete process.env.EMBEDDING_PROVIDER;
+      delete process.env.EMBEDDING_URL;
+      delete process.env.EMBEDDING_KEY;
+      if (prevAllow === undefined) delete process.env.JME_REDACT_ALLOW_EMAILS;
+      else process.env.JME_REDACT_ALLOW_EMAILS = prevAllow;
+    });
+    const sent = async (text: string): Promise<string> => {
+      const bodies = captureFetch({ data: [{ embedding: [0.1], index: 0 }] });
+      await generateEmbeddings([text]);
+      expect(bodies).toHaveLength(1);
+      return (JSON.parse(bodies[0]) as { input: string[] }).input[0]!;
+    };
+
+    it("another person's address is sent as [email]", async () => {
+      expect(await sent("escribe a ana.lopez@example.com hoy")).toBe(
+        "escribe a [email] hoy",
+      );
+    });
+
+    it("every text of a batch is masked, not only the first", async () => {
+      const bodies = captureFetch({
+        data: [
+          { embedding: [0.1], index: 0 },
+          { embedding: [0.2], index: 1 },
+        ],
+      });
+      await generateEmbeddings([
+        "escribe a ana.lopez@example.com hoy",
+        "copia a luis.perez@example.org",
+      ]);
+      expect(bodies).toHaveLength(1);
+      expect((JSON.parse(bodies[0]) as { input: string[] }).input).toEqual([
+        "escribe a [email] hoy",
+        "copia a [email]",
+      ]);
+    });
+
+    it("an allow-listed address is kept", async () => {
+      process.env.JME_REDACT_ALLOW_EMAILS = "owner.ops@example.com";
+      expect(
+        await sent("de Owner.Ops@example.com para ana.lopez@example.com"),
+      ).toBe("de Owner.Ops@example.com para [email]");
+    });
+
+    it("a keyword-led long number is sent as [digits]; an unlabelled 8-digit figure and a phone are kept", async () => {
+      expect(await sent("mi clabe 012180001234567897 ok")).toBe(
+        "mi clabe [digits] ok",
+      );
+      const kept = "se cargaron 12345678 filas; tel +52 1 000 000 0000";
+      expect(await sent(kept)).toBe(kept);
+    });
+
+    it("the mask runs before the cut: an address crossing the 32 000-char cut is masked, not cut open", async () => {
+      // The address starts 10 chars before the cut. Cut first, "ana.lopez@"
+      // would be sent with no domain, which the address rule cannot match.
+      const prefix = "x".repeat(31_989) + " ";
+      expect(await sent(`${prefix}ana.lopez@example.com`)).toBe(
+        `${prefix}[email]`,
+      );
+    });
+
+    it("nothing is sent when the scrub throws", async () => {
+      const fetchSpy = vi.fn();
+      vi.stubGlobal("fetch", fetchSpy);
+      db.close();
+      resetSecretRefsForTest();
+      expect(
+        await generateEmbeddings([`ana.lopez@example.com ${PROJ}`]),
+      ).toEqual([[]]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
+
   it("Jev askJev: the JSON body", async () => {
     const bodies = captureFetch({ answers: { q: { noul: 0.5 } } });
     await askJev(

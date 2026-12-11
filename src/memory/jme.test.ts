@@ -11,6 +11,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
+import { maskOthersPii } from "../lib/pii-mask.js";
 /** Fake Anthropic-shaped key assembled at runtime (a literal would trip the git secret guard). */
 const FAKE_SK = ["sk", "ant", "api03", "AbCdEf1234567890XyZabcdef"].join("-");
 const FAKE_SK_LONG = FAKE_SK + "ghij";
@@ -1450,6 +1451,30 @@ describe("JME hardening — redactForJme (A2)", () => {
   ])("leaves legit text alone: %s", async (input) => {
     const { redactForJme } = await getJme();
     expect(redactForJme(input)).toBe(input);
+  });
+
+  // Not a general property: a masked run shortens the text, so on a second
+  // pass a keyword can come within 40 chars of a later digit run
+  // (`id <40 digits> 87654321` changes again). These inputs do not.
+  it.each([
+    "mail ana.lopez@example.com hoy",
+    "CLABE 012180001234567897",
+    "member id 160656642",
+    "card 4152-3131-2345-6789 exp",
+    "doc1tA3tFpvqshigaSGDHual_BkPq2mQ2sp9aSQ6KXSzipA 12345678",
+    "the batch shipped 12345678 rows",
+    "phone +52 1 000 000 0000",
+  ])("maskOthersPii leaves redactForJme's output of %s unchanged", async (input) => {
+    const { redactForJme } = await getJme();
+    const once = redactForJme(input);
+    expect(maskOthersPii(once)).toBe(once);
+  });
+
+  it("maskOthersPii can change redactForJme's output: a shortened run brings a keyword into a later run's window", async () => {
+    const { redactForJme } = await getJme();
+    const once = redactForJme(`id ${"1".repeat(40)} 87654321`);
+    expect(once).toBe("id [digits] 87654321");
+    expect(maskOthersPii(once)).toBe("id [digits] [digits]");
   });
 
   it("a secret-bearing fact is never stored verbatim; a mostly-placeholder fact is dropped and counted", async () => {

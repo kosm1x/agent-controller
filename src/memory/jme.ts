@@ -30,6 +30,7 @@ import { scrubSecrets } from "../lib/secret-refs.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
 import { logRecall, redactSecrets } from "./recall-utility.js";
 import { REDACTION_PLACEHOLDER_SOURCE } from "../lib/redact-secrets.js";
+import { maskLabelledDigits, maskOtherEmails } from "../lib/pii-mask.js";
 import { pruneTombstones, recordTombstone, tombstoneMode, traceTombstoneSkipped } from "./tombstones.js";
 import { infer } from "../inference/adapter.js";
 import { HAIKU_MODEL_ID } from "../inference/claude-sdk.js";
@@ -850,13 +851,6 @@ const JME_PLACEHOLDER_RE = new RegExp(
 /** A fact whose text is more than this share placeholders is dropped. */
 export const REDACTED_FACT_MAX_PLACEHOLDER_SHARE = 0.4;
 
-/** A digit run ≥ 8 is redacted only after one of these words (within
- * JME_DIGITS_KEYWORD_WINDOW chars) — bare counts, phones and dates are the
- * operator's own facts (qa R2 W3). */
-const JME_DIGITS_KEYWORD_RE =
-  /(?<!\p{L})(?:id|cuenta|account|token|key|swid|cookie|clave|password|contraseña|pin|clabe|tarjeta|card)s?(?!\p{L})/iu;
-const JME_DIGITS_KEYWORD_WINDOW = 40;
-
 /**
  * redactSecrets + the shapes a personal-memory store must not keep: labelled
  * passwords, e-mail addresses (except the operator's own, listed in env
@@ -870,13 +864,7 @@ const JME_DIGITS_KEYWORD_WINDOW = 40;
  * semantics.
  */
 export function redactForJme(text: string): string {
-  const allowedEmails = new Set(
-    (process.env.JME_REDACT_ALLOW_EMAILS ?? "")
-      .split(",")
-      .map((e) => e.trim().toLowerCase())
-      .filter(Boolean),
-  );
-  return redactSecrets(text)
+  const withSecrets = redactSecrets(text)
     .replace(
       /(\b(?:password|contraseña|clave|pwd|pass(?:word)?)(?:\s*[:=]|\s+(?:es|is)\b)\s*)\S+/gi,
       "$1[secret]",
@@ -884,26 +872,19 @@ export function redactForJme(text: string): string {
     .replace(
       /\{?\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b\}?/gi,
       "[uuid]",
-    )
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (email) =>
-      allowedEmails.has(email.toLowerCase()) ? email : "[email]",
-    )
-    .replace(/\b[A-Z][AEIOUX][A-Z]{2}\d{6}[HM][A-Z]{5}[A-Z0-9]\d\b/g, "[tax-id]")
-    .replace(/(?<![\p{L}\p{N}])[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}\b/gu, "[tax-id]")
-    .replace(/\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b/g, "[card]")
-    .replace(/[A-Za-z0-9+/_=%-]{24,}/g, (run) =>
-      (/\d/.test(run) && /[A-Za-z]/.test(run)) ||
-      (run.length >= 32 && /^[A-Za-z]+$/.test(run))
-        ? "[token]"
-        : run,
-    )
-    .replace(/\d{8,}/g, (run, offset: number, whole: string) =>
-      JME_DIGITS_KEYWORD_RE.test(
-        whole.slice(Math.max(0, offset - JME_DIGITS_KEYWORD_WINDOW), offset),
-      )
-        ? "[digits]"
-        : run,
     );
+  return maskLabelledDigits(
+    maskOtherEmails(withSecrets)
+      .replace(/\b[A-Z][AEIOUX][A-Z]{2}\d{6}[HM][A-Z]{5}[A-Z0-9]\d\b/g, "[tax-id]")
+      .replace(/(?<![\p{L}\p{N}])[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}\b/gu, "[tax-id]")
+      .replace(/\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b/g, "[card]")
+      .replace(/[A-Za-z0-9+/_=%-]{24,}/g, (run) =>
+        (/\d/.test(run) && /[A-Za-z]/.test(run)) ||
+        (run.length >= 32 && /^[A-Za-z]+$/.test(run))
+          ? "[token]"
+          : run,
+      ),
+  );
 }
 
 /** True when redaction left the text mostly placeholders (nothing to keep). */

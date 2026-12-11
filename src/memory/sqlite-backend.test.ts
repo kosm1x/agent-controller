@@ -562,6 +562,49 @@ describe("SqliteMemoryBackend — recall floor (MEMORY_RECALL_FLOOR)", () => {
     }
   });
 
+  it("an address stays raw in the stored row and the word search; the embedding request carries [email]", async () => {
+    // The real embed path down to fetch: only the request body is masked.
+    const real = await vi.importActual<typeof import("./embeddings.js")>("./embeddings.js");
+    const bodies: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: { body: string }) => {
+        bodies.push(init.body);
+        return new Response(JSON.stringify({ data: [{ embedding: [1, 0, 0], index: 0 }] }), { status: 200 });
+      }),
+    );
+    const prevAllow = process.env.JME_REDACT_ALLOW_EMAILS;
+    delete process.env.JME_REDACT_ALLOW_EMAILS;
+    process.env.EMBEDDING_PROVIDER = "openai";
+    process.env.EMBEDDING_URL = "http://127.0.0.1:9/v1";
+    process.env.EMBEDDING_KEY = "test";
+    embedSpy.mockImplementation((t) => real.embed(t as string) as never);
+    try {
+      const row = "Usuario: el correo de Ana es ana.lopez@example.com";
+      await new SqliteMemoryBackend(false).retain(row, { bank: BANK });
+      await vi.waitFor(() =>
+        expect(db.prepare("SELECT COUNT(*) AS n FROM conversation_embeddings").get()).toEqual({ n: 1 }),
+      );
+      expect(db.prepare("SELECT content FROM conversations").all()).toEqual([{ content: row }]);
+      expect(
+        db.prepare("SELECT rowid FROM conversations_fts WHERE conversations_fts MATCH ?").all('"ana.lopez@example.com"'),
+      ).toHaveLength(1);
+      expect(contents(await recall("ana.lopez@example.com"))).toContain(row);
+      const inputs = bodies.map((b) => (JSON.parse(b) as { input: string[] }).input[0]);
+      expect(inputs).toContain("Usuario: el correo de Ana es [email]");
+      expect(inputs).toContain("[email]");
+      expect(bodies.join("\n")).not.toContain("ana.lopez");
+    } finally {
+      embedSpy.mockImplementation(async () => null);
+      vi.unstubAllGlobals();
+      delete process.env.EMBEDDING_PROVIDER;
+      delete process.env.EMBEDDING_URL;
+      delete process.env.EMBEDDING_KEY;
+      if (prevAllow === undefined) delete process.env.JME_REDACT_ALLOW_EMAILS;
+      else process.env.JME_REDACT_ALLOW_EMAILS = prevAllow;
+    }
+  });
+
   it("the doc-frequency count runs the FTS match as the outer loop, not the bank index", () => {
     seed(GOLDEN_BANK);
     const sqls: string[] = [];
