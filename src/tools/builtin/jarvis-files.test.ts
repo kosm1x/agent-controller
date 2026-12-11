@@ -1605,3 +1605,219 @@ DO NOT USE WHEN:
     );
   });
 });
+
+// Operator ruling 2026-12-03 (A): a run nobody attends cannot give a note a
+// class the prompt builder loads by itself, cannot change, delete or move a
+// note that has one, and cannot save a skill. Attended runs and calls outside
+// any run are unchanged.
+describe("a run nobody attends and the auto-loaded classes", () => {
+  const scheduled = new TaskExecutionContext("t-sched", false);
+  const backgroundAgent = new TaskExecutionContext("t-bgagent", true, {
+    routerRoot: true,
+    chatOrigin: true,
+    unattended: true,
+  });
+  const operatorRoot = new TaskExecutionContext("t-op", true, {
+    routerRoot: true,
+    canAskOperator: true,
+    chatOrigin: true,
+  });
+  const has = (path: string, cls: string) =>
+    `a run nobody attends cannot change ${path}: its class ${cls} is loaded automatically`;
+  const gives = (cls: string) => `a run nobody attends cannot give a note the class ${cls}`;
+  const SKILL_ERROR = "a run nobody attends cannot save a skill";
+
+  /** getFile answers from this map, keyed by the path the statement is given. */
+  const rows = (byPath: Record<string, string>) =>
+    mockGet.mockImplementation((p: unknown) =>
+      typeof p === "string" && byPath[p]
+        ? {
+            id: p,
+            path: p,
+            title: "T",
+            content: "body",
+            tags: "[]",
+            qualifier: byPath[p],
+            condition: null,
+            priority: 50,
+            related_to: "[]",
+            created_at: "",
+            updated_at: "",
+            user_edit_time: null,
+          }
+        : undefined,
+    );
+  /** Statements that would write a note row. */
+  const noteWrites = () =>
+    mockDb.prepare.mock.calls.filter((c: unknown[]) =>
+      /^\s*(INSERT|UPDATE|DELETE)\b[\s\S]*\bjarvis_files\b/.test(String(c[0])),
+    ).length;
+  const inCtx = (ctx: TaskExecutionContext | null, fn: () => Promise<string>) =>
+    ctx ? runWithExecutionContext(ctx, fn) : fn();
+
+  afterEach(() => {
+    mockGet.mockReset();
+  });
+
+  it("jarvis_file_write: a new note may not get always-read or conditional (scheduled run, background agent)", async () => {
+    for (const ctx of [scheduled, backgroundAgent]) {
+      for (const cls of ["always-read", "conditional"]) {
+        rows({});
+        const out = await inCtx(ctx, () =>
+          jarvisFileWriteTool.execute({ path: "notes/auto.md", title: "A", content: "c", qualifier: cls }),
+        );
+        expect(JSON.parse(out)).toEqual({ error: gives(cls) });
+      }
+    }
+    expect(noteWrites()).toBe(0);
+  });
+
+  it("jarvis_file_write: a note that already has an auto-loaded class is not overwritten, even as reference", async () => {
+    for (const cls of ["enforce", "always-read", "conditional"]) {
+      rows({ "notes/auto.md": cls });
+      const out = await inCtx(scheduled, () =>
+        jarvisFileWriteTool.execute({ path: "notes/auto.md", title: "A", content: "c", qualifier: "reference" }),
+      );
+      expect(JSON.parse(out)).toEqual({ error: has("notes/auto.md", cls) });
+    }
+    expect(noteWrites()).toBe(0);
+  });
+
+  it("jarvis_file_write: enforce is turned into reference first, so a new note with enforce is written", async () => {
+    rows({});
+    const out = await inCtx(scheduled, () =>
+      jarvisFileWriteTool.execute({ path: "notes/new.md", title: "N", content: "c", qualifier: "enforce" }),
+    );
+    expect(JSON.parse(out)).toMatchObject({ success: true, qualifier: "reference" });
+    expect(noteWrites()).toBeGreaterThan(0);
+  });
+
+  it("jarvis_file_write: an operator root and a call outside any run are unchanged", async () => {
+    for (const ctx of [operatorRoot, null]) {
+      rows({ "notes/auto.md": "always-read" });
+      const out = await inCtx(ctx, () =>
+        jarvisFileWriteTool.execute({ path: "notes/auto.md", title: "A", content: "c", qualifier: "conditional" }),
+      );
+      expect(JSON.parse(out)).toMatchObject({ success: true, qualifier: "conditional" });
+    }
+    expect(noteWrites()).toBeGreaterThan(0);
+  });
+
+  it("jarvis_file_write: a SKILL.md is not registered from a run nobody attends", async () => {
+    // A well-formed file too: the refusal comes before registration reads or
+    // writes any skill row.
+    const wellFormed = `---
+name: echo-skill
+description: Repite el texto que recibe.
+version: 1.0.0
+output_type: text
+trigger_examples:
+  - "Repite esto"
+  - "Dilo otra vez"
+  - "Haz eco del texto"
+tools_used:
+inputs_json: '[{"name":"text","type":"string","required":true,"description":"Texto"}]'
+tests_json: '[]'
+---
+
+# Echo
+
+## Steps
+1. Repetir el texto.`;
+    for (const ctx of [scheduled, backgroundAgent]) {
+      for (const content of ["not parsed", wellFormed]) {
+        rows({});
+        const out = await inCtx(ctx, () =>
+          jarvisFileWriteTool.execute({ path: "skills/echo-skill/SKILL.md", title: "S", content }),
+        );
+        expect(JSON.parse(out)).toEqual({ error: SKILL_ERROR });
+      }
+    }
+    expect(
+      mockDb.prepare.mock.calls.some((c: unknown[]) => /\bskills?\b|skill_versions/.test(String(c[0]))),
+    ).toBe(false);
+    expect(noteWrites()).toBe(0);
+  });
+
+  it("jarvis_file_update: appending to an always-read note, or setting conditional, is refused", async () => {
+    rows({ "notes/auto.md": "always-read" });
+    const appended = await inCtx(scheduled, () =>
+      jarvisFileUpdateTool.execute({ path: "notes/auto.md", append: "more" }),
+    );
+    expect(JSON.parse(appended)).toEqual({ error: has("notes/auto.md", "always-read") });
+    rows({ "notes/plain.md": "reference" });
+    const promoted = await inCtx(backgroundAgent, () =>
+      jarvisFileUpdateTool.execute({ path: "notes/plain.md", qualifier: "conditional" }),
+    );
+    expect(JSON.parse(promoted)).toEqual({ error: gives("conditional") });
+    expect(noteWrites()).toBe(0);
+  });
+
+  it("jarvis_file_update: an operator root may still append to an always-read note", async () => {
+    rows({ "notes/auto.md": "always-read" });
+    const out = await inCtx(operatorRoot, () =>
+      jarvisFileUpdateTool.execute({ path: "notes/auto.md", append: "more" }),
+    );
+    expect(JSON.parse(out).error).toBeUndefined();
+    expect(noteWrites()).toBeGreaterThan(0);
+  });
+
+  it("jarvis_file_delete: an enforce note is not deleted from a run nobody attends", async () => {
+    rows({ "notes/auto.md": "enforce" });
+    mockRun.mockReturnValue({ changes: 1 });
+    const out = await inCtx(scheduled, () =>
+      jarvisFileDeleteTool.execute({ path: "notes/auto.md" }),
+    );
+    expect(JSON.parse(out)).toEqual({ error: has("notes/auto.md", "enforce") });
+    expect(noteWrites()).toBe(0);
+  });
+
+  it("jarvis_file_move: neither the note moved nor the note replaced may have an auto-loaded class", async () => {
+    rows({ "notes/auto.md": "always-read", "notes/plain.md": "reference" });
+    const from = await inCtx(scheduled, () =>
+      jarvisFileMoveTool.execute({ old_path: "notes/auto.md", new_path: "notes/elsewhere.md" }),
+    );
+    expect(JSON.parse(from)).toEqual({ error: has("notes/auto.md", "always-read") });
+    const onto = await inCtx(scheduled, () =>
+      jarvisFileMoveTool.execute({ old_path: "notes/plain.md", new_path: "notes/auto.md" }),
+    );
+    expect(JSON.parse(onto)).toEqual({ error: has("notes/auto.md", "always-read") });
+    expect(noteWrites()).toBe(0);
+  });
+
+  it("jarvis_files_batch_write: the auto-loaded items are rejected, the rest are written", async () => {
+    rows({ "b.md": "conditional" });
+    const out = JSON.parse(
+      await inCtx(scheduled, () =>
+        jarvisFilesBatchWriteTool.execute({
+          files: [
+            { path: "a.md", title: "A", content: "alpha", qualifier: "always-read" },
+            { path: "b.md", title: "B", content: "beta" },
+            { path: "c.md", title: "C", content: "gamma" },
+          ],
+        }),
+      ),
+    );
+    expect(out.results[0]).toEqual({ path: "a.md", status: "rejected", error: gives("always-read") });
+    expect(out.results[1]).toEqual({ path: "b.md", status: "rejected", error: has("b.md", "conditional") });
+    expect(out.results[2].status).toBe("ok");
+  });
+
+  it("jarvis_files_batch_delete: the auto-loaded items are rejected, the rest are deleted", async () => {
+    rows({ "notes/auto.md": "always-read" });
+    const out = JSON.parse(
+      await inCtx(scheduled, () =>
+        jarvisFilesBatchDeleteTool.execute({ paths: ["notes/auto.md", "notes/plain.md"], confirmed: true }),
+      ),
+    );
+    expect(out.results[0]).toEqual({
+      path: "notes/auto.md",
+      status: "rejected",
+      error: has("notes/auto.md", "always-read"),
+    });
+    expect(out.results[1].status).not.toBe("rejected");
+    expect(
+      mockDb.prepare.mock.calls.filter((c: unknown[]) => /^\s*DELETE\b[\s\S]*\bjarvis_files\b/.test(String(c[0]))),
+    ).not.toHaveLength(0);
+  });
+});

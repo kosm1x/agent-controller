@@ -3,7 +3,9 @@
  *
  * A real in-memory database with the knowledge-base mirror in a throwaway
  * folder; the memory service is replaced by a stand-in that throws if a
- * handler tries to store anything. Only skill_list's handler is called.
+ * handler tries to store anything. skill_list's handler is called, and
+ * skill_save's in and out of a run (its memory copy is skipped for this
+ * backend).
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -18,6 +20,10 @@ import { GoogleToolSource } from "../sources/google.js";
 import { MemoryToolSource } from "../sources/memory.js";
 import { SkillsToolSource } from "../sources/skills.js";
 import { skillListTool, skillSaveTool } from "./skills.js";
+import {
+  TaskExecutionContext,
+  runWithExecutionContext,
+} from "../../inference/execution-context.js";
 
 vi.mock("../../memory/index.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../memory/index.js")>()),
@@ -419,5 +425,37 @@ describe("skill_list result", () => {
         message: "No skill matches this query.",
       });
     });
+  });
+});
+
+// Operator ruling 2026-12-03 (A): a run nobody attends cannot save a skill.
+describe("skill_save and who is running", () => {
+  const args = {
+    name: "syn_saved",
+    description: "does a thing",
+    trigger: "when asked",
+    steps: ["one"],
+    tools: ["web_search"],
+  };
+  const save = (ctx: TaskExecutionContext | null): Promise<string> =>
+    ctx ? runWithExecutionContext(ctx, () => skillSaveTool.execute(args)) : skillSaveTool.execute(args);
+  const count = (): number =>
+    (getDatabase().prepare("SELECT COUNT(*) AS n FROM skills WHERE name = 'syn_saved'").get() as { n: number }).n;
+
+  it("a scheduled run and a background agent are refused and nothing is saved", async () => {
+    for (const ctx of [
+      new TaskExecutionContext("t-sched", false),
+      new TaskExecutionContext("t-bgagent", true, { routerRoot: true, chatOrigin: true, unattended: true }),
+    ]) {
+      expect(JSON.parse(await save(ctx))).toEqual({ error: "a run nobody attends cannot save a skill" });
+    }
+    expect(count()).toBe(0);
+  });
+
+  it("an operator chat and a call outside any run save the skill", async () => {
+    const op = new TaskExecutionContext("t-op", true, { routerRoot: true, canAskOperator: true, chatOrigin: true });
+    expect(JSON.parse(await save(op)).saved).toBe(true);
+    expect(JSON.parse(await save(null)).saved).toBe(true);
+    expect(count()).toBe(1);
   });
 });

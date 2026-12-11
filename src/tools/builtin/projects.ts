@@ -20,6 +20,7 @@ import {
 } from "../../db/projects.js";
 import { getFile } from "../../db/jarvis-fs.js";
 import { upsertFromDiskWrite } from "../../db/jarvis-reindex.js";
+import { diskCopyRefusal } from "./unattended-writes.js";
 import {
   PROJECT_SLUG_RE,
   ProjectRecordError,
@@ -335,6 +336,10 @@ function updateThroughRecord(
       error: `No guardé: el cambio deja el registro ${rel} inválido (${where}).`,
     });
   }
+
+  // Only a change to the note's text is checked; row-only fields proceed.
+  const noteRefused = diskCopyRefusal(next !== recordContent ? rel : null);
+  if (noteRefused) return noteRefused;
 
   // A changed record goes through the registry upsert path (which projects
   // it); an unchanged one is projected only when its row is missing.

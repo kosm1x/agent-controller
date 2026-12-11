@@ -36,6 +36,7 @@ import { errMsg } from "../../lib/err-msg.js";
 import { currentRunTaskId } from "../rule-of-two.js";
 import { declareReadbackGate, sha8 } from "../../lib/v8-4/readback.js";
 import { recordProjectWrite } from "./project-write-count.js";
+import { diskCopyRefusal } from "./unattended-writes.js";
 
 /**
  * Left-to-right non-overlapping matches of `needle` in `hay` (the same
@@ -148,6 +149,8 @@ RULES:
       return JSON.stringify({ error: `Edit blocked: ${verdict.reason}` });
     }
     const kbRel = kbRegistryPath(resolved);
+    const noteRefused = diskCopyRefusal(kbRel);
+    if (noteRefused) return noteRefused;
     if (oldString === undefined || oldString === null)
       return JSON.stringify({ error: "old_string is required" });
     if (newString === undefined || newString === null)

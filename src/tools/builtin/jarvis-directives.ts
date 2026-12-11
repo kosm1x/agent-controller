@@ -16,6 +16,7 @@ import {
 import { getDatabase } from "../../db/index.js";
 import { nowMexIsoDate } from "../../lib/timezone.js";
 import { errMsg } from "../../lib/err-msg.js";
+import { autoLoadedRefusal } from "./unattended-writes.js";
 
 const PROPOSALS_PREFIX = "knowledge/proposals/";
 const DECISIONS_PREFIX = "logs/decisions/";
@@ -334,6 +335,8 @@ DO NOT USE WHEN:
     // Apply the change
     try {
       const existing = getFile(targetPath);
+      const classRefused = autoLoadedRefusal(targetPath, existing?.qualifier);
+      if (classRefused) return classRefused;
 
       if (changeType === "add") {
         const newContent = proposedMatch?.[1] ?? "";

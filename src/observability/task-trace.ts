@@ -172,6 +172,9 @@ export type TraceEventName =
   // stands for; shell only: targets, exit}); never a path, a file name or
   // content
   | "write.project_folder"
+  // A run nobody attends was refused a note or skill write ({reason: has_class
+  // | sets_class | skill_save | disk_copy}); never a path or a name
+  | "write.unattended_refused"
   // One call of detectImprovements finished, under the fixed task id
   // "improvement-detector" (no task row) ({hours, signal_hours: the read-back
   // window, found: candidates before the cut, handed: candidates returned,

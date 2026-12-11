@@ -11,6 +11,7 @@
 import { resolve } from "path";
 import {
   currentExecutionContext,
+  isUnattendedRun,
   type TaskExecutionContext,
 } from "../../inference/execution-context.js";
 import { emitTraceEvent } from "../../observability/task-trace.js";
@@ -88,7 +89,7 @@ function record(
       batch = OVERFLOW_BATCH;
     }
   }
-  const kind = !ctx.interactive || ctx.unattended ? "unattended" : ctx.chatOrigin ? "chat" : "other";
+  const kind = isUnattendedRun(ctx) ? "unattended" : ctx.chatOrigin ? "chat" : "other";
   emitTraceEvent({
     taskId: ctx.taskId,
     name: "write.project_folder",

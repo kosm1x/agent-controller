@@ -25,6 +25,10 @@ import {
   jarvisProposeTool,
   jarvisApplyProposalTool,
 } from "./jarvis-directives.js";
+import {
+  TaskExecutionContext,
+  runWithExecutionContext,
+} from "../../inference/execution-context.js";
 
 /** A whole-call failure: one error object, `error` its first and only key. */
 function errorText(result: string): string {
@@ -342,6 +346,28 @@ describe("jarvis_apply_proposal failures are one error object", () => {
     );
     expect(lines).toHaveLength(3);
     expect(mockAll.deleteFile).toHaveBeenCalledWith(PROPOSAL_PATH);
+  });
+
+  // Operator ruling 2026-12-03 (A): a run nobody attends cannot change a note
+  // whose class is loaded automatically; the proposal stays for later.
+  it("a run nobody attends cannot apply a proposal to an always-read note; the proposal is kept", async () => {
+    files({ content: proposalText("add") }, { ...target, qualifier: "always-read" });
+    const out = await runWithExecutionContext(
+      new TaskExecutionContext("t-sched", false),
+      () => apply("test-proposal"),
+    );
+    expect(errorText(out)).toBe(
+      "a run nobody attends cannot change directives/core.md: its class always-read is loaded automatically",
+    );
+    expectNoWrite();
+  });
+
+  it("outside any run the same proposal is applied", async () => {
+    files({ content: proposalText("add") }, { ...target, qualifier: "always-read" });
+    expect((await apply("test-proposal")).split("\n")[0]).toBe(
+      "✅ **Propuesta aplicada:** test-proposal",
+    );
+    expect(mockAll.upsertFile.mock.calls[0][0]).toBe("directives/core.md");
   });
 
   const apply = (name: unknown): Promise<string> =>

@@ -28,7 +28,11 @@ import { userFactSetTool } from "./user-facts.js";
 import { ToolRegistry } from "../registry.js";
 import { enterRunToolContext } from "../rule-of-two.js";
 import { takeWriteOutcome } from "../../lib/v8-4/numbers.js";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  TaskExecutionContext,
+  runWithExecutionContext,
+} from "../../inference/execution-context.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getFile } from "../../db/jarvis-fs.js";
@@ -1305,5 +1309,74 @@ describe("project_update — saved secrets below the cleaner's minimum length", 
       factWarned: true,
       project: [false, "created", WARN("credentials.password")],
     });
+  });
+});
+
+// Operator ruling 2026-12-03 (A): a run nobody attends cannot change a note
+// whose class is loaded automatically; project_update is refused only when it
+// would change the record note's text.
+describe("project_update in a run nobody attends, on a record with an auto-loaded class", () => {
+  let kbDir: string;
+  let prevMirror: string | undefined;
+  const REL = projectRecordRelPath("auto-proj");
+  const RECORD =
+    "# Auto Proj\n\n```json\n" +
+    JSON.stringify({ slug: "auto-proj", name: "Auto Proj", status: "active" }, null, 2) +
+    "\n```\n\nSynthetic lead paragraph.\n";
+  const scheduled = new TaskExecutionContext("t-sched", false);
+  const mirror = () => {
+    const p = join(kbDir, REL);
+    return existsSync(p) ? readFileSync(p, "utf-8") : null;
+  };
+
+  beforeEach(() => {
+    kbDir = mkdtempSync(join(tmpdir(), "mc-proj-unattended-"));
+    prevMirror = process.env.JARVIS_KB_MIRROR_DIR;
+    process.env.JARVIS_KB_MIRROR_DIR = kbDir;
+    upsertFromDiskWrite(REL, RECORD);
+    getDatabase().prepare("UPDATE jarvis_files SET qualifier = 'always-read' WHERE path = ?").run(REL);
+  });
+  afterEach(() => {
+    rmSync(kbDir, { recursive: true, force: true });
+    if (prevMirror === undefined) delete process.env.JARVIS_KB_MIRROR_DIR;
+    else process.env.JARVIS_KB_MIRROR_DIR = prevMirror;
+  });
+
+  it("a change to the note's text is refused and nothing is written", async () => {
+    const diskBefore = mirror();
+    const out = JSON.parse(
+      await runWithExecutionContext(scheduled, () =>
+        projectUpdateTool.execute({ slug: "auto-proj", status: "paused" }),
+      ),
+    );
+    expect(out).toEqual({
+      error: `a run nobody attends cannot change ${REL}: its class always-read is loaded automatically`,
+    });
+    expect(getFile(REL)!.content).toBe(RECORD);
+    expect(mirror()).toBe(diskBefore);
+    expect(getProject("auto-proj")!.status).toBe("active");
+  });
+
+  it("a change to the project row's own fields only proceeds", async () => {
+    const out = JSON.parse(
+      await runWithExecutionContext(scheduled, () =>
+        projectUpdateTool.execute({ slug: "auto-proj", commit_goal_id: "goal-x" }),
+      ),
+    );
+    expect(out.error).toBeUndefined();
+    expect(getProject("auto-proj")!.commit_goal_id).toBe("goal-x");
+    expect(getFile(REL)!.content).toBe(RECORD);
+  });
+
+  it("an attended run may change the note's text", async () => {
+    const out = JSON.parse(
+      await runWithExecutionContext(
+        new TaskExecutionContext("t-op", true, { routerRoot: true, chatOrigin: true }),
+        () => projectUpdateTool.execute({ slug: "auto-proj", status: "paused" }),
+      ),
+    );
+    expect(out.error).toBeUndefined();
+    expect(getProject("auto-proj")!.status).toBe("paused");
+    expect(String(getFile(REL)!.content)).toContain('"status": "paused"');
   });
 });

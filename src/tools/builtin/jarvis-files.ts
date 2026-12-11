@@ -27,6 +27,7 @@ import { hasExternalTag } from "../../lib/external-kb-policy.js";
 import { declareReadbackGate, sha8 } from "../../lib/v8-4/readback.js";
 import { scrubSecrets } from "../../lib/secret-refs.js";
 import { checkArtifactProvenance } from "../../lib/v8-4/provenance-gate.js";
+import { autoLoadedRefusal, skillSaveRefusal } from "./unattended-writes.js";
 import { LARGE_FILE_THRESHOLD } from "../../config/constants.js";
 import {
   isSkillFilePath,
@@ -414,6 +415,8 @@ AFTER WRITING: Report what you did — path, title, qualifier. If updating an ex
     const prior = getFile(path);
     const tagRefused = externalTagRefusal(tags, prior?.tags);
     if (tagRefused) return tagRefused;
+    const classRefused = autoLoadedRefusal(path, prior?.qualifier, qualifier);
+    if (classRefused) return classRefused;
 
     // Usability Phase 3.2: figures written to the KB need provenance.
     const priorContent = prior?.content ?? null;
@@ -429,6 +432,8 @@ AFTER WRITING: Report what you did — path, title, qualifier. If updating an ex
     let skill: SkillFileRegistrationInfo | undefined;
     let certifySkill: (() => Promise<SkillFileRegistrationInfo>) | undefined;
     if (isSkillFilePath(path, getJarvisKbRoot())) {
+      const skillRefused = skillSaveRefusal();
+      if (skillRefused) return skillRefused;
       const registration = await registerSkillFile(path, content, priorContent);
       if (!registration.ok) return JSON.stringify(registration.error);
       skill = registration.skill;
@@ -568,6 +573,8 @@ DO NOT USE WHEN:
     }
     const tagRefused = externalTagRefusal(tags, existing.tags);
     if (tagRefused) return tagRefused;
+    const classRefused = autoLoadedRefusal(path, existing.qualifier, qualifier);
+    if (classRefused) return classRefused;
 
     if (append) {
       const provenance = checkArtifactProvenance({
@@ -797,6 +804,8 @@ DO NOT USE WHEN:
     if (recordRefused) return JSON.stringify(recordRefused);
     const skillRefused = skillFileGuard([path], getJarvisKbRoot());
     if (skillRefused) return JSON.stringify(skillRefused);
+    const classRefused = autoLoadedRefusal(path, getFile(path)?.qualifier);
+    if (classRefused) return classRefused;
 
     // S5: Precious path protection — require confirmation for valuable KB content
     if (!confirmed) {
@@ -878,6 +887,11 @@ DO NOT USE WHEN:
     if (recordRefused) return JSON.stringify(recordRefused);
     const skillRefused = skillFileGuard([oldPath, newPath], getJarvisKbRoot());
     if (skillRefused) return JSON.stringify(skillRefused);
+    // The note moved and the note it would replace.
+    const classRefused =
+      autoLoadedRefusal(oldPath, getFile(oldPath)?.qualifier) ??
+      autoLoadedRefusal(newPath, getFile(newPath)?.qualifier);
+    if (classRefused) return classRefused;
 
     const moved = moveFile(oldPath, newPath);
     if (!moved) {
@@ -1211,6 +1225,16 @@ RESPONSE SHAPE: {success, total, ok, errors, results: [{path, status, error?}, .
           errors++;
           continue;
         }
+        const classRefused = autoLoadedRefusal(path, prior?.qualifier, qualifier);
+        if (classRefused) {
+          results.push({
+            path,
+            status: "rejected",
+            error: (JSON.parse(classRefused) as { error: string }).error,
+          });
+          errors++;
+          continue;
+        }
         const provenance = checkArtifactProvenance({
           tool: "jarvis_files_batch_write",
           artifact: `kb:${path}`,
@@ -1396,6 +1420,16 @@ RESPONSE SHAPE: {success, total, ok, not_found, errors, results: [{path, status,
         continue;
       }
       try {
+        const classRefused = autoLoadedRefusal(p, getFile(p)?.qualifier);
+        if (classRefused) {
+          results.push({
+            path: p,
+            status: "rejected",
+            error: (JSON.parse(classRefused) as { error: string }).error,
+          });
+          errors++;
+          continue;
+        }
         const deleted = deleteFile(p);
         if (deleted) {
           results.push({ path: p, status: "ok" });

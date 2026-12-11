@@ -12,6 +12,7 @@ import type { Tool } from "../types.js";
 import { saveSkill, listSkills, type SkillRow } from "../../db/skills.js";
 import { getMemoryService } from "../../memory/index.js";
 import { unversionedSkillNote } from "../../skills/kb-file.js";
+import { skillSaveRefusal } from "./unattended-writes.js";
 
 // ---------------------------------------------------------------------------
 // skill_save
@@ -79,6 +80,8 @@ WHAT HAPPENS:
     },
   },
   async execute(args: Record<string, unknown>): Promise<string> {
+    const refused = skillSaveRefusal();
+    if (refused) return refused;
     const name = args.name as string;
     const description = args.description as string;
     const trigger = args.trigger as string;

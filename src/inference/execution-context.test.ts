@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { TaskExecutionContext, CONFIRMATION_LIST_MAX } from "./execution-context.js";
+import {
+  TaskExecutionContext,
+  CONFIRMATION_LIST_MAX,
+  inUnattendedRun,
+  isUnattendedRun,
+  runWithExecutionContext,
+} from "./execution-context.js";
 
 describe("TaskExecutionContext", () => {
   describe("destructive locks", () => {
@@ -121,5 +127,24 @@ describe("TaskExecutionContext", () => {
       expect(ctx.addPendingConfirmation("wp_delete", { id: 3 })).toBe("duplicate");
       expect(ctx.getPendingConfirmation()!.items).toHaveLength(CONFIRMATION_LIST_MAX);
     });
+  });
+});
+
+describe("isUnattendedRun / inUnattendedRun", () => {
+  const operatorChat = new TaskExecutionContext("t-op", true, { routerRoot: true, chatOrigin: true });
+  const scheduled = new TaskExecutionContext("t-sched", false);
+  const backgroundAgent = new TaskExecutionContext("t-bg", true, { unattended: true });
+
+  it("a run that is not interactive, or is marked unattended, is unattended", () => {
+    expect(isUnattendedRun(operatorChat)).toBe(false);
+    expect(isUnattendedRun(scheduled)).toBe(true);
+    expect(isUnattendedRun(backgroundAgent)).toBe(true);
+  });
+
+  it("reads the run in flight; no run context is not an unattended run", () => {
+    expect(inUnattendedRun()).toBe(false);
+    expect(runWithExecutionContext(operatorChat, () => inUnattendedRun())).toBe(false);
+    expect(runWithExecutionContext(scheduled, () => inUnattendedRun())).toBe(true);
+    expect(runWithExecutionContext(backgroundAgent, () => inUnattendedRun())).toBe(true);
   });
 });

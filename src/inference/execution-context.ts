@@ -281,6 +281,19 @@ export function currentExecutionContext(): TaskExecutionContext | undefined {
   return executionContextStore.getStore();
 }
 
+/** A run nobody attends: not interactive, or marked unattended. */
+export function isUnattendedRun(
+  ctx: Pick<TaskExecutionContext, "interactive" | "unattended">,
+): boolean {
+  return !ctx.interactive || ctx.unattended;
+}
+
+/** Whether the run in flight is one nobody attends; false outside any run. */
+export function inUnattendedRun(): boolean {
+  const ctx = currentExecutionContext();
+  return ctx !== undefined && isUnattendedRun(ctx);
+}
+
 /** Run `fn` outside any execution context (paired with `outsideRunToolContext`). */
 export function exitExecutionContext<T>(fn: () => T): T {
   return executionContextStore.exit(fn);
