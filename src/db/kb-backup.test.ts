@@ -865,22 +865,22 @@ describe("restoreKbFromRemote — every fetched row goes through upsertFile", ()
 
     expect({
       result,
-      nineColumns: url.includes(
-        "select=path,title,content,tags,qualifier,priority,updated_at,condition,related_to&",
+      tenColumns: url.includes(
+        "select=path,title,content,tags,qualifier,priority,updated_at,synced_at,condition,related_to&",
       ),
       condition: c[6] === "alpha",
       related: JSON.stringify(c[7]) === '["notes/x.md"]',
       localNotRead: mockGetFile.mock.calls.length === 0,
     }).toEqual({
       result: { restored: 1, errors: 0 },
-      nineColumns: true,
+      tenColumns: true,
       condition: true,
       related: true,
       localNotRead: true,
     });
   });
 
-  it("without the detail columns it selects today's seven and every row keeps the local note's two", async () => {
+  it("without the detail columns it selects the eight base columns and every row keeps the local note's two", async () => {
     process.env.COMMIT_DB_KEY = "test-key";
     vi.spyOn(console, "log").mockImplementation(() => {});
     mockGetFile.mockImplementation((path: string) =>
@@ -897,11 +897,11 @@ describe("restoreKbFromRemote — every fetched row goes through upsertFile", ()
 
     expect({
       result,
-      sevenColumns: url.includes(
-        "select=path,title,content,tags,qualifier,priority,updated_at&",
+      eightColumns: url.includes(
+        "select=path,title,content,tags,qualifier,priority,updated_at,synced_at&",
       ),
       kept,
-    }).toEqual({ result: { restored: 2, errors: 0 }, sevenColumns: true, kept: true });
+    }).toEqual({ result: { restored: 2, errors: 0 }, eightColumns: true, kept: true });
   });
 
   it("an old row (related list null or absent) keeps the local note's two; with no local note it writes none", async () => {

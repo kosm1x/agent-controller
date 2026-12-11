@@ -66,6 +66,7 @@ export type BackupRow = {
   qualifier: string;
   priority: number;
   updated_at?: string | null;
+  synced_at?: string | null;
   condition?: string | null;
   related_to?: string | null;
 };
@@ -89,7 +90,7 @@ function withoutDetails(row: Record<string, unknown>): Record<string, unknown> {
   return copy;
 }
 
-const BASE_COLUMNS = "path,title,content,tags,qualifier,priority,updated_at";
+const BASE_COLUMNS = "path,title,content,tags,qualifier,priority,updated_at,synced_at";
 const DETAIL_COLUMNS = `${BASE_COLUMNS},condition,related_to`;
 
 /**

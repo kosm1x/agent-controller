@@ -115,6 +115,14 @@ import { copyName, main, type MainDeps } from "./kb-restore.js";
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TEMPLATE = join(fx.dbDir, "template.db");
 const NOW = new Date("2031-02-03T04:05:06.789Z");
+// The write date of the newest backup run in the fixtures, and a date `min` minutes before it.
+const RUN_AT = "2031-01-01T00:00:00.000Z";
+const at = (min: number): string => new Date(Date.parse(RUN_AT) - min * 60_000).toISOString();
+// The span of one backup run, and a date `ms` milliseconds before the newest run's date.
+const WINDOW_MS = 6 * 60 * 60_000;
+const ago = (ms: number): string => new Date(Date.parse(RUN_AT) - ms).toISOString();
+// A database file that does not exist, for the argument cases.
+const NO_DB = join(fx.dbDir, "no-such.db");
 
 // Synthetic fixture text; none of it may reach a printed line.
 const FIXTURE_TEXT = [
@@ -126,6 +134,9 @@ const FIXTURE_TEXT = [
   "fx/local-only.md",
   "fx/y.md",
   "fx/z.md",
+  "fx/older.md",
+  "fx/missing",
+  "fx/b",
   "title-",
   "content-",
   "cond-",
@@ -158,6 +169,7 @@ function backupRow(
     qualifier: "reference",
     priority: 5,
     updated_at: "2030-01-01T00:00:00+00:00",
+    synced_at: RUN_AT,
     ...(details ?? {}),
   };
 }
@@ -216,6 +228,16 @@ function snapshot(path: string): { version: unknown; notes: unknown; readonly: b
 
 const COPY_STAYS = (code: string): string =>
   `[kb-restore] REFUSED code=${code}; no note written; the database copy stays: file=${copyName(NOW)}`;
+
+// The one line on which a run reports how the backup rows were split.
+const runLine = (
+  newest: number,
+  before: number,
+  earlier: number,
+  named: number,
+  notCompared: number,
+): string =>
+  `[kb-restore] newest_run_rows=${newest} run_before_rows=${before} earlier_rows=${earlier} named=${named} not_compared=${notCompared}`;
 
 type Run = { code: number; out: string[]; err: string[] };
 
@@ -302,10 +324,11 @@ describe("scripts/kb-restore.ts", () => {
 
     expect({
       code: r.code,
+      runLine: r.out[0] === runLine(5, 0, 0, 0, 0),
       countLine:
-        r.out[0] ===
+        r.out[1] ===
         "[kb-restore] mode=dry-run detail_columns=yes backup_rows=5 would_create=1 would_change=2 would_leave=1 local_not_in_backup=1 rows_without_details=1 unreadable=1",
-      dryLine: r.out[1] === "[kb-restore] dry run: nothing written; pass --apply to write",
+      dryLine: r.out[2] === "[kb-restore] dry run: nothing written; pass --apply to write",
       lines: r.out.length + r.err.length,
       reads: mockRead.mock.calls.length,
       writes: fx.writes.n,
@@ -316,9 +339,10 @@ describe("scripts/kb-restore.ts", () => {
       noFixtureText: noFixtureText(r),
     }).toEqual({
       code: 0,
+      runLine: true,
       countLine: true,
       dryLine: true,
-      lines: 2,
+      lines: 3,
       reads: 1,
       writes: 0,
       writableOpens: 0,
@@ -337,10 +361,11 @@ describe("scripts/kb-restore.ts", () => {
 
     expect({
       code: r.code,
+      runLine: r.out[0] === runLine(1, 0, 0, 0, 0),
       countLine:
-        r.out[0] ===
+        r.out[1] ===
         "[kb-restore] mode=dry-run detail_columns=no backup_rows=1 would_create=0 would_change=0 would_leave=1 local_not_in_backup=3 rows_without_details=1 unreadable=0",
-    }).toEqual({ code: 0, countLine: true });
+    }).toEqual({ code: 0, runLine: true, countLine: true });
   });
 
   it("a real run whose backup holds an unreadable row writes the create and change rows, keeps an old row's details, regenerates the index note and exits 1", async () => {
@@ -374,18 +399,20 @@ describe("scripts/kb-restore.ts", () => {
 
     expect({
       code: r.code,
+      runLine: r.out[0] === runLine(5, 0, 0, 0, 0),
       planLine:
-        r.out[0] ===
+        r.out[1] ===
         "[kb-restore] mode=plan detail_columns=yes backup_rows=5 would_create=1 would_change=2 would_leave=1 local_not_in_backup=1 rows_without_details=1 unreadable=1",
-      copyLine: r.out[1] === `[kb-restore] copy=taken file=${name}`,
+      copyLine: r.out[2] === `[kb-restore] copy=taken file=${name}`,
       noticeLine:
-        r.out[2] ===
+        r.out[3] ===
         "[kb-restore] each written note is also sent again to the search copy and the companion copy, one call each per note",
       prompt: prompt === '[kb-restore] type "restore 3" to write 3 notes: ',
       afterLine:
-        r.out[3] ===
+        r.out[4] ===
         "[kb-restore] mode=after detail_columns=yes backup_rows=5 would_create=0 would_change=0 would_leave=4 local_not_in_backup=1 rows_without_details=1 unreadable=1",
-      totals: r.out[4] === "[kb-restore] created=1 changed=2 errors=0",
+      totals: r.out[5] === "[kb-restore] created=1 changed=2 errors=0",
+      lines: r.out.length,
       writes: fx.writes.n,
       writableOpens: fx.inits.n,
       noIndexBefore: indexBefore === null,
@@ -407,12 +434,14 @@ describe("scripts/kb-restore.ts", () => {
       noErrLines: r.err.length,
     }).toEqual({
       code: 1,
+      runLine: true,
       planLine: true,
       copyLine: true,
       noticeLine: true,
       prompt: true,
       afterLine: true,
       totals: true,
+      lines: 6,
       writes: 3,
       writableOpens: 1,
       noIndexBefore: true,
@@ -493,13 +522,13 @@ describe("scripts/kb-restore.ts", () => {
 
     expect({
       dryLine:
-        dry.out[0] ===
+        dry.out[1] ===
         "[kb-restore] mode=dry-run detail_columns=yes backup_rows=5 would_create=1 would_change=2 would_leave=2 local_not_in_backup=1 rows_without_details=1 unreadable=0",
       code: r.code,
       afterLine:
-        r.out[3] ===
+        r.out[4] ===
         "[kb-restore] mode=after detail_columns=yes backup_rows=5 would_create=0 would_change=0 would_leave=5 local_not_in_backup=1 rows_without_details=1 unreadable=0",
-      totals: r.out[4] === "[kb-restore] created=1 changed=2 errors=0",
+      totals: r.out[5] === "[kb-restore] created=1 changed=2 errors=0",
       writes: fx.writes.n,
       indexNotFromBackup: index !== null && index.content !== "content-index-from-backup",
       noFixtureText: noFixtureText(r) && noFixtureText(dry),
@@ -511,6 +540,380 @@ describe("scripts/kb-restore.ts", () => {
       writes: 3,
       indexNotFromBackup: true,
       noFixtureText: true,
+    });
+  });
+
+  // The four rows of one newest run, a row one day older, and `n` rows of a run one
+  // day older than the newest; neither older kind is a local note.
+  const NEWEST = BACKUP.slice(0, 4);
+  const OLDER: BackupRow = {
+    ...backupRow("fx/older.md", "content-older", { condition: null, related_to: "[]" }),
+    synced_at: at(24 * 60),
+  };
+  const runBefore = (n: number): BackupRow[] =>
+    Array.from({ length: n }, (_, i) => ({
+      ...backupRow(`fx/b${i}.md`, "content-b", { condition: null, related_to: "[]" }),
+      synced_at: at(24 * 60),
+    }));
+  // The dry-run count line when the four newest rows are compared.
+  const NEWEST_DRY =
+    "[kb-restore] mode=dry-run detail_columns=yes backup_rows=5 would_create=1 would_change=2 would_leave=1 local_not_in_backup=1 rows_without_details=1 unreadable=0";
+  const GUARD_LINE =
+    "[kb-restore] the run before the newest holds more rows than the limit; rerun with --run-before take or --run-before leave";
+
+  it("by default only the newest run's rows are compared and written; an older row is counted on the run line", async () => {
+    const c = freshCase();
+    mockRead.mockResolvedValue(withDetails([...NEWEST, OLDER]));
+
+    const dry = await run(["--db", c.db]);
+    const r = await run(["--db", c.db, "--apply"], {
+      backupsDir: c.backups,
+      readLine: async () => "restore 3",
+    });
+    openDatabaseReadOnly(c.db);
+    const older = getFile("fx/older.md");
+    closeDatabase();
+
+    expect({
+      runLine: dry.out[0] === runLine(4, 1, 0, 0, 1),
+      countLine: dry.out[1] === NEWEST_DRY,
+      code: r.code,
+      afterLine:
+        r.out[4] ===
+        "[kb-restore] mode=after detail_columns=yes backup_rows=5 would_create=0 would_change=0 would_leave=4 local_not_in_backup=1 rows_without_details=1 unreadable=0",
+      writes: fx.writes.n,
+      olderNotWritten: older === null,
+      noFixtureText: noFixtureText(r) && noFixtureText(dry),
+    }).toEqual({
+      runLine: true,
+      countLine: true,
+      code: 0,
+      afterLine: true,
+      writes: 3,
+      olderNotWritten: true,
+      noFixtureText: true,
+    });
+  });
+
+  it("a path named with --path is compared and written as well as the newest run", async () => {
+    const c = freshCase();
+    mockRead.mockResolvedValue(withDetails([...NEWEST, OLDER]));
+
+    const dry = await run(["--db", c.db, "--path", "fx/older.md"]);
+    const r = await run(["--db", c.db, "--path", "fx/older.md", "--apply"], {
+      backupsDir: c.backups,
+      readLine: async () => "restore 4",
+    });
+    openDatabaseReadOnly(c.db);
+    const older = getFile("fx/older.md");
+    closeDatabase();
+
+    expect({
+      runLine: dry.out[0] === runLine(4, 1, 0, 1, 0),
+      countLine:
+        dry.out[1] ===
+        "[kb-restore] mode=dry-run detail_columns=yes backup_rows=5 would_create=2 would_change=2 would_leave=1 local_not_in_backup=1 rows_without_details=1 unreadable=0",
+      code: r.code,
+      writes: fx.writes.n,
+      olderWritten: older?.content === "content-older",
+      noFixtureText: noFixtureText(r) && noFixtureText(dry),
+    }).toEqual({
+      runLine: true,
+      countLine: true,
+      code: 0,
+      writes: 4,
+      olderWritten: true,
+      noFixtureText: true,
+    });
+  });
+
+  it("named paths not in the backup refuse before the copy, print their count and never a path", async () => {
+    const c = freshCase();
+    mockRead.mockResolvedValue(withDetails([...NEWEST, OLDER]));
+    const before = { db: sha(c.db), mirror: listing(fx.mirror), backups: listing(c.backups) };
+
+    const r = await run(
+      [
+        "--db", c.db,
+        "--path", "fx/missing.md",
+        "--path", "fx/older.md",
+        "--path", "fx/missing-2.md",
+        "--apply",
+      ],
+      { backupsDir: c.backups, readLine: async () => "restore 4" },
+    );
+
+    expect({
+      code: r.code,
+      outLine: r.out.length === 1 && r.out[0] === "[kb-restore] named=3 named_not_in_backup=2",
+      errLine:
+        r.err.length === 1 &&
+        r.err[0] === "[kb-restore] REFUSED code=NAMED_PATH_NOT_IN_BACKUP; nothing written",
+      writes: fx.writes.n,
+      writableOpens: fx.inits.n,
+      dbSame: sha(c.db) === before.db,
+      mirrorSame: listing(fx.mirror) === before.mirror,
+      noCopy: listing(c.backups) === before.backups,
+      noFixtureText: noFixtureText(r),
+    }).toEqual({
+      code: 2,
+      outLine: true,
+      errLine: true,
+      writes: 0,
+      writableOpens: 0,
+      dbSame: true,
+      mirrorSame: true,
+      noCopy: true,
+      noFixtureText: true,
+    });
+  });
+
+  it.each<[number, number, string[], string[]]>([
+    [40, 0, [runLine(4, 40, 0, 0, 40)], []],
+    [
+      41,
+      2,
+      [runLine(4, 41, 0, 0, 41), GUARD_LINE],
+      ["[kb-restore] REFUSED code=NEWEST_RUN_UNCLEAR; nothing written"],
+    ],
+  ])("a run before the newest of %i rows, without --run-before, exits %i", async (n, code, out, err) => {
+    const c = freshCase();
+    mockRead.mockResolvedValue(withDetails([...NEWEST, ...runBefore(n)]));
+
+    const r = await run(["--db", c.db]);
+
+    expect({
+      code: r.code,
+      out: r.out.slice(0, out.length),
+      lines: r.out.length,
+      err: r.err,
+      writes: fx.writes.n,
+      noFixtureText: noFixtureText(r),
+    }).toEqual({ code, out, lines: code === 0 ? 3 : 2, err, writes: 0, noFixtureText: true });
+  });
+
+  it("--run-before leave skips the limit: the run before is not compared and none of it is written", async () => {
+    const c = freshCase();
+    mockRead.mockResolvedValue(withDetails([...NEWEST, ...runBefore(41)]));
+
+    const r = await run(["--db", c.db, "--run-before", "leave", "--apply"], {
+      backupsDir: c.backups,
+      readLine: async () => "restore 3",
+    });
+    openDatabaseReadOnly(c.db);
+    const written = runBefore(41).filter((row) => getFile(row.path) !== null).length;
+    closeDatabase();
+
+    expect({
+      code: r.code,
+      runLine: r.out[0] === runLine(4, 41, 0, 0, 41),
+      writes: fx.writes.n,
+      runBeforeWritten: written,
+      errLines: r.err.length,
+      noFixtureText: noFixtureText(r),
+    }).toEqual({
+      code: 0,
+      runLine: true,
+      writes: 3,
+      runBeforeWritten: 0,
+      errLines: 0,
+      noFixtureText: true,
+    });
+  });
+
+  it("--run-before take compares the run before as well: all its rows are written and none is left out", async () => {
+    const c = freshCase();
+    mockRead.mockResolvedValue(withDetails([...NEWEST, ...runBefore(41)]));
+
+    const r = await run(["--db", c.db, "--run-before", "take", "--apply"], {
+      backupsDir: c.backups,
+      readLine: async () => "restore 44",
+    });
+    openDatabaseReadOnly(c.db);
+    const written = runBefore(41).filter((row) => getFile(row.path) !== null).length;
+    closeDatabase();
+
+    expect({
+      code: r.code,
+      runLine: r.out[0] === runLine(4, 41, 0, 0, 0),
+      writes: fx.writes.n,
+      runBeforeWritten: written,
+      errLines: r.err.length,
+      noFixtureText: noFixtureText(r),
+    }).toEqual({
+      code: 0,
+      runLine: true,
+      writes: 44,
+      runBeforeWritten: 41,
+      errLines: 0,
+      noFixtureText: true,
+    });
+  });
+
+  const DAY_MS = 24 * 60 * 60_000;
+  it.each<[string, BackupRow[], string]>([
+    [
+      "a row six hours before the newest date is in the newest run, one a millisecond earlier is in the run before",
+      [
+        NEWEST[0]!,
+        { ...NEWEST[1]!, synced_at: ago(WINDOW_MS) },
+        NEWEST[2]!,
+        NEWEST[3]!,
+        { ...OLDER, synced_at: ago(WINDOW_MS + 1) },
+      ],
+      runLine(4, 1, 0, 0, 1),
+    ],
+    [
+      "a row six hours before the newest date among the rest is in the run before, one a millisecond earlier is earlier",
+      [
+        ...NEWEST,
+        ...runBefore(3).map((row, i) => ({
+          ...row,
+          synced_at: ago(DAY_MS + [0, WINDOW_MS, WINDOW_MS + 1][i]!),
+        })),
+      ],
+      runLine(4, 2, 1, 0, 3),
+    ],
+  ])("the run window: %s", async (_label, rows, line) => {
+    const c = freshCase();
+    mockRead.mockResolvedValue(withDetails(rows));
+
+    const r = await run(["--db", c.db]);
+
+    expect({ code: r.code, runLine: r.out[0], errLines: r.err.length }).toEqual({
+      code: 0,
+      runLine: line,
+      errLines: 0,
+    });
+  });
+
+  it("a pause inside one run does not split it", async () => {
+    const c = freshCase();
+    const rows = [
+      { ...NEWEST[0]!, synced_at: at(0) },
+      { ...NEWEST[1]!, synced_at: at(11) },
+      { ...NEWEST[2]!, synced_at: at(25) },
+      OLDER,
+    ];
+    mockRead.mockResolvedValue(withDetails(rows));
+
+    const r = await run(["--db", c.db]);
+
+    expect({ code: r.code, out: r.out.slice(0, 2) }).toEqual({
+      code: 0,
+      out: [
+        runLine(3, 1, 0, 0, 1),
+        "[kb-restore] mode=dry-run detail_columns=yes backup_rows=4 would_create=1 would_change=1 would_leave=1 local_not_in_backup=2 rows_without_details=0 unreadable=0",
+      ],
+    });
+  });
+
+  it("rows older than the run before are counted as earlier and never compared, even with --run-before take", async () => {
+    const c = freshCase();
+    const earlier = runBefore(41).map((row) => ({ ...row, synced_at: at(48 * 60) }));
+    mockRead.mockResolvedValue(withDetails([...NEWEST, OLDER, ...earlier]));
+
+    const dry = await run(["--db", c.db]);
+    const r = await run(["--db", c.db, "--run-before", "take", "--apply"], {
+      backupsDir: c.backups,
+      readLine: async () => "restore 4",
+    });
+    openDatabaseReadOnly(c.db);
+    const older = getFile("fx/older.md");
+    const earlierWritten = earlier.filter((row) => getFile(row.path) !== null).length;
+    closeDatabase();
+
+    expect({
+      dryCode: dry.code,
+      dryRunLine: dry.out[0],
+      dryErr: dry.err,
+      code: r.code,
+      runLine: r.out[0],
+      writes: fx.writes.n,
+      olderWritten: older?.content === "content-older",
+      earlierWritten,
+      errLines: r.err.length,
+      noFixtureText: noFixtureText(r) && noFixtureText(dry),
+    }).toEqual({
+      dryCode: 0,
+      dryRunLine: runLine(4, 1, 41, 0, 42),
+      dryErr: [],
+      code: 0,
+      runLine: runLine(4, 1, 41, 0, 41),
+      writes: 4,
+      olderWritten: true,
+      earlierWritten: 0,
+      errLines: 0,
+      noFixtureText: true,
+    });
+  });
+
+  it("a local note whose only backup row is not compared still counts as in the backup", async () => {
+    const c = freshCase();
+    const localOld: BackupRow = {
+      ...backupRow("fx/local-only.md", "content-local-2", { condition: null, related_to: "[]" }),
+      synced_at: at(24 * 60),
+    };
+    mockRead.mockResolvedValue(withDetails([...NEWEST, localOld]));
+
+    const r = await run(["--db", c.db]);
+
+    expect({ code: r.code, out: r.out.slice(0, 2) }).toEqual({
+      code: 0,
+      out: [
+        runLine(4, 1, 0, 0, 1),
+        "[kb-restore] mode=dry-run detail_columns=yes backup_rows=5 would_create=1 would_change=2 would_leave=1 local_not_in_backup=0 rows_without_details=1 unreadable=0",
+      ],
+    });
+  });
+
+  it.each<[string, BackupRow[], string[], string[], number]>([
+    [
+      "no row has a date",
+      NEWEST.map((row) => ({ ...row, synced_at: null })),
+      [],
+      ["[kb-restore] REFUSED code=NO_RUN_DATES; nothing written"],
+      2,
+    ],
+    ["one row has no date", [...NEWEST, { ...OLDER, synced_at: null }], [runLine(4, 0, 1, 0, 1), NEWEST_DRY], [], 0],
+    [
+      "one row has an unreadable date",
+      [...NEWEST, { ...OLDER, synced_at: "not-a-date" }],
+      [runLine(4, 0, 1, 0, 1), NEWEST_DRY],
+      [],
+      0,
+    ],
+  ])("write dates: when %s", async (_label, rows, out, err, code) => {
+    const c = freshCase();
+    mockRead.mockResolvedValue(withDetails(rows));
+
+    const r = await run(["--db", c.db]);
+
+    expect({
+      code: r.code,
+      out: r.out.slice(0, 2),
+      err: r.err,
+      writes: fx.writes.n,
+    }).toEqual({ code, out, err, writes: 0 });
+  });
+
+  it("an empty backup prints zero counts and exits 0", async () => {
+    const c = freshCase();
+    mockRead.mockResolvedValue({ rows: [], detailColumns: true });
+
+    const r = await run(["--db", c.db]);
+
+    expect({
+      code: r.code,
+      out: r.out.slice(0, 2),
+      errLines: r.err.length,
+    }).toEqual({
+      code: 0,
+      out: [
+        runLine(0, 0, 0, 0, 0),
+        "[kb-restore] mode=dry-run detail_columns=yes backup_rows=0 would_create=0 would_change=0 would_leave=0 local_not_in_backup=4 rows_without_details=0 unreadable=0",
+      ],
+      errLines: 0,
     });
   });
 
@@ -604,6 +1007,11 @@ describe("scripts/kb-restore.ts", () => {
     ["an empty --db value", ["--db", ""], "[kb-restore] missing value for --db"],
     ["an unknown flag", ["--db", "x.db", "--force"], "[kb-restore] unexpected argument: --force"],
     ["a flag with a value glued on", ["--db=fx/secret.db"], "[kb-restore] unexpected argument: --db"],
+    ["a --path without a value", ["--db", NO_DB, "--path"], "[kb-restore] missing value for --path"],
+    ["an empty --path value", ["--db", NO_DB, "--path", ""], "[kb-restore] missing value for --path"],
+    ["a --run-before without a value", ["--db", NO_DB, "--run-before"], "[kb-restore] missing or unknown value for --run-before"],
+    ["an unknown --run-before word", ["--db", NO_DB, "--run-before", "keep"], "[kb-restore] missing or unknown value for --run-before"],
+    ["a --run-before given twice", ["--db", NO_DB, "--run-before", "take", "--run-before", "take"], "[kb-restore] unexpected argument: --run-before"],
   ])("refuses %s before reading anything", async (_label, argv, line) => {
     const r = await run(argv as string[]);
 
