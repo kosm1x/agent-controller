@@ -1,17 +1,19 @@
 /**
  * CCP7: Memory Consolidation Cycle — 4-phase overnight process.
  *
- * Reduces memory noise by pruning stale, low-tier entries.
+ * Reduces memory noise by removing exact copies and pruning aged entries of
+ * every tier below verified (tier 1).
  * Runs after overnight tuning (2:36 AM Tue/Thu/Sat).
  *
  * Phases:
  * 1. Orient — count entries by bank/tier/age
- * 2. Gather — find stale candidates (tier 3-4, old)
+ * 2. Gather — find stale candidates (tier 2-4, old)
  * 3. Consolidate — remove exact copies (same bank + same whole content)
  * 4. Prune — delete aged-out entries (no VACUUM — it stalls the event loop)
  *
  * Safety: trust_tier 1 is the most trusted tier. The age-based prune never
- * deletes tier-1 or tier-2 (verified/inferred). The duplicate phase deletes,
+ * deletes tier-1 (verified); tier-2 (inferred) goes after 365 days, tier 3
+ * after 180 and tier 4 after 60. The duplicate phase deletes,
  * in any tier, rows of the same bank whose whole content is identical,
  * keeping the most trusted, newest one.
  * Never deletes bank="mc-system" (directives).
@@ -24,6 +26,7 @@ import { clearVectorCache } from "./sqlite-backend.js";
 const PRUNE_AGE: Record<number, number> = {
   4: 60, // unverified: prune after 60 days
   3: 180, // provisional: prune after 180 days
+  2: 365, // inferred: prune after 365 days
 };
 
 /** Protected banks — never pruned. */
@@ -93,7 +96,8 @@ function consolidateDuplicates(): number {
 /**
  * Phase 4: Prune — delete aged-out entries by tier.
  * Tier 4 (unverified): > 60 days. Tier 3 (provisional): > 180 days.
- * Never touches tier 1-2. Never touches protected banks.
+ * Tier 2 (inferred): > 365 days. Never touches tier 1. Never touches
+ * protected banks.
  */
 function pruneStale(): number {
   const db = getDatabase();
@@ -145,19 +149,28 @@ export async function runConsolidation(): Promise<ConsolidationReport> {
     );
   }
 
-  // Count stale candidates (for reporting — before prune). Same protected-bank
-  // exclusion as the prune, so the figure is what the prune can act on.
+  // Count stale candidates (for reporting — before prune). Built from
+  // PRUNE_AGE with the prune's date rule and protected-bank exclusion, so the
+  // figure is what the prune can act on.
   const db = getDatabase();
+  const staleRules = Object.entries(PRUNE_AGE);
+  const staleWhere = staleRules
+    .map(
+      () => "(trust_tier = ? AND created_at < datetime('now', '-' || ? || ' days'))",
+    )
+    .join(" OR ");
   const staleBankExclusions = [...PROTECTED_BANKS].map(() => "?").join(",");
   const staleCount = (
     db
       .prepare(
         `SELECT COUNT(*) as cnt FROM conversations
-         WHERE ((trust_tier = 4 AND created_at < datetime('now', '-60 days'))
-            OR (trust_tier = 3 AND created_at < datetime('now', '-180 days')))
+         WHERE (${staleWhere})
            AND bank NOT IN (${staleBankExclusions})`,
       )
-      .get(...PROTECTED_BANKS) as { cnt: number }
+      .get(
+        ...staleRules.flatMap(([tier, maxAgeDays]) => [Number(tier), maxAgeDays]),
+        ...PROTECTED_BANKS,
+      ) as { cnt: number }
   ).cnt;
 
   // Phase 4: Prune

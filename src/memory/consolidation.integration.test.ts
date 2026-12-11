@@ -69,7 +69,7 @@ afterEach(() => {
 });
 
 describe("runConsolidation on the real schema", () => {
-  it("keeps the newest copy of a duplicate group, prunes aged tier 3/4 rows, and drops their embeddings and FTS entries", async () => {
+  it("keeps the newest copy of a duplicate group, prunes aged tier 2/3/4 rows, and drops their embeddings and FTS entries", async () => {
     // Exact copies in an ordinary bank: same tier, the newer copy survives.
     const dupOld = seed("mc-jarvis", `${PREFIX} tokendup`, 3, 5);
     const dupNew = seed("mc-jarvis", `${PREFIX} tokendup`, 3, 3);
@@ -80,7 +80,8 @@ describe("runConsolidation on the real schema", () => {
     // The protected bank is never deduplicated.
     const sysA = seed("mc-system", `${PREFIX} tokensysa`, 3, 5);
     const sysB = seed("mc-system", `${PREFIX} tokensysb`, 3, 3);
-    // Age prune: tier 4 after 60 days, tier 3 after 180; tiers 1-2 never.
+    // Age prune: tier 4 after 60 days, tier 3 after 180, tier 2 after 365;
+    // tier 1 never.
     const t4Old = seed("mc-jarvis", "unverified tokentfourold", 4, 61);
     const t4New = seed("mc-jarvis", "unverified recent", 4, 30);
     const t3Old = seed("mc-jarvis", "provisional tokentthreeold", 3, 181);
@@ -99,21 +100,13 @@ describe("runConsolidation on the real schema", () => {
       "mc-system": 2,
     });
     expect(report.duplicatesRemoved).toBe(1);
-    expect(report.staleCandidates).toBe(2);
-    expect(report.pruned).toBe(2);
-    expect(report.remaining).toBe(9);
+    expect(report.staleCandidates).toBe(3);
+    expect(report.pruned).toBe(3);
+    expect(report.remaining).toBe(8);
     expect(ids()).toEqual(
-      [
-        dupNew,
-        near,
-        otherBank,
-        sysA,
-        sysB,
-        t4New,
-        t3New,
-        t1Old,
-        t2Old,
-      ].sort((a, b) => a - b),
+      [dupNew, near, otherBank, sysA, sysB, t4New, t3New, t1Old].sort(
+        (a, b) => a - b,
+      ),
     );
 
     // The embedding follows its deleted parent row (ON DELETE CASCADE).
@@ -234,6 +227,61 @@ describe("runConsolidation on the real schema", () => {
 
     expect(report.duplicatesRemoved).toBe(0);
     expect(ids()).toEqual([a, b, c]);
+  });
+
+  // Tier 2 expires at 365 days. Both rows sit half a day from that limit rather
+  // than on a whole day, so a limit moved by one day either way decides their
+  // fate without a seconds race between the seed and the prune.
+  it("prunes a tier-2 row older than 365 days with its embedding and FTS entry, and keeps one younger", async () => {
+    const old = seed("mc-jarvis", "inferred tokentwoold", 2, 365.5);
+    const young = seed("mc-jarvis", "inferred recent", 2, 364.5);
+    embed(old);
+    embed(young);
+
+    const report = await runConsolidation();
+
+    expect(report.pruned).toBe(1);
+    expect(ids()).toEqual([young]);
+    const embedded = (
+      getDatabase()
+        .prepare("SELECT conversation_id FROM conversation_embeddings")
+        .all() as Array<{ conversation_id: number }>
+    ).map((r) => r.conversation_id);
+    expect(embedded).toEqual([young]);
+    expect(ftsHits("tokentwoold")).toBe(0);
+  });
+
+  it("never prunes a tier-1 row, however old", async () => {
+    const verified = seed("mc-jarvis", "verified ancient", 1, 400);
+
+    const report = await runConsolidation();
+
+    expect(report.pruned).toBe(0);
+    expect(ids()).toEqual([verified]);
+  });
+
+  it("never prunes an aged tier-2 row in the protected bank", async () => {
+    const sysOld = seed("mc-system", "directive tokensystwo", 2, 400);
+    seed("mc-jarvis", "inferred tokenplaintwo", 2, 400);
+
+    const report = await runConsolidation();
+
+    expect(report.pruned).toBe(1);
+    expect(ids()).toEqual([sysOld]);
+  });
+
+  it("counts as stale candidates exactly the rows the prune removes", async () => {
+    seed("mc-jarvis", "unverified stale", 4, 61);
+    seed("mc-jarvis", "provisional stale", 3, 181);
+    seed("mc-jarvis", "inferred stale", 2, 400);
+    seed("mc-jarvis", "inferred fresh", 2, 364.5);
+    seed("mc-jarvis", "verified ancient", 1, 400);
+    seed("mc-system", "directive ancient", 2, 400);
+
+    const report = await runConsolidation();
+
+    expect(report.pruned).toBe(3);
+    expect(report.staleCandidates).toBe(report.pruned);
   });
 
   // The figure reports what the prune can act on, so the protected bank is
