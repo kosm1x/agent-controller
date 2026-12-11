@@ -14,7 +14,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { closeDatabase, getDatabase, initDatabase } from "../db/index.js";
 import { runConsolidation } from "./consolidation.js";
 
-// Rows that share these first 100 characters (and a bank) are one duplicate group.
+// A shared 100-character head. Only rows of one bank with the same whole text
+// are copies of each other; sharing this head alone does not make a copy.
 const PREFIX = "shared memory prefix ".padEnd(100, "x");
 
 function seed(
@@ -69,9 +70,9 @@ afterEach(() => {
 
 describe("runConsolidation on the real schema", () => {
   it("keeps the newest copy of a duplicate group, prunes aged tier 3/4 rows, and drops their embeddings and FTS entries", async () => {
-    // Duplicate group in an ordinary bank: same tier, the newer copy survives.
-    const dupOld = seed("mc-jarvis", `${PREFIX} tokendupold`, 3, 5);
-    const dupNew = seed("mc-jarvis", `${PREFIX} tokendupnew`, 3, 3);
+    // Exact copies in an ordinary bank: same tier, the newer copy survives.
+    const dupOld = seed("mc-jarvis", `${PREFIX} tokendup`, 3, 5);
+    const dupNew = seed("mc-jarvis", `${PREFIX} tokendup`, 3, 3);
     // Shares the first 50 characters only: a different group, never a duplicate.
     const near = seed("mc-jarvis", `${PREFIX.slice(0, 50)}different tail`, 3, 10);
     // The same 100-character prefix in another bank is its own group.
@@ -126,10 +127,9 @@ describe("runConsolidation on the real schema", () => {
     expect(embedded).toEqual([dupNew]);
 
     // The FTS delete trigger removed the deleted rows from full-text search.
-    expect(ftsHits("tokendupold")).toBe(0);
+    expect(ftsHits("tokendup")).toBe(1);
     expect(ftsHits("tokentfourold")).toBe(0);
     expect(ftsHits("tokentthreeold")).toBe(0);
-    expect(ftsHits("tokendupnew")).toBe(1);
   });
 
   it("never prunes an aged row in the protected bank", async () => {
@@ -163,20 +163,20 @@ describe("runConsolidation on the real schema", () => {
   // trust_tier 1 is the most trusted tier (schema.sql): a duplicate group keeps
   // its most trusted copy, and recency only breaks a tie between equal tiers.
   it("keeps the most trusted copy (lowest trust_tier) of a duplicate group even when it is the older one", async () => {
-    const trusted = seed("mc-jarvis", `${PREFIX} tokentrusted`, 1, 5);
-    seed("mc-jarvis", `${PREFIX} tokenuntrusted`, 4, 3);
+    const trusted = seed("mc-jarvis", `${PREFIX} tokentrust`, 1, 5);
+    seed("mc-jarvis", `${PREFIX} tokentrust`, 4, 3);
 
     const report = await runConsolidation();
 
     expect(report.duplicatesRemoved).toBe(1);
     expect(ids()).toEqual([trusted]);
-    expect(ftsHits("tokenuntrusted")).toBe(0);
+    expect(ftsHits("tokentrust")).toBe(1);
   });
 
   it("orders every tier, not only the extremes: of tier 3 (newest), 2 and 1 (oldest) copies only the tier-1 copy is left", async () => {
-    seed("mc-jarvis", `${PREFIX} tokentierthree`, 3, 2);
-    seed("mc-jarvis", `${PREFIX} tokentiertwo`, 2, 4);
-    const tierOne = seed("mc-jarvis", `${PREFIX} tokentierone`, 1, 6);
+    seed("mc-jarvis", `${PREFIX} tokentier`, 3, 2);
+    seed("mc-jarvis", `${PREFIX} tokentier`, 2, 4);
+    const tierOne = seed("mc-jarvis", `${PREFIX} tokentier`, 1, 6);
 
     const report = await runConsolidation();
 
@@ -185,13 +185,55 @@ describe("runConsolidation on the real schema", () => {
   });
 
   it("removes repeated copies in any tier: two most-trusted copies keep only the newest", async () => {
-    seed("mc-jarvis", `${PREFIX} tokenverifiedold`, 1, 5);
-    const newest = seed("mc-jarvis", `${PREFIX} tokenverifiednew`, 1, 3);
+    seed("mc-jarvis", `${PREFIX} tokenverified`, 1, 5);
+    const newest = seed("mc-jarvis", `${PREFIX} tokenverified`, 1, 3);
 
     const report = await runConsolidation();
 
     expect(report.duplicatesRemoved).toBe(1);
     expect(ids()).toEqual([newest]);
+  });
+
+  it("keeps two rows of one bank that share their first 100 characters but differ after them", async () => {
+    const a = seed("mc-jarvis", `${PREFIX} tokenheadone`, 3, 5);
+    const b = seed("mc-jarvis", `${PREFIX} tokenheadtwo`, 3, 3);
+
+    const report = await runConsolidation();
+
+    expect(report.duplicatesRemoved).toBe(0);
+    expect(ids()).toEqual([a, b]);
+  });
+
+  it("keeps exact copies that sit in different banks", async () => {
+    const a = seed("mc-jarvis", `${PREFIX} tokenbanks`, 3, 5);
+    const b = seed("mc-other", `${PREFIX} tokenbanks`, 3, 3);
+
+    const report = await runConsolidation();
+
+    expect(report.duplicatesRemoved).toBe(0);
+    expect(ids()).toEqual([a, b]);
+  });
+
+  it("keeps exact copies in the protected bank", async () => {
+    const a = seed("mc-system", `${PREFIX} tokensyscopy`, 3, 5);
+    const b = seed("mc-system", `${PREFIX} tokensyscopy`, 3, 3);
+
+    const report = await runConsolidation();
+
+    expect(report.duplicatesRemoved).toBe(0);
+    expect(ids()).toEqual([a, b]);
+  });
+
+  it("keeps rows of one bank whose text differs only in case or trailing spaces", async () => {
+    const lower = `${PREFIX} tokenstrict`;
+    const a = seed("mc-jarvis", lower, 3, 5);
+    const b = seed("mc-jarvis", lower.toUpperCase(), 3, 4);
+    const c = seed("mc-jarvis", `${lower} `, 3, 3);
+
+    const report = await runConsolidation();
+
+    expect(report.duplicatesRemoved).toBe(0);
+    expect(ids()).toEqual([a, b, c]);
   });
 
   // The figure reports what the prune can act on, so the protected bank is

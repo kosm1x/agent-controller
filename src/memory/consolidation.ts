@@ -7,12 +7,12 @@
  * Phases:
  * 1. Orient — count entries by bank/tier/age
  * 2. Gather — find stale candidates (tier 3-4, old)
- * 3. Consolidate — deduplicate similar entries (same bank+content prefix)
+ * 3. Consolidate — remove exact copies (same bank + same whole content)
  * 4. Prune — delete aged-out entries (no VACUUM — it stalls the event loop)
  *
  * Safety: trust_tier 1 is the most trusted tier. The age-based prune never
  * deletes tier-1 or tier-2 (verified/inferred). The duplicate phase deletes,
- * in any tier, rows of the same bank that share their first 100 characters,
+ * in any tier, rows of the same bank whose whole content is identical,
  * keeping the most trusted, newest one.
  * Never deletes bank="mc-system" (directives).
  */
@@ -60,18 +60,16 @@ function orient(): Record<string, number> {
 
 /**
  * Phase 2+3: Gather stale candidates and deduplicate.
- * Finds entries with same bank + first 100 chars of content (likely duplicates).
+ * Finds entries with the same bank and the same whole content (exact copies).
  * Keeps the most trusted (lowest trust_tier), then newest, copy. Deletes the rest.
  */
 function consolidateDuplicates(): number {
   const db = getDatabase();
 
-  // Single-pass windowed dedup (2026-07-05 efficiency audit): the previous
-  // per-group loop re-prepared two statements per duplicate group, and each
-  // ran a full table scan (SUBSTR(content,1,100) is non-sargable — no index
-  // helps). One windowed DELETE keeps the identical survivor per group in a
-  // single scan: 1 is the most trusted tier, so the most trusted copy (lowest
-  // trust_tier) wins, then the most recent.
+  // Single-pass windowed dedup (2026-07-05 efficiency audit): one windowed
+  // DELETE, partitioned by bank and the whole content, keeps one survivor per
+  // group of exact copies in a single scan: 1 is the most trusted tier, so the
+  // most trusted copy (lowest trust_tier) wins, then the most recent.
   const bankExclusions = [...PROTECTED_BANKS].map(() => "?").join(",");
   const result = writeWithRetry(() =>
     db
@@ -79,7 +77,7 @@ function consolidateDuplicates(): number {
         `DELETE FROM conversations WHERE id IN (
            SELECT id FROM (
              SELECT id, ROW_NUMBER() OVER (
-               PARTITION BY bank, SUBSTR(content, 1, 100)
+               PARTITION BY bank, content
                ORDER BY trust_tier ASC, created_at DESC
              ) AS rn
              FROM conversations
@@ -143,7 +141,7 @@ export async function runConsolidation(): Promise<ConsolidationReport> {
   const duplicatesRemoved = consolidateDuplicates();
   if (duplicatesRemoved > 0) {
     console.log(
-      `[consolidation] Deduplicated: ${duplicatesRemoved} near-duplicate entries removed`,
+      `[consolidation] Deduplicated: ${duplicatesRemoved} exact-copy entries removed`,
     );
   }
 
