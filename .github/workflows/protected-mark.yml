@@ -1,0 +1,111 @@
+name: protected-mark
+
+# Marks every pull request to main whose current diff touches a protected path
+# (IMMUTABLE_FILES / IMMUTABLE_PREFIXES in src/tools/builtin/immutable-core.ts):
+# the label `touches-protected` and one comment listing the paths, both kept in
+# step with each push. pull_request_target runs main's copy of this file; the
+# list (.github/protected-paths.json) and the matcher
+# (.github/scripts/protected-mark.mjs) are fetched from main through the API.
+# Nothing from the pull request is fetched as code or run. The job fails only
+# when it could not decide ("could not check"), never because a path is touched.
+# Event values reach the steps through env: only; titles, branch names and file
+# names stay in JSON files read by node.
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, unlabeled, edited]
+
+permissions: {}
+
+concurrency:
+  group: protected-mark-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  mark:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - name: fetch main's list and matcher, the pull request, its files and comments
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "::error title=protected-mark::could not check: a GitHub API call failed"' ERR
+          [[ $REPO =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error title=protected-mark::could not check: unexpected repository name"; exit 1; }
+          [[ $PR =~ ^[1-9][0-9]*$ ]] || { echo "::error title=protected-mark::could not check: pull request number is not a number"; exit 1; }
+          [ "$BASE_REF" = main ] || { echo "::error title=protected-mark::could not check: the base branch is not main"; exit 1; }
+          d="$RUNNER_TEMP/protected-mark"
+          mkdir -p "$d"
+          raw='Accept: application/vnd.github.raw+json'
+          gh api -H "$raw" "repos/$REPO/contents/.github/protected-paths.json?ref=refs/heads/$BASE_REF" > "$d/protected-paths.json"
+          gh api -H "$raw" "repos/$REPO/contents/.github/scripts/protected-mark.mjs?ref=refs/heads/$BASE_REF" > "$d/protected-mark.mjs"
+          gh api "repos/$REPO/pulls/$PR" > "$d/pr.json"
+          gh api --paginate --slurp "repos/$REPO/pulls/$PR/files?per_page=100" > "$d/files.json"
+          gh api --paginate --slurp "repos/$REPO/issues/$PR/comments?per_page=100" > "$d/comments.json"
+
+      - name: decide
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$RUNNER_TEMP/protected-mark/protected-mark.mjs" "$RUNNER_TEMP/protected-mark"
+
+      - name: label
+        env:
+          LABEL_ACTION: ${{ steps.plan.outputs.label }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "::error title=protected-mark::could not check: a GitHub API call failed"' ERR
+          name=touches-protected
+          case "$LABEL_ACTION" in
+            add)
+              if ! gh api "repos/$REPO/labels/$name" > /dev/null 2>&1; then
+                gh api -X POST "repos/$REPO/labels" -f name="$name" -f color=b60205 \
+                  -f description="Changes a path on the protected list" > /dev/null \
+                  || gh api "repos/$REPO/labels/$name" > /dev/null
+              fi
+              gh api -X POST "repos/$REPO/issues/$PR/labels" -f "labels[]=$name" > /dev/null
+              ;;
+            remove)
+              gh api -X DELETE "repos/$REPO/issues/$PR/labels/$name" > /dev/null
+              ;;
+            keep) ;;
+            *)
+              echo "::error title=protected-mark::could not check: no label decision"
+              exit 1
+              ;;
+          esac
+
+      - name: comment
+        env:
+          COMMENT_ACTION: ${{ steps.plan.outputs.comment }}
+          COMMENT_ID: ${{ steps.plan.outputs.comment_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "::error title=protected-mark::could not check: a GitHub API call failed"' ERR
+          body="$RUNNER_TEMP/protected-mark/body.md"
+          case "$COMMENT_ACTION" in
+            create)
+              gh api -X POST "repos/$REPO/issues/$PR/comments" -F "body=@$body" > /dev/null
+              ;;
+            update)
+              [[ $COMMENT_ID =~ ^[1-9][0-9]*$ ]] || { echo "::error title=protected-mark::could not check: bad comment id"; exit 1; }
+              gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" -F "body=@$body" > /dev/null
+              ;;
+            none) ;;
+            *)
+              echo "::error title=protected-mark::could not check: no comment decision"
+              exit 1
+              ;;
+          esac

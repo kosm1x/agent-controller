@@ -37,7 +37,7 @@ export const MC_GITHUB_SLUG = "kosm1x/agent-controller";
 export const MC_CHECKOUT_ROOTS: readonly string[] = [MC_PRIMARY_ROOT, MC_WORKTREE_ROOT, MC_CONTAINER_ROOT];
 
 /** Exact file paths (relative to each checkout root in MC_CHECKOUT_ROOTS). */
-const IMMUTABLE_FILES: string[] = [
+export const IMMUTABLE_FILES: string[] = [
   "src/index.ts",
   "src/optional-crons.ts", // optional scheduled jobs the entry point registers at boot
   "src/stop-sequence.ts", // ordered stop steps the entry point registers for the stop signals
@@ -129,7 +129,7 @@ const IMMUTABLE_FILES: string[] = [
 ];
 
 /** Directory prefixes (relative to each checkout root) — all files under these are immutable. */
-const IMMUTABLE_PREFIXES: string[] = [
+export const IMMUTABLE_PREFIXES: string[] = [
   "src/api/",
   "src/tools/builtin/pm-shim/",
   ".github/", // CI workflows (the merge gate)
