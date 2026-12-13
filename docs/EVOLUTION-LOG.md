@@ -4211,3 +4211,166 @@ Tool approvals expired unanswered three times (Drive upload, and Slides paste tw
 
 ### Research notes
 Still a trust-calibration phase: the agent reports its own verification gaps openly, and the main bottleneck is the approval-timeout mechanism rather than comprehension. The GoatCounter flyer tracking remains an open item across days.
+
+## 2026-12-06
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 14 |
+| Total tasks | 4538 |
+| Conversations today | 3 (telegram: 3) |
+| Streak days | 7 |
+
+### Interactions summary
+Short day with 3 Telegram exchanges. Fede asked for the agent-controller KB to be synced with the repo (a section was appended to `projects/agent-controller/history.md`), then asked Jarvis to verify an ambiguous "model login", then asked to delete the last message from memory. Mostly KB file work; no heavy tool use. The agent-controller project was the only one engaged.
+
+### What Jarvis learned
+No new patterns detected — still in cold start phase. One capability boundary surfaced: no tool deletes messages from conversation history (`memory_forget` only retracts graph facts or corrections), so Jarvis said it would ignore the message instead. The memory search for "user interactions" returned only older entries from earlier days (masviviendanomenos counters, Aura Estrategia sign-in fix), none from today.
+
+### Friction points
+- "Model login completed. Verify" had no context, so Jarvis could not verify anything and asked for clarification. The log shows no reply from Fede.
+- The request to delete the last message could not be executed as asked, because no tool supports it.
+- Two of today's log entries are cut off ("…"), so the end of those replies is unconfirmed.
+
+### Research notes
+Terse, context-light commands from Fede (e.g. "Verify") point to an expectation of shared context that Jarvis lacked. This is a candidate signal for the co-evolution paper on ambiguity handling. The streak reached 7 days.
+
+## 2026-12-07
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 48 |
+| Total tasks | 4503 |
+| Conversations today | 34 (telegram: 34) |
+| Streak days | 8 |
+
+### Interactions summary
+The day centered on TMN (azteca-tvpromo-compete): the Soriana meeting outcome, recon of Soriana Ya/Media, the Chedraui removal from the diagram (web, PNG, Slides), the approved model definition and a Caddy-hosted timeline. Evening work covered Bonafont (Docs shared read-only and an email sent to Javier) and an Ángeles cost sheet that ended as a native Google Sheet. KB reads/writes, Caddy, Google Docs/Drive/Slides and web search were the most-used tools.
+
+### What Jarvis learned
+Fede narrowed scope twice: TMN does not apply to dates like Buen Fin (3×2 multi-brand focus), and Soriana Ya is a loyalty program, not an order channel (Jarvis's earlier error). Confirmation before sharing/sending/deleting remained the working norm.
+
+### Friction points
+- 08:15 a 👎 on an over-explained reply.
+- The browser could not open the PNG, so visual checks of the diagram and timeline were unverified.
+- Jarvis proposed out-of-scope dates at 08:57.
+- The Bonafont Doc turned out empty and was rewritten.
+- The xlsx upload to Drive failed twice (bad command, then a 0-byte file); a native Google Sheet resolved it.
+
+### Research notes
+Co-evolution is visible in Fede correcting Jarvis's scope and domain assumptions, which Jarvis then recorded in the KB. Jarvis also stated plainly what it could not verify. This points to a maturing phase of working on one dominant project.
+
+## 2026-12-08
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 37 |
+| Total tasks | 4480 |
+| Conversations today | 18 (telegram: 18) |
+| Streak days | 9 |
+
+### Interactions summary
+Fede worked two fronts. The first was TMN/Soriana: a Soriana Ya recon recap and a Valentine's presentation, published as an 11-slide Google Slides deck and a public Caddy page. The second was a deep recon of The Home Depot for Atenea Estratégica, plus a theoretical adversarial exercise. Both Home Depot Docs were shared read-only and emailed to Raúl Sámano after two confirmations. Jarvis also synced the Agent-Controller and local-studio KBs. Google Docs/Slides, Drive and email tools were used most.
+
+### What Jarvis learned
+Fede corrected an assumption: Home Depot is a prospect, not a client, so the exercise was redone as a prospect Doc marked non-executable. He also wants the tuteo ("tú") register in client-facing decks. Jarvis asks for confirmation before sending email or deleting files, and Fede answers briefly ("Sí", "Excelente").
+
+### Friction points
+- `knowledge_map` does not exist in the environment, so Jarvis fell back on model knowledge.
+- The Home Depot swarm ran out of turns, and three sections had to be recovered from the saved report.
+- The Slides tool cannot edit an existing deck, so the deck was recreated for the su→tú change.
+- Sections 8–10 of the exercise Doc and the accents in the decks were not re-read or verified.
+
+### Research notes
+The user is delegating multi-step work with confirmation gates, and the agent reports what it did not verify. Memory recall returned only fragments of today's exchanges, and the day narrative was the main source. The system is past cold start, with a 9-day streak.
+
+## 2026-12-09
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 19 |
+| Total tasks | 4422 |
+| Conversations today | 8 (telegram: 8) |
+| Streak days | 10 |
+
+### Interactions summary
+Fede ran a QHHT deep dive in the morning, then spent the rest of the day on TMN and the Soriana Valentine's promotion (azteca-tvpromo-compete). That work covered a categories/manufacturers angle, a new slide 10 in the Caddy deck (now 12 slides), a KB update, and a SWOT with partner recommendations delivered as a Google Doc. Jarvis mostly used KB writes, Drive/Doc creation and Caddy site edits.
+
+### What Jarvis learned
+Fede treats the Caddy deck as internal and chose to keep the Manufacturers tab. Jarvis flagged that the link is public and the tab should be removed if the deck is shared outside TMN. He also likes facts separated from inferences in consultant-style deliverables. He closed two tasks with "Excelente".
+
+### Friction points
+None detected.
+
+### Research notes
+The day was dominated by one project (TMN), with a clear chain from research to artifact to KB record to executive deliverable. That points to a stable collaboration phase with low correction rates. Recall returned older interactions, not today's, so today's picture rests on the narrative.
+
+## 2026-12-10
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 27 |
+| Total tasks | 4425 |
+| Conversations today | 13 (telegram: 13) |
+| Streak days | 11 |
+
+### Interactions summary
+Fede worked in three blocks: stakeholder presentations (a 12-slide TMN FODA deck and the Caddy deck updated for the Super Bowl), a KB update on the Soriana San Valentín progress file, and a long evening session on The Good Life with Ángeles. That session covered the quotation review, a pending-items sheet, a comparison of study lists, and a four-level service proposal (Basal, Seguimiento, Integral, Longevidad) built as a Google Doc and a levels-by-studies matrix Sheet. He also asked about open projects (52 active) and his dreams. Google Slides, Docs, Sheets and KB writes were the main tools used.
+
+### What Jarvis learned
+Fede iterates on deliverables within one session: he asks for a first version, then asks to rebuild it on a better base. Here he asked for the Doc to be rewritten around the matrix, with a prevention vs. cure distinction. Jarvis also correctly used the current Doc after finding the goal's source Doc marked obsolete.
+
+### Friction points
+Several deliverables (slides, Sheets) were left with accents unverified, and the Caddy deck's appearance was not checked visually. Fede asked for a Doc to be written when one already existed from the previous turn, and Jarvis clarified without duplicating it. The overstock detail in the study-list comparison is truncated in the day-log.
+
+### Research notes
+Still in an active co-evolution phase, with the work moving from single-shot requests to multi-step document building on a shared Drive and KB. The recurring gap is verifying output quality (accents, rendering) before reporting it done. The memory recall for "user interactions" returned only older entries, none from today, so this entry relies on the narrative.
+
+## 2026-12-11
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 29 |
+| Total tasks | 4389 |
+| Conversations today | 17 (telegram: 17) |
+| Streak days | 12 |
+
+### Interactions summary
+Fede worked in three blocks: updating The Good Life documents (four-level sync, deleting the discarded "The Happy Life" brand-framework copy), reading and folding the Digital Boost Campaigns (V.Com) deck into the PE 2027 commercial-strategy KB file and drafting a narrated intro for the sales directors, and publishing The Williams Radar Journal W50 (commit 2a69e39, pushed, URL returns 200). Most-used tools were KB file edits, Gemini upload for the PPTX, Google Docs creation, and git push/publish scripts.
+
+### What Jarvis learned
+Fede routinely replies a short "Sí" to approve sensitive actions (delete, Gemini upload, git push), and expects Jarvis to verify that content is up to date and to correct its own notes (e.g., the 60-partner count, 63 entries minus 3 duplicates). Memory recall surfaced only older interactions (Aura Estrategia sign-out fix, TMN diagram), not today's, so the narrative is the main source for today.
+
+### Friction points
+Three approvals expired before Fede answered (delete 09:20, gemini_upload 10:37, git_push 19:51), forcing repeated "Sí". Jarvis had to correct its own partner-count note. Several files were written without being re-read, and some replies are cut off in the log, so their outcomes are unconfirmed. The Journal verifier flagged 5 discrepancies that Jarvis judged to be false positives.
+
+### Research notes
+The approval-gate pattern (explicit confirmation with expiry) is a recurring friction point worth tracking as a co-evolution signal. Fede's delegation is broad ("update everything that's missing"), and Jarvis's habit of flagging unverified work is consistent with a maturing trust calibration.
+
+## 2026-12-12
+
+### System state
+| Metric | Value |
+|--------|-------|
+| Tasks processed today | 12 |
+| Total tasks | 4344 |
+| Conversations today | 3 (telegram: 3) |
+| Streak days | 13 |
+
+### Interactions summary
+Short day centered on PE27 and the Digital Boost (Booster) Campaigns initiative, with three Telegram exchanges between 11:33 and 11:35. Fede had Jarvis record that the directors' meeting went well (tests in January, 250 MDP expected in 2027), subtract that amount from the PE27 gap (360 to 110 MDP, unverified), and then show what is in the PE 2027 sum. File reads and writes on the project KB were the main tools used.
+
+### What Jarvis learned
+The 250 MDP is the user's and team's expectation, not validated data, and Jarvis logged it that way. Fede uses terse confirmations ("Sumalo") to trigger a write of a previously discussed figure into the project README.
+
+### Friction points
+None detected. Jarvis said it had not re-read the files after writing them, so those writes are unverified.
+
+### Research notes
+Co-evolution evidence: short imperative commands now lead to multi-file KB updates, and Jarvis flags the limits of its own verification. The log supports no phase change beyond continued steady use.
