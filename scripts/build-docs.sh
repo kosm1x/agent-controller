@@ -9,6 +9,24 @@ DOCS="$ROOT/docs"
 
 mkdir -p "$OUT"
 
+# All docs/*.md sorted — safe iteration (no word-split on spaces). -xtype f
+# also lists a link to a regular file (docs/EVOLUTION-LOG.md may be one); a
+# link whose real path is outside docs/ is skipped with one line on stderr.
+DOCS_REAL="$(realpath "$DOCS")"
+DOCS_FOUND="$(find "$DOCS" -maxdepth 1 -name "*.md" -xtype f | sort)" || {
+  echo "[build-docs] listing $DOCS failed" >&2
+  exit 1
+}
+DOC_FILES=()
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  real="$(realpath "$f")"
+  case "$real" in
+    "$DOCS_REAL"/*) DOC_FILES+=("$f") ;;
+    *) echo "[build-docs] skipped $f: its real path $real is outside $DOCS_REAL" >&2 ;;
+  esac
+done <<< "$DOCS_FOUND"
+
 # ---------------------------------------------------------------------------
 # 1. llms-full.txt — concatenated project docs for LLM context
 # ---------------------------------------------------------------------------
@@ -30,8 +48,8 @@ mkdir -p "$OUT"
     fi
   done
 
-  # All docs/*.md sorted — safe iteration (no word-split on spaces)
-  find "$DOCS" -maxdepth 1 -name "*.md" -type f | sort | while IFS= read -r f; do
+  # All docs/*.md (DOC_FILES, above).
+  for f in "${DOC_FILES[@]}"; do
     name="$(basename "$f")"
     echo "================================================================================"
     echo "# FILE: docs/$name"
@@ -55,7 +73,7 @@ mkdir -p "$OUT"
   echo "- [CLAUDE.md](/docs/raw/CLAUDE.md): Development instructions, invariants, patterns"
   echo ""
   echo "## Docs"
-  find "$DOCS" -maxdepth 1 -name "*.md" -type f | sort | while IFS= read -r f; do
+  for f in "${DOC_FILES[@]}"; do
     name="$(basename "$f")"
     # Extract first H1 title; fallback to filename. || true prevents pipefail exit
     title="$(head -5 "$f" | grep "^# " | head -1 | sed 's/^# //' || true)"
@@ -67,7 +85,7 @@ mkdir -p "$OUT"
 # ---------------------------------------------------------------------------
 # 3. index.html — minimal browsable docs page (XSS-safe: uses textContent)
 # ---------------------------------------------------------------------------
-TOTAL_DOCS=$(find "$DOCS" -maxdepth 1 -name "*.md" -type f | wc -l)
+TOTAL_DOCS=${#DOC_FILES[@]}
 cat > "$OUT/index.html" << 'HTMLEOF'
 <!DOCTYPE html>
 <html lang="en">
@@ -124,7 +142,7 @@ HTMLEOF
 
 # Inject doc entries — JSON with HTML-entity-escaped titles (XSS-safe)
 echo "const docs = [" >> "$OUT/index.html"
-find "$DOCS" -maxdepth 1 -name "*.md" -type f | sort | while IFS= read -r f; do
+for f in "${DOC_FILES[@]}"; do
   name="$(basename "$f")"
   title="$(head -5 "$f" | grep "^# " | head -1 | sed 's/^# //' || true)"
   [ -z "$title" ] && title="$name"

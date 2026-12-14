@@ -14,7 +14,7 @@
  * existing, so it runs on CI too.
  */
 
-import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach, beforeEach } from "vitest";
 
 const trip = vi.hoisted(() => ({
   root: "",
@@ -162,6 +162,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs
 import { fileWriteTool, fileDeleteTool } from "./file.js";
 import { fileEditTool } from "./code-editing.js";
 import { validateShellCommand } from "./shell.js";
+import { __setRealPathResolverForTests } from "./write-boundary.js";
 
 const PRIMARY = "/root/claude/mission-control";
 const WORKTREE = "/root/claude/mission-control-jarvis";
@@ -415,6 +416,70 @@ describe("write-boundary parity — the ritual-writable log in the primary check
       expect(v.reason).toMatch(/append-only via shell_exec/);
     }
   });
+});
+
+describe("write-boundary parity — the nightly log's file in docs/evolution-log/, while the link resolves to it", () => {
+  const LOG = `${PRIMARY}/docs/evolution-log/EVOLUTION-LOG.md`;
+  beforeEach(() =>
+    __setRealPathResolverForTests((p) => (p === `${PRIMARY}/docs/EVOLUTION-LOG.md` ? LOG : p)),
+  );
+  afterEach(() => __setRealPathResolverForTests());
+
+  it("file_write passes the boundary (the plain write is the exception)", async () => {
+    expectPastBoundary(await drive("file_write", LOG));
+    trip.hits.splice(0); // stopped by the tripwire or the filesystem, never written
+  });
+
+  it("file_write of any other file in that folder is refused", async () => {
+    expectRefused(await drive("file_write", `${PRIMARY}/docs/evolution-log/${TAG}.md`), R.primary);
+  });
+
+  it("file_edit and file_delete are refused like the rest of the primary checkout", async () => {
+    expectRefused(await drive("file_edit", LOG), R.primary);
+    expectRefused(await drive("file_delete", LOG), R.primary);
+  });
+
+  it("shell_exec allows an append and refuses an overwrite", () => {
+    expect(validateShellCommand(`echo parity >> ${LOG}`)).toEqual({ allowed: true });
+    expect(validateShellCommand(`echo parity | tee -a ${LOG}`)).toEqual({ allowed: true });
+    for (const cmd of [`echo parity > ${LOG}`, `echo parity | tee ${LOG}`, `cp /dev/null ${LOG}`]) {
+      const v = validateShellCommand(cmd);
+      expect(v.allowed, cmd).toBe(false);
+      expect(v.reason).toMatch(/append-only via shell_exec/);
+    }
+  });
+});
+
+describe("write-boundary parity — the nightly log's file in docs/evolution-log/, without the link", () => {
+  const LOG = `${PRIMARY}/docs/evolution-log/EVOLUTION-LOG.md`;
+  const layouts: Array<[string, (p: string) => string]> = [
+    ["docs/EVOLUTION-LOG.md is a regular file", (p) => p],
+    [
+      "docs/EVOLUTION-LOG.md is missing",
+      (p) => {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, realpath '${p}'`), { code: "ENOENT" });
+      },
+    ],
+  ];
+  afterEach(() => __setRealPathResolverForTests());
+
+  for (const [layout, resolver] of layouts) {
+    for (const tool of TOOLS) {
+      it(`${layout}: ${tool} is refused`, async () => {
+        __setRealPathResolverForTests(resolver);
+        expectRefused(await drive(tool, LOG), R.primary);
+      });
+    }
+
+    it(`${layout}: shell_exec refuses an append`, () => {
+      __setRealPathResolverForTests(resolver);
+      for (const cmd of [`echo parity >> ${LOG}`, `echo parity | tee -a ${LOG}`]) {
+        const v = validateShellCommand(cmd);
+        expect(v.allowed, cmd).toBe(false);
+        expect(v.reason).toMatch(R.primary);
+      }
+    });
+  }
 });
 
 describe("write-boundary parity — allowed positions", () => {

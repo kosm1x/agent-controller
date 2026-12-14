@@ -11,6 +11,7 @@
  * module stays free of db imports so it never joins the db/tool import cycle.
  */
 
+import { realpathSync } from "fs";
 import { relative, resolve } from "path";
 import {
   MC_PRIMARY_ROOT,
@@ -76,8 +77,39 @@ export const SELF_IMPROVEMENT_ALLOWED: readonly string[] = [
  * Operational logs in the primary checkout that rituals append to. Only a
  * plain write may reach them (shell_exec additionally requires an append);
  * edit and delete stay refused like the rest of the primary checkout.
+ * The nightly log has two spellings: docs/EVOLUTION-LOG.md, and the file in
+ * docs/evolution-log/ that a link at the first spelling resolves to.
+ * isRitualWritableDoc decides membership.
  */
-export const RITUAL_WRITABLE_DOCS: readonly string[] = ["docs/EVOLUTION-LOG.md"];
+export const RITUAL_WRITABLE_DOCS: readonly string[] = [
+  "docs/EVOLUTION-LOG.md",
+  "docs/evolution-log/EVOLUTION-LOG.md",
+];
+
+const realPathOf = (path: string): string => realpathSync(path);
+/** Resolves a path through its links; replaced only by the test hook below. */
+let resolveRealPath = realPathOf;
+/** Test hook: replace the link resolver (no argument restores fs.realpathSync). */
+export function __setRealPathResolverForTests(fn?: (path: string) => string): void {
+  resolveRealPath = fn ?? realPathOf;
+}
+
+/**
+ * Whether `rel` (relative to the primary checkout) is a ritual-writable doc
+ * now. docs/EVOLUTION-LOG.md always is; docs/evolution-log/EVOLUTION-LOG.md
+ * is only while the link at docs/EVOLUTION-LOG.md resolves to that file.
+ * Matching is exact and case-sensitive.
+ */
+export function isRitualWritableDoc(rel: string): boolean {
+  const [log, logFile] = RITUAL_WRITABLE_DOCS;
+  if (rel === log) return true;
+  if (rel !== logFile) return false;
+  try {
+    return resolveRealPath(`${MC_PRIMARY_ROOT}${log}`) === `${MC_PRIMARY_ROOT}${logFile}`;
+  } catch {
+    return false;
+  }
+}
 
 /** Never project content, whatever the allow-list says. */
 const DENY_PREFIXES: ReadonlyArray<{ prefix: string; rule: BoundaryRule }> = [
@@ -205,7 +237,7 @@ export function checkWriteBoundary(
   // on; Jarvis's mission-control work happens in the worktree.
   if (resolved === MC_PRIMARY_ROOT.slice(0, -1) || resolved.startsWith(MC_PRIMARY_ROOT)) {
     const rel = resolved.slice(MC_PRIMARY_ROOT.length);
-    if (!(op === "write" && RITUAL_WRITABLE_DOCS.includes(rel))) {
+    if (!(op === "write" && isRitualWritableDoc(rel))) {
       return refuse(
         "primary-checkout",
         `${MC_PRIMARY_ROOT} is protected: it is the operator's checkout. Jarvis's mission-control changes go in ${MC_WORKTREE_ROOT} (jarvis_dev).`,

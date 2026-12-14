@@ -895,7 +895,7 @@ async function commitPushOpenPr(
   }
 
   try {
-    await run(["push", "-u", "origin", branch]);
+    await run(["push", "origin", branch]);
     console.log(`[jarvis_dev] action=pr pushed ${branch} to origin`);
   } catch (err) {
     const msg = safeMsg(err);

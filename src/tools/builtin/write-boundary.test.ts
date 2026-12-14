@@ -4,7 +4,7 @@
  * checkout or git is consulted (child_process is mocked to prove it).
  */
 
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
 const git = vi.hoisted(() => ({ execFileSync: vi.fn(), execSync: vi.fn(), spawnSync: vi.fn() }));
 vi.mock("child_process", async (importOriginal) => ({
@@ -18,6 +18,8 @@ import {
   DAY_LOG_MANAGED,
   RITUAL_WRITABLE_DOCS,
   SELF_IMPROVEMENT_ALLOWED,
+  __setRealPathResolverForTests,
+  isRitualWritableDoc,
   type BoundaryRule,
   type WriteOp,
 } from "./write-boundary.js";
@@ -34,7 +36,23 @@ function ruleOf(path: string, op: WriteOp): BoundaryRule | "allowed" {
   return v.allowed ? "allowed" : v.rule;
 }
 
+// The nightly log's two spellings, and the three layouts of the first one.
+const LOG_LINK = `${MC}docs/EVOLUTION-LOG.md`;
+const LOG_FILE = `${MC}docs/evolution-log/EVOLUTION-LOG.md`;
+const linkPresent = (p: string): string => (p === LOG_LINK ? LOG_FILE : p);
+const regularFile = (p: string): string => p;
+const linkElsewhere = (p: string): string => (p === LOG_LINK ? "/tmp/zz/docs/evolution-log/EVOLUTION-LOG.md" : p);
+const missing = (p: string): string => {
+  throw Object.assign(new Error(`ENOENT: no such file or directory, realpath '${p}'`), { code: "ENOENT" });
+};
+
+beforeEach(() => {
+  // No test reads the real checkout: the default layout is a regular file.
+  __setRealPathResolverForTests(regularFile);
+});
+
 afterEach(() => {
+  __setRealPathResolverForTests();
   // The boundary decides from the path alone: no child process, ever.
   expect(git.execFileSync).not.toHaveBeenCalled();
   expect(git.execSync).not.toHaveBeenCalled();
@@ -119,6 +137,68 @@ describe("checkWriteBoundary — rules every operation shares", () => {
 
 describe("checkWriteBoundary — operation-specific semantics", () => {
   const LOG = `${MC}${RITUAL_WRITABLE_DOCS[0]}`;
+
+  it("the nightly log is listed in both spellings, and nothing else", () => {
+    expect(RITUAL_WRITABLE_DOCS).toEqual([
+      "docs/EVOLUTION-LOG.md",
+      "docs/evolution-log/EVOLUTION-LOG.md",
+    ]);
+  });
+
+  describe.each([
+    ["the link at docs/EVOLUTION-LOG.md resolves to docs/evolution-log/EVOLUTION-LOG.md", linkPresent, true],
+    ["docs/EVOLUTION-LOG.md is a regular file", regularFile, false],
+    ["docs/EVOLUTION-LOG.md is missing", missing, false],
+    ["the link at docs/EVOLUTION-LOG.md resolves to a same-named file outside the checkout", linkElsewhere, false],
+  ] as const)("%s", (_layout, resolver, linked) => {
+    beforeEach(() => __setRealPathResolverForTests(resolver));
+
+    it("docs/EVOLUTION-LOG.md accepts a write only", () => {
+      expect(ruleOf(LOG_LINK, "write")).toBe("allowed");
+      expect(ruleOf(LOG_LINK, "edit")).toBe("primary-checkout");
+      expect(ruleOf(LOG_LINK, "delete")).toBe("primary-checkout");
+      expect(isRitualWritableDoc("docs/EVOLUTION-LOG.md")).toBe(true);
+    });
+
+    if (linked) {
+      it("docs/evolution-log/EVOLUTION-LOG.md accepts a write only", () => {
+        expect(ruleOf(LOG_FILE, "write")).toBe("allowed");
+        expect(ruleOf(LOG_FILE, "edit")).toBe("primary-checkout");
+        expect(ruleOf(LOG_FILE, "delete")).toBe("primary-checkout");
+        expect(isRitualWritableDoc("docs/evolution-log/EVOLUTION-LOG.md")).toBe(true);
+      });
+    } else {
+      it("docs/evolution-log/EVOLUTION-LOG.md is refused for every operation", () => {
+        for (const op of OPS) expect(ruleOf(LOG_FILE, op), op).toBe("primary-checkout");
+        expect(isRitualWritableDoc("docs/evolution-log/EVOLUTION-LOG.md")).toBe(false);
+      });
+    }
+
+    it("any other file in docs/ or in docs/evolution-log/, a `..` form or a case variant is refused", () => {
+      for (const rel of [
+        "docs/other.md",
+        "docs/evolution-log/other.md",
+        "docs/evolution-log/",
+        "docs/evolution-log",
+        "docs/evolution-log/EVOLUTION-LOG.md.bak",
+        "docs/evolution-log/sub/EVOLUTION-LOG.md",
+        "docs/evolution-log/EVOLUTION-LOG.md/..",
+        "docs/evolution-log/../../EVOLUTION-LOG.md",
+        "docs/evolution-log/evolution-log.md",
+        "docs/Evolution-Log.md",
+        "docs/evolution-log.md",
+      ]) {
+        for (const op of OPS) expect(ruleOf(`${MC}${rel}`, op), `${op} ${rel}`).toBe("primary-checkout");
+      }
+    });
+  });
+
+  it("asks the resolver for the real path of docs/EVOLUTION-LOG.md in the primary checkout", () => {
+    const resolver = vi.fn(linkPresent);
+    __setRealPathResolverForTests(resolver);
+    expect(isRitualWritableDoc("docs/evolution-log/EVOLUTION-LOG.md")).toBe(true);
+    expect(resolver.mock.calls).toEqual([[LOG_LINK]]);
+  });
 
   it("a ritual-writable doc in the primary checkout accepts a write only", () => {
     expect(ruleOf(LOG, "write")).toBe("allowed");

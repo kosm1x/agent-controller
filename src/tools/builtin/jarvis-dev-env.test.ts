@@ -220,6 +220,22 @@ describe("jarvis_dev — child env is an allow-list, never the service env (queu
     });
   });
 
+  it("action=pr: the push names origin and the branch and sets no upstream; the pull request names the head branch", async () => {
+    await jarvisDevTool.execute({ action: "pr", title: "t", body: "b" });
+    const calls = m.execFileAsync.mock.calls as unknown[][];
+    const pushes = calls.filter(
+      (c) => c[0] === "git" && (c[1] as string[])[0] === "push",
+    );
+    expect(pushes).toHaveLength(1);
+    const pushArgv = pushes[0][1] as string[];
+    expect(pushArgv).toEqual(["push", "origin", "jarvis/feat/x"]);
+    expect(pushArgv).not.toContain("-u");
+    expect(pushArgv).not.toContain("--set-upstream");
+    const gh = calls.find((c) => c[0] === "gh")![1] as string[];
+    expect(gh.slice(0, 2)).toEqual(["pr", "create"]);
+    expect(gh[gh.indexOf("--head") + 1]).toBe("jarvis/feat/x");
+  });
+
   it("action=pr without the agent's token: one clear refusal, nothing committed, pushed or opened", async () => {
     vi.stubEnv("JARVIS_GH_TOKEN", "");
     const out = JSON.parse(
@@ -236,7 +252,7 @@ describe("jarvis_dev — child env is an allow-list, never the service env (queu
 
   it("action=pr: a push GitHub refuses for lack of write access returns one sentence naming the operator's invitation", async () => {
     m.pushFailure.err = Object.assign(
-      new Error("Command failed: git push -u origin jarvis/feat/x"),
+      new Error("Command failed: git push origin jarvis/feat/x"),
       { stderr: "remote: Permission to o/r.git denied to agent-bot." },
     );
     try {
@@ -256,7 +272,7 @@ describe("jarvis_dev — child env is an allow-list, never the service env (queu
 
   it("action=pr: a push failure that echoes the agent's token keeps it out of the result and the journal line", async () => {
     m.pushFailure.err = Object.assign(
-      new Error(`Command failed: git push -u origin jarvis/feat/x\nfatal: bad answer ${AGENT_TOKEN}`),
+      new Error(`Command failed: git push origin jarvis/feat/x\nfatal: bad answer ${AGENT_TOKEN}`),
       { stderr: `fatal: bad answer ${AGENT_TOKEN}` },
     );
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -264,7 +280,7 @@ describe("jarvis_dev — child env is an allow-list, never the service env (queu
       const result = await jarvisDevTool.execute({ action: "pr", title: "t", body: "b" });
       expect(result).not.toContain(AGENT_TOKEN);
       expect(JSON.parse(result).error).toBe(
-        "Push failed: Command failed: git push -u origin jarvis/feat/x\nfatal: bad answer ***",
+        "Push failed: Command failed: git push origin jarvis/feat/x\nfatal: bad answer ***",
       );
       const lines = log.mock.calls.map((c) => c.map(String).join(" "));
       const failed = lines.filter((l) => l.includes("PUSH FAILED"));
@@ -298,7 +314,7 @@ describe("jarvis_dev — child env is an allow-list, never the service env (queu
       "git branch --show-current",
       "git status --porcelain -z",
       "git commit",
-      "git push -u origin",
+      "git push origin",
       "gh pr create",
     ])
       expect(asyncCalls.map(argv).some((a) => a.startsWith(want))).toBe(true);
@@ -354,7 +370,7 @@ describe("jarvis_dev action=pr — async children (MCEventLoopBlock 2026-10-26)"
     const order = [
       at("git --literal-pathspecs add -- src/x.ts"),
       at("git commit "),
-      at("git push -u origin jarvis/feat/x"),
+      at("git push origin jarvis/feat/x"),
       at("gh pr create"),
     ];
     expect(order.every((i) => i >= 0)).toBe(true);
@@ -371,7 +387,7 @@ describe("jarvis_dev action=pr — async children (MCEventLoopBlock 2026-10-26)"
     for (const want of [
       "git branch --show-current",
       "git status --porcelain -z",
-      "git push -u origin",
+      "git push origin",
       "gh pr create",
     ])
       expect(gitGh.some((c) => c.argv.startsWith(want))).toBe(true);
@@ -417,7 +433,7 @@ describe("jarvis_dev action=pr — per-cwd lock on the worktree (4ao f)", () => 
     release();
     await holder;
     expect(JSON.parse(await pr).pr_url).toBe("https://github.com/o/r/pull/9");
-    expect(argvs().some((a) => a.startsWith("git push -u origin"))).toBe(true);
+    expect(argvs().some((a) => a.startsWith("git push origin"))).toBe(true);
   });
 });
 
@@ -449,7 +465,7 @@ describe("jarvis_dev action=pr — protected files are checked again before the 
     const at = (prefix: string) => argvs().findIndex((a) => a.startsWith(prefix));
     const mergeBase = at("git -c core.hooksPath=/dev/null merge-base");
     expect(mergeBase).toBeGreaterThan(at("git commit "));
-    expect(mergeBase).toBeLessThan(at("git push -u origin"));
+    expect(mergeBase).toBeLessThan(at("git push origin"));
   });
 });
 

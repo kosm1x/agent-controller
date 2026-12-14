@@ -663,11 +663,19 @@ AFTER PUSH: Report the branch name and the tool's result.`,
       // the token reaches git only through the child env and the github.com
       // credential helper (src/lib/github-authority.ts), never in an argv or
       // URL, so `ps` and error text cannot carry it.
+      // In the agent's own work copy of this service the push names the
+      // remote and the branch and sets no upstream; every other repository
+      // keeps its upstream set by the push.
+      const ownWorkCopy = `${workDir.replace(/\/$/, "")}/`.startsWith(
+        JARVIS_MC_WORKTREE,
+      );
       let pushResult: string;
       try {
         pushResult = await runArgs(
           "git",
-          ["push", "-u", "origin", branch],
+          ownWorkCopy
+            ? ["push", "origin", branch]
+            : ["push", "-u", "origin", branch],
           60_000,
           cwd,
           githubEnv,

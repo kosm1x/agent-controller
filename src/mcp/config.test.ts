@@ -4,9 +4,10 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const cfg = vi.hoisted(() => ({ path: "" }));
 vi.mock("../config.js", () => ({ getConfig: () => ({ mcpConfigPath: cfg.path }) }));
@@ -383,4 +384,47 @@ describe("loadMcpConfig (json + db)", () => {
     });
     expect(Object.keys(loadMcpConfig()!)).toEqual(["acme-radar"]);
   });
+});
+
+describe("the repository's mcp-servers.json — playwright output folder", () => {
+  const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+  it("passes --output-dir followed by an absolute path outside the repository", () => {
+    const json = JSON.parse(readFileSync(join(REPO, "mcp-servers.json"), "utf-8")) as {
+      playwright: { args: string[] };
+    };
+    const args = json.playwright.args;
+    const i = args.indexOf("--output-dir");
+    expect(i).toBeGreaterThanOrEqual(0);
+    const out = args[i + 1];
+    expect(typeof out).toBe("string");
+    expect(isAbsolute(out)).toBe(true);
+    const rel = relative(REPO, out);
+    expect(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)).toBe(true);
+  });
+
+  it("the output folder is a named sub-folder, not / and not the temp folder itself", () => {
+    const args = readPlaywrightArgs();
+    const out = args[args.indexOf("--output-dir") + 1];
+    for (const top of ["/", "/tmp", tmpdir()]) expect(resolve(out), top).not.toBe(resolve(top));
+    expect(basename(out)).not.toBe("");
+  });
+
+  it("passes exactly these arguments", () => {
+    expect(readPlaywrightArgs()).toEqual([
+      "@playwright/mcp",
+      "--headless",
+      "--browser",
+      "chromium",
+      "--output-dir",
+      "/tmp/jarvis-playwright-mcp",
+    ]);
+  });
+
+  function readPlaywrightArgs(): string[] {
+    const json = JSON.parse(readFileSync(join(REPO, "mcp-servers.json"), "utf-8")) as {
+      playwright: { args: string[] };
+    };
+    return json.playwright.args;
+  }
 });

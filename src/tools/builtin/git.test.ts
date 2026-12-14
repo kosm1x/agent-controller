@@ -1824,6 +1824,42 @@ describe("git tools", () => {
       expect(checkVerbs()).toContain("diff");
     });
 
+    const pushArgv = () =>
+      mockExecFile.mock.calls.find(
+        (c) => c[0] === "git" && (c[1] as string[])[0] === "push",
+      )![1] as string[];
+
+    it("git_push in the jarvis worktree: the push names origin and the branch and sets no upstream", async () => {
+      answer("docs/a.md\0");
+      await gitPushTool.execute({ cwd: WT });
+      expect(pushArgv()).toEqual(["push", "origin", "jarvis/feat/x"]);
+      expect(pushArgv()).not.toContain("--set-upstream");
+    });
+
+    it("git_push in a sub-folder of the jarvis worktree: the push sets no upstream", async () => {
+      answer("docs/a.md\0");
+      await gitPushTool.execute({ cwd: `${WT}/docs` });
+      expect(pushArgv()).toEqual(["push", "origin", "jarvis/feat/x"]);
+    });
+
+    it("git_push in a sibling folder whose name starts like the jarvis worktree: the push sets the upstream as before", async () => {
+      answer("docs/a.md\0");
+      await gitPushTool.execute({ cwd: `${WT}-old` });
+      expect(pushArgv()).toEqual(["push", "-u", "origin", "jarvis/feat/x"]);
+    });
+
+    it("git_push in another repository: the push sets the upstream as before", async () => {
+      answer("", { remoteUrl: "https://github.com/EurekaMD-net/cuatro-flor.git" });
+      await gitPushTool.execute({ cwd: "/root/claude/cuatro-flor" });
+      expect(pushArgv()).toEqual(["push", "-u", "origin", "jarvis/feat/x"]);
+    });
+
+    it("git_push from a clone of this project outside the checkout roots: the push sets the upstream as before", async () => {
+      answer("docs/a.md\0");
+      await gitPushTool.execute({ cwd: CLONE });
+      expect(pushArgv()).toEqual(["push", "-u", "origin", "jarvis/feat/x"]);
+    });
+
     it("git_push in the jarvis worktree: when the merge base cannot be computed the push is refused", async () => {
       answer("", {
         mergeBase: new Error("fatal: Not a valid object name refs/remotes/origin/main"),

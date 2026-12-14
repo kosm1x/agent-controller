@@ -15,7 +15,14 @@
   },
   "playwright": {
     "command": "npx",
-    "args": ["@playwright/mcp", "--headless", "--browser", "chromium"],
+    "args": [
+      "@playwright/mcp",
+      "--headless",
+      "--browser",
+      "chromium",
+      "--output-dir",
+      "/tmp/jarvis-playwright-mcp"
+    ],
     "lazy": true,
     "deferredTools": [
       "browser_close",

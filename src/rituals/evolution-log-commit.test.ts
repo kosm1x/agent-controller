@@ -1,12 +1,30 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { basename, join } from "path";
 
 // commitEvolutionLogIfDirty runs its git children through promisified
 // execFile (async since 2026-10-26, MCEventLoopBlock). Hoisted so vi.mock can
 // see them.
-const { execFileMock, stdinEndMock } = vi.hoisted(() => ({
+const { execFileMock, stdinEndMock, realpath } = vi.hoisted(() => ({
   execFileMock: vi.fn(),
   stdinEndMock: vi.fn(),
+  // identity: realpathSync returns its argument (the default checkout, which
+  // a test does not read from disk); otherwise the real realpathSync.
+  realpath: { identity: false },
 }));
+
+vi.mock("fs", async (orig) => {
+  const actual = await orig<typeof import("fs")>();
+  const realpathSync = Object.assign(
+    (p: string, ...rest: unknown[]) =>
+      realpath.identity
+        ? p
+        : (actual.realpathSync as (...a: unknown[]) => string)(p, ...rest),
+    { native: actual.realpathSync.native },
+  );
+  return { ...actual, realpathSync };
+});
 
 type ChildErr = Error & { stdout?: string; stderr?: string; code?: number };
 type ChildCb = (err: ChildErr | null, stdout: string, stderr: string) => void;
@@ -49,21 +67,49 @@ vi.mock("child_process", () => {
   return { execFile: child };
 });
 
-import { commitEvolutionLogIfDirty } from "./evolution-log-commit.js";
+import {
+  commitEvolutionLogIfDirty,
+  commitEvolutionLogIn,
+} from "./evolution-log-commit.js";
 
 /** Sub-command (first git arg) of each recorded child, in call order. */
 const subcommands = () =>
   execFileMock.mock.calls.map((c) => (c[1] as string[])[0]);
 
+const LINK_REL = "docs/EVOLUTION-LOG.md";
+const REAL_REL = "docs/evolution-log/EVOLUTION-LOG.md";
+
+/** A throwaway checkout folder under the OS temp dir, removed after each test. */
+let dir = "";
+const mkCheckout = (): string => {
+  const d = mkdtempSync(join(tmpdir(), "evo-log-commit-"));
+  mkdirSync(join(d, "docs/evolution-log"), { recursive: true });
+  return d;
+};
+/** docs/EVOLUTION-LOG.md is a regular file. */
+const fileLayout = (d: string): void => writeFileSync(join(d, LINK_REL), "# log\n");
+/** docs/EVOLUTION-LOG.md is a link to `target` (relative to docs/). */
+const linkLayout = (d: string, target = "evolution-log/EVOLUTION-LOG.md"): void =>
+  symlinkSync(target, join(d, LINK_REL));
+
+beforeEach(() => {
+  realpath.identity = false;
+  dir = mkCheckout();
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
 describe("commitEvolutionLogIfDirty", () => {
   beforeEach(() => {
     execFileMock.mockReset();
     stdinEndMock.mockReset();
+    fileLayout(dir);
   });
 
   it("no-ops (no commit) when the log has no uncommitted changes", async () => {
     execFileMock.mockReturnValueOnce("   "); // git status --porcelain → blank
-    const res = await commitEvolutionLogIfDirty();
+    const res = await commitEvolutionLogIn(dir);
     expect(res).toEqual({ committed: false, reason: "clean" });
     // Only `git status` ran — no commit, no rev-parse.
     expect(execFileMock).toHaveBeenCalledTimes(1);
@@ -82,7 +128,7 @@ describe("commitEvolutionLogIfDirty", () => {
       .mockReturnValueOnce("") // commit
       .mockReturnValueOnce("abc1234\n"); // rev-parse --short HEAD
 
-    const res = await commitEvolutionLogIfDirty();
+    const res = await commitEvolutionLogIn(dir);
     expect(res).toEqual({
       committed: true,
       reason: "committed",
@@ -126,7 +172,7 @@ describe("commitEvolutionLogIfDirty", () => {
       .mockImplementationOnce(() => {
         throw new Error("commit failed");
       }); // commit throws
-    await expect(commitEvolutionLogIfDirty()).rejects.toThrow(/commit failed/);
+    await expect(commitEvolutionLogIn(dir)).rejects.toThrow(/commit failed/);
     // No rev-parse after a failed commit.
     expect(subcommands()).toEqual(["status", "add", "commit"]);
   });
@@ -143,7 +189,7 @@ describe("commitEvolutionLogIfDirty", () => {
       .mockImplementationOnce(() => {
         throw exitErr;
       });
-    const err = await commitEvolutionLogIfDirty().then(
+    const err = await commitEvolutionLogIn(dir).then(
       () => null,
       (e: unknown) => e,
     );
@@ -155,11 +201,24 @@ describe("commitEvolutionLogIfDirty", () => {
   });
 
   it("runs git in the mission-control working directory", async () => {
+    realpath.identity = true; // the default checkout is not read from disk
     execFileMock.mockReturnValueOnce(""); // clean
     await commitEvolutionLogIfDirty();
     expect(execFileMock.mock.calls[0][2]).toMatchObject({
       cwd: "/root/claude/mission-control",
     });
+    expect(execFileMock.mock.calls[0][1]).toEqual([
+      "status",
+      "--porcelain",
+      "--",
+      "docs/EVOLUTION-LOG.md",
+    ]);
+  });
+
+  it("runs git in the checkout it is given", async () => {
+    execFileMock.mockReturnValueOnce(""); // clean
+    await commitEvolutionLogIn(dir);
+    expect(execFileMock.mock.calls[0][2]).toMatchObject({ cwd: dir });
   });
 
   it("every child gets the base env with repository hooks off, not the service env", async () => {
@@ -176,7 +235,7 @@ describe("commitEvolutionLogIfDirty", () => {
         .mockReturnValueOnce("")
         .mockReturnValueOnce("")
         .mockReturnValueOnce("abc1234\n");
-      await commitEvolutionLogIfDirty();
+      await commitEvolutionLogIn(dir);
       const envs = execFileMock.mock.calls.map(
         (c) => (c[2] as { env?: Record<string, string> }).env,
       );
@@ -212,7 +271,7 @@ describe("commitEvolutionLogIfDirty", () => {
     execFileMock.mockReturnValueOnce(""); // clean
     const order: string[] = [];
     setImmediate(() => order.push("tick"));
-    await commitEvolutionLogIfDirty();
+    await commitEvolutionLogIn(dir);
     order.push("done");
     expect(order).toEqual(["tick", "done"]);
   });
@@ -226,7 +285,7 @@ describe("commitEvolutionLogIfDirty", () => {
       .mockReturnValueOnce("def5678\n");
 
     let settled = false;
-    const p = commitEvolutionLogIfDirty().then((r) => {
+    const p = commitEvolutionLogIn(dir).then((r) => {
       settled = true;
       return r;
     });
@@ -252,7 +311,7 @@ describe("commitEvolutionLogIfDirty", () => {
       .mockReturnValueOnce("abc1234\n"); // rev-parse
 
     let settled = false;
-    const p = commitEvolutionLogIfDirty().then((r) => {
+    const p = commitEvolutionLogIn(dir).then((r) => {
       settled = true;
       return r;
     });
@@ -276,8 +335,92 @@ describe("commitEvolutionLogIfDirty", () => {
       .mockReturnValueOnce("")
       .mockReturnValueOnce("")
       .mockReturnValueOnce("abc1234\n");
-    await commitEvolutionLogIfDirty();
+    await commitEvolutionLogIn(dir);
     expect(execFileMock).toHaveBeenCalledTimes(4);
     expect(stdinEndMock).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("commitEvolutionLogIn — the real file behind docs/EVOLUTION-LOG.md", () => {
+  beforeEach(() => {
+    execFileMock.mockReset();
+    stdinEndMock.mockReset();
+  });
+
+  /** The pathspec (everything after `--`) of each git child, in call order. */
+  const pathspecs = () =>
+    execFileMock.mock.calls
+      .map((c) => c[1] as string[])
+      .filter((a) => a.includes("--"))
+      .map((a) => a.slice(a.indexOf("--") + 1));
+
+  const dirty = (rel: string) =>
+    execFileMock
+      .mockReturnValueOnce(` M ${rel}\n`) // status
+      .mockReturnValueOnce("") // add
+      .mockReturnValueOnce("") // commit
+      .mockReturnValueOnce("abc1234\n"); // rev-parse
+
+  it("(a) link layout: status, add and commit name the real file in docs/evolution-log/", async () => {
+    writeFileSync(join(dir, REAL_REL), "# log\n");
+    linkLayout(dir);
+    dirty(REAL_REL);
+    const res = await commitEvolutionLogIn(dir);
+    expect(res).toEqual({ committed: true, reason: "committed", hash: "abc1234" });
+    expect(subcommands()).toEqual(["status", "add", "commit", "rev-parse"]);
+    expect(pathspecs()).toEqual([[REAL_REL], [REAL_REL], [REAL_REL]]);
+  });
+
+  it("(a) link layout, clean: only the status of the real file runs", async () => {
+    writeFileSync(join(dir, REAL_REL), "# log\n");
+    linkLayout(dir);
+    execFileMock.mockReturnValueOnce("");
+    expect(await commitEvolutionLogIn(dir)).toEqual({ committed: false, reason: "clean" });
+    expect(execFileMock.mock.calls.map((c) => c[1])).toEqual([
+      ["status", "--porcelain", "--", REAL_REL],
+    ]);
+  });
+
+  it("(b) regular-file layout: status, add and commit name docs/EVOLUTION-LOG.md", async () => {
+    fileLayout(dir);
+    dirty(LINK_REL);
+    await commitEvolutionLogIn(dir);
+    expect(pathspecs()).toEqual([[LINK_REL], [LINK_REL], [LINK_REL]]);
+  });
+
+  it("(c) a dangling link throws; no git child runs", async () => {
+    linkLayout(dir); // the target was never created
+    await expect(commitEvolutionLogIn(dir)).rejects.toThrow(/ENOENT/);
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it("(c) a missing path throws; no git child runs", async () => {
+    writeFileSync(join(dir, REAL_REL), "# log\n"); // the file alone, no link
+    await expect(commitEvolutionLogIn(dir)).rejects.toThrow(/ENOENT/);
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["another file in docs/evolution-log/", "evolution-log/other.md", "docs/evolution-log/other.md"],
+    ["another file in docs/", "other.md", "docs/other.md"],
+    ["a file of the same name under src/", "../src/EVOLUTION-LOG.md", "src/EVOLUTION-LOG.md"],
+  ])("(d) a link to %s throws; no git child runs", async (_label, target, rel) => {
+    mkdirSync(join(dir, rel, ".."), { recursive: true });
+    writeFileSync(join(dir, rel), "# other\n");
+    linkLayout(dir, target);
+    await expect(commitEvolutionLogIn(dir)).rejects.toThrow(/is not one of/);
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it("(d) a link to a file outside the checkout throws; no git child runs", async () => {
+    const outside = `${dir}-outside.md`; // beside the checkout folder
+    writeFileSync(outside, "# other\n");
+    try {
+      linkLayout(dir, `../../${basename(outside)}`);
+      await expect(commitEvolutionLogIn(dir)).rejects.toThrow(/is not one of/);
+      expect(execFileMock).not.toHaveBeenCalled();
+    } finally {
+      rmSync(outside, { force: true });
+    }
   });
 });

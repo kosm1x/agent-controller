@@ -9,7 +9,7 @@ import { isBlockedEnvFile, NORTHSTAR_DISK_REASON } from "./immutable-core.js";
 import { resolve as resolvePath } from "path";
 import { getJarvisKbRoot } from "../../db/kb-root.js";
 import { isPathError, realResolve, realResolveParent } from "./write-guard.js";
-import { checkWriteBoundary, RITUAL_WRITABLE_DOCS, type BoundaryVerdict, type WriteOp } from "./write-boundary.js";
+import { checkWriteBoundary, isRitualWritableDoc, type BoundaryVerdict, type WriteOp } from "./write-boundary.js";
 
 // ---------------------------------------------------------------------------
 // Command validation guard
@@ -3523,7 +3523,7 @@ function validateCommandText(command: string, opts: { reentry?: boolean; cwd?: s
         // hardening follow-up + memory feedback_evolution_log_truncation.
         if (deny !== REPO_METADATA_WRITE && targetPath.includes("/mission-control/")) {
           const rel = targetPath.replace(/.*\/mission-control\//, "");
-          if (RITUAL_WRITABLE_DOCS.includes(rel)) {
+          if (isRitualWritableDoc(rel)) {
             // Match the RAW redirect target against the original command text —
             // targetPath is now the realpath, which may not appear verbatim.
             const p = rawTarget.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

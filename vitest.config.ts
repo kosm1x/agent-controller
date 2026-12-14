@@ -1,6 +1,11 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  // The runner's cache (test results and durations, kept under Vite's
+  // cacheDir) lives in the system temp folder, outside the checkout.
+  cacheDir: join(tmpdir(), "mission-control-vitest"),
   test: {
     globals: true,
     environment: "node",
