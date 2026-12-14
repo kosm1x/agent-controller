@@ -140,7 +140,8 @@ describe("wireEvalGateProjectScopeGroups", () => {
     expect(wire).toBeGreaterThan(-1);
     expect(paid).toBeGreaterThan(wire);
     expect(src.match(/scopePromptClassifier:/g)).toHaveLength(1);
-    expect(src).toContain("...populationDigests(probedIds, excludedIds, scopePromptIds)");
+    // GATE2: every baseline write goes through nextBaseline with this run's population.
+    expect(src).toContain("      probedIds,\n      excludedIds,\n      scopePromptIds,\n");
     expect(src).toContain("scopePromptRefusal(res.perCase, nScopeCases)");
     // R1 W3: the script acts on gateDecision only (no hand-rolled verdict).
     expect(src).toContain("const decision = gateDecision({");
@@ -151,14 +152,13 @@ describe("wireEvalGateProjectScopeGroups", () => {
     // R2 W1: every refusal / floor input reaches gateDecision (a nulled one is a silent pass).
     for (const input of [
       // anchored: the same line also feeds preSpendRefusal (eval-gate.ts ~346)
-      "  const decision = gateDecision({\n    updateBaseline: doUpdate,\n",
-      "    overall: res.compositeScore,\n",
-      "    baseline,\n",
+      "  const decision = gateDecision({\n    updateBaseline: doCapture,\n",
       "    captureRefusal: baselineCaptureRefusal(probedIds.length, nToolSel, errored),\n",
       "    erroredRefusal: erroredProbeRefusal(errored),\n",
       "    promptRefusal: scopePromptRefusal(res.perCase, nScopeCases),\n",
       "    driftError,\n",
-      "    scopePrompt: res.subscores.scopePrompt,\n",
+      "    floorRefusal,\n",
+      "    shared,\n",
       "    epsilon: resolveEpsilon(baseline?.epsilon, flagEpsilon),\n",
       "    promptEpsilon,\n",
     ]) {
@@ -169,6 +169,111 @@ describe("wireEvalGateProjectScopeGroups", () => {
     expect(src).not.toContain("Number(epsilonArg)");
     expect(src).toMatch(/if \(epsilonArg !== undefined && doUpdate\) \{\n  badFlag\(/);
     expect(src.indexOf("if (epsilonArg !== undefined && doUpdate)")).toBeLessThan(src.indexOf("const snapDir = mkdtempSync("));
+  });
+
+  it("GATE2: per-case comparison, default per-case file before spend, PASS adoption only on a default compare", () => {
+    const src = readFileSync(join(process.cwd(), "scripts", "eval-gate.ts"), "utf-8");
+    const snap = src.indexOf("const snapDir = mkdtempSync(");
+    // Every --run gets a per-case file, checked BEFORE the snapshot and any spend.
+    expect(src).toContain("percaseOut ?? (doRun ? defaultPercasePath(new Date()) : undefined);");
+    const check = src.indexOf("const refusal = percaseOutRefusal(percaseFile, percaseDeps);");
+    expect(check).toBeGreaterThan(-1);
+    expect(check).toBeLessThan(snap);
+    // --reset-baseline refuses the other capture / epsilon / experiment flags before the snapshot.
+    const reset = src.indexOf("  doReset &&\n  (doUpdate || epsilonArg !== undefined || promptEpsilonArg !== undefined || experiment)\n");
+    expect(reset).toBeGreaterThan(-1);
+    expect(reset).toBeLessThan(snap);
+    expect(src).toContain("const doCapture = doUpdate || doReset;");
+    expect(src).toContain("    resetBaseline: doReset,\n");
+    // The pre-spend check gets the definitions (shared-case floor) on a compare.
+    expect(src).toContain("if (!doCapture && !experiment) {");
+    expect(src).toMatch(/preSpendPopulationRefusal\(\n {6}baselineRead,\n {6}\(\) => runEvaluation\(sandbox, filter, mockInfer\),\n {6}defs,\n/);
+    // The verdict reads the shared comparison only; the full-population composite never reaches it.
+    expect(src).toContain("shared = compareShared(references, res.perCase, defs);");
+    expect(src).toContain("floorRefusal = sharedFloorRefusal(shared);");
+    expect(src).not.toMatch(/overall: res\.compositeScore/);
+    // Captures: append unless --reset-baseline, merged onto a FRESH read made at write time (F2).
+    const mode = src.indexOf('const mode = doReset ? "reset" : "append";');
+    expect(mode).toBeGreaterThan(-1);
+    const prior = src.indexOf(
+      "const p = writePrior({ mode, preRunPerCase: references !== undefined, fresh: readBaselineNow(), keyId });",
+      mode,
+    );
+    expect(prior).toBeGreaterThan(mode);
+    expect(src.indexOf("const w = writeFrom(mode, p.prior);", prior)).toBeGreaterThan(prior);
+    expect(src).toContain("const writeFrom = (mode: \"append\" | \"reset\", prior: Partial<EvalBaseline>) =>\n    nextBaseline({\n      prior,\n");
+    // G4 N1: the capture line is baselineWriteLine's own (one prefix), with the first-capture flag
+    expect(src).toContain('      `\\n${baselineWriteLine(w, mode, mode === "append" && !isPerCaseBaseline(p.prior as EvalBaseline))}`,\n');
+    expect(src).not.toContain("first per-case capture");
+    // G2: the population checks key their digests through the definitions
+    expect(src).toContain("const drift = populationDrift(baseline, probedIds, excludedIds, defs);");
+    expect(src).toContain("const promptDrift = scopePromptDrift(baseline, scopePromptIds, defs);");
+    expect(src).not.toContain("priorBaseline(");
+    // PASS adoption: the pure adoptionOnPass (gate.test.ts) decides; the script hands it
+    // the real flags, a fresh reader and an APPEND from this run, after the verdict lines.
+    const adopt = src.indexOf(
+      "  const adoption = adoptionOnPass({\n    action: decision.action,\n    epsilonFlag: flagEpsilon !== undefined,\n    promptEpsilonFlag: promptEpsilonArg !== undefined,\n    experiment,\n    keyId,\n    readFresh: readBaselineNow,\n    next: (prior) => writeFrom(\"append\", prior),\n  });",
+    );
+    expect(adopt).toBeGreaterThan(src.indexOf("for (const line of verdictLines(decision)) console.log(line);"));
+    // ...and only writes what it returns; a failed write keeps the PASS (exit 0 below) and names the file.
+    expect(src.indexOf("writeBaselineFile(adoption.write);", adopt)).toBeGreaterThan(adopt);
+    expect(src).toContain("The PASS stands, but src/tuning/eval-baseline.json could not be written");
+    // Exactly two writes of the baseline (the capture and the PASS adoption), one rename,
+    // and a failed write removes its temp file (N2: both writes go through writeBaselineFile).
+    expect(src.match(/writeBaselineFile\((w\.baseline|adoption\.write)\);/g)).toHaveLength(2);
+    expect(src.match(/writeBaselineFile\(/g)).toHaveLength(3);
+    expect(src.match(/renameSync\(/g)).toHaveLength(1);
+    expect(src).toMatch(/ catch \(err\) \{\n {4}rmSync\(tmpPath, \{ force: true \}\);\n {4}throw err;\n/);
+  });
+
+  it("GATE2 F1: the local key's path is checked and its plan decided BEFORE spend; the key is never printed, in argv or in the environment", () => {
+    const src = readFileSync(join(process.cwd(), "scripts", "eval-gate.ts"), "utf-8");
+    const snap = src.indexOf("const snapDir = mkdtempSync(");
+    const pathCheck = src.indexOf("const pathRefusal = percaseOutRefusal(LOCAL_KEY_PATH, percaseDeps);");
+    const plan = src.indexOf("const plan = localKeyPlan({");
+    expect(pathCheck).toBeGreaterThan(src.indexOf("const refusal = preSpendRefusal({"));
+    expect(plan).toBeGreaterThan(pathCheck);
+    expect(snap).toBeGreaterThan(plan);
+    expect(src).toContain('if (plan.action === "refuse") badFlag(`NO VERDICT (nothing spent): ${plan.reason}. exit 2.`);');
+    expect(src).toContain('    mode: experiment ? "experiment" : doReset ? "reset" : doUpdate ? "append" : "compare",\n');
+    // K4: written whole to a temp name in the same folder (exclusive, mode 600, never following a
+    // link), then hard-linked to the key path (a lost race is EEXIST); the temp name is removed in
+    // every outcome, and the key path itself is never opened for writing nor removed
+    const cStart = src.indexOf("function createLocalKeyFile(): LocalKey {");
+    const create = src.slice(cStart, src.indexOf("\n}\n", cStart));
+    const order = [
+      'const tmpKey = `${LOCAL_KEY_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;',
+      "  try {\n    const fd = openSync(\n      tmpKey,\n      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,\n      0o600,\n    );",
+      "      fchmodSync(fd, 0o600);\n      writeSync(fd, `${keyText}\\n`);\n    } finally {\n      closeSync(fd);\n    }\n    linkSync(tmpKey, LOCAL_KEY_FILE);\n  } finally {\n    rmSync(tmpKey, { force: true });\n  }",
+    ].map((s) => create.indexOf(s));
+    expect(order[0]).toBeGreaterThan(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(create.match(/LOCAL_KEY_FILE/g)).toHaveLength(2); // the temp name's prefix and the link target
+    expect(src.match(/linkSync\(/g)).toHaveLength(1);
+    // the definitions take the key, and so does its public id (G1); no other use of it
+    expect(src).toContain("const defs = localKey ? caseDefinitions(allCases, localKey) : undefined;");
+    expect(src).toContain("  const keyId = localKeyId(localKey);\n");
+    expect(src.match(/\blocalKey\b/g)).toHaveLength(7);
+    // every write and the adoption carry this run's key id (a file made with another is not written onto)
+    expect(src).toContain("      keyId,\n      capturedAt: new Date().toISOString(),\n");
+    // G4 N6: the folder is tightened to 700 on every --run; the key is read without following a
+    // link, with its mode (a group/other bit is refused by readLocalKey)
+    expect(src).toContain("  if (!lstatSync(gateDir).isSymbolicLink()) chmodSync(gateDir, 0o700);\n");
+    expect(src.indexOf("chmodSync(gateDir, 0o700)")).toBeLessThan(pathCheck);
+    expect(src).toContain("const fd = openSync(LOCAL_KEY_FILE, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);");
+    expect(src).toContain('    return { text: readFileSync(fd, "utf8"), mode: fstatSync(fd).mode };');
+    expect(src).toContain("    key: readLocalKey(() => (existsSync(LOCAL_KEY_FILE) ? readLocalKeyFile() : null)),\n");
+    // G4 N5: a failed create (a lost race included) is exit 2 before spend, never an uncaught throw
+    expect(src).toMatch(
+      /    try \{\n      localKey = createLocalKeyFile\(\);\n    \} catch \(err\) \{\n.*\n      badFlag\(`NO VERDICT \(nothing spent\): could not create the local definition key \(\$\{typeof code === "string" \? code : "error"\}\)\. exit 2\.`\);\n    \}\n/,
+    );
+    // the key (or its text) never reaches a print, an error, argv or the environment
+    for (const line of src.split("\n")) {
+      if (/console\.|badFlag\(|process\.env|exec(File)?Sync|spawn|new Error\(|writeBaselineFile|JSON\.stringify/.test(line)) {
+        expect(line).not.toMatch(/\blocalKey\b|\bkeyText\b|plan\.key/);
+      }
+    }
+    expect(src.match(/\bkeyText\b/g)).toHaveLength(3);
   });
 
   it("queue 4e: printBreakdown lists the non-exact scope_prompt rows via scopePromptRowLines, only when rows exist", () => {

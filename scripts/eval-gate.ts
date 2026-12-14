@@ -12,12 +12,12 @@
  * procedure. This wraps that same scorer into a pass/fail gate you run
  * DELIBERATELY, BEFORE changing a model id / system prompt / tool description:
  *
- *     npm run eval:gate -- --run          # score current config, PASS/FAIL vs incumbent
+ *     npm run eval:gate -- --run          # score current config, PASS/FAIL vs the per-case references
  *
  * It reuses `runEvaluation()` (the injectable eval-runner) and the existing
  * scorer verbatim — it does NOT re-implement scoring. New code is only: env
- * inheritance, builtin-tool registration, baseline compare (src/tuning/gate.ts),
- * and printing.
+ * inheritance, builtin-tool registration, the per-case reference compare
+ * (src/tuning/gate.ts), and printing.
  *
  * HONEST SCOPE / LIMITATIONS (read before trusting a PASS)
  * -------------------------------------------------------
@@ -67,21 +67,74 @@
  *    EXPERIMENT runs (`--cases-file`, `--probe-system`, `--probe-rounds`) do
  *    spend them (one per active scope case in the run). Because the
  *    composite epsilon would hide a prompt regression of up to ~13 subscore
- *    points, a compare run also FAILS when the scope_prompt subscore drops
- *    below incumbent − SCOPE_PROMPT_EPSILON (src/tuning/gate.ts, 10.0: fails
- *    at 5 lost cases of 43, 2.33 points each; `--prompt-epsilon=<n>`
- *    overrides it for one compare run).
- *    Each row records which classifier answered (`details.provider`); the
- *    capture records the Jev on/off state and the prompt's sha256, and a
- *    compare prints "classifier chain: same|changed" and "prompt changed vs
- *    incumbent: yes|no". The verdict / capture rule is
- *    `gateDecision` (src/tuning/gate.ts), unit-tested.
- *    OPERATOR SEQUENCE (scoring v4): once this ships, run
+ *    points, a compare run also FAILS when the shared scope_prompt subscore
+ *    drops below its incumbent − SCOPE_PROMPT_EPSILON (src/tuning/gate.ts,
+ *    10.0: fails at 5 lost cases of 43, 2.33 points each;
+ *    `--prompt-epsilon=<n>` overrides it for one compare run).
+ *    Each row records which classifier answered (`details.provider`); every
+ *    baseline write records the Jev on/off state and the prompt's sha256, and
+ *    a compare prints "classifier chain: same|changed" and "prompt changed vs
+ *    incumbent: yes|no" (against the last write). The verdict / capture rule
+ *    is `gateDecision` (src/tuning/gate.ts), unit-tested.
+ *  - Per-case references (baseline format 2, 2026-12-14): the baseline keeps
+ *    ONE fixed reference score per case and category (scope_prompt and
+ *    scope_accuracy rows of the same case are referenced apart), with its
+ *    weight, source group, a digest of its definition and the date. The
+ *    file is public. A seed case (public id and text) is stored under a
+ *    plain sha256 of its id, with a plain sha256 of (category, message,
+ *    expected). A mined or flywheel case is stored under an HMAC of its id,
+ *    with an HMAC over (case id, category, expected), both with a LOCAL key,
+ *    data/eval-gate/definition-key; every population list holds the same
+ *    digests. So per reference a reader of the file learns a keyed id, a
+ *    keyed definition digest, hit or miss, the weight, the source group and
+ *    the date; without the key nothing in it confirms a guessed message, a
+ *    task number or the expected tools. The key: 32 random bytes as hex,
+ *    mode 600 in a mode-700 git-ignored folder (an existing folder is
+ *    tightened to 700; a key file with any group or other bit is refused,
+ *    never used), made when none exists and no reference needs an older one
+ *    (written whole to an exclusive temp file beside it, then hard-linked
+ *    into place, so no reader sees a partial key; a failed create, a lost
+ *    race included, is exit 2); checked
+ *    before any spend; never printed, never in argv, the environment, the
+ *    baseline or the per-case file. Every write stores the key's id
+ *    (`definitionKeyId`, an HMAC of a fixed label). A compare or an append
+ *    exits 2 before any spend when the key is missing or unusable while the
+ *    baseline was made with one, or when the baseline was made with another
+ *    key: copy the key that made the references from the checkout that holds
+ *    it (mode 600), or only when it is gone, --reset-baseline. A compare judges only the SHARED cases —
+ *    referenced, same definition, active today — scoring both sides with the
+ *    scorer's own composite formula and TODAY's weights: the incumbent from
+ *    the references, the candidate from this run. A case added to the
+ *    population (a pinned hard case) or retired from it therefore never
+ *    moves the delta. Cases with no reference, or whose definition changed, are
+ *    scored and reported ("new since the reference"), never judged. A
+ *    compare exits 2 before the verdict when the shared cases are too few:
+ *    any scored part without a shared case, or shared tool_selection cases
+ *    under 50 % of today's probed ones. It also lists the flips (a shared
+ *    case scored below its reference: flywheel first, at most 20 printed, all
+ *    in the per-case file); flips never fail the gate by themselves.
+ *    Writing references:
+ *      --update-baseline  appends: references for cases that have none (and
+ *                         for changed definitions); an existing reference of
+ *                         an unchanged case is never touched. Against a
+ *                         format-1 or absent file it is the first full capture.
+ *      --reset-baseline   rebuilds every reference from this run (the only way
+ *                         across a scoring change or an unreadable file).
+ *      a default compare that PASSes (no --epsilon, no --prompt-epsilon, not
+ *      an experiment) adds references for its cases that have none, from
+ *      that same run, and prints "baseline gained N reference(s) from this
+ *      PASS"; commit the file. A FAIL, an exit 2, an experiment or an epsilon
+ *      flag writes nothing.
+ *    Every write merges onto a FRESH read of the file made at write time (a
+ *    reference written by another run meanwhile is kept). If that read is
+ *    unreadable, holds another scoring, or is no longer per-case, a PASS
+ *    prints one line and writes nothing (exit 0) and an append exits 2.
+ *    OPERATOR SEQUENCE (format 2): a format-1 baseline has no references and
+ *    a compare refuses it (exit 2 before any spend). Run ONCE on the pushed
+ *    HEAD, then commit src/tuning/eval-baseline.json:
  *      cd /root/claude/mission-control && npm run eval:gate -- --run --update-baseline
- *    ONCE on the pushed HEAD (the v4 incumbent; it pins the incumbent to
- *    whatever HEAD it runs on — prompt, tool texts, registry), commit
- *    src/tuning/eval-baseline.json, then give every later prompt/tool-text
- *    change a compare run (`npm run eval:gate -- --run`).
+ *    then give every later prompt/tool-text change a compare run
+ *    (`npm run eval:gate -- --run`).
  *  - Signal volume: the regex scope + classification cases are DETERMINISTIC
  *    (no LLM) — they never move on a model swap and dilute the signal. Scope
  *    accuracy currently rests on the hand-written cases only: the mined
@@ -95,22 +148,26 @@
  *    SDK's `ToolSearch` are never registered here (unreachable). The live
  *    service's registry differs, so this gate's ABSOLUTE score is not
  *    comparable to nightly `tune_runs` numbers; it is a self-consistent
- *    RELATIVE comparator. => The incumbent MUST be captured BY THIS GATE
- *    (`--update-baseline`) under the current `SCORING_VERSION`
- *    (src/tuning/gate.ts); a baseline from another scoring version exits 2
- *    before any spend. Nightly `tune_runs` scores are not comparable across
- *    the 2026-10-04 scoring change either (they carry no scoring version).
- *  - Scored population: the baseline stores sha256 digests of the probed and
- *    excluded tool_selection case ids. A compare run in which a case the
- *    baseline PROBED is now EXCLUDED exits 2 (scoping or the registry moved
- *    the population) — checked for free before the paid run and again after
- *    it; new and removed cases are printed as counts only. An errored probe
- *    (scored 0) means no verdict, and no capture. The baseline is written
- *    atomically (temp file + rename); a corrupt one is repaired by a capture.
+ *    RELATIVE comparator. => The references MUST be captured BY THIS GATE
+ *    under the current `SCORING_VERSION` (src/tuning/gate.ts); a baseline
+ *    from another scoring version exits 2 before any spend (compare and
+ *    --update-baseline; --reset-baseline rebuilds it). Nightly `tune_runs`
+ *    scores are not comparable across the 2026-10-04 scoring change either
+ *    (they carry no scoring version).
+ *  - Scored population: the baseline stores the id digests (keyed for mined
+ *    and flywheel cases, as above) of the probed and excluded tool_selection
+ *    case ids (merged by every append). A compare run
+ *    in which a case the baseline PROBED is now EXCLUDED exits 2 (scoping or
+ *    the registry moved the population) — checked for free before the paid
+ *    run, with the shared-case floor, and again after it; new and removed
+ *    cases are printed as counts. An errored probe (scored 0) means no
+ *    verdict and no write, and an errored row is never referenced. The
+ *    baseline is written atomically (temp file + rename); a corrupt one is
+ *    rebuilt only by --reset-baseline.
  *  - Never opens the live data/mc.db: it scores against a snapshot copy
  *    (runEvaluation writes nothing). No tune_runs row is written.
  *
- * INCUMBENT SOURCE — a committed JSON, not "latest tune_runs row". Rationale:
+ * INCUMBENT SOURCE — a committed JSON of per-case references, not "latest tune_runs row". Rationale:
  * the tune_runs table has no flag distinguishing a real full run from a dry /
  * near-instant one (the two most-recent rows on 2026-07-05 completed in <1s with
  * score 60.35 — dry artefacts), stores no duration, and its estimated cost can't
@@ -123,15 +180,19 @@
  *   npm run eval:gate -- --run               # REAL: up to probeRounds model turns per PROBED tool-selection case (default 3), PASS/FAIL.
  *       # ~$5.60 / ~15 min was measured with ONE round at 263 cases (2026-09-19);
  *       # the multi-round cost is not yet measured (expect more).
- *   npm run eval:gate -- --run --update-baseline   # set the incumbent to the current score
+ *   npm run eval:gate -- --run --update-baseline   # append references for cases that have none
+ *   npm run eval:gate -- --run --reset-baseline    # rebuild every reference from this run
+ *       # (alone with --run: refuses --update-baseline, the epsilon flags and experiments)
  *   npm run eval:gate -- --run --epsilon=1.0       # override tolerance for this
- *       # compare run (a number >= 0; refused with --update-baseline)
+ *       # compare run (a number >= 0; refused with a capture; a PASS adds no reference)
  *   npm run eval:gate -- --run --prompt-epsilon=5  # override the scope_prompt floor
- *       # for this compare run (refused with --update-baseline)
+ *       # for this compare run (same rules)
  *   npm run eval:gate -- --run --percase-out=data/predeploy/eval-percase.json
- *       # also write per-case results (tool names + scores, no messages; mode
- *       # 600; only under the repo's gitignored data/; excluded cases included
- *       # with `excluded: true`)
+ *       # per-case results go here instead of the default
+ *       # data/eval-gate/percase-<UTC yyyymmddThhmmss>.json, written by EVERY
+ *       # --run (tool names + scores + each row's reference, no messages;
+ *       # mode 600; only under the repo's gitignored data/; checked before any
+ *       # spend; excluded cases included with `excluded: true`; never pruned)
  *   Flags take --flag=value; an unknown flag or a valueless value flag
  *   (`--probe-system jarvis`) exits 2 before anything is spent.
  *   EXPERIMENT (exit 4, no verdict; refuses --update-baseline):
@@ -143,27 +204,41 @@
  *       # off by default — the default probe sends no system message
  *
  * EXIT CODES
- *   0 = PASS (composite >= incumbent - epsilon AND scope_prompt >= its
- *       incumbent - SCOPE_PROMPT_EPSILON)  |  1 = FAIL (either fell below)
+ *   0 = PASS, on the shared cases (composite >= incumbent - epsilon AND
+ *       scope_prompt >= its incumbent - SCOPE_PROMPT_EPSILON); also a
+ *       capture written. A PASS whose reference write fails stays 0 and says
+ *       so  |  1 = FAIL (either fell below)
  *   2 = error, no verdict. Before any spend: bad/unknown flag, missing or
  *       unreadable baseline, other-scoring-version baseline, baseline without
- *       population ids (tool_selection or scope_prompt), a case the baseline probed is now excluded (checked
- *       with a free mock pass). After the run: any tool_selection probe
- *       errored (compare: no verdict; --update-baseline: nothing written);
+ *       population ids (tool_selection or scope_prompt) or without per-case
+ *       references (compare; names the capture command), an append onto an
+ *       unreadable, malformed or other-scoring file (names --reset-baseline),
+ *       the local definition key missing, unreadable or malformed while the
+ *       baseline was made with one, or the baseline made with another key
+ *       (compare and append; names copying that key, else --reset-baseline), a key file open to
+ *       group or others, a failed key create, its path not git-ignored, a case the
+ *       baseline probed is now excluded or too few shared cases (checked
+ *       with a free mock pass). After the run: an append whose file changed
+ *       during the run (see above); any tool_selection probe
+ *       errored (compare: no verdict; capture: nothing written);
  *       any scope_prompt classifier call errored, or fewer scope_prompt rows
  *       than active scope_accuracy cases (same);
- *       --update-baseline probed 0 or < 50 % of active tool_selection cases
- *       (nothing written); the drift re-check; no cases; thrown.
+ *       a capture probed 0 or < 50 % of active tool_selection cases
+ *       (nothing written); the drift and shared-case re-check; no cases; thrown.
  *   3 = DRY (no --run)  |  4 = EXPERIMENT run scored (--cases-file / --probe-system /
  *       non-default --probe-rounds), no verdict
  */
 
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
   existsSync,
   fchmodSync,
+  fstatSync,
+  linkSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -173,6 +248,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync, execSync } from "node:child_process";
@@ -184,6 +260,11 @@ requireOperatorContext("eval-gate", { tty: false });
 
 // 0) Arguments first: a malformed flag exits 2 before anything is read or spent.
 const {
+  defaultPercasePath,
+  LOCAL_KEY_PATH,
+  LocalDefinitionKey,
+  localKeyPlan,
+  readLocalKey,
   parseEvalGateArgs,
   parseProbeRounds,
   parseEpsilonFlag,
@@ -200,6 +281,7 @@ if (!parsedArgs.ok) {
 const {
   run: doRun,
   updateBaseline: doUpdate,
+  resetBaseline: doReset = false,
   epsilon: epsilonArg,
   promptEpsilon: promptEpsilonArg,
   percaseOut,
@@ -275,6 +357,16 @@ function badFlag(msg: string): never {
 if (probeSystem !== undefined && probeSystem !== "jarvis") {
   badFlag(`--probe-system takes only "jarvis" (got "${probeSystem}")`);
 }
+if (
+  doReset &&
+  (doUpdate || epsilonArg !== undefined || promptEpsilonArg !== undefined || experiment)
+) {
+  badFlag(
+    "--reset-baseline stands alone with --run: it refuses --update-baseline, --epsilon, --prompt-epsilon, --cases-file, --probe-system and a non-default --probe-rounds (it rebuilds every reference from one full default-probe run).",
+  );
+}
+/** A capture writes references and gives no verdict: --update-baseline (append) or --reset-baseline (rebuild). */
+const doCapture = doUpdate || doReset;
 if (epsilonArg !== undefined && doUpdate) {
   badFlag(
     "--update-baseline refuses --epsilon: a capture keeps the incumbent's epsilon (edit src/tuning/eval-baseline.json to move it); --epsilon applies to compare runs only.",
@@ -327,28 +419,104 @@ const percaseDeps = {
     }
   },
 };
+// Every --run writes the per-case file: --percase-out, else a fresh
+// data/eval-gate/percase-<UTC stamp>.json (the folder is made here, mode
+// 700; it also holds the local definition key; files are never pruned).
+// Checked BEFORE any spend.
+const percaseFile =
+  percaseOut ?? (doRun ? defaultPercasePath(new Date()) : undefined);
+if (doRun) {
+  const gateDir = join(REPO_ROOT, "data", "eval-gate");
+  mkdirSync(gateDir, { recursive: true, mode: 0o700 });
+  // An existing folder too (a symlink is refused by the path checks below).
+  if (!lstatSync(gateDir).isSymbolicLink()) chmodSync(gateDir, 0o700);
+}
 let percaseOutPath: string | undefined;
-if (percaseOut !== undefined) {
-  const refusal = percaseOutRefusal(percaseOut, percaseDeps);
+if (percaseFile !== undefined) {
+  const refusal = percaseOutRefusal(percaseFile, percaseDeps);
   if (refusal) badFlag(`--percase-out refused: ${refusal}`);
-  percaseOutPath = resolve(REPO_ROOT, percaseOut);
+  percaseOutPath = resolve(REPO_ROOT, percaseFile);
 }
 
-// A compare run needs a comparable baseline: check it BEFORE any spend. The
-// same never-throwing read gives --update-baseline its `prior` (a corrupt
-// file is repaired by a capture, not fatal after the paid run).
-const baselineRead = readBaseline(() =>
-  existsSync(BASELINE_PATH) ? readFileSync(BASELINE_PATH, "utf8") : null,
-);
+// A compare run needs per-case references, an append a prior it can extend:
+// both checked BEFORE any spend. The same never-throwing read gives a capture
+// its `prior` (a corrupt or other-scoring file is rebuilt only by
+// --reset-baseline).
+/** The never-throwing read of the baseline, before the run and again at write time. */
+const readBaselineNow = () =>
+  readBaseline(() =>
+    existsSync(BASELINE_PATH) ? readFileSync(BASELINE_PATH, "utf8") : null,
+  );
+const baselineRead = readBaselineNow();
 {
   const refusal = preSpendRefusal({
     run: doRun,
     updateBaseline: doUpdate,
+    resetBaseline: doReset,
     experiment,
     baseline: baselineRead,
     baselinePath: BASELINE_PATH,
   });
   if (refusal) badFlag(`NO VERDICT (nothing spent): ${refusal}. exit 2.`);
+}
+
+// The local key of the mined / flywheel id and definition digests
+// (src/tuning/gate.ts localKeyPlan): its path checked like the per-case one,
+// then used, created (a temp file of mode 600 hard-linked into place) or
+// refused — all BEFORE any spend. Never printed, never in argv or the environment.
+const LOCAL_KEY_FILE = join(REPO_ROOT, LOCAL_KEY_PATH);
+function readLocalKeyFile(): { text: string; mode: number } {
+  const fd = openSync(LOCAL_KEY_FILE, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    return { text: readFileSync(fd, "utf8"), mode: fstatSync(fd).mode };
+  } finally {
+    closeSync(fd);
+  }
+}
+// Written whole under a temp name in the same folder, then hard-linked to the
+// key path: a reader never sees an empty or partial key, and a lost race is
+// linkSync's EEXIST (exit 2 below). The temp name is removed in every outcome.
+function createLocalKeyFile(): LocalKey {
+  const keyText = randomBytes(32).toString("hex");
+  const tmpKey = `${LOCAL_KEY_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    const fd = openSync(
+      tmpKey,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      fchmodSync(fd, 0o600);
+      writeSync(fd, `${keyText}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    linkSync(tmpKey, LOCAL_KEY_FILE);
+  } finally {
+    rmSync(tmpKey, { force: true });
+  }
+  return LocalDefinitionKey.parse(keyText)!;
+}
+let localKey: LocalKey | null = null;
+if (doRun) {
+  const pathRefusal = percaseOutRefusal(LOCAL_KEY_PATH, percaseDeps);
+  if (pathRefusal) badFlag(`NO VERDICT (nothing spent): local definition key path refused: ${pathRefusal}. exit 2.`);
+  const plan = localKeyPlan({
+    mode: experiment ? "experiment" : doReset ? "reset" : doUpdate ? "append" : "compare",
+    baseline: baselineRead,
+    key: readLocalKey(() => (existsSync(LOCAL_KEY_FILE) ? readLocalKeyFile() : null)),
+  });
+  if (plan.action === "refuse") badFlag(`NO VERDICT (nothing spent): ${plan.reason}. exit 2.`);
+  if (plan.action === "use") localKey = plan.key;
+  if (plan.action === "create") {
+    try {
+      localKey = createLocalKeyFile();
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      badFlag(`NO VERDICT (nothing spent): could not create the local definition key (${typeof code === "string" ? code : "error"}). exit 2.`);
+    }
+    console.log(`[eval-gate] made a new local definition key (${LOCAL_KEY_PATH}, mode 600; keep it, never commit it)`);
+  }
 }
 
 // 2) Init a SNAPSHOT of the db BEFORE importing any runtime that calls
@@ -380,28 +548,56 @@ activateBestVariant(); // same activation as the service performs at start
 const { getActiveTestCases } = await import("../src/tuning/schema.js");
 const { runEvaluation } = await import("../src/tuning/eval-runner.js");
 const {
+  adoptionOnPass,
+  baselineWriteLine,
+  caseDefinitions,
+  compareShared,
   gateDecision,
+  isPerCaseBaseline,
+  localKeyId,
+  nextBaseline,
   resolveEpsilon,
   baselineCaptureRefusal,
   countErroredProbes,
   erroredProbeRefusal,
-  populationDigests,
+  percaseReferenceRows,
   populationDrift,
   populationIds,
   preSpendPopulationRefusal,
-  priorBaseline,
   percaseOutputRows,
   scopePromptBreakdown,
   scopePromptDrift,
   scopePromptRowLines,
   scopePromptRefusal,
-  DEFAULT_EPSILON,
+  sharedComparisonLines,
+  sharedFloorRefusal,
   DEFAULT_PROBE_ROUNDS,
   SCORING_VERSION,
   toolSelectionBreakdown,
+  verdictLines,
+  writePrior,
 } = await import("../src/tuning/gate.js");
 import type { EvalResult, SandboxConfig } from "../src/tuning/types.js";
-import type { EvalBaseline } from "../src/tuning/gate.js";
+import type {
+  EvalBaseline,
+  LocalDefinitionKey as LocalKey,
+  SharedComparison,
+} from "../src/tuning/gate.js";
+
+/**
+ * Atomic write of the baseline: temp file in the same directory, then rename
+ * over the target. A failed write removes its temp file and rethrows.
+ */
+function writeBaselineFile(b: EvalBaseline): void {
+  const tmpPath = `${BASELINE_PATH}.tmp-${process.pid}`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(b, null, 2) + "\n");
+    renameSync(tmpPath, BASELINE_PATH);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
 
 /** Source group x probe outcome, counts only — printed on EVERY run. */
 function printBreakdown(r: EvalResult): void {
@@ -499,6 +695,11 @@ async function main(): Promise<void> {
     ? allCases.filter((c) => caseIds!.includes(c.case_id))
     : allCases;
   const nCases = cases.length;
+  // Today's definition of every active case: a reference of another
+  // definition is another case (never compared). Mined / flywheel digests
+  // need the local key; only an experiment can run without one (DRY never
+  // reads definitions).
+  const defs = localKey ? caseDefinitions(allCases, localKey) : undefined;
   const nToolSel = cases.filter((c) => c.category === "tool_selection").length;
   nScopeCases = cases.filter((c) => c.category === "scope_accuracy").length;
 
@@ -608,14 +809,17 @@ async function main(): Promise<void> {
   }
 
   // A compare run's scored population is decided before any probe: check it
-  // against the baseline's for free (mock inference) BEFORE spending.
-  if (!doUpdate && !experiment) {
-    if (baselineRead === null || baselineRead instanceof Error) {
-      console.error("[eval-gate] baseline unavailable. exit 2.");
+  // against the baseline's, and the shared-case floor, for free (mock
+  // inference) BEFORE spending.
+  if (!doCapture && !experiment) {
+    if (baselineRead === null || baselineRead instanceof Error || !defs) {
+      console.error("[eval-gate] baseline or local definition key unavailable. exit 2.");
       process.exit(2);
     }
-    const refusal = await preSpendPopulationRefusal(baselineRead, () =>
-      runEvaluation(sandbox, filter, mockInfer),
+    const refusal = await preSpendPopulationRefusal(
+      baselineRead,
+      () => runEvaluation(sandbox, filter, mockInfer),
+      defs,
     );
     if (refusal) {
       console.error(
@@ -635,12 +839,23 @@ async function main(): Promise<void> {
   );
   printAggregate(res);
 
-  if (percaseOut !== undefined && percaseOutPath) {
-    // Scored cases, then excluded ones (`excluded: true`). Tool names and
-    // scores only — the evaluators put no message text in `details`, and an
-    // evaluator error is reduced to its class name. The path is re-checked
-    // now (the run took minutes) and opened without following a symlink.
-    const refusal = percaseOutRefusal(percaseOut, percaseDeps);
+  // The per-case references of the baseline read before the run (undefined
+  // for a format-1, absent or unreadable file).
+  const references =
+    baselineRead !== null &&
+    !(baselineRead instanceof Error) &&
+    isPerCaseBaseline(baselineRead)
+      ? baselineRead.references
+      : undefined;
+
+  if (percaseFile !== undefined && percaseOutPath) {
+    // Scored cases, then excluded ones (`excluded: true`); each scored row
+    // carries its reference (status shared / new / changed, score, flip).
+    // Tool names and scores only — the evaluators put no message text in
+    // `details`, and an evaluator error is reduced to its class name. The
+    // path is re-checked now (the run took minutes) and opened without
+    // following a symlink.
+    const refusal = percaseOutRefusal(percaseFile, percaseDeps);
     if (refusal) {
       console.error(`[eval-gate] --percase-out refused at write time: ${refusal}. Nothing written.`);
     } else {
@@ -657,10 +872,14 @@ async function main(): Promise<void> {
         writeSync(
           fd,
           JSON.stringify(
-            percaseOutputRows([
-              ...res.perCase,
-              ...res.reachability.excludedCases,
-            ]),
+            percaseOutputRows(
+              percaseReferenceRows(
+                [...res.perCase, ...res.reachability.excludedCases],
+                // an experiment without the local key: rows carry no reference
+                defs ? references : undefined,
+                defs ?? new Map(),
+              ),
+            ),
             null,
             2,
           ) + "\n",
@@ -678,6 +897,11 @@ async function main(): Promise<void> {
     );
     process.exit(4);
   }
+  // Past the experiment exit the pre-spend key plan has used or made a key.
+  if (!defs || !localKey) {
+    throw new Error("no local definition key past the pre-spend check");
+  }
+  const keyId = localKeyId(localKey);
 
   const { probedIds, excludedIds, scopePromptIds } = populationIds(res);
   const errored = countErroredProbes(res.perCase);
@@ -687,13 +911,15 @@ async function main(): Promise<void> {
   const baseline =
     baselineRead === null || baselineRead instanceof Error ? null : baselineRead;
   let driftError: string | null = null;
-  if (!doUpdate && baseline) {
-    const drift = populationDrift(baseline, probedIds, excludedIds);
+  let shared: SharedComparison | null = null;
+  let floorRefusal: string | null = null;
+  if (!doCapture && baseline) {
+    const drift = populationDrift(baseline, probedIds, excludedIds, defs);
     driftError = drift.error;
     console.log(
       `\n  population vs baseline: ${drift.newSinceBaseline} new case(s), ${drift.goneSinceBaseline} removed/deactivated, ${drift.newlyProbed} baseline-excluded now probed, ${drift.newlyExcluded.length} baseline-probed now excluded`,
     );
-    const promptDrift = scopePromptDrift(baseline, scopePromptIds);
+    const promptDrift = scopePromptDrift(baseline, scopePromptIds, defs);
     console.log(
       `  scope_prompt population vs baseline: ${promptDrift.newSinceBaseline} new case(s), ${promptDrift.goneSinceBaseline} removed/deactivated`,
     );
@@ -703,93 +929,103 @@ async function main(): Promise<void> {
     console.log(
       `  prompt changed vs incumbent: ${baseline.classifierPromptSha256 === undefined ? "unknown (not recorded)" : baseline.classifierPromptSha256 === classifierPromptSha256 ? "no" : "yes"}`,
     );
+    // Per-case comparison: only cases with a reference of today's
+    // definition are judged, each against its own reference.
+    if (references) {
+      shared = compareShared(references, res.perCase, defs);
+      floorRefusal = sharedFloorRefusal(shared);
+      for (const line of sharedComparisonLines(shared)) console.log(line);
+    }
   }
 
   // One pure decision (src/tuning/gate.ts gateDecision): capture / pass / fail / refuse.
   const decision = gateDecision({
-    updateBaseline: doUpdate,
+    updateBaseline: doCapture,
     captureRefusal: baselineCaptureRefusal(probedIds.length, nToolSel, errored),
     erroredRefusal: erroredProbeRefusal(errored),
     promptRefusal: scopePromptRefusal(res.perCase, nScopeCases),
     driftError,
-    overall: res.compositeScore,
-    scopePrompt: res.subscores.scopePrompt,
-    baseline,
+    floorRefusal,
+    shared,
     epsilon: resolveEpsilon(baseline?.epsilon, flagEpsilon),
     promptEpsilon,
   });
 
   if (decision.action === "refuse") {
     console.error(
-      `\n[eval-gate] ${doUpdate ? "refusing to capture" : "NO VERDICT"}: ${decision.reasons.join("; ")}.${doUpdate ? " Baseline NOT written." : ""} exit 2.`,
+      `\n[eval-gate] ${doCapture ? "refusing to capture" : "NO VERDICT"}: ${decision.reasons.join("; ")}.${doCapture ? " Baseline NOT written." : ""} exit 2.`,
     );
     process.exit(2);
   }
 
-  // ---- --update-baseline: set the incumbent to what we just measured ----
-  if (decision.action === "capture") {
-    // Read before the run with the safe reader: {} when absent or corrupt.
-    const prior = priorBaseline(baselineRead);
-    const next: EvalBaseline = {
-      overall: Number(res.compositeScore.toFixed(4)),
-      epsilon: prior.epsilon ?? DEFAULT_EPSILON,
-      scoringVersion: SCORING_VERSION,
-      subscores: {
-        toolSelection: Number(res.subscores.toolSelection.toFixed(4)),
-        scopeAccuracy: Number(res.subscores.scopeAccuracy.toFixed(4)),
-        classification: Number(res.subscores.classification.toFixed(4)),
-        ...(res.subscores.scopePrompt !== undefined && {
-          scopePrompt: Number(res.subscores.scopePrompt.toFixed(4)),
-        }),
-      },
+  // The next baseline from this run (src/tuning/gate.ts nextBaseline):
+  // append keeps every existing reference of an unchanged case. `prior` is a
+  // FRESH read made at write time (writePrior), never the pre-run read.
+  const writeFrom = (mode: "append" | "reset", prior: Partial<EvalBaseline>) =>
+    nextBaseline({
+      prior,
+      mode,
+      perCase: res.perCase,
+      defs,
+      probedIds,
+      excludedIds,
+      scopePromptIds,
+      keyId,
+      capturedAt: new Date().toISOString(),
       model: process.env.INFERENCE_PRIMARY_PROVIDER
         ? `INFERENCE_PRIMARY_PROVIDER=${process.env.INFERENCE_PRIMARY_PROVIDER}`
         : "unknown",
-      capturedAt: new Date().toISOString(),
-      nCases,
-      toolSelectionCases: nToolSel,
-      toolSelectionProbed: probedIds.length,
-      toolSelectionExcluded: excludedIds.length,
-      scopePromptCases: scopePromptIds.length,
-      scopePromptProviders: scopePromptBreakdown(res.perCase).providers,
       classifierPromptSha256,
       classifierJevEnabled,
-      // Digests, not ids: mined ids embed a hash of the user's message.
-      ...populationDigests(probedIds, excludedIds, scopePromptIds),
-      source:
-        "Captured by eval-gate --update-baseline (gate registry: src/tuning/gate-tools.ts). Gate-native incumbent.",
-      note: "Refresh with `npm run eval:gate -- --run --update-baseline` after a confirmed-good model swap. epsilon is composite points on the 0-100 scale.",
-    };
-    // Atomic: temp file in the same directory, then rename over the target.
-    const tmpPath = `${BASELINE_PATH}.tmp-${process.pid}`;
-    writeFileSync(tmpPath, JSON.stringify(next, null, 2) + "\n");
-    renameSync(tmpPath, BASELINE_PATH);
+    });
+
+  // ---- capture: --update-baseline appends, --reset-baseline rebuilds ----
+  if (decision.action === "capture") {
+    const mode = doReset ? "reset" : "append";
+    const p = writePrior({ mode, preRunPerCase: references !== undefined, fresh: readBaselineNow(), keyId });
+    if ("refusal" in p) {
+      console.error(`\n[eval-gate] refusing to capture: ${p.refusal}. Baseline NOT written. exit 2.`);
+      process.exit(2);
+    }
+    const w = writeFrom(mode, p.prior);
+    writeBaselineFile(w.baseline);
     console.log(
-      `\n[eval-gate] Incumbent baseline UPDATED -> overall ${next.overall} (epsilon ${next.epsilon}, scoringVersion ${SCORING_VERSION}).`,
+      `\n${baselineWriteLine(w, mode, mode === "append" && !isPerCaseBaseline(p.prior as EvalBaseline))}`,
     );
-    console.log(`[eval-gate] Wrote ${BASELINE_PATH}. Commit it. exit 0.`);
+    console.log(
+      `[eval-gate] Wrote ${BASELINE_PATH} (epsilon ${w.baseline.epsilon}, scoringVersion ${SCORING_VERSION}). exit 0.`,
+    );
     process.exit(0);
   }
 
-  // ---- Compare against the committed incumbent: pass / fail ----
-  const g = decision.composite!;
-  console.log(
-    `\n  incumbent ${g.incumbent.toFixed(2)}  candidate ${g.overall.toFixed(2)}  delta ${g.delta >= 0 ? "+" : ""}${g.delta.toFixed(2)}`,
-  );
-  console.log(
-    `  threshold ${g.threshold.toFixed(2)} (incumbent - epsilon ${g.epsilon})`,
-  );
-  const pr = decision.prompt;
-  console.log(
-    pr
-      ? `  scope_prompt incumbent ${pr.incumbent.toFixed(2)}  candidate ${pr.candidate.toFixed(2)}  delta ${pr.delta >= 0 ? "+" : ""}${pr.delta.toFixed(2)}  floor ${pr.floor.toFixed(2)} (incumbent - prompt epsilon ${pr.epsilon})`
-      : "  scope_prompt: no active scope_accuracy case on either side (no floor)",
-  );
-  console.log(
-    decision.action === "fail"
-      ? `\nVERDICT: FAIL — ${decision.reasons.join("; ")}. Do NOT ship this change.`
-      : "\nVERDICT: PASS — no regression beyond tolerance.",
-  );
+  // ---- Compare on the shared cases: pass / fail ----
+  for (const line of verdictLines(decision)) console.log(line);
+
+  // Ruling (g), one pure decision (src/tuning/gate.ts adoptionOnPass): a
+  // default compare that PASSes adds references for its cases that have
+  // none, from this same run, merged onto a fresh read; existing references
+  // never change. A FAIL, an experiment or an epsilon flag writes nothing.
+  const adoption = adoptionOnPass({
+    action: decision.action,
+    epsilonFlag: flagEpsilon !== undefined,
+    promptEpsilonFlag: promptEpsilonArg !== undefined,
+    experiment,
+    keyId,
+    readFresh: readBaselineNow,
+    next: (prior) => writeFrom("append", prior),
+  });
+  if (adoption?.write) {
+    try {
+      writeBaselineFile(adoption.write);
+      console.log(adoption.line);
+    } catch (err) {
+      console.error(
+        `[eval-gate] The PASS stands, but src/tuning/eval-baseline.json could not be written (${err instanceof Error ? err.message : String(err)}): no reference was added.`,
+      );
+    }
+  } else if (adoption) {
+    console.log(adoption.line);
+  }
   process.exit(decision.action === "pass" ? 0 : 1);
 }
 

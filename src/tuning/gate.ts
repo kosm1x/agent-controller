@@ -1,16 +1,47 @@
 /**
  * Pure verdict math for the model-swap eval gate (`scripts/eval-gate.ts`).
  *
- * No I/O, no LLM, no DB — just the PASS/FAIL/regression arithmetic so it can be
- * unit-tested without spend (`src/tuning/gate.test.ts`). The gate script owns
- * env inheritance, DB reads, scoring (via the existing eval-runner), and
- * printing; this module owns "did the candidate regress past tolerance?",
- * "is the baseline comparable?" and "may --percase-out write there?" (that
- * one with its file-system checks injected).
+ * No I/O, no LLM, no DB — just the arithmetic so it can be unit-tested
+ * without spend (`src/tuning/gate.test.ts`). The gate script owns env
+ * inheritance, DB reads, scoring (via the existing eval-runner), file writes
+ * and printing; this module owns "is the baseline comparable?", the per-case
+ * comparison ("did the candidate regress past tolerance on the cases that
+ * have a fixed reference?"), how references are added or rebuilt, and "may
+ * --percase-out write there?" (that one with its file-system checks injected).
+ *
+ * Per-case comparison (baseline format 2, GATE2 2026-12-14): the baseline
+ * stores one fixed reference score per case. A compare run scores the
+ * incumbent and the candidate over the SHARED cases only (referenced, same
+ * definition, active today) with the scorer's own composite formula and
+ * today's weights, so a case entering or leaving the population (an
+ * "excelente" pin, a retired mined case) never moves the delta. Cases with no
+ * reference are scored and reported, never judged, until a capture or a
+ * default PASS adds their reference. Existing references never change except
+ * by `--reset-baseline` or when a case's definition changed.
+ *
+ * The baseline file is public. A seed case (public id and text) is stored
+ * under a plain sha256 of its id, with a plain sha256 definition digest. A
+ * mined or flywheel case is stored under an HMAC of its id and with an HMAC
+ * definition digest, both with a local key the script keeps out of the
+ * repository ({@link LocalDefinitionKey}); every population list holds the
+ * same digests. Per reference a reader of the file learns a keyed id, a keyed
+ * definition digest, hit or miss (the score), the weight, the source group
+ * and the date, plus the key's own id ({@link localKeyId}); without the key
+ * nothing in it confirms a guessed message, a task number or the expected
+ * tools.
  */
 
-import { createHash } from "node:crypto";
-import type { CaseScore, CaseSourceGroup, EvalResult } from "./types.js";
+import { createHash, createHmac } from "node:crypto";
+import type {
+  CaseScore,
+  CaseSourceGroup,
+  EvalResult,
+  EvalSubscores,
+  ScoredCategory,
+  TestCase,
+  TestCaseCategory,
+} from "./types.js";
+import { computeCompositeScore } from "./scorer.js";
 import {
   dirname as dirnamePath,
   isAbsolute as isAbsolutePath,
@@ -19,44 +50,91 @@ import {
   resolve as resolvePath,
 } from "node:path";
 
+/** Shape generation of the baseline file: 2 = per-case references. */
+export const BASELINE_FORMAT = 2;
+
+/** One case's fixed reference (baseline format 2). */
+export interface CaseReference {
+  /** The case's score (0-1) in the run that referenced it. */
+  score: number;
+  /** The case's weight then (informational: both sides of a compare use today's weight). */
+  weight: number;
+  /** seed / mined / flywheel. */
+  source: CaseSourceGroup;
+  /**
+   * Its definition digest then (seed: {@link seedDefinitionDigest}; mined /
+   * flywheel: {@link keyedDefinitionDigest}): another digest today = another case.
+   */
+  def: string;
+  /** Date (UTC, YYYY-MM-DD) of the run that referenced it. */
+  at: string;
+}
+
+/**
+ * Per scored category, the case's id digest ({@link CaseDefinition.id}: seed
+ * {@link caseIdDigest}, mined / flywheel {@link keyedCaseIdDigest}) →
+ * reference. Keyed per category: a scope_prompt row has the same case id as
+ * its scope_accuracy row.
+ */
+export type CaseReferences = Partial<
+  Record<ScoredCategory, Record<string, CaseReference>>
+>;
+
 export interface EvalBaseline {
-  /** Incumbent composite score (0-100) the CURRENT prod model config achieves. */
-  overall: number;
+  /** Shape generation ({@link BASELINE_FORMAT}); absent = 1 (aggregate only, no references). */
+  baselineFormat?: number;
+  /** Per-case references (format 2): the only incumbent a compare reads. */
+  references?: CaseReferences;
+  /** Format 1 only: the old aggregate incumbent. A compare never reads it. */
+  overall?: number;
   /**
    * Regression tolerance, in composite points on the 0-100 scale.
    * Optional in the file — falls back to {@link DEFAULT_EPSILON}.
    */
   epsilon?: number;
-  /** Optional per-metric incumbents (informational only — not gated). */
-  subscores?: {
-    toolSelection: number;
-    scopeAccuracy: number;
-    classification: number;
-    scopePrompt?: number;
-  };
   /**
-   * Scoring generation the incumbent was captured under ({@link SCORING_VERSION}).
+   * Scoring generation the references were captured under ({@link SCORING_VERSION}).
    * Absent = 1 (pre-2026-10-04: all expected tools, proportional).
    */
   scoringVersion?: number;
   /**
-   * Sorted {@link caseIdDigest}s of the tool_selection cases the incumbent
-   * run PROBED / EXCLUDED. Digests, not ids: mined ids embed a short hash of
-   * the user's message, flywheel ids a task id, and this file is public.
+   * {@link localKeyId} of the local key the references and lists were made
+   * with (every format-2 write stores it): a compare or append with another
+   * key refuses before spend ({@link localKeyPlan}).
+   */
+  definitionKeyId?: string;
+  /**
+   * Sorted id digests ({@link CaseDefinition.id}) of the tool_selection cases
+   * the referencing runs PROBED / EXCLUDED (appends merge them; a case the
+   * latest write saw excluded leaves the probed list). Digests, not ids, and
+   * keyed for mined / flywheel cases: mined ids embed a short hash of the
+   * user's message, flywheel ids a task id, and this file is public.
    */
   toolSelectionProbedIds?: string[];
   toolSelectionExcludedIds?: string[];
   /**
-   * Sorted {@link caseIdDigest}s of the scope_accuracy cases the incumbent
-   * replayed through the LLM scope classifier (scope_prompt rows, v4).
+   * Sorted id digests of the scope_accuracy cases replayed through the LLM
+   * scope classifier (scope_prompt rows, v4).
    */
   scopePromptCaseIds?: string[];
-  /** sha256 of the `classifierSystemPrompt()` the incumbent was captured with (provenance). */
+  /** sha256 of the `classifierSystemPrompt()` of the last write (provenance). */
   classifierPromptSha256?: string;
-  /** Whether the Jev-first classifier chain was on at capture (`jevScopeEnabled()`; never a key). */
+  /** Whether the Jev-first classifier chain was on at the last write (`jevScopeEnabled()`; never a key). */
   classifierJevEnabled?: boolean;
   /** Free-form provenance metadata (model, capturedAt, source, note...) — ignored by the math. */
   [key: string]: unknown;
+}
+
+/** True when the baseline carries per-case references (format 2). */
+export function isPerCaseBaseline(
+  b: EvalBaseline,
+): b is EvalBaseline & { references: CaseReferences } {
+  return (
+    b.baselineFormat === BASELINE_FORMAT &&
+    typeof b.references === "object" &&
+    b.references !== null &&
+    !Array.isArray(b.references)
+  );
 }
 
 /**
@@ -97,6 +175,8 @@ export function scoringVersionMismatch(baseline: EvalBaseline): string | null {
 export interface EvalGateArgs {
   run: boolean;
   updateBaseline: boolean;
+  /** Present (true) only when `--reset-baseline` was given. */
+  resetBaseline?: boolean;
   epsilon?: string;
   promptEpsilon?: string;
   percaseOut?: string;
@@ -105,7 +185,11 @@ export interface EvalGateArgs {
   probeRounds?: string;
 }
 
-const GATE_BOOL_FLAGS = { "--run": "run", "--update-baseline": "updateBaseline" } as const;
+const GATE_BOOL_FLAGS = {
+  "--run": "run",
+  "--update-baseline": "updateBaseline",
+  "--reset-baseline": "resetBaseline",
+} as const;
 const GATE_VALUE_FLAGS = {
   "--epsilon": "epsilon",
   "--prompt-epsilon": "promptEpsilon",
@@ -158,14 +242,31 @@ export interface SourceGroupBreakdown {
 }
 
 /**
- * Counts-only breakdown of the probed tool_selection cases by source group x
- * outcome, from the `details` the eval runner wrote (`sourceGroup`,
- * `hitRound`, `calledByRound`, `violations`, `scoring`, `error`). The outcomes
- * partition the probed cases, first match wins: errored (the probe threw) ·
- * violation (a forbidden tool was called, whatever else happened — scores 0) ·
+ * Outcome of one probed tool_selection row, from the `details` the eval
+ * runner wrote (`hitRound`, `calledByRound`, `violations`, `scoring`,
+ * `error`), first match wins: errored (the probe threw) · violation (a
+ * forbidden tool was called, whatever else happened — scores 0) ·
  * forbiddenOnlyPass (no expected tool offered, score 1) · hitRound1 /
  * hitRound2Plus (score > 0 with an expected-tool hit) · calledOther ·
- * calledNothing. Groups with no probed case are omitted.
+ * calledNothing.
+ */
+export function probeOutcome(c: CaseScore): ProbeOutcome {
+  const hitRound = c.details.hitRound as number | null | undefined;
+  const called = ((c.details.calledByRound as string[][] | undefined) ?? []).flat();
+  const violations = (c.details.violations as string[] | undefined) ?? [];
+  if (c.details.error !== undefined) return "errored";
+  if (violations.length > 0) return "violation";
+  if (c.details.scoring === "forbidden_only" && c.score === 1) return "forbiddenOnlyPass";
+  if (c.score > 0 && hitRound === 1) return "hitRound1";
+  if (c.score > 0 && typeof hitRound === "number") return "hitRound2Plus";
+  if (called.length > 0) return "calledOther";
+  return "calledNothing";
+}
+
+/**
+ * Counts-only breakdown of the probed tool_selection cases by source group
+ * (`details.sourceGroup`) x {@link probeOutcome}; the outcomes partition the
+ * probed cases. Groups with no probed case are omitted.
  */
 export function toolSelectionBreakdown(
   perCase: CaseScore[],
@@ -190,18 +291,7 @@ export function toolSelectionBreakdown(
     let wSum = 0;
     let wScore = 0;
     for (const c of rows) {
-      const hitRound = c.details.hitRound as number | null | undefined;
-      const called = ((c.details.calledByRound as string[][] | undefined) ?? []).flat();
-      const violations = (c.details.violations as string[] | undefined) ?? [];
-      if (c.details.error !== undefined) outcomes.errored++;
-      else if (violations.length > 0) outcomes.violation++;
-      else if (c.details.scoring === "forbidden_only" && c.score === 1)
-        outcomes.forbiddenOnlyPass++;
-      else if (c.score > 0 && hitRound === 1) outcomes.hitRound1++;
-      else if (c.score > 0 && typeof hitRound === "number")
-        outcomes.hitRound2Plus++;
-      else if (called.length > 0) outcomes.calledOther++;
-      else outcomes.calledNothing++;
+      outcomes[probeOutcome(c)]++;
       const w = c.weight ?? 1.0;
       wSum += w;
       wScore += c.score * w;
@@ -251,30 +341,73 @@ export function parseEvalGateArgs(
 
 // ------------------------------------------------------- pre-spend checks
 
+/** The capture command a refusal names. */
+export const CAPTURE_COMMAND = "npm run eval:gate -- --run --update-baseline";
+
+/** Which tree a capture must run on (a capture over the candidate would reference the candidate). */
+export const CAPTURE_TREE_NOTE =
+  "run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first";
+
 /**
- * The checks a compare run (`--run` without `--update-baseline`, not an
- * experiment) must pass BEFORE any inference: a baseline exists and parses,
- * was captured under this scoring, and records its scored population. Null =
- * go; else the reason to exit 2. `baseline` is null when the file is absent,
- * an Error when it could not be read or parsed.
+ * How a refusal names an unreadable baseline: the error's name, and for a
+ * malformed format-2 file the shape detail too ({@link referencesShapeError};
+ * it quotes only the public file's own keys).
+ */
+export function baselineErrorLabel(e: Error): string {
+  return e instanceof TypeError && e.message.startsWith(MALFORMED_PREFIX)
+    ? `${e.name}: ${e.message}`
+    : e.name;
+}
+
+/**
+ * The baseline checks a `--run` must pass BEFORE any inference. Null = go;
+ * else the reason to exit 2. `baseline` is null when the file is absent, an
+ * Error when it could not be read or parsed.
+ *  - compare (not a capture, not an experiment): a baseline exists and
+ *    parses, was captured under this scoring, records its scored population,
+ *    and carries per-case references — a format-1 baseline is refused with the
+ *    capture command, never compared on its old aggregate.
+ *  - `--update-baseline` (append): an absent or format-1 prior is a first full
+ *    capture; an unreadable prior or one from another scoring would turn the
+ *    append into a silent rebuild, so it is refused naming `--reset-baseline`.
+ *  - `--reset-baseline` and experiments: no baseline check.
  */
 export function preSpendRefusal(opts: {
   run: boolean;
   updateBaseline: boolean;
+  resetBaseline?: boolean;
   experiment: boolean;
   baseline: EvalBaseline | null | Error;
   baselinePath: string;
 }): string | null {
-  if (!opts.run || opts.updateBaseline || opts.experiment) return null;
+  if (!opts.run || opts.experiment || opts.resetBaseline) return null;
+  if (opts.updateBaseline) {
+    const prior = opts.baseline;
+    if (prior instanceof Error) {
+      return `baseline ${opts.baselinePath} unreadable (${baselineErrorLabel(prior)}); an append cannot repair it — rebuild every reference with --run --reset-baseline`;
+    }
+    if (prior !== null && isPerCaseBaseline(prior)) {
+      const mismatch = scoringVersionMismatch(prior);
+      if (mismatch) {
+        return `its references come from another scoring and cannot be appended to (${mismatch.split(";")[0]}); rebuild every reference with --run --reset-baseline`;
+      }
+    }
+    return null;
+  }
   const b = opts.baseline;
   if (b === null) {
     return `No baseline at ${opts.baselinePath}. Establish one: npm run eval:gate -- --run --update-baseline`;
   }
   if (b instanceof Error) {
-    return `baseline ${opts.baselinePath} unreadable (${b.name}); fix or re-capture with --run --update-baseline`;
+    return `baseline ${opts.baselinePath} unreadable (${baselineErrorLabel(b)}); fix it or rebuild every reference with --run --reset-baseline`;
   }
   const mismatch = scoringVersionMismatch(b);
-  if (mismatch) return mismatch;
+  if (mismatch) {
+    // Per-case references of another scoring cannot be appended to.
+    return isPerCaseBaseline(b)
+      ? mismatch.replace("re-capture with --run --update-baseline", "rebuild every reference with --run --reset-baseline")
+      : mismatch;
+  }
   if (
     !Array.isArray(b.toolSelectionProbedIds) ||
     !Array.isArray(b.toolSelectionExcludedIds)
@@ -284,6 +417,10 @@ export function preSpendRefusal(opts: {
   if (!Array.isArray(b.scopePromptCaseIds)) {
     return "baseline records no scope_prompt population (scopePromptCaseIds); re-capture with --run --update-baseline";
   }
+  if (!isPerCaseBaseline(b)) {
+    const when = typeof b.capturedAt === "string" ? b.capturedAt : "at an unknown time";
+    return `baseline ${opts.baselinePath} has no per-case references (captured ${when}, before per-case comparison); a compare needs them and never falls back to the old aggregate — capture them once: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`;
+  }
   return null;
 }
 
@@ -291,7 +428,7 @@ export function preSpendRefusal(opts: {
 export const MIN_PROBED_SHARE = 0.5;
 
 /**
- * `--update-baseline` refuses a run in which any tool_selection probe ERRORED
+ * A capture (`--update-baseline` / `--reset-baseline`) refuses a run in which any tool_selection probe ERRORED
  * (an errored probe scores 0: an inference outage would otherwise become a ~0
  * incumbent), or that probed no tool_selection case, or fewer than
  * {@link MIN_PROBED_SHARE} of the active ones: a collapsed population would
@@ -424,8 +561,12 @@ export function erroredProbeRefusal(errored: number): string | null {
 
 /**
  * Read the committed baseline without throwing: null when absent, an Error
- * when it cannot be read, is not JSON, or has no numeric `overall`. `read`
- * returns the file text, or null when the file does not exist.
+ * when it cannot be read, is not JSON, or is neither a well-formed per-case
+ * baseline (format 2, {@link referencesShapeError}) nor a format-1 object with
+ * a numeric `overall` (kept readable so a compare can refuse it with the
+ * capture command). A malformed format-2 file is an Error (TypeError), so a
+ * compare and an append refuse it naming `--reset-baseline`. `read` returns
+ * the file text, or null when the file does not exist.
  */
 export function readBaseline(
   read: () => string | null,
@@ -443,22 +584,116 @@ export function readBaseline(
   } catch (err) {
     return err instanceof Error ? err : new Error(String(err));
   }
-  if (
-    !parsed ||
-    typeof parsed !== "object" ||
-    Array.isArray(parsed) ||
-    typeof (parsed as EvalBaseline).overall !== "number"
-  ) {
-    return new TypeError("baseline is not an object with a numeric overall");
+  const neither = () =>
+    new TypeError(
+      "baseline is neither per-case (baselineFormat 2 with references) nor an object with a numeric overall",
+    );
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return neither();
+  const b = parsed as EvalBaseline;
+  if (b.baselineFormat === BASELINE_FORMAT) {
+    const bad =
+      typeof b.scoringVersion !== "number" || !Number.isFinite(b.scoringVersion)
+        ? "scoringVersion is not a number"
+        : b.definitionKeyId !== undefined &&
+            (typeof b.definitionKeyId !== "string" || !HEX16.test(b.definitionKeyId))
+          ? "definitionKeyId is not 16 lowercase hex characters"
+          : referencesShapeError(b.references);
+    return bad ? new TypeError(`${MALFORMED_PREFIX}${bad}`) : b;
   }
-  return parsed as EvalBaseline;
+  return typeof b.overall === "number" ? b : neither();
 }
 
-/** What `--update-baseline` carries over from the prior file: nothing when unreadable. */
+/** Start of the TypeError message of a malformed format-2 file. */
+const MALFORMED_PREFIX = "per-case baseline malformed: ";
+
+/** 16 lowercase hex: every digest the public file stores. */
+const HEX16 = /^[0-9a-f]{16}$/;
+
+/**
+ * Null when `refs` is a well-formed format-2 `references` object: only the
+ * four reference categories, every key a 16-lowercase-hex id digest, and
+ * every reference with a finite `score` in [0, 1], a finite `weight`, a `def`
+ * of 16 lowercase hex, a `source` of seed / mined / flywheel and an `at`
+ * string. Else what is wrong.
+ */
+export function referencesShapeError(refs: unknown): string | null {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  if (!isObject(refs)) return "references is not an object";
+  const sources: readonly string[] = ["seed", "mined", "flywheel"];
+  for (const [category, byCase] of Object.entries(refs)) {
+    if (!(REFERENCE_CATEGORIES as readonly string[]).includes(category)) {
+      return `unknown reference category "${category}"`;
+    }
+    if (!isObject(byCase)) return `references.${category} is not an object`;
+    for (const [digest, ref] of Object.entries(byCase)) {
+      const where = `${category} reference ${digest}`;
+      if (!HEX16.test(digest)) return `${category} reference key "${digest}" is not 16 lowercase hex characters`;
+      if (!isObject(ref)) return `${where} is not an object`;
+      const { score, weight, def, source, at } = ref;
+      if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) {
+        return `${where}: score is not a number in [0, 1]`;
+      }
+      if (typeof weight !== "number" || !Number.isFinite(weight)) {
+        return `${where}: weight is not a finite number`;
+      }
+      if (typeof def !== "string" || !HEX16.test(def)) {
+        return `${where}: def is not 16 lowercase hex characters`;
+      }
+      if (typeof source !== "string" || !sources.includes(source)) {
+        return `${where}: source is not seed, mined or flywheel`;
+      }
+      if (typeof at !== "string") return `${where}: at is not a string`;
+    }
+  }
+  return null;
+}
+
+/** What a baseline write (capture or PASS adoption) carries over from the prior file: nothing when unreadable. */
 export function priorBaseline(
   read: EvalBaseline | null | Error,
 ): Partial<EvalBaseline> {
   return read === null || read instanceof Error ? {} : read;
+}
+
+/**
+ * The prior a write merges onto, from a FRESH read of the baseline made at
+ * write time: the paid run takes ~15 minutes and another write may have
+ * landed meanwhile, so a reference that appeared during the run is kept,
+ * never overwritten. reset: whatever is there (an unreadable file is rebuilt).
+ * append and pass: a fresh read that is unreadable or holds references of
+ * another scoring is not written onto, nor one that is no longer per-case
+ * when the write needs it (always for a PASS; for an append when the read
+ * before the run was per-case), nor one now made with another local key than
+ * this run's (`keyId`, {@link localKeyMismatch}). Returns the prior, or the
+ * reason not to write.
+ */
+export function writePrior(i: {
+  mode: "append" | "reset" | "pass";
+  /** The read before the run was a per-case baseline. */
+  preRunPerCase: boolean;
+  fresh: EvalBaseline | null | Error;
+  /** {@link localKeyId} of this run's key. */
+  keyId: string;
+}): { prior: Partial<EvalBaseline> } | { refusal: string } {
+  const file = "src/tuning/eval-baseline.json";
+  if (i.mode === "reset") return { prior: priorBaseline(i.fresh) };
+  if (i.fresh instanceof Error) {
+    return { refusal: `${file} became unreadable during the run (${baselineErrorLabel(i.fresh)})` };
+  }
+  if (i.fresh !== null && isPerCaseBaseline(i.fresh)) {
+    const mismatch = scoringVersionMismatch(i.fresh);
+    if (mismatch) {
+      return { refusal: `${file} now holds references from another scoring (${mismatch.split(";")[0]})` };
+    }
+    return localKeyMismatch(i.fresh, i.keyId)
+      ? { refusal: `${file} now holds references made with another local definition key (it changed during the run)` }
+      : { prior: i.fresh };
+  }
+  if (i.mode === "pass" || i.preRunPerCase) {
+    return { refusal: `${file} is no longer a per-case baseline (it changed during the run)` };
+  }
+  return { prior: priorBaseline(i.fresh) };
 }
 
 // --------------------------------------------------- scored population
@@ -482,12 +717,21 @@ export function populationIds(
   };
 }
 
-/** Short sha256 of a case id — what a public baseline file stores. */
+/**
+ * A SEED case's id digest: short sha256 of the id (seed ids and text are
+ * public). A mined / flywheel id is never digested this way where the
+ * baseline is concerned: every digest written to or matched against it comes
+ * from {@link CaseDefinition.id} (keyed for those cases).
+ */
 export function caseIdDigest(caseId: string): string {
   return createHash("sha256").update(caseId).digest("hex").slice(0, 16);
 }
 
-/** Sorted digests of the probed / excluded tool_selection and the scope_prompt case ids. */
+/**
+ * Plain {@link caseIdDigest}s of id lists, sorted. Never used for the
+ * baseline (its lists go through {@link populationLists}, keyed for mined /
+ * flywheel ids); kept for seed-only checks.
+ */
 export function populationDigests(
   probedIds: string[],
   excludedIds: string[],
@@ -506,15 +750,52 @@ export function populationDigests(
 }
 
 /**
+ * The baseline's id digest of a case ({@link CaseDefinition.id}: plain for
+ * seed, keyed for mined / flywheel). Throws for a case with no definition —
+ * never a plain fallback.
+ */
+export function caseIdOf(
+  defs: ReadonlyMap<string, CaseDefinition>,
+  category: ScoredCategory,
+  caseId: string,
+): string {
+  return definitionOf(defs, { category, caseId }).id;
+}
+
+/**
+ * Sorted id digests of the probed / excluded tool_selection and the
+ * scope_prompt case ids, as the baseline stores them ({@link caseIdOf}).
+ */
+export function populationLists(
+  defs: ReadonlyMap<string, CaseDefinition>,
+  probedIds: string[],
+  excludedIds: string[],
+  scopePromptIds: string[],
+): {
+  toolSelectionProbedIds: string[];
+  toolSelectionExcludedIds: string[];
+  scopePromptCaseIds: string[];
+} {
+  const digest = (category: ScoredCategory, ids: string[]) =>
+    ids.map((id) => caseIdOf(defs, category, id)).sort();
+  return {
+    toolSelectionProbedIds: digest("tool_selection", probedIds),
+    toolSelectionExcludedIds: digest("tool_selection", excludedIds),
+    scopePromptCaseIds: digest("scope_prompt", scopePromptIds),
+  };
+}
+
+/**
  * scope_prompt population vs the baseline's, counts only (cases come and go
  * with the scope_accuracy set; no exclusion exists for them).
  */
 export function scopePromptDrift(
   baseline: Pick<EvalBaseline, "scopePromptCaseIds">,
   scopePromptIds: string[],
+  defs: ReadonlyMap<string, CaseDefinition>,
 ): { newSinceBaseline: number; goneSinceBaseline: number } {
   const base = new Set(baseline.scopePromptCaseIds ?? []);
-  const current = new Set(scopePromptIds.map(caseIdDigest));
+  const current = new Set(scopePromptIds.map((id) => caseIdOf(defs, "scope_prompt", id)));
   let newSinceBaseline = 0;
   for (const d of current) if (!base.has(d)) newSinceBaseline++;
   let goneSinceBaseline = 0;
@@ -545,16 +826,14 @@ export function populationDrift(
   baseline: Pick<EvalBaseline, "toolSelectionProbedIds" | "toolSelectionExcludedIds">,
   probedIds: string[],
   excludedIds: string[],
+  defs: ReadonlyMap<string, CaseDefinition>,
 ): PopulationDrift {
   const baseProbed = new Set(baseline.toolSelectionProbedIds ?? []);
   const baseExcluded = new Set(baseline.toolSelectionExcludedIds ?? []);
-  const newlyExcluded = excludedIds.filter((id) =>
-    baseProbed.has(caseIdDigest(id)),
-  );
-  const newlyProbed = probedIds.filter((id) =>
-    baseExcluded.has(caseIdDigest(id)),
-  ).length;
-  const current = new Set([...probedIds, ...excludedIds].map(caseIdDigest));
+  const idOf = (id: string) => caseIdOf(defs, "tool_selection", id);
+  const newlyExcluded = excludedIds.filter((id) => baseProbed.has(idOf(id)));
+  const newlyProbed = probedIds.filter((id) => baseExcluded.has(idOf(id))).length;
+  const current = new Set([...probedIds, ...excludedIds].map(idOf));
   let newSinceBaseline = 0;
   for (const d of current) {
     if (!baseProbed.has(d) && !baseExcluded.has(d)) newSinceBaseline++;
@@ -579,14 +858,715 @@ export function populationDrift(
  * Pre-spend population check of a compare run: `evaluateFree` scores the
  * cases with a mock inference (no spend; exclusion is decided before any
  * probe, so the candidate's population is the real run's), then the drift
- * rule applies. Null = may spend; else the reason to exit 2.
+ * rule applies (both sides are the baseline's id digests, {@link caseIdOf})
+ * and, with per-case references, the shared-case floor
+ * ({@link sharedFloorRefusal}). The free pass makes no classifier call,
+ * so it has no scope_prompt rows; the paid run replays every active
+ * scope_accuracy case, so a scope_prompt copy of each free scope_accuracy row
+ * stands in for it (only the counts matter to the floor): a baseline without
+ * shared scope_prompt references refuses here, not after the spend. Null =
+ * may spend; else the reason to exit 2.
  */
 export async function preSpendPopulationRefusal(
-  baseline: Pick<EvalBaseline, "toolSelectionProbedIds" | "toolSelectionExcludedIds">,
+  baseline: Pick<
+    EvalBaseline,
+    "toolSelectionProbedIds" | "toolSelectionExcludedIds" | "references"
+  >,
   evaluateFree: () => Promise<Pick<EvalResult, "perCase" | "reachability">>,
+  defs: ReadonlyMap<string, CaseDefinition>,
 ): Promise<string | null> {
-  const { probedIds, excludedIds } = populationIds(await evaluateFree());
-  return populationDrift(baseline, probedIds, excludedIds).error;
+  const free = await evaluateFree();
+  const { probedIds, excludedIds } = populationIds(free);
+  const drift = populationDrift(baseline, probedIds, excludedIds, defs).error;
+  if (drift || !baseline.references) return drift;
+  const promptRows = free.perCase
+    .filter((c) => c.category === "scope_accuracy")
+    .map((c): CaseScore => ({ ...c, category: "scope_prompt" }));
+  return sharedFloorRefusal(
+    compareShared(baseline.references, [...free.perCase, ...promptRows], defs),
+  );
+}
+
+// ------------------------------------------------- per-case references
+
+/** Today's definition of a case, for its reference and its weight/source. */
+export interface CaseDefinition {
+  /**
+   * The case's id digest, the key of its reference and its entry in every
+   * population list: {@link caseIdDigest} (seed) or {@link keyedCaseIdDigest}
+   * (mined / flywheel).
+   */
+  id: string;
+  /** {@link seedDefinitionDigest} (seed) or {@link keyedDefinitionDigest} (mined / flywheel). */
+  def: string;
+  source: CaseSourceGroup;
+}
+
+/** Map key of a case definition (scope_prompt rows use their scope_accuracy case). */
+export function definitionKey(category: TestCaseCategory, caseId: string): string {
+  return `${category}:${caseId}`;
+}
+
+/**
+ * The local key of the mined / flywheel id and definition digests: 32 random
+ * bytes, kept by the script as 64 hex characters in a git-ignored mode-600
+ * file ({@link LOCAL_KEY_PATH}), never in the baseline, the per-case file,
+ * argv or the environment. Only {@link LocalDefinitionKey.parse} makes one,
+ * so a non-seed digest cannot be built without a key; it never prints or
+ * serializes its bytes. For mined and flywheel cases the public file holds
+ * only digests made with it (keyed ids, keyed definitions, plus the key's own
+ * id; seed digests are plain): without it a reader
+ * cannot confirm a guessed message, enumerate task numbers or try tool sets.
+ */
+export class LocalDefinitionKey {
+  readonly #bytes: Buffer;
+  private constructor(bytes: Buffer) {
+    this.#bytes = bytes;
+  }
+  /** The key file's text (64 lowercase hex, an optional final newline), else null. */
+  static parse(text: string): LocalDefinitionKey | null {
+    const m = /^([0-9a-f]{64})\n?$/.exec(text);
+    return m ? new LocalDefinitionKey(Buffer.from(m[1], "hex")) : null;
+  }
+  /** First 16 hex of HMAC-SHA256 over `payload`. */
+  digest(payload: string): string {
+    return createHmac("sha256", this.#bytes).update(payload).digest("hex").slice(0, 16);
+  }
+  toJSON(): string {
+    return "[local definition key]";
+  }
+  [Symbol.for("nodejs.util.inspect.custom")](): string {
+    return "[local definition key]";
+  }
+}
+
+/**
+ * A seed case's definition digest: short sha256 of what it asks (category,
+ * input, expected); seed text is public. A reseed with another question or
+ * other expected tools under the same id gets another digest: it is another
+ * case, never compared against the old reference.
+ */
+export function seedDefinitionDigest(
+  tc: Pick<TestCase, "category" | "input" | "expected">,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify([tc.category, tc.input, tc.expected]))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/**
+ * A mined or flywheel case's definition digest: HMAC-SHA256 with the local
+ * key over [case id, category, expected], 16 hex. The input (a real message)
+ * is never part of it: the id already fixes the message. The id is: two cases
+ * with the same tools never share a value. Without the key, a reader of the
+ * public file can neither confirm a guessed message nor try every tool set.
+ */
+export function keyedDefinitionDigest(
+  key: LocalDefinitionKey,
+  tc: Pick<TestCase, "case_id" | "category" | "expected">,
+): string {
+  return key.digest(JSON.stringify([tc.case_id, tc.category, tc.expected]));
+}
+
+/**
+ * A mined or flywheel case's id digest: HMAC-SHA256 with the local key over a
+ * fixed label and the id, 16 hex. A mined id comes from a 32-bit hash of the
+ * message and a rated id from the task number: a plain digest would let a
+ * reader confirm a guessed message or enumerate task numbers.
+ */
+export function keyedCaseIdDigest(key: LocalDefinitionKey, caseId: string): string {
+  return key.digest(`eval-gate case id\n${caseId}`);
+}
+
+/**
+ * The key's public id: HMAC with the key over a fixed label, 16 hex (it
+ * reveals nothing about the key). Every format-2 write stores it as
+ * `definitionKeyId`.
+ */
+export function localKeyId(key: LocalDefinitionKey): string {
+  return key.digest("eval-gate definition key id");
+}
+
+/** Definitions of the active cases of a run, keyed by {@link definitionKey}. */
+export function caseDefinitions(
+  cases: Array<Pick<TestCase, "case_id" | "category" | "input" | "expected" | "sourceGroup">>,
+  key: LocalDefinitionKey,
+): Map<string, CaseDefinition> {
+  return new Map(
+    cases.map((tc) => {
+      const source = tc.sourceGroup ?? "seed";
+      const d: CaseDefinition =
+        source === "seed"
+          ? { id: caseIdDigest(tc.case_id), def: seedDefinitionDigest(tc), source }
+          : { id: keyedCaseIdDigest(key, tc.case_id), def: keyedDefinitionDigest(key, tc), source };
+      return [definitionKey(tc.category, tc.case_id), d];
+    }),
+  );
+}
+
+/** Repo-relative path of the local key file (beside the default per-case files; git-ignored). */
+export const LOCAL_KEY_PATH = "data/eval-gate/definition-key";
+
+/** What the script found at {@link LOCAL_KEY_PATH}. */
+export type LocalKeyRead =
+  | { state: "absent" }
+  | { state: "unusable"; reason: string }
+  | { state: "exposed"; mode: number }
+  | { state: "ok"; key: LocalDefinitionKey };
+
+/**
+ * Read the local key without throwing: `read` returns the file's text and
+ * permission bits, or null when the file does not exist. A file with any
+ * group or other permission bit is exposed (never used); a read that throws,
+ * or text that is not 64 lowercase hex, is unusable (the reason never quotes
+ * the text).
+ */
+export function readLocalKey(read: () => { text: string; mode: number } | null): LocalKeyRead {
+  let file: { text: string; mode: number } | null;
+  try {
+    file = read();
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    return { state: "unusable", reason: `unreadable (${typeof code === "string" ? code : "error"})` };
+  }
+  if (file === null) return { state: "absent" };
+  if ((file.mode & 0o077) !== 0) return { state: "exposed", mode: file.mode & 0o777 };
+  const key = LocalDefinitionKey.parse(file.text);
+  return key ? { state: "ok", key } : { state: "unusable", reason: "not 64 hex characters" };
+}
+
+/** A format-2 baseline holding at least one mined or flywheel reference (those need the local key). */
+export function holdsKeyedReferences(b: EvalBaseline | null | Error): boolean {
+  if (b === null || b instanceof Error || !isPerCaseBaseline(b)) return false;
+  return Object.values(b.references).some((byCase) =>
+    Object.values(byCase ?? {}).some((ref) => ref.source !== "seed"),
+  );
+}
+
+/**
+ * A format-2 baseline made with a key: it holds mined / flywheel references,
+ * or records a `definitionKeyId` (its population lists may hold keyed
+ * digests even when no keyed case is referenced).
+ */
+function dependsOnLocalKey(b: EvalBaseline | null | Error): boolean {
+  if (b === null || b instanceof Error || !isPerCaseBaseline(b)) return false;
+  return b.definitionKeyId !== undefined || holdsKeyedReferences(b);
+}
+
+/**
+ * True when a format-2 baseline was not made with the key of id `keyId`: it
+ * records another `definitionKeyId`, or none while holding mined / flywheel
+ * references (which key made them cannot be told). A baseline with seed
+ * references only and no id never mismatches.
+ */
+export function localKeyMismatch(b: EvalBaseline | null | Error, keyId: string): boolean {
+  if (b === null || b instanceof Error || !isPerCaseBaseline(b)) return false;
+  return b.definitionKeyId === undefined ? holdsKeyedReferences(b) : b.definitionKeyId !== keyId;
+}
+
+/**
+ * The tail of the lost-key and other-key refusals: copying the key that made
+ * the references costs nothing; only without it, how to rebuild, and on which tree.
+ */
+const RECOVER_KEY_OR_REBUILD = `if another checkout holds the key these references were made with, copy its ${LOCAL_KEY_PATH} here (mode 600) and rerun; only if that key is gone, rebuild every reference: npm run eval:gate -- --run --reset-baseline (if the key file exists, move it aside first; ${CAPTURE_TREE_NOTE})`;
+
+/** The refusal of a compare or append whose keyed references cannot be matched. */
+export const LOCAL_KEY_LOST = `the local definition key (${LOCAL_KEY_PATH}) is missing, unreadable or malformed, so the references of rated and mined cases cannot be matched (they are never re-referenced as changed); ${RECOVER_KEY_OR_REBUILD}`;
+
+/** The refusal of a compare or append whose baseline was made with another key. */
+export const LOCAL_KEY_MISMATCH = `this checkout's local definition key (${LOCAL_KEY_PATH}) is not the one these references were made with (they were made with another key; with this key every rated and mined case would read as changed); ${RECOVER_KEY_OR_REBUILD}`;
+
+/**
+ * What a `--run` does with the local key, decided BEFORE any spend:
+ *  - refuse: a key file open to group or others, in every mode (never used);
+ *  - use: the key file holds a valid key — unless a compare or an append
+ *    finds the baseline made with another key ({@link localKeyMismatch}):
+ *    refuse ({@link LOCAL_KEY_MISMATCH});
+ *  - refuse ({@link LOCAL_KEY_LOST}): a compare or an append against a
+ *    baseline made with a key ({@link dependsOnLocalKey}), with no usable key;
+ *  - create: no key file and nothing depends on one (a first full capture,
+ *    `--reset-baseline`, or a baseline with seed references only and no key id);
+ *  - refuse: a key file that is unusable where a key would be created (it
+ *    is never overwritten);
+ *  - none: an experiment without a usable key (it never creates one; its
+ *    per-case rows carry no reference).
+ */
+export function localKeyPlan(i: {
+  mode: "compare" | "append" | "reset" | "experiment";
+  baseline: EvalBaseline | null | Error;
+  key: LocalKeyRead;
+}):
+  | { action: "use"; key: LocalDefinitionKey }
+  | { action: "create" }
+  | { action: "none" }
+  | { action: "refuse"; reason: string } {
+  const judged = i.mode === "compare" || i.mode === "append";
+  if (i.key.state === "exposed") {
+    return {
+      action: "refuse",
+      reason: `the local definition key (${LOCAL_KEY_PATH}) is open to group or others (mode ${i.key.mode.toString(8).padStart(4, "0")}) and is never used so; move it aside or fix its mode (chmod 600), then rerun`,
+    };
+  }
+  if (i.key.state === "ok") {
+    if (judged && localKeyMismatch(i.baseline, localKeyId(i.key.key))) {
+      return { action: "refuse", reason: LOCAL_KEY_MISMATCH };
+    }
+    return { action: "use", key: i.key.key };
+  }
+  if (i.mode === "experiment") return { action: "none" };
+  if (judged && dependsOnLocalKey(i.baseline)) {
+    return { action: "refuse", reason: LOCAL_KEY_LOST };
+  }
+  if (i.key.state === "absent") return { action: "create" };
+  return {
+    action: "refuse",
+    reason: `the local definition key (${LOCAL_KEY_PATH}) is ${i.key.reason} and is never overwritten; move it aside and rerun (a new key is made when none exists)`,
+  };
+}
+
+/** The scored categories, in the order references and flips are listed. */
+export const REFERENCE_CATEGORIES = [
+  "tool_selection",
+  "scope_prompt",
+  "scope_accuracy",
+  "classification",
+] as const satisfies readonly ScoredCategory[];
+
+export type PartCounts = Record<ScoredCategory, number>;
+
+const zeroCounts = (): PartCounts => ({
+  tool_selection: 0,
+  scope_prompt: 0,
+  scope_accuracy: 0,
+  classification: 0,
+});
+
+type ReferenceStatus = "shared" | "new" | "changed";
+
+function definitionOf(
+  defs: ReadonlyMap<string, CaseDefinition>,
+  c: Pick<CaseScore, "category" | "caseId">,
+): CaseDefinition {
+  const category = c.category === "scope_prompt" ? "scope_accuracy" : c.category;
+  const d = defs.get(definitionKey(category, c.caseId));
+  if (!d) throw new Error(`no case definition for ${c.category} case ${c.caseId}`);
+  return d;
+}
+
+/** shared = referenced with today's definition; changed = referenced with another; new = none. */
+function referenceStatus(
+  references: CaseReferences,
+  c: CaseScore,
+  defs: ReadonlyMap<string, CaseDefinition>,
+): { status: ReferenceStatus; def: CaseDefinition; ref?: CaseReference } {
+  const def = definitionOf(defs, c);
+  const ref = references[c.category]?.[def.id];
+  if (!ref) return { status: "new", def };
+  return { status: ref.def === def.def ? "shared" : "changed", def, ref };
+}
+
+/** A shared case whose score fell below its reference. */
+export interface ReferenceFlip {
+  category: ScoredCategory;
+  caseId: string;
+  source: CaseSourceGroup;
+  reference: number;
+  candidate: number;
+  /** tool_selection only: what the candidate's probe did. */
+  outcome?: ProbeOutcome;
+}
+
+export interface SharedComparison {
+  /** Scored rows today, per part. */
+  active: PartCounts;
+  /** Rows with a reference of the same definition (the only ones judged). */
+  shared: PartCounts;
+  /** Rows with no reference: scored and reported, never judged. */
+  newCases: PartCounts;
+  /** Rows whose reference has another definition: another case, not judged. */
+  changed: PartCounts;
+  /** New tool_selection rows: how many hit, and by source. */
+  newToolSelection: { hits: number; bySource: Record<CaseSourceGroup, number> };
+  /** Shared rows whose weight today differs from the referenced one (today's is used). */
+  weightChanged: number;
+  /** References with no row today (retired, deleted, excluded): kept, not compared. */
+  gone: number;
+  /** The references of the shared rows, today's weights, the scorer's formula. */
+  incumbent: { compositeScore: number; subscores: EvalSubscores };
+  /** The run's scores of the same rows, same weights, same formula. */
+  candidate: { compositeScore: number; subscores: EvalSubscores };
+  /** Candidate below reference, flywheel cases first (see {@link compareShared}). */
+  flips: ReferenceFlip[];
+  /** Shared rows scored above their reference. */
+  improved: number;
+}
+
+const FLIP_SOURCE_ORDER: Record<CaseSourceGroup, number> = { flywheel: 0, mined: 1, seed: 2 };
+
+/**
+ * Compare a run with the per-case references over the SHARED rows only. Both
+ * composites come from `computeCompositeScore` (the scorer's own formula) on
+ * the same rows with TODAY's weights: the incumbent with each row's reference
+ * score, the candidate with its score in this run. A row with no reference,
+ * or with a reference of another definition, never enters either side.
+ * A flip is a shared row scored below its reference (tool_selection and
+ * classification score 0/1, so a hit that became a miss; scope rows have
+ * partial credit). Flips are ordered by part (tool_selection, scope_prompt,
+ * scope_accuracy, classification), then source (flywheel, mined, seed), then
+ * case id.
+ */
+export function compareShared(
+  references: CaseReferences,
+  perCase: CaseScore[],
+  defs: ReadonlyMap<string, CaseDefinition>,
+): SharedComparison {
+  const out = {
+    active: zeroCounts(),
+    shared: zeroCounts(),
+    newCases: zeroCounts(),
+    changed: zeroCounts(),
+    newToolSelection: { hits: 0, bySource: { seed: 0, mined: 0, flywheel: 0 } },
+    weightChanged: 0,
+    gone: 0,
+    flips: [] as ReferenceFlip[],
+    improved: 0,
+  };
+  const incumbentRows: CaseScore[] = [];
+  const candidateRows: CaseScore[] = [];
+  const seen = new Map<ScoredCategory, Set<string>>();
+  for (const c of perCase) {
+    if (c.excluded) continue;
+    out.active[c.category]++;
+    const { status, def, ref } = referenceStatus(references, c, defs);
+    if (!seen.has(c.category)) seen.set(c.category, new Set());
+    seen.get(c.category)!.add(def.id);
+    if (status === "new") {
+      out.newCases[c.category]++;
+      if (c.category === "tool_selection") {
+        out.newToolSelection.bySource[def.source]++;
+        if (c.score >= 1 && c.details.error === undefined) out.newToolSelection.hits++;
+      }
+      continue;
+    }
+    if (status === "changed") {
+      out.changed[c.category]++;
+      continue;
+    }
+    out.shared[c.category]++;
+    const weight = c.weight ?? 1.0;
+    if (Math.abs(ref!.weight - weight) > 1e-9) out.weightChanged++;
+    incumbentRows.push({ caseId: c.caseId, category: c.category, score: ref!.score, weight, details: {} });
+    candidateRows.push({ ...c, weight });
+    if (c.score < ref!.score) {
+      out.flips.push({
+        category: c.category,
+        caseId: c.caseId,
+        source: def.source,
+        reference: ref!.score,
+        candidate: c.score,
+        ...(c.category === "tool_selection" && { outcome: probeOutcome(c) }),
+      });
+    } else if (c.score > ref!.score) {
+      out.improved++;
+    }
+  }
+  for (const category of REFERENCE_CATEGORIES) {
+    const today = seen.get(category) ?? new Set<string>();
+    for (const digest of Object.keys(references[category] ?? {})) {
+      if (!today.has(digest)) out.gone++;
+    }
+  }
+  const partOrder = (c: ScoredCategory) =>
+    (REFERENCE_CATEGORIES as readonly ScoredCategory[]).indexOf(c);
+  out.flips.sort(
+    (a, b) =>
+      partOrder(a.category) - partOrder(b.category) ||
+      FLIP_SOURCE_ORDER[a.source] - FLIP_SOURCE_ORDER[b.source] ||
+      (a.caseId < b.caseId ? -1 : a.caseId > b.caseId ? 1 : 0),
+  );
+  return {
+    ...out,
+    incumbent: computeCompositeScore(incumbentRows),
+    candidate: computeCompositeScore(candidateRows),
+  };
+}
+
+/**
+ * Enough shared cases for a verdict? Every part with scored rows today needs
+ * at least one shared row (an empty part would score 0 in the formula), and
+ * the shared tool_selection rows must be at least {@link MIN_PROBED_SHARE} of
+ * today's probed ones. Null = may judge; else the reason to exit 2, naming
+ * the capture command.
+ */
+export function sharedFloorRefusal(cmp: SharedComparison): string | null {
+  const problems: string[] = [];
+  const probed = cmp.active.tool_selection;
+  if (cmp.shared.tool_selection < MIN_PROBED_SHARE * probed) {
+    problems.push(
+      `tool_selection shared ${cmp.shared.tool_selection} of ${probed} probed (need >= ${MIN_PROBED_SHARE * 100}%)`,
+    );
+  }
+  for (const part of REFERENCE_CATEGORIES) {
+    // tool_selection: the share rule above already covers "none shared".
+    if (part === "tool_selection") continue;
+    if (cmp.active[part] > 0 && cmp.shared[part] === 0) {
+      problems.push(`${part} has no shared case (${cmp.active[part]} scored today)`);
+    }
+  }
+  if (problems.length === 0) return null;
+  return `the per-case references cover too little of today's population (${problems.join("; ")}); add references for the new cases first: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`;
+}
+
+/** Most flip rows printed; the per-case file has them all. */
+export const FLIP_PRINT_CAP = 20;
+
+const OUTCOME_LABEL: Record<ProbeOutcome, string> = {
+  hitRound1: "hit",
+  hitRound2Plus: "hit",
+  forbiddenOnlyPass: "forbidden-only pass",
+  violation: "violation",
+  calledOther: "called-other",
+  calledNothing: "called-nothing",
+  errored: "errored",
+};
+
+/**
+ * The per-case lines a compare prints (counts, ids and scores only — case
+ * ids are printed today for excluded and scope_prompt rows too; no message
+ * text). The verdict lines follow them.
+ */
+export function sharedComparisonLines(
+  cmp: SharedComparison,
+  cap: number = FLIP_PRINT_CAP,
+): string[] {
+  const n = cmp.newCases;
+  const by = cmp.newToolSelection.bySource;
+  const lines = [
+    `  per-case reference: tool_selection shared ${cmp.shared.tool_selection} of ${cmp.active.tool_selection} probed (definition changed ${cmp.changed.tool_selection}, weight changed ${cmp.weightChanged}, referenced but not active today ${cmp.gone})`,
+    `  shared: scope_prompt ${cmp.shared.scope_prompt} of ${cmp.active.scope_prompt} · scope_accuracy ${cmp.shared.scope_accuracy} of ${cmp.active.scope_accuracy} · classification ${cmp.shared.classification} of ${cmp.active.classification}`,
+    `  new since the reference (scored, not judged): tool_selection ${n.tool_selection} (hit ${cmp.newToolSelection.hits} of ${n.tool_selection}; flywheel ${by.flywheel}, mined ${by.mined}, seed ${by.seed}) · scope_prompt ${n.scope_prompt} · scope_accuracy ${n.scope_accuracy} · classification ${n.classification}`,
+  ];
+  const changedOther = cmp.changed.scope_prompt + cmp.changed.scope_accuracy + cmp.changed.classification;
+  if (changedOther > 0) {
+    lines.push(
+      `  definition changed (not judged): scope_prompt ${cmp.changed.scope_prompt} · scope_accuracy ${cmp.changed.scope_accuracy} · classification ${cmp.changed.classification}`,
+    );
+  }
+  const f = (part: ScoredCategory) => cmp.flips.filter((x) => x.category === part).length;
+  lines.push(
+    `  flips reference-hit -> candidate-miss: ${cmp.flips.length} (tool_selection ${f("tool_selection")}, scope_prompt ${f("scope_prompt")}, scope_accuracy ${f("scope_accuracy")}, classification ${f("classification")}); miss -> hit: ${cmp.improved}`,
+  );
+  for (const x of cmp.flips.slice(0, cap)) {
+    lines.push(
+      `    ${x.caseId}  ${x.category}  ${x.source}  reference ${x.reference.toFixed(2)} -> now ${x.candidate.toFixed(2)}${x.outcome ? `  ${OUTCOME_LABEL[x.outcome]}` : ""}`,
+    );
+  }
+  if (cmp.flips.length > cap) {
+    lines.push(`    … and ${cmp.flips.length - cap} more (all in the per-case file)`);
+  }
+  if (cmp.flips.length > 0) {
+    lines.push(
+      "  (a single flip can be run-to-run noise; the verdict is the shared-population delta)",
+    );
+  }
+  return lines;
+}
+
+/**
+ * Per-case output rows with their reference: status (shared / new /
+ * changed), the reference score (null when none) and whether the row is a
+ * flip. Excluded rows and a baseline without references: rows unchanged.
+ */
+export function percaseReferenceRows(
+  rows: CaseScore[],
+  references: CaseReferences | undefined,
+  defs: ReadonlyMap<string, CaseDefinition>,
+): Array<CaseScore & { reference?: { status: ReferenceStatus; score: number | null; flip: boolean } }> {
+  if (!references) return rows;
+  return rows.map((c) => {
+    if (c.excluded) return c;
+    const { status, ref } = referenceStatus(references, c, defs);
+    const score = ref ? ref.score : null;
+    return {
+      ...c,
+      reference: { status, score, flip: status === "shared" && c.score < (score as number) },
+    };
+  });
+}
+
+export interface BaselineWriteInput {
+  /** The prior file, read fresh at write time ({@link writePrior}). */
+  prior: Partial<EvalBaseline>;
+  /** append: add / re-reference only; reset: rebuild every reference from this run. */
+  mode: "append" | "reset";
+  perCase: CaseScore[];
+  defs: ReadonlyMap<string, CaseDefinition>;
+  probedIds: string[];
+  excludedIds: string[];
+  scopePromptIds: string[];
+  /** {@link localKeyId} of the key `defs` were made with (stored as `definitionKeyId`). */
+  keyId: string;
+  /** ISO time of the write. */
+  capturedAt: string;
+  model: string;
+  classifierPromptSha256: string;
+  classifierJevEnabled: boolean;
+}
+
+export interface BaselineWriteResult {
+  baseline: EvalBaseline;
+  /** References added for cases that had none. */
+  added: number;
+  /** References replaced because the case's definition changed. */
+  rereferenced: number;
+  /** Existing references of this run's cases left untouched. */
+  kept: number;
+  /** reset only: prior references dropped. */
+  discarded: number;
+}
+
+/**
+ * The next baseline file. append (`--update-baseline`, and a default PASS):
+ * every existing reference with today's definition is kept unchanged — a
+ * fixed reference per case, so an accepted small loss never lowers the bar —
+ * a case with none gets this run's score, a case whose definition changed is
+ * re-referenced, and references of cases absent today stay. A prior without
+ * references (format 1, absent, unreadable) makes the append a first full
+ * capture. reset (`--reset-baseline`): every reference from this run. Rows
+ * whose evaluation errored are never referenced. Epsilon carries over.
+ */
+export function nextBaseline(i: BaselineWriteInput): BaselineWriteResult {
+  const priorRefs =
+    i.mode === "append" && isPerCaseBaseline(i.prior as EvalBaseline)
+      ? (i.prior.references as CaseReferences)
+      : undefined;
+  const references: CaseReferences = {};
+  for (const category of REFERENCE_CATEGORIES) {
+    if (priorRefs?.[category]) references[category] = { ...priorRefs[category] };
+  }
+  const at = i.capturedAt.slice(0, 10);
+  let added = 0;
+  let rereferenced = 0;
+  let kept = 0;
+  for (const c of i.perCase) {
+    if (c.excluded || c.details.error !== undefined) continue;
+    const { status, def } = referenceStatus(references, c, i.defs);
+    if (status === "shared") {
+      kept++;
+      continue;
+    }
+    if (status === "new") added++;
+    else rereferenced++;
+    (references[c.category] ??= {})[def.id] = {
+      score: c.score,
+      weight: c.weight ?? 1.0,
+      source: def.source,
+      def: def.def,
+      at,
+    };
+  }
+  let discarded = 0;
+  if (i.mode === "reset" && isPerCaseBaseline(i.prior as EvalBaseline)) {
+    for (const category of REFERENCE_CATEGORIES) {
+      discarded += Object.keys(i.prior.references?.[category] ?? {}).length;
+    }
+  }
+  const run = populationLists(i.defs, i.probedIds, i.excludedIds, i.scopePromptIds);
+  // Keys sorted (and categories in a fixed order): the file's order never follows case-id order.
+  const sortedReferences = (r: CaseReferences): CaseReferences => {
+    const out: CaseReferences = {};
+    for (const category of REFERENCE_CATEGORIES) {
+      const m = r[category];
+      if (m) out[category] = Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    }
+    return out;
+  };
+  const union =(a: string[] | undefined, b: string[], minus: string[]) => {
+    const drop = new Set(minus);
+    return [...new Set([...(a ?? []), ...b])].filter((d) => !drop.has(d)).sort();
+  };
+  const population = priorRefs
+    ? {
+        // The run's observation wins: a case it excluded leaves the probed list.
+        toolSelectionProbedIds: union(
+          i.prior.toolSelectionProbedIds,
+          run.toolSelectionProbedIds,
+          run.toolSelectionExcludedIds,
+        ),
+        toolSelectionExcludedIds: union(
+          i.prior.toolSelectionExcludedIds,
+          run.toolSelectionExcludedIds,
+          run.toolSelectionProbedIds,
+        ),
+        scopePromptCaseIds: union(i.prior.scopePromptCaseIds, run.scopePromptCaseIds, []),
+      }
+    : run;
+  return {
+    baseline: {
+      baselineFormat: BASELINE_FORMAT,
+      scoringVersion: SCORING_VERSION,
+      definitionKeyId: i.keyId,
+      epsilon: i.prior.epsilon ?? DEFAULT_EPSILON,
+      capturedAt: i.capturedAt,
+      model: i.model,
+      classifierPromptSha256: i.classifierPromptSha256,
+      classifierJevEnabled: i.classifierJevEnabled,
+      ...population,
+      references: sortedReferences(references),
+      source:
+        "Written by eval-gate (gate registry: src/tuning/gate-tools.ts): --update-baseline and a default compare that PASSes add references for cases without one; --reset-baseline rebuilds them all.",
+      note: "One fixed reference score per case. A compare judges only the cases referenced here and active today, each against its own reference, with today's weights. epsilon is composite points on the 0-100 scale.",
+    },
+    added,
+    rereferenced,
+    kept,
+    discarded,
+  };
+}
+
+/**
+ * What a compare's verdict does to the baseline (ruling (g)), in one place:
+ * null (nothing printed, nothing written) unless the verdict is PASS. A PASS
+ * adopts its new cases — writes their references from the same run — only on
+ * a default compare (no epsilon flag, no prompt-epsilon flag, not an
+ * experiment), merged onto a FRESH read of the file ({@link writePrior}: a
+ * reference that appeared during the run is kept). `readFresh` and `next`
+ * (nextBaseline in append mode from that prior) are called only then. The
+ * script only writes `write` (when present) and prints `line`; a PASS that
+ * writes nothing still exits 0.
+ */
+export function adoptionOnPass(i: {
+  action: GateAction;
+  epsilonFlag: boolean;
+  promptEpsilonFlag: boolean;
+  experiment: boolean;
+  /** {@link localKeyId} of this run's key: a fresh read made with another is not written onto. */
+  keyId: string;
+  readFresh: () => EvalBaseline | null | Error;
+  next: (prior: Partial<EvalBaseline>) => BaselineWriteResult;
+}): { write?: EvalBaseline; line: string } | null {
+  if (i.action !== "pass") return null;
+  if (i.epsilonFlag || i.promptEpsilonFlag || i.experiment) {
+    return {
+      line: "[eval-gate] baseline untouched: a run with --epsilon, --prompt-epsilon or an experiment flag never adds references.",
+    };
+  }
+  const p = writePrior({ mode: "pass", preRunPerCase: true, fresh: i.readFresh(), keyId: i.keyId });
+  if ("refusal" in p) {
+    return { line: `[eval-gate] The PASS stands, but no reference was added: ${p.refusal}.` };
+  }
+  const w = i.next(p.prior);
+  if (w.added + w.rereferenced === 0) {
+    return { line: "[eval-gate] baseline unchanged: every scored case already has a reference." };
+  }
+  return { write: w.baseline, line: baselineWriteLine(w, "pass") };
+}
+
+/** Default `--percase-out` of a `--run`: `data/eval-gate/percase-<UTC yyyymmddThhmmss>.json`. */
+export function defaultPercasePath(now: Date): string {
+  const stamp = now.toISOString().replace(/[-:]/g, "").slice(0, 15);
+  return `data/eval-gate/percase-${stamp}.json`;
 }
 
 // ------------------------------------------------------- per-case output
@@ -698,7 +1678,7 @@ function parseNonNegativeFlag(
 export type GateAction = "capture" | "pass" | "fail" | "refuse";
 
 export interface GateDecisionInput {
-  /** --update-baseline (capture) vs a compare run. */
+  /** A capture (--update-baseline or --reset-baseline) vs a compare run. */
   updateBaseline: boolean;
   /** {@link baselineCaptureRefusal} of the run (read on capture only). */
   captureRefusal: string | null;
@@ -708,12 +1688,14 @@ export interface GateDecisionInput {
   promptRefusal: string | null;
   /** {@link populationDrift}`.error` (read on compare only). */
   driftError: string | null;
-  /** Candidate composite (0-100). */
-  overall: number;
-  /** Candidate scope_prompt subscore; undefined = no scope_prompt row scored. */
-  scopePrompt: number | undefined;
-  /** The incumbent (compare); null = unavailable. */
-  baseline: EvalBaseline | null;
+  /** {@link sharedFloorRefusal} of the run (read on compare only). */
+  floorRefusal: string | null;
+  /**
+   * {@link compareShared} of the run against the per-case references
+   * (compare); null = no per-case baseline. The ONLY incumbent a compare
+   * reads: there is no aggregate fallback.
+   */
+  shared: SharedComparison | null;
   /** Composite tolerance ({@link resolveEpsilon}). */
   epsilon: number;
   /** scope_prompt subscore floor tolerance ({@link parsePromptEpsilon}). */
@@ -741,10 +1723,11 @@ export interface GateDecision {
  * The gate's capture / verdict decision after the paid run, in one place so
  * the fail-closed rules are unit-tested (queue 3j R1 W3). Capture: refuse on
  * a capture refusal or a scope_prompt refusal, else capture. Compare: refuse
- * on no baseline, an errored probe, a scope_prompt refusal, population drift,
- * or a scope_prompt subscore present on one side only; else FAIL when the
- * composite falls below incumbent − epsilon OR the scope_prompt subscore
- * below incumbent − promptEpsilon, else PASS.
+ * on no per-case baseline, an errored probe, a scope_prompt refusal,
+ * population drift or too few shared cases; else, over the SHARED cases
+ * only, FAIL when the candidate composite falls below the incumbent's −
+ * epsilon OR the scope_prompt subscore below the incumbent's − promptEpsilon
+ * (when shared scope_prompt rows exist), else PASS.
  */
 export function gateDecision(i: GateDecisionInput): GateDecision {
   const present = (xs: Array<string | null>) =>
@@ -753,23 +1736,21 @@ export function gateDecision(i: GateDecisionInput): GateDecision {
     const reasons = present([i.captureRefusal, i.promptRefusal]);
     return reasons.length > 0 ? { action: "refuse", reasons } : { action: "capture", reasons: [] };
   }
-  if (i.baseline === null) {
-    return { action: "refuse", reasons: ["baseline unavailable"] };
+  if (i.shared === null) {
+    return {
+      action: "refuse",
+      reasons: [`baseline has no per-case references; capture them: ${CAPTURE_COMMAND}`],
+    };
   }
-  const reasons = present([i.erroredRefusal, i.promptRefusal, i.driftError]);
-  const baseScopePrompt = i.baseline.subscores?.scopePrompt;
-  const hasBase = typeof baseScopePrompt === "number" && Number.isFinite(baseScopePrompt);
-  const hasRun = i.scopePrompt !== undefined;
-  if (hasBase !== hasRun) {
-    reasons.push(
-      hasRun
-        ? "baseline records no scope_prompt subscore; re-capture with --run --update-baseline"
-        : "this run scored no scope_prompt rows but the baseline has a scope_prompt subscore",
-    );
-  }
+  const reasons = present([i.erroredRefusal, i.promptRefusal, i.driftError, i.floorRefusal]);
   if (reasons.length > 0) return { action: "refuse", reasons };
 
-  const composite = compareToBaseline(i.overall, i.baseline.overall, i.epsilon);
+  const { incumbent, candidate: run } = i.shared;
+  // Same rows on both sides: scope_prompt is present on both or on neither.
+  const baseScopePrompt = incumbent.subscores.scopePrompt;
+  const hasBase = baseScopePrompt !== undefined;
+  const hasRun = run.subscores.scopePrompt !== undefined;
+  const composite = compareToBaseline(run.compositeScore, incumbent.compositeScore, i.epsilon);
   const out: GateDecision = { action: "pass", reasons: [], composite };
   if (composite.regressed) {
     out.reasons.push(
@@ -779,7 +1760,7 @@ export function gateDecision(i: GateDecisionInput): GateDecision {
   if (hasBase && hasRun) {
     const eps = Number.isFinite(i.promptEpsilon) && i.promptEpsilon >= 0 ? i.promptEpsilon : SCOPE_PROMPT_EPSILON;
     const floor = (baseScopePrompt as number) - eps;
-    const candidate = i.scopePrompt as number;
+    const candidate = run.subscores.scopePrompt as number;
     out.prompt = {
       incumbent: baseScopePrompt as number,
       candidate,
@@ -796,6 +1777,48 @@ export function gateDecision(i: GateDecisionInput): GateDecision {
   }
   if (out.reasons.length > 0) out.action = "fail";
   return out;
+}
+
+/**
+ * The lines a compare that reached a verdict prints (pass / fail): the
+ * shared-population composite, threshold, scope_prompt floor and verdict.
+ */
+export function verdictLines(decision: GateDecision): string[] {
+  const g = decision.composite!;
+  const pr = decision.prompt;
+  return [
+    `\n  shared-population incumbent ${g.incumbent.toFixed(2)}  candidate ${g.overall.toFixed(2)}  delta ${g.delta >= 0 ? "+" : ""}${g.delta.toFixed(2)}`,
+    `  threshold ${g.threshold.toFixed(2)} (incumbent - epsilon ${g.epsilon})`,
+    pr
+      ? `  scope_prompt incumbent ${pr.incumbent.toFixed(2)}  candidate ${pr.candidate.toFixed(2)}  delta ${pr.delta >= 0 ? "+" : ""}${pr.delta.toFixed(2)}  floor ${pr.floor.toFixed(2)} (incumbent - prompt epsilon ${pr.epsilon})`
+      : "  scope_prompt: no shared scope_prompt case (no floor)",
+    decision.action === "fail"
+      ? `\nVERDICT: FAIL — ${decision.reasons.join("; ")}. Do NOT ship this change.`
+      : "\nVERDICT: PASS — no regression beyond tolerance on the shared cases.",
+  ];
+}
+
+/**
+ * The line a written baseline prints (capture, reset, or a PASS adopting new
+ * cases); `firstCapture`: an append onto a file without references.
+ */
+export function baselineWriteLine(
+  w: BaselineWriteResult,
+  mode: "append" | "reset" | "pass",
+  firstCapture = false,
+): string {
+  const n = w.added + w.rereferenced;
+  if (mode === "pass") {
+    const parts = [
+      ...(w.added > 0 ? [`gained ${w.added} reference(s)`] : []),
+      ...(w.rereferenced > 0 ? [`re-referenced ${w.rereferenced} changed case(s)`] : []),
+    ];
+    return `[eval-gate] baseline ${parts.join(", ")} from this PASS (commit src/tuning/eval-baseline.json)`;
+  }
+  if (mode === "reset") {
+    return `[eval-gate] RESET: ${w.discarded} reference(s) discarded, ${n} written (commit src/tuning/eval-baseline.json)`;
+  }
+  return `[eval-gate] ${firstCapture ? "first per-case capture. " : ""}references: added ${w.added}, re-referenced ${w.rereferenced} changed case(s), kept ${w.kept} unchanged (commit src/tuning/eval-baseline.json)`;
 }
 
 export type Verdict = "PASS" | "FAIL";
