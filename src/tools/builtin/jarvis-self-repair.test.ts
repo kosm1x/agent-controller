@@ -570,6 +570,19 @@ IMPORTANT: jarvis_dev action="pr" already gates on tests. This tool is for check
   });
 });
 
+describe("jarvis_diagnose — description", () => {
+  it("ends with the path list, the protected-file clause and the operator sentence", () => {
+    expect(jarvisDiagnoseTool.definition.function.description).toContain(
+      "\nSCOPE LIMIT: You can only modify files in: src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/. Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.\nFiles on the protected list are changed only by the operator.",
+    );
+    expect(
+      String(jarvisDiagnoseTool.definition.function.description).endsWith(
+        "\nFiles on the protected list are changed only by the operator.",
+      ),
+    ).toBe(true);
+  });
+});
+
 // Queue 4ao sweep (MCEventLoopBlock, 2026-10-26): the branch read and both
 // journalctl reads run as async children, never execFileSync on the loop.
 describe("jarvis_diagnose — async children, same output", () => {
@@ -577,7 +590,7 @@ describe("jarvis_diagnose — async children, same output", () => {
     execFile.mock.calls.filter((c) => c[0] === "journalctl");
   const tick = () => new Promise<void>((r) => setImmediate(r));
   const STATIC_TAIL = [
-    "\n**Modifiable files:** src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/",
+    "\n**Modifiable files:** src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/. Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.",
   ];
 
   it("reports error logs, guard triggers and the branch; child args and the options other than env unchanged", async () => {

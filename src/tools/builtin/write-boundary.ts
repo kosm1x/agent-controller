@@ -74,6 +74,14 @@ export const SELF_IMPROVEMENT_ALLOWED: readonly string[] = [
 ];
 
 /**
+ * The clause every instruction that quotes SELF_IMPROVEMENT_ALLOWED adds
+ * after the list: the protected list in immutable-core.ts holds files inside
+ * those paths, and the write tools refuse them.
+ */
+export const SELF_IMPROVEMENT_PROTECTED_CLAUSE =
+  "Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.";
+
+/**
  * Operational logs in the primary checkout that rituals append to. Only a
  * plain write may reach them (shell_exec additionally requires an append);
  * edit and delete stay refused like the rest of the primary checkout.

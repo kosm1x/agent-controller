@@ -538,3 +538,25 @@ describe("ensureJarvisWorktree — one bootstrap in flight", () => {
     expect(worktreeAdds()).toBe(1);
   });
 });
+
+// Description pins live here because this file mocks child_process and fs;
+// jarvis-dev.test.ts drives real git.
+describe("jarvis_dev — description: what the agent may change itself", () => {
+  const description = () => String(jarvisDevTool.definition.function.description);
+
+  it("the use cases name adapters, scope patterns and tool descriptions in unprotected files", () => {
+    expect(description()).toContain(
+      '\n- User asks you to fix a bug in your own code ("fix your scope regex")\n- User asks for a new tool or feature\n- Overnight tuning finds a regression\n- Changing adapters, scope patterns or tool descriptions in unprotected files\n',
+    );
+  });
+
+  it("the edit step says protected files are operator-only and refused even on the agent's own branch", () => {
+    expect(description()).toContain(
+      "\n2. Edit /root/claude/mission-control-jarvis/src/... via file_edit/file_write; protected files are operator-only, refused even on your branch\n",
+    );
+  });
+
+  it("stays within the length it had before the protected-file sentences", () => {
+    expect(description().length).toBeLessThanOrEqual(1499);
+  });
+});

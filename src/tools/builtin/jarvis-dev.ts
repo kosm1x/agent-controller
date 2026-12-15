@@ -1031,14 +1031,14 @@ export const jarvisDevTool: Tool = {
 DO NOT USE WHEN: the repo is not mission-control (shell_exec / file_edit) or the cause is unknown (jarvis_diagnose first).
 
 USE WHEN:
-- User asks you to fix a bug in your own code ("fix your scope regex", "add a new adapter")
-- User asks you to write a new tool or feature for yourself
-- Overnight tuning identifies a regression you should fix
-- You need to modify your own tool descriptions, scope patterns, or adapters
+- User asks you to fix a bug in your own code ("fix your scope regex")
+- User asks for a new tool or feature
+- Overnight tuning finds a regression
+- Changing adapters, scope patterns or tool descriptions in unprotected files
 
 WORKFLOW:
 1. jarvis_dev action="branch" type="feat" slug="oilprice-adapter" → creates jarvis/feat/oilprice-adapter
-2. Use file_edit/file_write on /root/claude/mission-control-jarvis/src/... to make changes
+2. Edit /root/claude/mission-control-jarvis/src/... via file_edit/file_write; protected files are operator-only, refused even on your branch
 3. jarvis_dev action="test" → runs typecheck + tests of changed files only
 4. jarvis_dev action="pr" title="feat: add OilPrice adapter" body="..." → commits, pushes, opens PR
 5. User reviews and merges the PR

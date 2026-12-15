@@ -15,7 +15,10 @@ import { toMexTime } from "../../lib/timezone.js";
 import { execGroupKill } from "./shell.js";
 import { buildChildEnv } from "../../mcp/env-deny.js";
 import { mechanicalGitEnv } from "../../lib/github-authority.js";
-import { SELF_IMPROVEMENT_ALLOWED } from "./write-boundary.js";
+import {
+  SELF_IMPROVEMENT_ALLOWED,
+  SELF_IMPROVEMENT_PROTECTED_CLAUSE,
+} from "./write-boundary.js";
 import { MC_CONTAINER_ROOT, MC_WORKTREE_ROOT } from "./immutable-core.js";
 import {
   relatedScopeSummary,
@@ -131,8 +134,8 @@ WORKFLOW:
 5. jarvis_test_run → verify the fix
 6. jarvis_dev action="pr" → open pull request
 
-SCOPE LIMIT: You can only modify files in: ${ALLOWED_PATHS.join(", ")}.
-Core infrastructure (adapter.ts, runners/, db/) stays human-only.`,
+SCOPE LIMIT: You can only modify files in: ${ALLOWED_PATHS.join(", ")}. ${SELF_IMPROVEMENT_PROTECTED_CLAUSE}
+Files on the protected list are changed only by the operator.`,
       parameters: {
         type: "object",
         properties: {
@@ -266,7 +269,7 @@ Core infrastructure (adapter.ts, runners/, db/) stays human-only.`,
 
     // 4. Scope limit reminder
     lines.push(
-      `\n**Modifiable files:** ${ALLOWED_PATHS.join(", ")}`,
+      `\n**Modifiable files:** ${ALLOWED_PATHS.join(", ")}. ${SELF_IMPROVEMENT_PROTECTED_CLAUSE}`,
       `**Current branch:** ${(await currentBranch(MC_DIR)) ?? "HEAD"}`,
       `**Next step:** Use code_search to find the relevant code, then jarvis_dev to create a fix branch.`,
     );

@@ -12,7 +12,10 @@ import {
   formatCandidates,
 } from "../intelligence/improvement-detector.js";
 import { getDatabase } from "../db/index.js";
-import { SELF_IMPROVEMENT_ALLOWED as ALLOWED_PATHS } from "../tools/builtin/write-boundary.js";
+import {
+  SELF_IMPROVEMENT_ALLOWED as ALLOWED_PATHS,
+  SELF_IMPROVEMENT_PROTECTED_CLAUSE,
+} from "../tools/builtin/write-boundary.js";
 
 const MAX_PRS_PER_DAY = 3;
 
@@ -170,8 +173,8 @@ ${candidateText}
 
 ## SAFETY RULES
 
-- ONLY modify files in: ${ALLOWED_PATHS.join(", ")}
-- NEVER modify adapter.ts, runners/, db/ (core infrastructure)
+- ONLY modify files in: ${ALLOWED_PATHS.join(", ")}. ${SELF_IMPROVEMENT_PROTECTED_CLAUSE}
+- Files on the protected list are changed only by the operator.
 - Make the SMALLEST change that fixes the issue
 - If you can't fix it in 3 attempts, report what you tried and stop
 - If tests don't pass after your fix, DO NOT open a PR

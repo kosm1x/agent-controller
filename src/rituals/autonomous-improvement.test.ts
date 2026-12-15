@@ -325,4 +325,15 @@ describe("createImprovementTask — async detection", () => {
     expect(result?.title).toBe("🤖 Auto-improvement: Anchor regex for foo");
     expect(result?.description).toContain("candidate text");
   });
+
+  it("the safety rules carry the path list, the protected-file clause and the operator sentence", async () => {
+    mockGetDatabase.mockReturnValue(
+      makeRoutedDb({}) as unknown as ReturnType<typeof getDatabase>,
+    );
+
+    const result = await createImprovementTask();
+    expect(result?.description).toContain(
+      "\n- ONLY modify files in: src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/. Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.\n- Files on the protected list are changed only by the operator.\n",
+    );
+  });
 });
