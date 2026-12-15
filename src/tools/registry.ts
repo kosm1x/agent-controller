@@ -349,6 +349,18 @@ function thrownText(value: unknown): string {
   }
 }
 
+/**
+ * Whether a tool's result or error text names a read-only file system: the
+ * word `EROFS` (exact case) or the phrase `read-only file system` in any
+ * letter case, each as a plain substring. Non-string values never match.
+ */
+function namesReadOnlyFileSystem(text: unknown): boolean {
+  return (
+    typeof text === "string" &&
+    (text.includes("EROFS") || /read-only file system/i.test(text))
+  );
+}
+
 export class ToolRegistry {
   private readonly tools = new Map<string, Tool>();
   private readonly schemas = new Map<string, ZodType>();
@@ -606,6 +618,11 @@ export class ToolRegistry {
     const start = Date.now();
     try {
       const result = scrubResult(await tool.execute(resolved.args));
+      // One line with the tool name only, so these results can be counted
+      // from the service log.
+      if (namesReadOnlyFileSystem(result)) {
+        log.warn({ tool: name }, "tool result names a read-only file system");
+      }
       toolMetrics.record(name, Date.now() - start, true);
       // Mailbox passwords (mailbox-passwords.ts): on the result the model
       // receives, independent of the evidence rules below — a run that wrote
@@ -667,11 +684,12 @@ export class ToolRegistry {
       const scrubbed = scrubThrown(err);
       // A THROWN write is a failed write too: recorded from the scrubbed
       // value (an Error's message, or `thrownText` for any other value).
-      recordFailedWrite(
-        name,
-        args,
-        scrubbed instanceof Error ? scrubbed.message : thrownText(scrubbed),
-      );
+      const errorText =
+        scrubbed instanceof Error ? scrubbed.message : thrownText(scrubbed);
+      if (namesReadOnlyFileSystem(errorText)) {
+        log.warn({ tool: name }, "tool result names a read-only file system");
+      }
+      recordFailedWrite(name, args, errorText);
       throw scrubbed;
     }
   }
