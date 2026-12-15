@@ -1,214 +1,201 @@
 {
-  "overall": 78.6287,
-  "epsilon": 2,
+  "baselineFormat": 2,
   "scoringVersion": 4,
-  "subscores": {
-    "toolSelection": 67.8363,
-    "scopeAccuracy": 100,
-    "classification": 100,
-    "scopePrompt": 64.7368
-  },
+  "definitionKeyId": "3915888afa86b4d4",
+  "epsilon": 2,
+  "capturedAt": "2026-12-15T02:40:50.967Z",
   "model": "INFERENCE_PRIMARY_PROVIDER=claude-sdk",
-  "capturedAt": "2026-10-17T22:03:41.191Z",
-  "nCases": 261,
-  "toolSelectionCases": 187,
-  "toolSelectionProbed": 161,
-  "toolSelectionExcluded": 26,
-  "scopePromptCases": 43,
-  "scopePromptProviders": {
-    "jev": 43
-  },
-  "classifierPromptSha256": "14eed900a0047637f6c310230d13c105bb5a8868d1fcb8e89690548d9cc1b917",
+  "classifierPromptSha256": "c6dafa59ef488366ad0e18fd5a0299e239ab53a7438b5ac0528f648272f3c96b",
   "classifierJevEnabled": true,
   "toolSelectionProbedIds": [
-    "002fffe7e7e9c159",
-    "0217f86a3817db1a",
-    "0360271f31979279",
-    "081f60817092bbd1",
-    "0825d15ea8bd6460",
+    "015ccd08f2081fcb",
+    "061cecc22085affe",
     "08799ee4ffcd359b",
-    "098ee21ba0e629cd",
-    "0d5c2887c2757780",
+    "08cea58fc462d37d",
+    "0934c9a17487faa2",
+    "09f9f6808a3e8daa",
+    "0bc95130bfea40c7",
+    "0be01f3b8bdb3b5a",
+    "0db8eed2d2b7152c",
     "115211a6d45f5d14",
-    "11a225485f8216cf",
-    "12542b0bcfc71027",
-    "17418f145e5c1239",
-    "175b1d5a36b143e2",
-    "1b3819cf915b7e21",
-    "1dbc78dd4d02e1b2",
-    "1def57f4645ab573",
-    "1e71a838c08faac1",
-    "1fef1376c57aa261",
-    "232c72dd7d923a57",
-    "233546d5cf8e1163",
-    "248ebe55bb83ec79",
+    "123a169b8ab84eab",
+    "14fdd9c7c409f1ce",
+    "162ad8f7f5fe5008",
+    "168ef9972dc23d5e",
+    "174ee90c654a7517",
+    "1823eed7ae409481",
+    "19166d163a3a3cb0",
+    "1a5de961201ac665",
+    "1c8d459c4a36997b",
+    "1d019ec154e88c0f",
+    "1e1480f75c8253f1",
+    "251987c78ef785c8",
+    "25ecd80bf79569c6",
+    "26d5a8148ab30c60",
     "27d494e9e48e80c1",
-    "2a3be884ad68f38b",
+    "2935d42621133a6d",
     "2ab79e804799c471",
-    "2b0d7a61df3c16fa",
-    "2c45db76788b15a6",
-    "2d81ecf8776afd76",
-    "2f46e54f6e9cd630",
-    "2fbe5a23ca46ea9c",
-    "30da00b8e0e7121a",
+    "2b3a1ed35cd1af6f",
+    "2c462d83f98d6b36",
+    "2cac538c06262a5f",
+    "2fc4d8a5bf45b89a",
+    "2fcd62ceaafb2f1d",
+    "30eb66c84aae670d",
     "33466a3fa06d801e",
-    "33e155e1ca16a355",
-    "342da92ad40220c3",
-    "3c2e751d900c5554",
-    "4058cb5300a425fd",
-    "4325cc1a7dfcadf0",
+    "35a1315eb13b28a7",
+    "35d94a352f1ae673",
+    "365015664529451a",
+    "36ad0c2aa36b4d71",
+    "37accf1fee77442b",
+    "38a333f11f7c27d2",
+    "39b33cdc5262d320",
+    "3a0efdf3f2000f11",
+    "3b5b7778a7fb0ee2",
+    "3d9f2dac533352fc",
+    "43e111f7f243dfa0",
     "45eeeabf597e988f",
-    "46208dfaa179341c",
-    "48bcfe67dbc023a7",
-    "48e4a1687857b8aa",
-    "4a8c2001cfa31b41",
+    "4a060be8ad3c9bf5",
+    "4abb740c22f02823",
     "4b5653e52874ecf2",
-    "4b6e900c16baf727",
-    "4dedd6717541d563",
-    "51712ab3d2e6aa67",
-    "518acbcdb64bc2b5",
+    "4f8e5054c544b636",
+    "50a9a21dc26f5947",
+    "515ba1a58101f362",
     "5199b01e6d76aaf7",
-    "53240dca329cc203",
-    "534607b91b0ecbef",
-    "55531af3c7688b8d",
+    "51d0b096dba53aac",
+    "539219e15ff7c998",
+    "55de0e341a96f997",
     "5668b5b86f5bf7d4",
+    "5764af0da89c17a8",
     "586e598e2dffe34b",
-    "593f16d2afc56776",
-    "5b5f18083cd8104c",
+    "58b2a6e09c39cb4b",
+    "5d06ad9032cdd20f",
+    "5d65ca9110baca52",
     "5d8f1e000c41870c",
-    "5f7d5dffc1cb7917",
-    "62451fc030369c4d",
+    "5da7b60991aacac7",
+    "5ec36cfadc0fd63d",
+    "644adcb301be6a2f",
+    "661fa2eee3bbb799",
     "66ccc898001dd64d",
-    "69679df1414e44c1",
-    "69af89cda0ce0029",
-    "6b0ae72c63a6f28f",
-    "73310a9aca252a98",
-    "74192ec739071cac",
-    "76a90a18affd738e",
+    "66d7c9ec7713dc0a",
+    "676ecfb7d54e8627",
+    "6811c5be9054e9ec",
+    "69e5b8043f7fc938",
+    "6c78546c18b2a0a7",
+    "6d812cf1451e618f",
+    "70507d821909bc28",
+    "74e8590f2fbfa0d7",
+    "77065cea88378705",
     "77bb5337493cef8d",
+    "79baf4ae23847031",
+    "7a0ec9540af130c1",
     "7a583dc5e595ed33",
-    "7b2b920141686147",
-    "7bafc554ec7f4eed",
-    "7f36f1891edea2f7",
-    "8044ceb3ed02acf8",
-    "8052ee7e68c96ac8",
-    "8125fd452d359c1b",
     "82bb8c746465fa81",
-    "845528ee3039e58c",
-    "84934cb7024ee63d",
-    "8617bc9a0fea266c",
-    "864ccd6a576d863e",
-    "8881698e3b09b02c",
-    "88903c00d2c1f374",
-    "8ad04ae036c13228",
+    "859efcb131b4ca73",
+    "891be4434b619c6b",
     "8b492010ac25bb10",
-    "8b493b8d870030ba",
-    "8ec9c5f702afe0cc",
-    "8ee5f4d114c2e263",
-    "91e4c91b30bea038",
-    "9247e03b7b6ca30c",
-    "92ad239b699319dc",
-    "985327a047d12d54",
-    "98743f0ebec3af9c",
+    "8bf2707971c303a0",
+    "8cd3d6e54ea87c6e",
+    "8db8068272064c73",
+    "8e1dad275304eb5a",
+    "8e2cbf9bfb4b9a2d",
+    "9111dfc7bff045fd",
+    "914e7b34b961820a",
+    "924e3c8bcf03ef7c",
+    "94347837597e49df",
+    "9871f57eb3446bc3",
+    "989f21e7ea60cc94",
+    "99190af38e5f6797",
     "99378049a9754454",
-    "9a169b255441126b",
-    "9ce237fdb0454ed1",
-    "9ece5b6e062bd407",
+    "99a6a57dd02f7dd7",
+    "9b04c87e76413bfa",
+    "9b1fb234e1871e14",
+    "9e020df1d6aa896e",
+    "a0312b39df122304",
+    "a1520fad95d581ea",
+    "a248eec6814c2e38",
+    "a2ac34b8925cd81c",
+    "a513a1beebcf7a83",
+    "a560b10020583e1c",
+    "a5c79def59797936",
+    "a8e55805e860328c",
+    "a99cd45455ed4aca",
     "aa539a7ee544e12c",
-    "aa8688142667d93d",
     "aa8aafdd00af710a",
-    "aa979f7e39f74c90",
-    "aaaff04d2af8bf4b",
-    "ab22ebe649fb598d",
+    "ae1f4fe934ac19bd",
+    "af77a436c51fd487",
+    "afc1f32af6ba9b34",
     "b19b3c1762dcaf2b",
-    "b1e3821aa9bbbc0e",
-    "b33f7aae7582a611",
-    "b4af4cd9ac26935d",
+    "b21f65106a7203d4",
     "b774ee6454e745da",
-    "b8f823b35d97f582",
+    "b8ccd680b337a4cd",
+    "b9b825897a727526",
+    "ba78837e2a7308c0",
     "bc5a493b78808dfd",
-    "bd2e262bf23727a3",
-    "be00389007550204",
-    "beda2c034a75f9f6",
-    "bf5b50f496181507",
-    "c13836e3bc78384a",
-    "c1637f31381e8161",
-    "c26f90b94d89c92b",
-    "c2b7a6d7736fe1a2",
-    "c2d4508ecb26857a",
-    "c3df54b30ce4ba12",
+    "be3471276cfbde6d",
+    "bf6018fec136d057",
+    "c3a591fd57a16a27",
     "c717a051cc70e8cb",
+    "c73a66de59b256f2",
     "c77af025cb2ae7a8",
-    "c79190a0147185e6",
-    "cb7dcf6cad8d40c7",
-    "cc470dab5d8723e8",
-    "cf13264f578a0fe9",
-    "d39acdc1f0f926fa",
-    "d51e37dae01c1702",
-    "d58ac66dfcb889bf",
+    "ca31f065448034a4",
+    "ce7b31ef03a84ff2",
+    "cecf06dfa7185cb3",
+    "d5113bbf43fc70e3",
+    "d6c85c6c2840fa17",
     "d6f3dce6d43080b1",
-    "d7d6de924a0604c5",
-    "d86e2f5956310a40",
-    "db19a6d3c099ed0e",
-    "db70c0c98a71d451",
-    "dbdfd3b4150f9ccc",
+    "d706a558cad3142b",
+    "db2d6d48b4fbd7a5",
+    "db8a0f5c1ae4294f",
     "dd1f5ee995097152",
-    "dd3bbde6df47f3c1",
-    "ddd6d6c0eb9208bf",
     "ddeaf6a705da92f8",
+    "de22bf0405d53463",
+    "de7e7fc765f24462",
+    "dec22d560a954e9e",
     "deee732cfb777d6b",
-    "dfe56e8fa8509220",
-    "e2bf4e009ac765b6",
+    "e17b0a2cdc234364",
     "e2f354d343eda286",
-    "e3190d8cad730cd7",
+    "e308ab68cf2f8fd7",
     "e3aad760fa02463c",
-    "ea4c9624a5ff37bb",
-    "eab14413d38d836d",
-    "ec2774843e7d9512",
-    "eece54b8cbc4ce9d",
-    "eee9279acf90bfb3",
-    "f039e122a81fe798",
-    "f1d17f33d0609fbe",
+    "e6e4a76f07e60296",
+    "e707e8d6abe2ff5a",
+    "e7b9704d8666e938",
+    "e8c78f4562181147",
+    "e9be27bade4e5640",
     "f366ba1cea2210d6",
-    "f42906512c13d579",
-    "f5f1b55c7f45ff39",
-    "f5f7a0aa47f33d2f",
+    "f424012b241792c0",
     "f68ee27f6154ec27",
-    "f7cf7571c03e6e83",
-    "f9376a0a9d537815",
+    "fa3f02e46e430f82",
     "faf508657d190eca",
-    "fb2b00cb5b2afe04",
-    "fb9567b37877474c",
-    "fc264e7fcc939e84",
-    "fe321d99f130bea4",
-    "ff2c3abaa8d06063"
+    "fbf6d51bdbeecb5d",
+    "fe321d99f130bea4"
   ],
   "toolSelectionExcludedIds": [
-    "05c76bb0c8f08e6a",
-    "0610dca16281a5e8",
-    "097738f5e7bfa51d",
-    "1101897c2f6685d6",
-    "12c5a67dccba0ccd",
+    "0ccd54186d0063d9",
+    "10eb0a30e3512716",
     "160b930300ace0c5",
-    "1c65d1976990aff1",
-    "422545909171773d",
+    "2c874bc6695668ba",
+    "2ea6d8a15c429d58",
     "4495c4b6b3fa1175",
-    "56f6213ca2252780",
-    "5c657979f57d59bd",
-    "60f2563696f70292",
-    "6e365824338bb667",
-    "6e690eef57c62c81",
-    "7f9d246a36f85396",
-    "8b530680fe8a6dec",
-    "8fd823a5a6d11616",
-    "b3fc60812f88356a",
-    "bed8bfa3c5b1e390",
-    "d6591696332a1baa",
-    "d677925bbe6915d2",
-    "e53b14825253104f",
+    "526f405e50ceedd0",
+    "5305fdc3eedf45f8",
+    "5a12f72693a06e37",
+    "6d47d3fd8d407386",
+    "72868e97d6506980",
+    "779197844358e6f2",
+    "78da75d4d6188997",
+    "7e2411d58f05f3c6",
+    "953fba19c4ee1fb3",
+    "a8f4361e9047c18a",
+    "b2c797cea437a127",
+    "b8abf49e0f59d01d",
+    "ba5c878fc4b1a668",
+    "c8aab77d4389d8ce",
+    "cb83e06d4794d81c",
+    "debef4cf3e548d76",
     "e906cd9198fa7139",
-    "f2bab9c56a5d975c",
-    "faadfd1442316004",
+    "e9e301e860cf0009",
+    "f055da497c721ca2",
+    "fcfe72ad70780418",
     "ff3372c4e5a7a6d5"
   ],
   "scopePromptCaseIds": [
@@ -256,6 +243,1955 @@
     "fabfd5c80988160a",
     "ffc6cbd784add179"
   ],
-  "source": "Captured by eval-gate --update-baseline (gate registry: src/tuning/gate-tools.ts). Gate-native incumbent.",
-  "note": "Refresh with `npm run eval:gate -- --run --update-baseline` after a confirmed-good model swap. epsilon is composite points on the 0-100 scale."
+  "references": {
+    "tool_selection": {
+      "015ccd08f2081fcb": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "bcb4615dfa9b5686",
+        "at": "2026-12-15"
+      },
+      "061cecc22085affe": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "34a3bcbd26070f3b",
+        "at": "2026-12-15"
+      },
+      "08799ee4ffcd359b": {
+        "score": 0,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "f99beecba0765ed9",
+        "at": "2026-12-15"
+      },
+      "08cea58fc462d37d": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "7b8cb03a2248c0fd",
+        "at": "2026-12-15"
+      },
+      "0934c9a17487faa2": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "bc28d9e2503d2fbc",
+        "at": "2026-12-15"
+      },
+      "09f9f6808a3e8daa": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "82d77df61cdebbbe",
+        "at": "2026-12-15"
+      },
+      "0bc95130bfea40c7": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "3cd176d3bc164ea4",
+        "at": "2026-12-15"
+      },
+      "0be01f3b8bdb3b5a": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "03c792cfe2899a32",
+        "at": "2026-12-15"
+      },
+      "0db8eed2d2b7152c": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "b0703a95e2d22c68",
+        "at": "2026-12-15"
+      },
+      "115211a6d45f5d14": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "88db78ca5a928838",
+        "at": "2026-12-15"
+      },
+      "123a169b8ab84eab": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "64c2389d32342088",
+        "at": "2026-12-15"
+      },
+      "14fdd9c7c409f1ce": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "34340238a296146d",
+        "at": "2026-12-15"
+      },
+      "162ad8f7f5fe5008": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "b893018c5f2d201d",
+        "at": "2026-12-15"
+      },
+      "168ef9972dc23d5e": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "6f32339757690d43",
+        "at": "2026-12-15"
+      },
+      "174ee90c654a7517": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "2b0c892abe710950",
+        "at": "2026-12-15"
+      },
+      "1823eed7ae409481": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "4bf0a27846fada59",
+        "at": "2026-12-15"
+      },
+      "19166d163a3a3cb0": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "f25db47921f85b78",
+        "at": "2026-12-15"
+      },
+      "1a5de961201ac665": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "e974ab2c9fcb6ff7",
+        "at": "2026-12-15"
+      },
+      "1c8d459c4a36997b": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "d73183a13c5450ce",
+        "at": "2026-12-15"
+      },
+      "1d019ec154e88c0f": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "cf4fa62b71f9f0c2",
+        "at": "2026-12-15"
+      },
+      "1e1480f75c8253f1": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "54fa3d700b80fdb9",
+        "at": "2026-12-15"
+      },
+      "251987c78ef785c8": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "23389d20dfb1d8e1",
+        "at": "2026-12-15"
+      },
+      "25ecd80bf79569c6": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "a70b083e9c355cf3",
+        "at": "2026-12-15"
+      },
+      "26d5a8148ab30c60": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "035c529fdac16f43",
+        "at": "2026-12-15"
+      },
+      "27d494e9e48e80c1": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "7fed3fe5b6be05b2",
+        "at": "2026-12-15"
+      },
+      "2935d42621133a6d": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "55725cae4b21ee14",
+        "at": "2026-12-15"
+      },
+      "2ab79e804799c471": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "3f7b46916efbc880",
+        "at": "2026-12-15"
+      },
+      "2b3a1ed35cd1af6f": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "ed3c8452cf4cc4b5",
+        "at": "2026-12-15"
+      },
+      "2c462d83f98d6b36": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "a2437b5fabfccd1a",
+        "at": "2026-12-15"
+      },
+      "2cac538c06262a5f": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "99ed499db2fecb59",
+        "at": "2026-12-15"
+      },
+      "2fc4d8a5bf45b89a": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "cb4ca740e4906718",
+        "at": "2026-12-15"
+      },
+      "2fcd62ceaafb2f1d": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "e4094f99dc58f1b2",
+        "at": "2026-12-15"
+      },
+      "30eb66c84aae670d": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "fcdeaf3e4531f47f",
+        "at": "2026-12-15"
+      },
+      "33466a3fa06d801e": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "ddde3db46d0dcb2b",
+        "at": "2026-12-15"
+      },
+      "35a1315eb13b28a7": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "fc89dca0e24e547c",
+        "at": "2026-12-15"
+      },
+      "35d94a352f1ae673": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "c62296b64108ef9f",
+        "at": "2026-12-15"
+      },
+      "365015664529451a": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "32d9c6e56b66ba54",
+        "at": "2026-12-15"
+      },
+      "36ad0c2aa36b4d71": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "6ac6ce0eb7b0012a",
+        "at": "2026-12-15"
+      },
+      "37accf1fee77442b": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "4618e1aff6b9af0d",
+        "at": "2026-12-15"
+      },
+      "38a333f11f7c27d2": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "6ee478a6d2b5ea9e",
+        "at": "2026-12-15"
+      },
+      "39b33cdc5262d320": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "1625ef2ff9ddd5d1",
+        "at": "2026-12-15"
+      },
+      "3a0efdf3f2000f11": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "2daa08c61fb2e52f",
+        "at": "2026-12-15"
+      },
+      "3b5b7778a7fb0ee2": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "bf845148234069ff",
+        "at": "2026-12-15"
+      },
+      "3d9f2dac533352fc": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "259838f6b75cd6a0",
+        "at": "2026-12-15"
+      },
+      "43e111f7f243dfa0": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "a3c703ab04aae730",
+        "at": "2026-12-15"
+      },
+      "45eeeabf597e988f": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "dbebf76962f53abb",
+        "at": "2026-12-15"
+      },
+      "4a060be8ad3c9bf5": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "7eeb78f721bfdd9b",
+        "at": "2026-12-15"
+      },
+      "4abb740c22f02823": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "d43c51903c5ef356",
+        "at": "2026-12-15"
+      },
+      "4b5653e52874ecf2": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "16361965aba95f1c",
+        "at": "2026-12-15"
+      },
+      "4f8e5054c544b636": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "c6d7f5e9f8d27eb8",
+        "at": "2026-12-15"
+      },
+      "50a9a21dc26f5947": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "7c52296a5dda9794",
+        "at": "2026-12-15"
+      },
+      "515ba1a58101f362": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "1959da31495f0851",
+        "at": "2026-12-15"
+      },
+      "5199b01e6d76aaf7": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "19eef6bf5a69591d",
+        "at": "2026-12-15"
+      },
+      "51d0b096dba53aac": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "9169bc7ecdadbb08",
+        "at": "2026-12-15"
+      },
+      "539219e15ff7c998": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "384d81c048d805d7",
+        "at": "2026-12-15"
+      },
+      "55de0e341a96f997": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "244625e0bb8240dc",
+        "at": "2026-12-15"
+      },
+      "5668b5b86f5bf7d4": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "9962cd540cefac03",
+        "at": "2026-12-15"
+      },
+      "5764af0da89c17a8": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "feb065e7587e6fae",
+        "at": "2026-12-15"
+      },
+      "586e598e2dffe34b": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "e258f3fad9494732",
+        "at": "2026-12-15"
+      },
+      "58b2a6e09c39cb4b": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "51092c232761b4b5",
+        "at": "2026-12-15"
+      },
+      "5d06ad9032cdd20f": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "b3cb01a6be3dd7c3",
+        "at": "2026-12-15"
+      },
+      "5d65ca9110baca52": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "ea738f331bea594f",
+        "at": "2026-12-15"
+      },
+      "5d8f1e000c41870c": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "b60e5b5a3de4f6bd",
+        "at": "2026-12-15"
+      },
+      "5da7b60991aacac7": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "c4261d87432bec0a",
+        "at": "2026-12-15"
+      },
+      "5ec36cfadc0fd63d": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "8771cd98b5c5aecf",
+        "at": "2026-12-15"
+      },
+      "644adcb301be6a2f": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "deaea7953b10765d",
+        "at": "2026-12-15"
+      },
+      "661fa2eee3bbb799": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "15885d4b46dfe2a1",
+        "at": "2026-12-15"
+      },
+      "66ccc898001dd64d": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "de2e1fe1d3e611e9",
+        "at": "2026-12-15"
+      },
+      "66d7c9ec7713dc0a": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "69d7a26ae4c37afc",
+        "at": "2026-12-15"
+      },
+      "676ecfb7d54e8627": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "e8a04427f6fc7113",
+        "at": "2026-12-15"
+      },
+      "6811c5be9054e9ec": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "9276c7ed29c57e6c",
+        "at": "2026-12-15"
+      },
+      "69e5b8043f7fc938": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "89b6d02ee44cbf9c",
+        "at": "2026-12-15"
+      },
+      "6c78546c18b2a0a7": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "6cdcfdc589ae7327",
+        "at": "2026-12-15"
+      },
+      "6d812cf1451e618f": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "3612c308f44c933e",
+        "at": "2026-12-15"
+      },
+      "70507d821909bc28": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "0d8ee9677d2ac6d3",
+        "at": "2026-12-15"
+      },
+      "74e8590f2fbfa0d7": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "88e09e12c995c15d",
+        "at": "2026-12-15"
+      },
+      "77065cea88378705": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "108eb8c0e4f0bb7d",
+        "at": "2026-12-15"
+      },
+      "77bb5337493cef8d": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "ed8801c09d2c9fb5",
+        "at": "2026-12-15"
+      },
+      "79baf4ae23847031": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "e7b4a6f9d142aad8",
+        "at": "2026-12-15"
+      },
+      "7a0ec9540af130c1": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "13f82b49d7b6ecd8",
+        "at": "2026-12-15"
+      },
+      "7a583dc5e595ed33": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "e6b8d617cb0ffc21",
+        "at": "2026-12-15"
+      },
+      "82bb8c746465fa81": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "5b3e267fb3aea865",
+        "at": "2026-12-15"
+      },
+      "859efcb131b4ca73": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "1afd4f6bc75df659",
+        "at": "2026-12-15"
+      },
+      "891be4434b619c6b": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "5917640f9d5c67d5",
+        "at": "2026-12-15"
+      },
+      "8b492010ac25bb10": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "a7494048e64f3cc1",
+        "at": "2026-12-15"
+      },
+      "8bf2707971c303a0": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "7f829599d31b461b",
+        "at": "2026-12-15"
+      },
+      "8cd3d6e54ea87c6e": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "d89b91c7f18e260f",
+        "at": "2026-12-15"
+      },
+      "8db8068272064c73": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "ba70ae4985b0f6ed",
+        "at": "2026-12-15"
+      },
+      "8e1dad275304eb5a": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "9c31d6cc35b0f78e",
+        "at": "2026-12-15"
+      },
+      "8e2cbf9bfb4b9a2d": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "fc5d370b99220e95",
+        "at": "2026-12-15"
+      },
+      "9111dfc7bff045fd": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "3176d9660354556e",
+        "at": "2026-12-15"
+      },
+      "914e7b34b961820a": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "9425560754366f7f",
+        "at": "2026-12-15"
+      },
+      "924e3c8bcf03ef7c": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "eae453c98ffd73c7",
+        "at": "2026-12-15"
+      },
+      "94347837597e49df": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "a468e6302c6c97ee",
+        "at": "2026-12-15"
+      },
+      "9871f57eb3446bc3": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "65404a23448e75a7",
+        "at": "2026-12-15"
+      },
+      "989f21e7ea60cc94": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "e669b9ef45d3c47e",
+        "at": "2026-12-15"
+      },
+      "99190af38e5f6797": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "119fae026d4ed5fa",
+        "at": "2026-12-15"
+      },
+      "99378049a9754454": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "ec0d4a5d88a7c024",
+        "at": "2026-12-15"
+      },
+      "99a6a57dd02f7dd7": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "791e165e98c2e5c6",
+        "at": "2026-12-15"
+      },
+      "9b04c87e76413bfa": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "aaab9f226ec3e2eb",
+        "at": "2026-12-15"
+      },
+      "9b1fb234e1871e14": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "f9a8e251d11f0877",
+        "at": "2026-12-15"
+      },
+      "9e020df1d6aa896e": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "d04da474f45480c3",
+        "at": "2026-12-15"
+      },
+      "a0312b39df122304": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "980182761b6aae6d",
+        "at": "2026-12-15"
+      },
+      "a1520fad95d581ea": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "3424b9a9271b57c6",
+        "at": "2026-12-15"
+      },
+      "a248eec6814c2e38": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "c406c98e78bbc391",
+        "at": "2026-12-15"
+      },
+      "a2ac34b8925cd81c": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "6067c9702c5471ca",
+        "at": "2026-12-15"
+      },
+      "a513a1beebcf7a83": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "315811d0eb786ef2",
+        "at": "2026-12-15"
+      },
+      "a560b10020583e1c": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "6a102fb6d2880f7b",
+        "at": "2026-12-15"
+      },
+      "a5c79def59797936": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "42504fc3e9b9df8e",
+        "at": "2026-12-15"
+      },
+      "a8e55805e860328c": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "ff1305dbd58023a4",
+        "at": "2026-12-15"
+      },
+      "a99cd45455ed4aca": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "98892bf2000b36a1",
+        "at": "2026-12-15"
+      },
+      "aa539a7ee544e12c": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "d8ac56d36044ead7",
+        "at": "2026-12-15"
+      },
+      "aa8aafdd00af710a": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "2893ad47e0bf75c8",
+        "at": "2026-12-15"
+      },
+      "ae1f4fe934ac19bd": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "01b5a950c7bc44eb",
+        "at": "2026-12-15"
+      },
+      "af77a436c51fd487": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "b35634db8853f276",
+        "at": "2026-12-15"
+      },
+      "afc1f32af6ba9b34": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "85f6f47c2ae6c9bb",
+        "at": "2026-12-15"
+      },
+      "b19b3c1762dcaf2b": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "3418d15f5317e1e9",
+        "at": "2026-12-15"
+      },
+      "b21f65106a7203d4": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "7a132a2e9eee2592",
+        "at": "2026-12-15"
+      },
+      "b774ee6454e745da": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "68c8b32e5c92d283",
+        "at": "2026-12-15"
+      },
+      "b8ccd680b337a4cd": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "415519914de3d6c7",
+        "at": "2026-12-15"
+      },
+      "b9b825897a727526": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "06aa5ae4b199ed6e",
+        "at": "2026-12-15"
+      },
+      "ba78837e2a7308c0": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "3600cfae1938285f",
+        "at": "2026-12-15"
+      },
+      "bc5a493b78808dfd": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "cfcaa6678f5ab8f3",
+        "at": "2026-12-15"
+      },
+      "be3471276cfbde6d": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "d7a10f456d256b68",
+        "at": "2026-12-15"
+      },
+      "bf6018fec136d057": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "b062dc83332a42bb",
+        "at": "2026-12-15"
+      },
+      "c3a591fd57a16a27": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "72bb3df8addab587",
+        "at": "2026-12-15"
+      },
+      "c717a051cc70e8cb": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "0dfa98e4dd4a84f8",
+        "at": "2026-12-15"
+      },
+      "c73a66de59b256f2": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "cc7b988fcfb73a0f",
+        "at": "2026-12-15"
+      },
+      "c77af025cb2ae7a8": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "f2a3af539e01f058",
+        "at": "2026-12-15"
+      },
+      "ca31f065448034a4": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "22937457c9fe5ee6",
+        "at": "2026-12-15"
+      },
+      "ce7b31ef03a84ff2": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "5d209d17e0a9273d",
+        "at": "2026-12-15"
+      },
+      "cecf06dfa7185cb3": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "cfddf2b4889e9455",
+        "at": "2026-12-15"
+      },
+      "d5113bbf43fc70e3": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "0834373fa7f03317",
+        "at": "2026-12-15"
+      },
+      "d6c85c6c2840fa17": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "5480f52aed1cb92e",
+        "at": "2026-12-15"
+      },
+      "d6f3dce6d43080b1": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "d3336321d4bd740e",
+        "at": "2026-12-15"
+      },
+      "d706a558cad3142b": {
+        "score": 0,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "116529e5ac8d0a95",
+        "at": "2026-12-15"
+      },
+      "db2d6d48b4fbd7a5": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "f3ff0c56868461da",
+        "at": "2026-12-15"
+      },
+      "db8a0f5c1ae4294f": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "5655751d8b2405d5",
+        "at": "2026-12-15"
+      },
+      "dd1f5ee995097152": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "d9e1f2b47a5c17b8",
+        "at": "2026-12-15"
+      },
+      "ddeaf6a705da92f8": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "b2d9c484d294a6bb",
+        "at": "2026-12-15"
+      },
+      "de22bf0405d53463": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "33093425796297e2",
+        "at": "2026-12-15"
+      },
+      "de7e7fc765f24462": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "f00f1bc6455dd0b0",
+        "at": "2026-12-15"
+      },
+      "dec22d560a954e9e": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "e505e82a58633c2e",
+        "at": "2026-12-15"
+      },
+      "deee732cfb777d6b": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "68d35b1a96e29f0c",
+        "at": "2026-12-15"
+      },
+      "e17b0a2cdc234364": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "6fc94cec7aecc662",
+        "at": "2026-12-15"
+      },
+      "e2f354d343eda286": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "a10f285f75272ed4",
+        "at": "2026-12-15"
+      },
+      "e308ab68cf2f8fd7": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "93c2ddff81ced434",
+        "at": "2026-12-15"
+      },
+      "e3aad760fa02463c": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "0ba6d03767578741",
+        "at": "2026-12-15"
+      },
+      "e6e4a76f07e60296": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "276b272848b7544e",
+        "at": "2026-12-15"
+      },
+      "e707e8d6abe2ff5a": {
+        "score": 1,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "2855009e683bfb0e",
+        "at": "2026-12-15"
+      },
+      "e7b9704d8666e938": {
+        "score": 0,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "c1098c9b940ddf4c",
+        "at": "2026-12-15"
+      },
+      "e8c78f4562181147": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "ee42196790c32770",
+        "at": "2026-12-15"
+      },
+      "e9be27bade4e5640": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "10790cfb105e8dea",
+        "at": "2026-12-15"
+      },
+      "f366ba1cea2210d6": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "f56e1c3394f58e43",
+        "at": "2026-12-15"
+      },
+      "f424012b241792c0": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "93cbc2c1d1ebfb6a",
+        "at": "2026-12-15"
+      },
+      "f68ee27f6154ec27": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "45be36be57e0bb04",
+        "at": "2026-12-15"
+      },
+      "fa3f02e46e430f82": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "a1eba657de51cf44",
+        "at": "2026-12-15"
+      },
+      "faf508657d190eca": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "6f5570f475e82944",
+        "at": "2026-12-15"
+      },
+      "fbf6d51bdbeecb5d": {
+        "score": 1,
+        "weight": 0.6,
+        "source": "mined",
+        "def": "31c635ab85ca1158",
+        "at": "2026-12-15"
+      },
+      "fe321d99f130bea4": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "c51e917fae7fb587",
+        "at": "2026-12-15"
+      }
+    },
+    "scope_prompt": {
+      "02138c1004d0a7ba": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "aaf059f96021f374",
+        "at": "2026-12-15"
+      },
+      "02cdccb0f6026fdc": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "ce50b57b79f5387b",
+        "at": "2026-12-15"
+      },
+      "0cdef69fdd3cf945": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "c634935442534172",
+        "at": "2026-12-15"
+      },
+      "1042cb4a62db12b4": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "cc34bb3d8ccb405b",
+        "at": "2026-12-15"
+      },
+      "10ddd54369a3f954": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "309db17cf487b28b",
+        "at": "2026-12-15"
+      },
+      "12d2908c19fb7fe8": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "46ba440f5c069f88",
+        "at": "2026-12-15"
+      },
+      "1a8a4a9a0d2aa517": {
+        "score": 0,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "bb56a04f56b7733a",
+        "at": "2026-12-15"
+      },
+      "1a9f524c16ad04e7": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "e051bc757e569095",
+        "at": "2026-12-15"
+      },
+      "29ba4cdeacec8138": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "a7b7a3ee13d27ef6",
+        "at": "2026-12-15"
+      },
+      "29ffc8f999116b0e": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "2e3e93ac8db70926",
+        "at": "2026-12-15"
+      },
+      "2e94fac85e6701b3": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "1ec1123da26552e0",
+        "at": "2026-12-15"
+      },
+      "3366c977225bb79a": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "245e3afc5d145f55",
+        "at": "2026-12-15"
+      },
+      "33a300a286d46bc7": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "da0d101263255080",
+        "at": "2026-12-15"
+      },
+      "3da8ee825338e341": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "29624bf7200f3b6a",
+        "at": "2026-12-15"
+      },
+      "40c718a17dcdb9d2": {
+        "score": 0.5,
+        "weight": 1,
+        "source": "seed",
+        "def": "6ee73fbe67eb1ac1",
+        "at": "2026-12-15"
+      },
+      "4105630cd28a756e": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "57b55c2ab05a2d11",
+        "at": "2026-12-15"
+      },
+      "45d906d448d60671": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "0130b7c3ec6a9b32",
+        "at": "2026-12-15"
+      },
+      "567fd3d875cadaaf": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "794086902d08b709",
+        "at": "2026-12-15"
+      },
+      "6cc6db71f1297fab": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "28c99fb02440717d",
+        "at": "2026-12-15"
+      },
+      "6f66a6061557f41a": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "7feb8ae701486824",
+        "at": "2026-12-15"
+      },
+      "7341f62d933bca67": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "d57f518d7f485d31",
+        "at": "2026-12-15"
+      },
+      "794d205f074429fc": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "01d9eb9ffe87d018",
+        "at": "2026-12-15"
+      },
+      "81b4f5f94deef762": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "231cdb3cd2648b40",
+        "at": "2026-12-15"
+      },
+      "8d88eb5ac6c2dcf4": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "7fba0863c137af46",
+        "at": "2026-12-15"
+      },
+      "9478ca5767918a98": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "a2fda05713af59f8",
+        "at": "2026-12-15"
+      },
+      "98ab4d8aaa76b7c7": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "bcfe20886381c2ab",
+        "at": "2026-12-15"
+      },
+      "99340ced2e062810": {
+        "score": 0.5,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "fcd61c65e2f89a42",
+        "at": "2026-12-15"
+      },
+      "9c226993bf76ef1e": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "43d8886c290065fc",
+        "at": "2026-12-15"
+      },
+      "9fba3c1bc4a6d627": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "6dd945ff8aba1034",
+        "at": "2026-12-15"
+      },
+      "ab4baeb76065a252": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "12fa19d224a81ad9",
+        "at": "2026-12-15"
+      },
+      "af61692469052950": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "f0280d1289d28e60",
+        "at": "2026-12-15"
+      },
+      "b92dd990e568b180": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "2017d0a195b36cad",
+        "at": "2026-12-15"
+      },
+      "bab61d46082e0b13": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "a82624791c6d7020",
+        "at": "2026-12-15"
+      },
+      "bbeb1c7d1182fab6": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "9d586bd6a4db3054",
+        "at": "2026-12-15"
+      },
+      "c1a0bdb86c47c8a8": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "b258da9213762b4e",
+        "at": "2026-12-15"
+      },
+      "c40ec87e50696a36": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "b54212ef0aab7a77",
+        "at": "2026-12-15"
+      },
+      "d260d68c526bba1e": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "fea2b607bce75066",
+        "at": "2026-12-15"
+      },
+      "d369f28aaa883835": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "49ab3f5bbc94a6be",
+        "at": "2026-12-15"
+      },
+      "de9129f2a95d8c11": {
+        "score": 0,
+        "weight": 1,
+        "source": "seed",
+        "def": "3c0f872bd0fdc064",
+        "at": "2026-12-15"
+      },
+      "f0a323d1d1da6961": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "06a33197469b5398",
+        "at": "2026-12-15"
+      },
+      "f46123fa46e3d33f": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "8a38f089a86b9705",
+        "at": "2026-12-15"
+      },
+      "fabfd5c80988160a": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "5e7cc4af3314be56",
+        "at": "2026-12-15"
+      },
+      "ffc6cbd784add179": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "661f8b43e522ffb0",
+        "at": "2026-12-15"
+      }
+    },
+    "scope_accuracy": {
+      "02138c1004d0a7ba": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "aaf059f96021f374",
+        "at": "2026-12-15"
+      },
+      "02cdccb0f6026fdc": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "ce50b57b79f5387b",
+        "at": "2026-12-15"
+      },
+      "0cdef69fdd3cf945": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "c634935442534172",
+        "at": "2026-12-15"
+      },
+      "1042cb4a62db12b4": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "cc34bb3d8ccb405b",
+        "at": "2026-12-15"
+      },
+      "10ddd54369a3f954": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "309db17cf487b28b",
+        "at": "2026-12-15"
+      },
+      "12d2908c19fb7fe8": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "46ba440f5c069f88",
+        "at": "2026-12-15"
+      },
+      "1a8a4a9a0d2aa517": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "bb56a04f56b7733a",
+        "at": "2026-12-15"
+      },
+      "1a9f524c16ad04e7": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "e051bc757e569095",
+        "at": "2026-12-15"
+      },
+      "29ba4cdeacec8138": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "a7b7a3ee13d27ef6",
+        "at": "2026-12-15"
+      },
+      "29ffc8f999116b0e": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "2e3e93ac8db70926",
+        "at": "2026-12-15"
+      },
+      "2e94fac85e6701b3": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "1ec1123da26552e0",
+        "at": "2026-12-15"
+      },
+      "3366c977225bb79a": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "245e3afc5d145f55",
+        "at": "2026-12-15"
+      },
+      "33a300a286d46bc7": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "da0d101263255080",
+        "at": "2026-12-15"
+      },
+      "3da8ee825338e341": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "29624bf7200f3b6a",
+        "at": "2026-12-15"
+      },
+      "40c718a17dcdb9d2": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "6ee73fbe67eb1ac1",
+        "at": "2026-12-15"
+      },
+      "4105630cd28a756e": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "57b55c2ab05a2d11",
+        "at": "2026-12-15"
+      },
+      "45d906d448d60671": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "0130b7c3ec6a9b32",
+        "at": "2026-12-15"
+      },
+      "567fd3d875cadaaf": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "794086902d08b709",
+        "at": "2026-12-15"
+      },
+      "6cc6db71f1297fab": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "28c99fb02440717d",
+        "at": "2026-12-15"
+      },
+      "6f66a6061557f41a": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "7feb8ae701486824",
+        "at": "2026-12-15"
+      },
+      "7341f62d933bca67": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "d57f518d7f485d31",
+        "at": "2026-12-15"
+      },
+      "794d205f074429fc": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "01d9eb9ffe87d018",
+        "at": "2026-12-15"
+      },
+      "81b4f5f94deef762": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "231cdb3cd2648b40",
+        "at": "2026-12-15"
+      },
+      "8d88eb5ac6c2dcf4": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "7fba0863c137af46",
+        "at": "2026-12-15"
+      },
+      "9478ca5767918a98": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "a2fda05713af59f8",
+        "at": "2026-12-15"
+      },
+      "98ab4d8aaa76b7c7": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "bcfe20886381c2ab",
+        "at": "2026-12-15"
+      },
+      "99340ced2e062810": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "fcd61c65e2f89a42",
+        "at": "2026-12-15"
+      },
+      "9c226993bf76ef1e": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "43d8886c290065fc",
+        "at": "2026-12-15"
+      },
+      "9fba3c1bc4a6d627": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "6dd945ff8aba1034",
+        "at": "2026-12-15"
+      },
+      "ab4baeb76065a252": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "12fa19d224a81ad9",
+        "at": "2026-12-15"
+      },
+      "af61692469052950": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "f0280d1289d28e60",
+        "at": "2026-12-15"
+      },
+      "b92dd990e568b180": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "2017d0a195b36cad",
+        "at": "2026-12-15"
+      },
+      "bab61d46082e0b13": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "a82624791c6d7020",
+        "at": "2026-12-15"
+      },
+      "bbeb1c7d1182fab6": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "9d586bd6a4db3054",
+        "at": "2026-12-15"
+      },
+      "c1a0bdb86c47c8a8": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "b258da9213762b4e",
+        "at": "2026-12-15"
+      },
+      "c40ec87e50696a36": {
+        "score": 1,
+        "weight": 1.5,
+        "source": "seed",
+        "def": "b54212ef0aab7a77",
+        "at": "2026-12-15"
+      },
+      "d260d68c526bba1e": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "fea2b607bce75066",
+        "at": "2026-12-15"
+      },
+      "d369f28aaa883835": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "49ab3f5bbc94a6be",
+        "at": "2026-12-15"
+      },
+      "de9129f2a95d8c11": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "3c0f872bd0fdc064",
+        "at": "2026-12-15"
+      },
+      "f0a323d1d1da6961": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "06a33197469b5398",
+        "at": "2026-12-15"
+      },
+      "f46123fa46e3d33f": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "8a38f089a86b9705",
+        "at": "2026-12-15"
+      },
+      "fabfd5c80988160a": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "5e7cc4af3314be56",
+        "at": "2026-12-15"
+      },
+      "ffc6cbd784add179": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "661f8b43e522ffb0",
+        "at": "2026-12-15"
+      }
+    },
+    "classification": {
+      "011eac15ed8d58d6": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "c5d6d0dc910bc523",
+        "at": "2026-12-15"
+      },
+      "04fb26fc5cc5e602": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "fc4724f7205b22da",
+        "at": "2026-12-15"
+      },
+      "0876629024e0aa41": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "c90c07c14c53216f",
+        "at": "2026-12-15"
+      },
+      "0c90544b3cada1c6": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "dd6265323dfffef8",
+        "at": "2026-12-15"
+      },
+      "11b59e8776d2ea0f": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "e4b699b195d2d914",
+        "at": "2026-12-15"
+      },
+      "13143c56ed721463": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "62960880631f1b65",
+        "at": "2026-12-15"
+      },
+      "288a4058d64a1610": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "c0a55afd34950654",
+        "at": "2026-12-15"
+      },
+      "2c309b7ef6f2bf64": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "eff2ffa75c4032cb",
+        "at": "2026-12-15"
+      },
+      "3ed87ce97cf5c4af": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "81a3a31f8ccef69e",
+        "at": "2026-12-15"
+      },
+      "42c3d00a85c5fe01": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "6aecb52ac64410b9",
+        "at": "2026-12-15"
+      },
+      "4fc8e2781950a947": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "7ceda4aded141513",
+        "at": "2026-12-15"
+      },
+      "5026e8581023dee7": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "028ee36e1142b840",
+        "at": "2026-12-15"
+      },
+      "6381469786a1a17e": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "a7c39fbed0ff276d",
+        "at": "2026-12-15"
+      },
+      "6849a9d4c7e7ae05": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "2bed4c389df9a887",
+        "at": "2026-12-15"
+      },
+      "6a993cf5a68e8b70": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "c21ccf735d882383",
+        "at": "2026-12-15"
+      },
+      "8dba27c2b8c70dd1": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "8cbefe8fab436142",
+        "at": "2026-12-15"
+      },
+      "9aa53965adfea9e1": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "39f4065a2e96d6f9",
+        "at": "2026-12-15"
+      },
+      "9b267a5d5957243d": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "f041dca909bb1a0b",
+        "at": "2026-12-15"
+      },
+      "abcc4612a1882e44": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "a20eb265bdc96812",
+        "at": "2026-12-15"
+      },
+      "b266048c19ac48e0": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "7f2c05e012403f5e",
+        "at": "2026-12-15"
+      },
+      "b602aed7f4f8f536": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "d308d4d95ae897a8",
+        "at": "2026-12-15"
+      },
+      "b6f9c4304dc01565": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "8a5124bf2594df38",
+        "at": "2026-12-15"
+      },
+      "bba2ea16017fa556": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "aad46d8c773cf13c",
+        "at": "2026-12-15"
+      },
+      "c4cef074b8229661": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "7d05c02692121d4c",
+        "at": "2026-12-15"
+      },
+      "d9c20a4deadaca34": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "f3c23068e66d9d0b",
+        "at": "2026-12-15"
+      },
+      "e43c3535745d7784": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "639509188c519814",
+        "at": "2026-12-15"
+      },
+      "e4640f0b49a7a9e5": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "8d727da758646052",
+        "at": "2026-12-15"
+      },
+      "e68b63f952a9e5ed": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "91419a923c5f27ff",
+        "at": "2026-12-15"
+      },
+      "eb716f4486b77156": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "97d6c5febe42fb8f",
+        "at": "2026-12-15"
+      },
+      "fb6038422e2a4ac6": {
+        "score": 1,
+        "weight": 0.8,
+        "source": "mined",
+        "def": "178e78293c8438ed",
+        "at": "2026-12-15"
+      },
+      "fdbf9857a8273a2c": {
+        "score": 1,
+        "weight": 1,
+        "source": "seed",
+        "def": "2bb07e0b4d3f43fa",
+        "at": "2026-12-15"
+      }
+    }
+  },
+  "source": "Written by eval-gate (gate registry: src/tuning/gate-tools.ts): --update-baseline and a default compare that PASSes add references for cases without one; --reset-baseline rebuilds them all.",
+  "note": "One fixed reference score per case. A compare judges only the cases referenced here and active today, each against its own reference, with today's weights. epsilon is composite points on the 0-100 scale."
 }
