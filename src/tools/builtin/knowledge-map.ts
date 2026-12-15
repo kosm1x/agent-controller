@@ -165,7 +165,7 @@ BEHAVIOR:
 - Each node has a type: "concept" (core idea), "pattern" (recurring approach), "gotcha" (common pitfall)
 - Node summaries contain [[wikilinks]] to related nodes with semantic justification
 
-RETURNS: The complete knowledge map with all nodes. Use knowledge_map_expand to drill deeper into specific nodes.
+RETURNS: The complete knowledge map with all nodes. Use knowledge_map_expand when it is among your tools to drill deeper into specific nodes.
 
 NOT FOR: Answering specific factual questions (use web_search). This builds domain understanding, not point lookups.`,
       parameters: {

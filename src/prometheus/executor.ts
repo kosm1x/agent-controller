@@ -366,6 +366,8 @@ async function buildGoalPrompt(
   toolNames: string[],
   // The task a dropped KB block is traced on (unset = counted only).
   taskId?: string,
+  // The run declared an empty tool list: the text does not mention tools.
+  declaresNone = false,
 ): Promise<{ stable: string; variable: string }> {
   const criteria =
     goal.completionCriteria.length > 0
@@ -397,10 +399,14 @@ async function buildGoalPrompt(
   );
 
   const stable =
-    `You are executing a single goal as part of a larger plan. Use the available tools to achieve the goal.\n\n` +
+    (declaresNone
+      ? `You are executing a single goal as part of a larger plan. Work from the goal text and the context given.\n\n`
+      : `You are executing a single goal as part of a larger plan. Use the available tools to achieve the goal.\n\n`) +
     (kb.stable ? `${kb.stable}\n\n` : "") +
     `## Instructions\n` +
-    `- Use tools to accomplish the goal. Never create or modify anything the goal does not ask you to change, not even to meet a criterion.\n` +
+    (declaresNone
+      ? `- Never create or modify anything the goal does not ask you to change, not even to meet a criterion.\n`
+      : `- Use tools to accomplish the goal. Never create or modify anything the goal does not ask you to change, not even to meet a criterion.\n`) +
     // collectFinalAnswer() keeps only the last non-empty <deliverable> block
     // per goal (final-answer.ts): lead-in narration in the final turn reached chat.
     `- When all completion criteria are met, respond with a summary of what you achieved between <deliverable> and </deliverable>: only that text is delivered, verbatim, to the operator's chat, with no preamble about evidence, tools, retries or criteria; everything outside the markers is discarded.\n` +
@@ -497,6 +503,7 @@ export async function executeGoal(
         context,
         toolNames ?? [],
         trace?.taskId,
+        toolNames?.length === 0,
       );
       // The self-assessment retry re-sends these messages, so it keeps the
       // same split.
@@ -666,7 +673,9 @@ export async function executeGoal(
               .map((c: string, i: number) => `${i + 1}. ${c}`)
               .join("\n") +
             `\n\nAssessment: ${assessment.reasoning}\n\n` +
-            `Reflect on what went wrong and try again. Use tools if needed. ` +
+            (toolNames?.length === 0
+              ? `Reflect on what went wrong and try again. `
+              : `Reflect on what went wrong and try again. Use tools if needed. `) +
             `If a criterion can only be met by modifying something the goal does not ask you to change, do not modify it; report the gap as this goal's result.`,
         };
 

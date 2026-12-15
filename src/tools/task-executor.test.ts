@@ -492,7 +492,7 @@ describe("confirmationGate", () => {
     );
     expect(decision).toEqual({ action: "refuse", error: NO_CONFIRM_A2A_ERROR });
     expect(NO_CONFIRM_A2A_ERROR).toBe(
-      "Esta acción de alto riesgo requiere la confirmación del operador y una tarea A2A no tiene dónde pedirla. No se ejecutó.",
+      "Esta acción requiere la confirmación del operador y una tarea A2A no tiene dónde pedirla. No se ejecutó.",
     );
     expect(JSON.stringify(decision)).not.toContain("interactive");
   });
@@ -1081,7 +1081,7 @@ describe("schedule_task escalation (ruling 2026-10-01)", () => {
       confirmationGate(tiered(), unlocked, "schedule_task", sched({ tools: ["gmail_send"] })).action,
     ).toBe("refuse");
     expect(noConfirmBackgroundScheduleError(["gmail_send", "tweet_post"])).toBe(
-      "Un schedule que usa herramientas de alto riesgo (gmail_send, tweet_post) solo puede crearse desde la conversación del operador, donde se confirma. Esta tarea en segundo plano no puede crearlo. No se ejecutó.",
+      "Un schedule que usa herramientas que requieren la aprobación del operador (gmail_send, tweet_post) solo puede crearse desde la conversación del operador, donde se confirma. Esta tarea en segundo plano no puede crearlo. No se ejecutó.",
     );
     expect(NO_CONFIRM_CHANNEL_ERROR).not.toBe(noConfirmBackgroundScheduleError(["gmail_send"]));
   });
@@ -1152,7 +1152,7 @@ describe("schedule_task escalation (ruling 2026-10-01)", () => {
     expect(error).not.toContain("interactive: false");
     expect(error).not.toContain("segundo plano");
     expect(error).toBe(
-      "Un schedule que usa herramientas de alto riesgo (gmail_send) solo puede crearse desde la conversación del operador, donde se confirma. Esta tarea no tiene esa conversación, así que no puede crearlo (tampoco como tarea no interactiva). No se ejecutó.",
+      "Un schedule que usa herramientas que requieren la aprobación del operador (gmail_send) solo puede crearse desde la conversación del operador, donde se confirma. Esta tarea no tiene esa conversación, así que no puede crearlo (tampoco como tarea no interactiva). No se ejecutó.",
     );
     // A high-risk tool itself (no escalation) keeps the API hint: there,
     // interactive:false is the documented way to run it.
@@ -1247,6 +1247,19 @@ describe("schedule_task escalation (ruling 2026-10-01)", () => {
     ).toEqual({ action: "refuse", error: NO_CONFIRM_IN_CHAT_ERROR });
   });
 
+  it("the two schedule refusals name no tier for the tools they list and keep their fixed parts", () => {
+    for (const text of [
+      noConfirmBackgroundScheduleError(["shell_exec"]),
+      noConfirmApiScheduleError(["shell_exec"]),
+    ]) {
+      expect(text).not.toContain("alto riesgo");
+      expect(text).toContain("(shell_exec)");
+      expect(text.startsWith("Un schedule que usa herramientas ")).toBe(true);
+      expect(text).toContain("solo puede crearse desde la conversación del operador, donde se confirma.");
+      expect(text.endsWith("No se ejecutó.")).toBe(true);
+    }
+  });
+
   it("a background run's own call of the command, push or file-edit tool proceeds, whatever its args hold", () => {
     const bg = new TaskExecutionContext("s", false);
     for (const name of ["shell_exec", "git_push", "file_edit"]) {
@@ -1338,7 +1351,7 @@ describe("undeclared high-risk tools in background sub-tasks (ruling 2026-10-03)
       reason: "undeclared_tool",
     });
     expect(undeclaredToolError("gmail_send")).toBe(
-      "La herramienta gmail_send es de alto riesgo y el schedule de esta tarea en segundo plano no la declaró, así que esta sub-tarea no puede usarla. No se ejecutó.",
+      "La herramienta gmail_send requiere la aprobación del operador y el schedule de esta tarea en segundo plano no la declaró, así que esta sub-tarea no puede usarla. No se ejecutó.",
     );
   });
 

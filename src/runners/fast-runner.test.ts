@@ -13,6 +13,7 @@ import {
   GENERIC_SYSTEM_PROMPT,
   STATUS_SUFFIX,
 } from "./fast-runner.js";
+import { GENERIC_NO_TOOLS_SYSTEM_PROMPT } from "./fast-runner-messages.js";
 import * as guard from "./hallucination-guard.js";
 import * as denueGuard from "./denue-guard.js";
 import type { ChatMessage } from "../inference/adapter.js";
@@ -1715,6 +1716,7 @@ describe("status contract — when DONE_WITH_CONCERNS applies", () => {
   for (const [name, prompt] of [
     ["chat STATUS_SUFFIX", STATUS_SUFFIX],
     ["non-chat GENERIC_SYSTEM_PROMPT", GENERIC_SYSTEM_PROMPT],
+    ["non-chat GENERIC_NO_TOOLS_SYSTEM_PROMPT", GENERIC_NO_TOOLS_SYSTEM_PROMPT],
   ] as const) {
     it(`${name}: caveats stay DONE and go in the reply`, () => {
       expect(prompt).toMatch(

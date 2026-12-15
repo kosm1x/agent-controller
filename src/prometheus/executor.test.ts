@@ -1363,6 +1363,60 @@ describe("executeGoal — the run's declared tool list", () => {
     expect(mockInferWithTools.mock.calls[0][1]).toEqual([TEST_TOOL]);
     expect(getDefinitions).toHaveBeenCalledWith(["test_tool"]);
   });
+
+  // The goal text and the self-check retry message a goal with tools
+  // received before the no-tools wording was added, copied verbatim.
+  const GOAL_TEXT_WITH_TOOLS =
+    "You are executing a single goal as part of a larger plan. Use the available tools to achieve the goal.\n\n" +
+    "## Instructions\n" +
+    "- Use tools to accomplish the goal. Never create or modify anything the goal does not ask you to change, not even to meet a criterion.\n" +
+    "- When all completion criteria are met, respond with a summary of what you achieved between <deliverable> and </deliverable>: only that text is delivered, verbatim, to the operator's chat, with no preamble about evidence, tools, retries or criteria; everything outside the markers is discarded.\n" +
+    "- Language: write the summary in Spanish (Mexico). Keep code, commands, file paths, tool names, URLs and verbatim quotes unchanged; switch language only if the goal itself asks for another one.\n" +
+    "- If you cannot complete the goal, explain what went wrong.";
+  const RETRY_WITH_TOOLS =
+    "Your output did not satisfy these completion criteria:\n1. criterion 1\n\nAssessment: r\n\n" +
+    "Reflect on what went wrong and try again. Use tools if needed. " +
+    "If a criterion can only be met by modifying something the goal does not ask you to change, do not modify it; report the gap as this goal's result.";
+
+  /** Runs one goal whose first self-check fails; returns the goal text and the retry message. */
+  const goalTexts = async (toolNames?: string[]) => {
+    mockInfer.mockResolvedValueOnce({
+      content: verdictJson(false),
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      provider: "mock",
+      latency_ms: 0,
+    });
+    mockInferWithTools
+      .mockResolvedValueOnce(okResult)
+      .mockResolvedValueOnce(okResult);
+    await executeGoal(makeGoal(), "", toolNames);
+    expect(mockInferWithTools).toHaveBeenCalledTimes(2);
+    const first = mockInferWithTools.mock.calls[0][0] as Array<{ content: string }>;
+    const retry = mockInferWithTools.mock.calls[1][0] as Array<{ content: string }>;
+    return { goalText: first[0].content, retryMsg: retry[retry.length - 1].content };
+  };
+
+  it("a goal that declares an empty list is not told to use tools, in its goal text or its self-check retry", async () => {
+    const { goalText, retryMsg } = await goalTexts([]);
+    expect(goalText).not.toContain("Use the available tools");
+    expect(goalText).not.toContain("Use tools");
+    expect(goalText).toContain(
+      "- Never create or modify anything the goal does not ask you to change, not even to meet a criterion.",
+    );
+    expect(retryMsg).not.toContain("Use tools");
+    expect(retryMsg).toContain(
+      "If a criterion can only be met by modifying something the goal does not ask you to change, do not modify it; report the gap as this goal's result.",
+    );
+  });
+
+  it("a goal with a declared list, and an undeclared one, receive the goal text and the retry message unchanged", async () => {
+    for (const toolNames of [["test_tool"], undefined]) {
+      mockInferWithTools.mockReset();
+      const { goalText, retryMsg } = await goalTexts(toolNames);
+      expect(goalText).toBe(GOAL_TEXT_WITH_TOOLS);
+      expect(retryMsg).toBe(RETRY_WITH_TOOLS);
+    }
+  });
 });
 
 import {

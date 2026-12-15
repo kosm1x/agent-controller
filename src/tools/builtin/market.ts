@@ -89,7 +89,7 @@ NOT WHEN:
 - User wants historical bars (use market_history)
 - User wants indicators/signals (use market_indicators / market_signals)
 
-Source: Alpha Vantage GLOBAL_QUOTE. ~15-min delayed during US market hours.
+Source: Alpha Vantage GLOBAL_QUOTE. The reply shows the trading day of the figure, which can be an earlier session than today.
 
 Input: symbol (ticker). Examples: SPY, AAPL, TSLA, BRK.B.
 Output: formatted single-line summary (symbol, price, change % and previous close when the source gives them, OHLC with its trading day, volume, source).`,
@@ -861,9 +861,9 @@ NOT WHEN:
 - User wants indicators on one specific symbol (use market_indicators when it is among your tools)
 - User wants to add/remove symbols from the watchlist (use market_watchlist_{add,remove,list} when the one you need is among your tools)
 
-The scan iterates the active watchlist, computes one indicator per symbol over recent bars, and filters by the operator+threshold. Cache-friendly: warm scans (after a morning data pull) cost zero API calls.
+The scan iterates the active watchlist, computes one indicator per symbol over recent bars, and filters by the operator+threshold. A repeat of the same scan shortly after may be served from memory.
 
-Output: pre-formatted match list with cache-hit summary.`,
+Output: pre-formatted match list (a match computed from stored rows ends in [STALE]), the skipped symbols with a reason (the first five, then a count of the rest), one line with each scanned symbol's newest bar date, and, when any symbol was answered from stored rows because providers were unreachable, a last STALE line naming those symbols.`,
       parameters: {
         type: "object",
         properties: {
@@ -896,7 +896,7 @@ Output: pre-formatted match list with cache-hit summary.`,
           },
           lookback: {
             type: "number",
-            description: "Bars per symbol. Default 50.",
+            description: "Bars per symbol. Default 60.",
           },
         },
         required: ["indicator", "operator", "threshold"],
@@ -1110,8 +1110,9 @@ USE WHEN:
 - Morning briefing wants a regime snapshot
 
 Regimes: expansion / tightening / recession_risk / recovery / mixed
-Each classification includes: yield curve (10Y-2Y), fed funds, VIX, unemployment,
-CPI YoY, M2 YoY, initial jobless claims, plus a reasons[] list and confidence (0..1).
+Each classification includes a confidence (0..1); yield curve (10Y-2Y), fed funds, VIX, unemployment,
+CPI YoY, M2 YoY and initial jobless claims, each when its input series are available; and a reasons list when there are reasons.
+When any series is unavailable, a last line names them; the reply opens with a NOTE line at 3+ missing or a WARNING line at 6+.
 
 DO NOT USE WHEN:
 - You want the regime of a past date or of another country: it takes no arguments and classifies only the current US regime from its eight fixed series.

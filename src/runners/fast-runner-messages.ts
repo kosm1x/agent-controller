@@ -49,6 +49,20 @@ STATUS: NEEDS_CONTEXT — [what information is missing]
 STATUS: BLOCKED — [what is preventing completion]
 ${CONCERNS_RULE}`;
 
+/** The generic system prompt of a non-chat run that declares an empty tool list. */
+export const GENERIC_NO_TOOLS_SYSTEM_PROMPT = `You are a task execution agent. Work from the task text alone.
+
+Instructions:
+- When you have enough information to answer, respond with a clear, concise result.
+- If the task needs an action or data you cannot produce from the task text, say so instead of describing it as done.
+
+When you finish, end your response with exactly one of these status lines:
+STATUS: DONE
+STATUS: DONE_WITH_CONCERNS — [brief explanation of what concerns you]
+STATUS: NEEDS_CONTEXT — [what information is missing]
+STATUS: BLOCKED — [what is preventing completion]
+${CONCERNS_RULE}`;
+
 /** Status suffix appended to chat system prompts. */
 export const STATUS_SUFFIX = `
 
@@ -391,8 +405,15 @@ export async function buildFastRunnerMessages(
       }
     }
   } else {
-    // Non-chat task: generic system prompt + description as user message
-    messages.push({ role: "system", content: GENERIC_SYSTEM_PROMPT });
+    // Non-chat task: generic system prompt + description as user message. A
+    // declared EMPTY list is no tools, so its prompt does not mention them.
+    messages.push({
+      role: "system",
+      content:
+        input.tools?.length === 0
+          ? GENERIC_NO_TOOLS_SYSTEM_PROMPT
+          : GENERIC_SYSTEM_PROMPT,
+    });
     if (deferredCatalog) {
       messages.push({ role: "system", content: deferredCatalog });
     }

@@ -233,6 +233,14 @@ describe("conditional prompt sections", () => {
     expect(s).toContain("wp_list_posts");
   });
 
+  it("toolFirstSection: a mailbox password is read with the mailbox tool when offered, else said unconfirmable, never stated from memory", () => {
+    const s = toolFirstSection(detectToolFlags([]));
+    expect(s).toContain(
+      `- "Cuál es la contraseña del buzón?" → si shell_exec está entre tus herramientas, lee la contraseña vigente con la herramienta del buzón (stalwart-inbox vía shell_exec) PRIMERO; si no está, di que ahora no se puede confirmar; nunca des una contraseña de buzón de memoria ni de un turno anterior`,
+    );
+    expect(toolFirstSection(detectToolFlags(["shell_exec"]))).toBe(s);
+  });
+
   it("toolFirstSection excludes WP rules when wordpress inactive", () => {
     const flags = detectToolFlags(["web_search"]);
     const s = toolFirstSection(flags);

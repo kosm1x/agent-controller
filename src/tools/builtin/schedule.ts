@@ -298,7 +298,7 @@ Any other tool named in this description or its parameters is usable only when i
 DO NOT USE WHEN:
 - The schedule does not exist yet → schedule_task (it also runs once on creation)
 - The user only wants to see the schedules or their last run → list_schedules
-- The user wants to stop or remove a schedule → delete_schedule
+- The user wants to delete a schedule → delete_schedule
 
 Get schedule_id from list_schedules first. If the request does not make clear WHICH schedule, ask the user before calling: the run delivers, possibly an email to a third party. Refused when the id is unknown, the schedule is inactive (paused), a run of it is still in progress (no duplicate deliveries), or the caller is a background task (only a conversation with the user can start a run).
 

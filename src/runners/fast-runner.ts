@@ -102,6 +102,10 @@ const VERIFICATION_NUDGE = `
 - Si modificaste código: ¿corrieron los tests? ¿typecheck pasa?
 - Autoevalúa 4 ejes antes de decir "listo" — cada uno necesita evidencia de tools, no tu opinión: instrucción seguida, datos correctos, todo cubierto, formato apropiado.`;
 
+/** The write-retry correction for a run that declared an empty tool list. */
+export const NO_TOOLS_RETRY_HINT =
+  "ALTO: Narraste acciones o resultados que no ocurrieron: en esta tarea no se ejecutó ni se leyó nada. Responde solo con lo que puedes dar desde el texto de la tarea y di con claridad lo que no se hizo. NO inventes resultados.";
+
 import {
   MAX_ROUNDS_DEFAULT,
   MAX_ROUNDS_CODING,
@@ -1544,7 +1548,10 @@ const fastRunnerBranches = {
           // — the SDK manages tool execution server-side and our retry
           // protocol does not apply. R-1 audit W1 documents the divergence.
           let retryContent: string;
-          if (isReadHallucination) {
+          if (declaresNone) {
+            // A run that declared an empty list has no tools to name.
+            retryContent = NO_TOOLS_RETRY_HINT;
+          } else if (isReadHallucination) {
             retryContent =
               "ALTO: Narraste una verificación sin llamar herramientas. DEBES llamar wp_read_post o file_read para leer el contenido REAL del artículo antes de reportar si contiene enlaces o no. NO inventes resultados.";
           } else if (hasToolErrors) {

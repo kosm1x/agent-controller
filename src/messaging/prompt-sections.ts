@@ -339,6 +339,7 @@ export function toolFirstSection(flags: PromptToolFlags): string {
     `- "Crea/actualiza/completa una tarea" → jarvis_file_read de projects/{slug}/README.md, luego jarvis_file_update con append de una línea de tarea fechada al FINAL del README (no dentro de una sección; jarvis_file_write solo si ese README aún no existe). Si ningún proyecto corresponde, pregunta a Fede en cuál antes de escribir; NUNCA inventes una carpeta nueva de primer nivel`,
     `- "Qué skills tienes?" → skill_list PRIMERO`,
     `- "Cuánto llevo de cuota?" → consultar la herramienta correspondiente PRIMERO`,
+    `- "Cuál es la contraseña del buzón?" → si shell_exec está entre tus herramientas, lee la contraseña vigente con la herramienta del buzón (stalwart-inbox vía shell_exec) PRIMERO; si no está, di que ahora no se puede confirmar; nunca des una contraseña de buzón de memoria ni de un turno anterior`,
   ];
   if (flags.hasGoogle)
     lines.push(

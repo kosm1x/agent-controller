@@ -2,8 +2,11 @@
  * User fact tools — agent-accessible tools to persist and retrieve
  * personal facts about the user.
  *
- * These facts are always injected into the prompt, so once stored
- * the LLM will never forget them.
+ * In a chat turn, facts in the personal, contact and preferences categories
+ * are always injected into the prompt; facts of the other categories are
+ * injected when a word of the current message appears in them (substring
+ * match), up to a size budget (`formatRelevantUserFactsBlock` in
+ * db/user-facts.ts).
  */
 
 import type { Tool } from "../types.js";
@@ -43,7 +46,7 @@ export const userFactSetTool: Tool = {
     type: "function",
     function: {
       name: "user_fact_set",
-      description: `Store or update a personal fact about the user. Facts persist permanently and are ALWAYS included in your context — once stored, you will never forget them.
+      description: `Store or update a personal fact about the user. Facts persist permanently. In a chat turn, "personal" and "preferences" facts are always in context; others come in when they match message words.
 
 USE WHEN:
 - The user shares personal information: age, name, birthday, location, family

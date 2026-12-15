@@ -104,7 +104,8 @@ vi.mock("../lib/secret-refs.js", () => ({
 }));
 vi.mock("../db/index.js", () => ({ getDatabase: dbGuard }));
 
-import { fastRunner } from "./fast-runner.js";
+import { fastRunner, GENERIC_SYSTEM_PROMPT, NO_TOOLS_RETRY_HINT } from "./fast-runner.js";
+import { GENERIC_NO_TOOLS_SYSTEM_PROMPT } from "./fast-runner-messages.js";
 import { inferWithTools } from "../inference/adapter.js";
 import { queryClaudeSdk } from "../inference/claude-sdk.js";
 import { toolRegistry } from "../tools/registry.js";
@@ -236,5 +237,99 @@ describe("fast runner — a declared-empty tool list", () => {
     expect(mockInfer).toHaveBeenCalledTimes(2);
     expect(mockInfer.mock.calls[0]![3]?.tokenBudget).toBe(TOKEN_BUDGET_FAST);
     expect(mockInfer.mock.calls[1]![3]?.tokenBudget).toBe(TOKEN_BUDGET_BROWSER);
+  });
+});
+
+// The texts a run with tools received before the no-tools wording was added,
+// copied verbatim: a run with tools must keep receiving exactly these.
+const GENERIC_PROMPT_WITH_TOOLS = `You are a task execution agent. You have access to tools to accomplish the user's task.
+
+Instructions:
+- Use the available tools to complete the task.
+- Be thorough but efficient — use the minimum number of tool calls needed.
+- When you have enough information to answer, respond with a clear, concise result.
+- If a tool fails, try an alternative approach or explain what went wrong.
+
+When you finish, end your response with exactly one of these status lines:
+STATUS: DONE
+STATUS: DONE_WITH_CONCERNS — [brief explanation of what concerns you]
+STATUS: NEEDS_CONTEXT — [what information is missing]
+STATUS: BLOCKED — [what is preventing completion]
+Use DONE when what was asked is done, even if your reply carries caveats (an assumption, secondary sources, a file you did not re-read, a step that awaits the user's approval). Write those caveats in the reply itself: the status line is stripped and the user never sees it. Use DONE_WITH_CONCERNS only when part of what was asked was NOT done, or something you delivered may be wrong (a step that failed, figures you could not ground, a contradiction you found).`;
+const RETRY_HINT_WITH_TOOLS =
+  "ALTO: Narraste acciones de escritura sin llamar las herramientas correctas. Solo llamaste: []. Herramientas de escritura disponibles: [file_write, file_edit]. Llama a la correcta AHORA. NO narres — EJECUTA.";
+
+const systemTexts = (messages: ChatMessage[]): string[] =>
+  messages
+    .filter((m) => m.role === "system")
+    .map((m) => (typeof m.content === "string" ? m.content : ""));
+
+describe("fast runner — the generic task text and the retry hint of a run without tools", () => {
+  // A reply that narrates a write with no tool call: the write-retry leg runs.
+  const narrated = () => ({
+    ...inferResult(),
+    content: "✅ Escribí el archivo con los cambios.\nSTATUS: DONE",
+  });
+
+  it("a declared-empty run's generic task text does not speak of tools", async () => {
+    await run({ tools: [] });
+    const system = systemTexts(mockInfer.mock.calls[0]![0]);
+    expect(system).toEqual([GENERIC_NO_TOOLS_SYSTEM_PROMPT]);
+    expect(system[0]).not.toMatch(/\btools?\b/i);
+    expect(system[0]).not.toBe(GENERIC_PROMPT_WITH_TOOLS);
+  });
+
+  it("a run with tools, and an undeclared run, receive the generic task text unchanged", async () => {
+    await run({ tools: ["tool_0"] });
+    await run();
+    expect(systemTexts(mockInfer.mock.calls[0]![0])[0]).toBe(
+      GENERIC_PROMPT_WITH_TOOLS,
+    );
+    expect(systemTexts(mockInfer.mock.calls[1]![0])[0]).toBe(
+      GENERIC_PROMPT_WITH_TOOLS,
+    );
+    expect(GENERIC_SYSTEM_PROMPT).toBe(GENERIC_PROMPT_WITH_TOOLS);
+  });
+
+  it("a declared-empty run's write-retry correction does not speak of tools to call", async () => {
+    mockInfer
+      .mockImplementationOnce(async () => narrated())
+      .mockImplementation(async () => inferResult());
+    await run({ tools: [] });
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+    const retry = mockInfer.mock.calls[1]![0];
+    const hint = retry[retry.length - 1]!;
+    expect(hint).toEqual({ role: "user", content: NO_TOOLS_RETRY_HINT });
+    expect(NO_TOOLS_RETRY_HINT).not.toMatch(/herramienta|llama|file_write/i);
+  });
+
+  it("a declared-empty run whose reply narrates a check receives the no-tools correction, not the one naming read tools", async () => {
+    mockInfer
+      .mockImplementationOnce(async () => ({
+        ...narrated(),
+        content:
+          "✅ Escribí el archivo con los cambios. He revisado el artículo.\nSTATUS: DONE",
+      }))
+      .mockImplementation(async () => inferResult());
+    await run({ tools: [] });
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+    const retry = mockInfer.mock.calls[1]![0];
+    expect(retry[retry.length - 1]).toEqual({
+      role: "user",
+      content: NO_TOOLS_RETRY_HINT,
+    });
+  });
+
+  it("a run with tools receives the write-retry correction unchanged", async () => {
+    mockInfer
+      .mockImplementationOnce(async () => narrated())
+      .mockImplementation(async () => inferResult());
+    await run({ tools: ["tool_0"] });
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+    const retry = mockInfer.mock.calls[1]![0];
+    expect(retry[retry.length - 1]).toEqual({
+      role: "user",
+      content: RETRY_HINT_WITH_TOOLS,
+    });
   });
 });

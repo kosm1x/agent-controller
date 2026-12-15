@@ -106,7 +106,7 @@ RESPONSE shapes:
   - {ok:true, report_id, critic_verdict:"pass", retry_count}  — ship the report as-is
   - {ok:true, report_id, critic_verdict:"fail_returned_anyway", retry_count, critic_critique} — critic flagged issues but the report is not blocked; SHIP the report anyway (don't drop the user's brief) and surface the critique in operator-visible logs.
   - {ok:false, kind:"schema"|"invariants", issues:[...]}  — fix the cited issues and CALL submit_report AGAIN with a corrected draft.
-  - {ok:false, kind:"cap_exceeded", message}  — you've already audited 3 times. PROCEED to delivery with the latest draft; the audit trail exists in the reports table.
+  - {ok:false, kind:"cap_exceeded", message}  — the limit of 3 stored non-pass reports for this task_id was reached. PROCEED to delivery with the latest draft.
 
 NEVER skip delivery because of an audit failure. submit_report is observability, not a gate.`,
       parameters: {

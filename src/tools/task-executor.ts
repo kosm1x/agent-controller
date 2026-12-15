@@ -267,7 +267,7 @@ const CONFIRMATION_ESCALATIONS: ReadonlyMap<
  * "sí", and the schedule would run it unattended from then on.
  */
 export function noConfirmBackgroundScheduleError(tools: string[]): string {
-  return `Un schedule que usa herramientas de alto riesgo (${tools.join(", ")}) solo puede crearse desde la conversación del operador, donde se confirma. Esta tarea en segundo plano no puede crearlo. No se ejecutó.`;
+  return `Un schedule que usa herramientas que requieren la aprobación del operador (${tools.join(", ")}) solo puede crearse desde la conversación del operador, donde se confirma. Esta tarea en segundo plano no puede crearlo. No se ejecutó.`;
 }
 
 /**
@@ -277,7 +277,7 @@ export function noConfirmBackgroundScheduleError(tools: string[]): string {
  * resubmitting that way is refused too (`noConfirmBackgroundScheduleError`).
  */
 export function noConfirmApiScheduleError(tools: string[]): string {
-  return `Un schedule que usa herramientas de alto riesgo (${tools.join(", ")}) solo puede crearse desde la conversación del operador, donde se confirma. Esta tarea no tiene esa conversación, así que no puede crearlo (tampoco como tarea no interactiva). No se ejecutó.`;
+  return `Un schedule que usa herramientas que requieren la aprobación del operador (${tools.join(", ")}) solo puede crearse desde la conversación del operador, donde se confirma. Esta tarea no tiene esa conversación, así que no puede crearlo (tampoco como tarea no interactiva). No se ejecutó.`;
 }
 
 /**
@@ -285,7 +285,7 @@ export function noConfirmApiScheduleError(tools: string[]): string {
  * run used a high-risk tool or a carrier that run's schedule did not declare.
  */
 export function undeclaredToolError(tool: string): string {
-  return `La herramienta ${tool} es de alto riesgo y el schedule de esta tarea en segundo plano no la declaró, así que esta sub-tarea no puede usarla. No se ejecutó.`;
+  return `La herramienta ${tool} requiere la aprobación del operador y el schedule de esta tarea en segundo plano no la declaró, así que esta sub-tarea no puede usarla. No se ejecutó.`;
 }
 
 /**
@@ -300,14 +300,14 @@ export const NO_CONFIRM_CHANNEL_ERROR =
  * sender, sub-task, retry): no API hint — it can reach any sender (S3).
  */
 export const NO_CONFIRM_IN_CHAT_ERROR =
-  "Esta acción de alto riesgo requiere la confirmación del operador y no puede pedirse desde aquí. No se ejecutó.";
+  "Esta acción requiere la confirmación del operador y no puede pedirse desde aquí. No se ejecutó.";
 
 /**
  * The same refusal for an A2A task (round 3): a peer agent cannot resubmit
  * with `interactive: false`, so no API hint.
  */
 export const NO_CONFIRM_A2A_ERROR =
-  "Esta acción de alto riesgo requiere la confirmación del operador y una tarea A2A no tiene dónde pedirla. No se ejecutó.";
+  "Esta acción requiere la confirmación del operador y una tarea A2A no tiene dónde pedirla. No se ejecutó.";
 
 export type ConfirmationGateDecision =
   | { action: "proceed" }
@@ -526,7 +526,7 @@ export function createTaskExecutor(
     if (gate.action === "refuse") {
       log.info(
         { tool: name, taskId: context.taskId },
-        "high-risk tool refused — no conversation to confirm in",
+        "tool refused — no conversation to confirm in",
       );
       return JSON.stringify({ error: gate.error });
     }
@@ -551,7 +551,7 @@ export function createTaskExecutor(
         { tool: name, taskId: context.taskId },
         gate.reason
           ? "outward tool after an outside read requires confirmation — pausing for user approval"
-          : "high-risk tool requires confirmation — pausing for user approval",
+          : "tool requires confirmation — pausing for user approval",
       );
       return JSON.stringify({
         error: "CONFIRMATION_REQUIRED",

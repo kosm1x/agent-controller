@@ -4,8 +4,8 @@
  *
  * Needs JINA_API_KEY (100 RPM). Each request costs a flat token amount
  * (≥ 10,000 Jina tokens), so the default asks for results WITHOUT page
- * bodies (`X-Respond-With: no-content`, the cheapest form) and the tool is
- * described as the opt-in sibling of web_search.
+ * bodies (`X-Respond-With: no-content`, the cheapest form). The description
+ * presents it as a second search index beside web_search.
  */
 
 import { defineTool } from "../define-tool.js";
@@ -58,19 +58,18 @@ export const jinaSearchTool = defineTool({
   destructiveHint: false,
   idempotentHint: true,
   openWorldHint: true,
-  description: `Web search through Jina (s.jina.ai) that can return the text of the top results in one call.
+  description: `Web search through Jina (s.jina.ai), a second search index independent of web_search, that can return the text of the top results in one call.
 
 USE WHEN:
+- web_search returned thin or off-target results, or a second, independent set of results is wanted
 - The user needs what the top sources actually say in one call (research, "qué dicen las fuentes sobre X") — set with_content=true
 - The search must be restricted to one site (site="example.com")
-- web_search returned nothing useful
 
 DO NOT USE WHEN:
-- A plain list of links is enough (use web_search instead — it is cheaper: a Jina search costs at least 10,000 tokens per request)
 - You already have the URL (use web_read)
 - JINA_API_KEY is not configured (the tool returns an error)
 
-Without with_content you get title, URL, snippet and date per result (cheapest form). With with_content each result carries up to 1,500 chars of page text.
+Without with_content you get title, URL, snippet and date per result, without page text. With with_content each result carries up to 1,500 chars of page text.
 
 AFTER SEARCHING: Cite the URLs. Distinguish between what the pages claim and your own analysis.`,
   parameters: {

@@ -202,7 +202,7 @@ export const marketChartRenderTool: Tool = {
 USE WHEN:
 - User asks for a chart, gráfico, price chart, candlestick of a symbol
 - Want to visualize an indicator overlay (SMA, EMA, Bollinger, VWAP) on OHLC
-- Need to render an image for market_chart_patterns classification
+- Need to render an image for market_chart_patterns classification — set format "png" for that file: market_chart_patterns refuses any other format
 
 DO NOT USE WHEN:
 - Generic non-financial chart (use chart_generate for bar/line/pie of arbitrary numbers)
@@ -211,7 +211,7 @@ Interval: "daily" (default) or "weekly". Lookback bounded to [20, 520] bars.
 Indicators subset: sma20, sma50, sma200, ema20, ema50, bollinger, vwap.
 Signals: array of { time (YYYY-MM-DD), kind: buy|sell|note, text? } — plotted as markers above/below bars.
 Format: svg (default, faster) or png (via ImageMagick \`convert\`, WhatsApp/Telegram-friendly).
-Output: file path under /tmp/ or /workspace/. Default /tmp/chart-<uuid>.{svg|png}.`,
+Output: JSON with the file path (under /tmp/ or /workspace/; default /tmp/chart-<uuid>.{svg|png}), format, size, bars rendered, the newest bar's date, and stale: true when the bars are stored rows because providers were unreachable.`,
       parameters: {
         type: "object",
         properties: {
