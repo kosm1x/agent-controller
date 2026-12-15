@@ -779,10 +779,22 @@ describe("git tools", () => {
       );
       const result = await ghRepoCreateTool.execute({ name: "trustr" });
       const ghArgs = mockExecFile.mock.calls[0]?.[1] as string[];
-      expect(ghArgs).toContain("--public");
+      expect(ghArgs).toContain("--private");
+      expect(ghArgs).not.toContain("--public");
       expect(ghArgs).not.toContain("--source");
       expect(ghArgs).not.toContain("--remote");
       expect(result).not.toContain("Remote 'origin' configured");
+    });
+
+    it("private: false creates a public repository (--public, not --private)", async () => {
+      mockExecFile.mockClear();
+      mockExecFile.mockReturnValue(
+        "https://github.com/agent-bot/trustr",
+      );
+      await ghRepoCreateTool.execute({ name: "trustr", private: false });
+      const ghArgs = mockExecFile.mock.calls[0]?.[1] as string[];
+      expect(ghArgs).toContain("--public");
+      expect(ghArgs).not.toContain("--private");
     });
 
     // The model-visible texts state the same rule the handler applies.

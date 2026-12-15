@@ -129,13 +129,13 @@ creates the repo AND configures it as remote \`origin\` there.
 Without \`cwd\` only the GitHub repo is created and the local repo has no
 remote — wire it afterwards with git_push(remote=<url>).
 A bare name creates the repo under the agent's own GitHub account; owner/name creates it under that owner only if the agent's account has access there. Does NOT push code — use git_push after.
+The repository is created private unless private=false is passed; pass false only when the user explicitly asked for a public repo.
 
 Any other tool named in this description or its parameters is usable only when it is among your tools.
 
 DO NOT USE WHEN:
 - The repository already exists on GitHub: this tool only creates new repositories — to link a local repo that has no origin to it, use git_push with remote set to that repository's GitHub HTTPS URL.
-- cwd names a local repo that already has an origin: this tool refuses it and creates nothing.
-- The repository must stay private: this tool creates a public repository unless private is true.`;
+- cwd names a local repo that already has an origin: this tool refuses it and creates nothing.`;
 
 const GH_CREATE_PR = `Create a GitHub pull request from the branch checked out in \`cwd\`.
 
@@ -238,6 +238,15 @@ describe("git tools — description text", () => {
     }).properties;
     expect(props.name.description).toBe(
       "Repository name (e.g. 'my-project'), created under the agent's own GitHub account. 'owner/name' creates it under that owner only if the agent's account has access there.",
+    );
+  });
+
+  it("gh_repo_create — the private parameter text", () => {
+    const props = (ghRepoCreateTool.definition.function.parameters as {
+      properties: Record<string, { description: string }>;
+    }).properties;
+    expect(props.private.description).toBe(
+      "Defaults to a private repo; pass false only when the user explicitly asks for a public repo.",
     );
   });
 });
