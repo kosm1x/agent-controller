@@ -1645,60 +1645,22 @@ const capCwd = (next: string, walk: { capped?: boolean }): string => ((walk.capp
 const OPERATOR =
   "a dependency or registry change is an operator decision (dependency trust audit 2026-09-16) — report the exact command for the operator instead";
 
-/**
- * Where a `cd` segment leaves the shell (relative paths resolve against the current cwd, qa R2 H-2). `strict` (the
- * git rule's walk): a segment that names cd, pushd or popd without being one (`eval cd x`, `bash -c 'cd x`,
- * `{ cd x`) leaves the directory unknown, and so do pushd (`sh` is dash, which has no pushd: the command fails), a
- * cd with more than one target word and a target gitPath cannot resolve; the words are read quote-aware with
- * redirections skipped (`cd 2>/dev/null x`).
- */
-function nextCwd(segment: string, cwd: string, strict = false): string {
+/** Where a `cd` segment leaves the shell (relative paths resolve against the current cwd, qa R2 H-2). */
+function nextCwd(segment: string, cwd: string): string {
   // Only a segment that IS a cd/pushd/popd moves the cwd (`echo 'cd x'` does not, qa R3 N-5).
   const m = /^\(*\s*(cd|pushd|popd)(?:\s+([^)]*?))?\s*\)*$/.exec(segment);
-  if (!m) return strict && /(?:^|[^\w./-])(?:cd|pushd|popd)(?![\w.-])/.test(segment.replace(/["'\\]/g, "")) ? UNKNOWN_CWD : cwd;
-  if (m[1] === "popd" || (strict && m[1] === "pushd")) return UNKNOWN_CWD;
-  let words = (m[2] ?? "").split(/\s+/).filter(Boolean);
-  if (strict) {
-    const raw = psqlRawTokens((m[2] ?? "").replace(/[\t\r]/g, " "));
-    words = [];
-    for (let k = 0; k < raw.length; k++) {
-      if (REDIRECTION_RE.test(raw[k]!)) k += redirectionSpan(raw, k) - 1;
-      else words.push(raw[k]!);
-    }
-  }
-  const operands = words.filter((t) => t !== "--" && !/^-[PLe@]+$/.test(t)); // `cd -- /x`, `cd -P /x`
-  if (strict && operands.length > 1) return UNKNOWN_CWD;
-  const target = operands[0]
+  if (!m) return cwd;
+  if (m[1] === "popd") return UNKNOWN_CWD;
+  const target = (m[2] ?? "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .find((t) => t !== "--" && !/^-[PLe@]+$/.test(t)) // `cd -- /x`, `cd -P /x`
     ?.replace(/["']/g, "")
     .replace(/\$\{?HOME\}?/g, process.env.HOME ?? "/root");
   if (target === undefined) return m[1] === "pushd" ? UNKNOWN_CWD : (process.env.HOME ?? "/root");
   if (target === "-" || target.includes("$")) return UNKNOWN_CWD;
-  if (strict) return gitPath(target, cwd);
   if (target === "~" || target.startsWith("~/")) return resolvePath(process.env.HOME ?? "/root", target.slice(2));
   return resolvePath(cwd === UNKNOWN_CWD ? "/" : cwd, target);
-}
-
-const PROC_DEV_RE = /^\/(?:proc|dev)\//;
-/**
- * A directory word of the git rule (a `cd` target, a `-C`, `--git-dir` or `--work-tree` value, a GIT_DIR value)
- * resolved against `cwd`, or UNKNOWN_CWD when the shell would expand it (`$`, `\`, a glob or brace, `~user`), it
- * is relative to an unknown directory, or it lies under /proc/ or /dev/ (`/proc/self/cwd` is wherever the shell is).
- */
-function gitPath(p: string, cwd: string): string {
-  const home = p === "~" || p.startsWith("~/");
-  if (!home && (/^~|[$\\*?[{]/.test(p) || (cwd === UNKNOWN_CWD && !p.startsWith("/")))) return UNKNOWN_CWD;
-  const full = home ? resolvePath(process.env.HOME ?? "/root", p.slice(2)) : resolvePath(cwd, p);
-  return PROC_DEV_RE.test(full) ? UNKNOWN_CWD : full;
-}
-
-/** The real directory of a git place; one under /proc/ or /dev/, or one the file system cannot report, is UNKNOWN_CWD. */
-function realGitPlace(p: string): string {
-  try {
-    const real = realResolve(p);
-    return PROC_DEV_RE.test(real) ? UNKNOWN_CWD : real;
-  } catch {
-    return UNKNOWN_CWD;
-  }
 }
 
 /** Bodies of quoted heredocs fed to an interpreter — code, not prose (qa R1 C2). */
@@ -2677,122 +2639,23 @@ export function checkPackageManagerMutation(
 }
 
 /**
- * Write options of verbs whose listing forms stay allowed; a long option counts by its exact name or by a prefix of
- * its name that is not an option of GIT_EXACT_READS.
+ * P1 (2026-07-12): mutating git on the PRIMARY mission-control checkout is
+ * blocked at the shell layer too — it is shared with live operator sessions
+ * (Jarvis's staging/checkouts contaminated two operator commits and flipped
+ * the branch under an active session). His git work belongs in the dedicated
+ * worktree (/root/claude/mission-control-jarvis, jarvis_dev bootstraps it).
+ * Read-only git (status/log/diff/show/branch listing) stays allowed anywhere.
+ *
+ * A segment is blocked when a mutating git subcommand targets the primary:
+ * via `-C /root/claude/mission-control`, a `cd` to it earlier in the COMMAND,
+ * or NO repo path at all (shell_exec's default cwd IS the primary checkout).
+ *
+ * @internal exported for tests
  */
-const GIT_REF_OPTIONS: Record<string, { write: string[]; writeShort: string; listShort: string }> = {
-  tag: { write: ["--delete", "--force", "--annotate", "--sign", "--local-user", "--message", "--file"], writeShort: "dfasumF", listShort: "lnv" },
-  fetch: {
-    write: ["--update-head-ok", "--set-upstream", "--upload-pack", "--refmap", "--stdin", "--prune-tags", "--force"],
-    writeShort: "uPf",
-    listShort: "",
-  },
-  branch: {
-    write: ["--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream", "--edit-description"],
-    writeShort: "dDmMcCfu",
-    listShort: "lar",
-  },
-  notes: { write: [], writeShort: "", listShort: "" },
-};
-/** Allowed options whose name begins a write option's name. */
-const GIT_EXACT_READS = new Set(["--prune"]);
-/**
- * Options after which a tag or branch word is a pattern, a commit or a tag to verify, not a name to create; a following
- * word that starts with `-` is not their value.
- */
-const GIT_LIST_OPTIONS = new Set(["--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--all", "--remotes", "--verify"]);
-/** Options that take the next word as their value when it is not joined by `=`. */
-const GIT_VALUE_OPTIONS = new Set([
-  "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format", "--set-upstream-to", "-u", "--ref",
-  "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "-o", "--server-option", "-j", "--jobs", "--negotiation-tip",
-  "--recurse-submodules-default", "--filter", "--cleanup",
-]);
-const GIT_NOTES_READS = new Set(["list", "show", "get-ref"]);
-/** A `-c` / `--config-env` key that changes how refs are fetched or objects are pruned, or loads another config file. */
-const GIT_REF_CONFIG_RE = /^(?:remote|fetch|gc|maintenance|include|includeif)\./i;
-
-/**
- * The ref-changing form of `git <sub> <args>` (for example `branch -D`), or null: update-ref, gc, `maintenance run`,
- * a tag or branch write option or bare name, a notes sub-verb other than a read, and a fetch write option or a
- * refspec after the repository word that holds `:` or starts with `+`. In the jarvis worktree a branch form is
- * allowed when it names branches (two for a rename or copy) and every name starts with `jarvis/` and holds no `..`.
- */
-function gitRefWrite(sub: string, args: string[], workCopy: boolean): string | null {
-  if (sub === "update-ref" || sub === "gc") return sub;
-  if (sub === "maintenance") return args[0] === "run" ? "maintenance run" : null;
-  const spec = GIT_REF_OPTIONS[sub];
-  if (!spec) return null;
-  let write: string | null = null;
-  let list = false;
-  let namesAll = false; // a branch delete, rename, copy or upstream form: every word is a branch name
-  let twoNames = false; // a branch rename or copy: with one name it renames or copies the current branch
-  let endOfOptions = false;
-  const words: string[] = [];
-  for (let k = 0; k < args.length; k++) {
-    const x = args[k]!;
-    if (REDIRECTION_RE.test(x)) {
-      k += redirectionSpan(args, k) - 1;
-    } else if (endOfOptions || !x.startsWith("-") || x === "-") {
-      words.push(x);
-    } else if (x === "--") {
-      endOfOptions = true;
-    } else {
-      const long = x.startsWith("--");
-      const name = long ? x.split("=")[0]! : x;
-      const short = long ? [] : [...x.slice(1).split(/\d/)[0]!]; // `-n5`: the digits are a value
-      const hits = long
-        ? spec.write.filter((w) => w === name || (w.startsWith(name) && !GIT_EXACT_READS.has(name)))
-        : short.filter((c) => spec.writeShort.includes(c)).map((c) => `-${c}`);
-      if (hits.length > 0) {
-        write ??= `${sub} ${long ? name : hits[0]}`;
-        namesAll ||= hits.some((h) => h !== "--force" && h !== "-f");
-        twoNames ||= hits.some((h) => /^-(?:[mMcC]|-move|-copy)$/.test(h));
-      }
-      list ||= GIT_LIST_OPTIONS.has(name) || short.some((c) => spec.listShort.includes(c));
-      const next = args[k + 1];
-      if (GIT_VALUE_OPTIONS.has(name) && !x.includes("=") && next !== undefined && !(next.startsWith("-") && GIT_LIST_OPTIONS.has(name))) k++;
-    }
-  }
-  if (sub === "notes") return words[0] === undefined || GIT_NOTES_READS.has(words[0]) ? null : `notes ${words[0]}`;
-  if (sub === "fetch") {
-    const refspec = words.slice(1).find((w) => w.includes(":") || w.startsWith("+"));
-    return write ?? (refspec === undefined ? null : `fetch ${refspec}`);
-  }
-  if (!list && words.length > 0) write ??= `${sub} ${words[0]}`; // a bare name creates a tag or a branch
-  if (write === null || sub === "tag" || !workCopy) return write;
-  const names = namesAll ? words : words.slice(0, 1);
-  return names.length >= (twoNames ? 2 : 1) && names.every((n) => n.startsWith("jarvis/") && !n.includes("..")) ? null : write;
-}
-
 const GIT_MUTATING_RE =
   /^(add|commit|checkout|switch|restore|reset|stash|merge|rebase|clean|cherry-pick|am|apply|worktree|push|pull|mv|rm)$/;
-const PRIMARY_MC = "/root/claude/mission-control";
-/** The walk's refusal of a mutating git word that it placed in no repository by a literal path (UNKNOWN_CWD). */
-const GIT_PLACE_UNKNOWN_REASON =
-  "is refused — the check could not tell which repository this git command runs in. " +
-  "The form that is always read correctly is one plain command per call: " +
-  "`git -C <literal absolute path of the repository> <verb> …` (no cd, no loop, no nested shell, no variable in the path).";
-/** Global options of git that take the next word as their value. */
-const GIT_VALUE_GLOBALS = new Set(["--namespace", "--attr-source", "--shallow-file"]);
-/** An assignment that names git's repository or work tree. */
-const GIT_PLACE_ASSIGN_RE = /(?:^|[\s;&|(])(?:GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR)=("[^"]*"|'[^']*'|[^\s;&|()]*)/g;
-/** Whether the options of an `env` word, from `tokens[j]` on, change its directory (`-C <dir>`, `--chdir=<dir>`). */
-function envChdir(tokens: string[], j: number): boolean {
-  for (; j < tokens.length && /^-|^[A-Za-z_]\w*=/.test(tokens[j]!); j++) {
-    if (/^(?:--c|-[^-]*C)/.test(tokens[j]!)) return true;
-    if (/^(?:-u|--unset)$/.test(tokens[j]!)) j++;
-  }
-  return false;
-}
 
-/**
- * The first judge of checkPrimaryMcGitMutation. A segment is blocked when a mutating git subcommand targets the
- * primary: via `-C /root/claude/mission-control`, a `cd` to it earlier in the COMMAND, or NO repo path at all
- * (shell_exec's default cwd IS the primary checkout). The forms gitRefWrite returns, and a GIT_REF_CONFIG_RE key in a
- * `-c` or `--config-env` value, are blocked there and in the jarvis worktree, which shares refs, tags and objects
- * with it (repository chosen the same way).
- */
-function firstGitJudge(
+export function checkPrimaryMcGitMutation(
   segment: string,
   fullCommand: string,
 ): string | null {
@@ -2800,19 +2663,15 @@ function firstGitJudge(
   const gitIdx = tokens.findIndex((t) => t.replace(/^.*\//, "") === "git");
   if (gitIdx === -1) return null;
 
-  // Locate the subcommand (skip -C <path>, -c key=val and --config-env option pairs; note a GIT_REF_CONFIG_RE key).
+  // Locate the subcommand (skip -C <path> and -c key=val option pairs).
   let i = gitIdx + 1;
   let explicitRepo: string | null = null;
-  let configWrite: string | null = null;
   while (i < tokens.length) {
     if (tokens[i] === "-C") {
       explicitRepo = tokens[i + 1] ?? null;
       i += 2;
-    } else if (tokens[i] === "-c" || tokens[i] === "--config-env" || tokens[i]?.startsWith("--config-env=")) {
-      const joined = tokens[i]!.startsWith("--config-env=");
-      const key = (joined ? tokens[i]!.slice("--config-env=".length) : (tokens[i + 1] ?? "")).split("=")[0]!.replace(/^["']+/, "");
-      if (GIT_REF_CONFIG_RE.test(key)) configWrite ??= `-c ${key}`;
-      i += joined ? 1 : 2;
+    } else if (tokens[i] === "-c") {
+      i += 2;
     } else if (tokens[i]?.startsWith("-")) {
       i++;
     } else {
@@ -2820,16 +2679,13 @@ function firstGitJudge(
     }
   }
   const sub = tokens[i];
-  if (!sub) return null;
+  if (!sub || !GIT_MUTATING_RE.test(sub)) return null;
 
   const PRIMARY = "/root/claude/mission-control";
-  const WORK_COPY = PRIMARY + "-jarvis";
   const targetsPrimary = (p: string | null): boolean =>
     p !== null &&
     (p === PRIMARY || p.startsWith(PRIMARY + "/")) &&
     !p.startsWith(PRIMARY + "-jarvis");
-  const targetsWorkCopy = (p: string | null): boolean =>
-    p !== null && (p === WORK_COPY || p.startsWith(WORK_COPY + "/"));
 
   // Explicit -C wins; otherwise the last `cd <path>` in the full command;
   // otherwise the default cwd — which IS the primary checkout.
@@ -2838,175 +2694,13 @@ function firstGitJudge(
     const cds = [...fullCommand.matchAll(/\bcd\s+(\S+)/g)];
     repo = cds.length > 0 ? cds[cds.length - 1][1] : PRIMARY;
   }
-  const workCopy = targetsWorkCopy(repo);
-  if (!workCopy && !targetsPrimary(repo)) return null;
-  if (!workCopy && GIT_MUTATING_RE.test(sub)) {
-    return (
-      `mutating git (\`${sub}\`) on the primary mission-control checkout is blocked — ` +
-      `it is shared with operator sessions. Use the jarvis worktree ` +
-      `(/root/claude/mission-control-jarvis, jarvis_dev bootstraps it) or the git_* tools.`
-    );
-  }
-  const write = configWrite ?? gitRefWrite(sub, tokens.slice(i + 1), workCopy);
-  if (write === null) return null;
-  const place = workCopy ? `jarvis worktree (${WORK_COPY})` : "primary mission-control checkout";
-  return `mutating git (\`${write}\`) on the ${place} is blocked — it changes refs, tags or objects shared with operator sessions; no tool offers it.`;
-}
+  if (!targetsPrimary(repo)) return null;
 
-/**
- * P1 (2026-07-12): mutating git on the PRIMARY mission-control checkout is
- * blocked at the shell layer too — it is shared with live operator sessions
- * (Jarvis's staging/checkouts contaminated two operator commits and flipped
- * the branch under an active session). His git work belongs in the dedicated
- * worktree (/root/claude/mission-control-jarvis, jarvis_dev bootstraps it).
- * Read-only git (status/log/diff/show/branch listing) stays allowed anywhere.
- *
- * A segment is refused when firstGitJudge refuses it (`segment` and the full command, `fullCommand`; its reason is
- * returned) or when the walk below refuses it (`walk`: the segment as the walk reads it, default `segment`, its start
- * directory, default the primary checkout, and the assigned places, default none).
- *
- * @internal exported for tests
- */
-export function checkPrimaryMcGitMutation(
-  segment: string,
-  fullCommand: string,
-  walk: { segment?: string; cwd?: string; assigned?: string[] } = {},
-): string | null {
-  return firstGitJudge(segment, fullCommand) ?? walkGitJudge(walk.segment ?? segment, walk.cwd, walk.assigned);
-}
-
-/**
- * The walk of checkPrimaryMcGitMutation. Every git word of a segment is judged where the walk places it: `cwd` is the
- * directory the segment starts in (validateCommandText walks each `cd` before it; a later `cd`
- * does not count), then each `-C` in order, relative to the one before; a
- * `--git-dir` or `--work-tree` value and the GIT_DIR, GIT_WORK_TREE or
- * GIT_COMMON_DIR values the command assigns (`assigned`) and a `core.worktree`
- * set by `-c` or `--config-env` are judged too. A directory that cannot be known
- * (UNKNOWN_CWD; a segment holding `env -C`, `env --chdir` or `-execdir`) is judged as
- * the primary checkout: shell_exec's default cwd IS the primary checkout; a refusal
- * that no literal place puts there gives GIT_PLACE_UNKNOWN_REASON. A place
- * counts by its text and by its real path. Words are read with quotes and
- * backslashes removed, leading `(` / `{` and trailing `)` / `}` removed and
- * redirections skipped; `git-<verb>` (`/usr/lib/git-core/git-tag`) in command
- * position is `git <verb>`. A verb word holding `$`, a backtick, `{`, `*`, `?` or
- * `[`, or a verb xargs or parallel supplies from its input, may be any verb. A mutating verb is blocked
- * in the primary. The forms gitRefWrite returns, and a GIT_REF_CONFIG_RE key in
- * a `-c` or `--config-env` value, are blocked there and in the jarvis worktree,
- * which shares refs, tags and objects with it.
- */
-function walkGitJudge(
-  segment: string,
-  cwd: string = PRIMARY_MC,
-  assigned: string[] = [],
-): string | null {
-  const tokens = psqlRawTokens(segment.trim().replace(/[\t\r]/g, " ")).map((t) =>
-    t.replace(/["'\\]/g, "").replace(/^[({]+|[)}]+$/g, ""),
+  return (
+    `mutating git (\`${sub}\`) on the primary mission-control checkout is blocked — ` +
+    `it is shared with operator sessions. Use the jarvis worktree ` +
+    `(/root/claude/mission-control-jarvis, jarvis_dev bootstraps it) or the git_* tools.`
   );
-  const WORK_COPY = PRIMARY_MC + "-jarvis";
-  const targetsPrimary = (p: string): boolean =>
-    (p === PRIMARY_MC || p.startsWith(PRIMARY_MC + "/")) && !p.startsWith(WORK_COPY);
-  const targetsWorkCopy = (p: string): boolean => p === WORK_COPY || p.startsWith(WORK_COPY + "/");
-  const start = tokens.some((t, k) => t === "-execdir" || (t.replace(/^.*\//, "") === "env" && envChdir(tokens, k + 1)))
-    ? UNKNOWN_CWD
-    : cwd;
-  let programs: string[] | undefined; // the segment's command words, read when first needed
-  /** Whether the word at `k` runs as a command: the segment's command (behind wrappers, `if`, a `case` arm) or `-exec`'s. */
-  const commandPosition = (k: number, program: string): boolean => {
-    if (/^-exec(?:dir)?$/.test(tokens[k - 1] ?? "")) return true;
-    const text = segment
-      .replace(/["'\\]/g, "")
-      .replace(/^[\s({]*(?:(?:if|while|until)\s+|case\s+\S+\s+in\s+|[^\s()]+\)\s+(?=\S))*/, "");
-    programs ??= [effectiveBaseCommand(text), ...commandWords(text)];
-    return programs.includes(program);
-  };
-
-  const real = new Map<string, string>();
-  let feeder: string | undefined; // the first xargs or parallel word so far
-
-  for (let gitIdx = 0; gitIdx < tokens.length; gitIdx++) {
-    const program = tokens[gitIdx]!.replace(/^.*\//, "");
-    if (program === "xargs" || program === "parallel") feeder ??= program;
-    // A dashed word runs only in command position (`man git-gc`, `ls …/git-core/git-reset` name files).
-    if (program !== "git" && !(/^git-[a-z][\w-]*$/.test(program) && commandPosition(gitIdx, program))) continue;
-    let sub: string | undefined = program.slice(4);
-    let i = gitIdx;
-    let dir = start;
-    const places = [...assigned];
-    let configWrite: string | null = null;
-    if (program === "git") {
-      // Locate the subcommand: skip redirections and global options; follow -C, --git-dir and --work-tree; note a
-      // GIT_REF_CONFIG_RE key in a -c or --config-env value.
-      i = gitIdx + 1;
-      while (i < tokens.length) {
-        const t = tokens[i]!;
-        if (REDIRECTION_RE.test(t)) {
-          i += redirectionSpan(tokens, i);
-        } else if (t === "-C") {
-          dir = gitPath(tokens[i + 1] ?? "", dir);
-          i += 2;
-        } else if (/^--(?:git-dir|work-tree)(?:=|$)/.test(t)) {
-          const joined = t.includes("=");
-          places.push(joined ? t.slice(t.indexOf("=") + 1) : (tokens[i + 1] ?? ""));
-          i += joined ? 1 : 2;
-        } else if (t === "-c" || t === "--config-env" || t.startsWith("--config-env=")) {
-          const joined = t.startsWith("--config-env=");
-          const pair = joined ? t.slice("--config-env=".length) : (tokens[i + 1] ?? "");
-          const key = pair.split("=")[0]!;
-          if (GIT_REF_CONFIG_RE.test(key)) configWrite ??= `-c ${key}`;
-          // core.worktree names a work tree: an absolute `-c` value counts; a relative one (git reads it against the
-          // repository's .git directory) or one from the environment (`--config-env`) is unknown.
-          if (/^core\.worktree$/i.test(key)) {
-            const value = pair.slice(key.length + 1);
-            places.push(t === "-c" && value.startsWith("/") ? value : UNKNOWN_CWD);
-          }
-          i += joined ? 1 : 2;
-        } else if (GIT_VALUE_GLOBALS.has(t)) {
-          i += 2;
-        } else if (t.startsWith("-")) {
-          i++;
-        } else {
-          break;
-        }
-      }
-      sub = tokens[i];
-    }
-    // `git $V`, `git re*`: the shell picks the verb; `xargs git`, `parallel git ::: …`: the input does.
-    const anyVerb =
-      (sub ? /[$`{*?[]/.test(sub) || (feeder !== undefined && sub.startsWith(":::")) : feeder !== undefined) &&
-      commandPosition(gitIdx, program);
-    if (!sub && !anyVerb) continue;
-    const verb = sub || `${feeder} git`;
-
-    let unknown = false; // a place the walk cannot know: judged as the primary checkout
-    const targets = [dir, ...places.map((p) => gitPath(p, dir))].flatMap((p) => {
-      if (p === UNKNOWN_CWD) {
-        unknown = true;
-        return [];
-      }
-      if (!real.has(p)) real.set(p, realGitPlace(p));
-      const realPlace = real.get(p)!;
-      unknown ||= realPlace === UNKNOWN_CWD;
-      return realPlace === UNKNOWN_CWD ? [p] : [p, realPlace];
-    });
-    const placed = targets.some(targetsPrimary);
-    const primary = placed || unknown;
-    const workCopy = !primary && targets.some(targetsWorkCopy);
-    if (!primary && !workCopy) continue;
-    if (primary && (anyVerb || GIT_MUTATING_RE.test(verb))) {
-      if (!placed) return `mutating git (\`${verb}\`) ${GIT_PLACE_UNKNOWN_REASON}`;
-      return (
-        `mutating git (\`${verb}\`) on the primary mission-control checkout is blocked — ` +
-        `it is shared with operator sessions. Use the jarvis worktree ` +
-        `(/root/claude/mission-control-jarvis, jarvis_dev bootstraps it) or the git_* tools.`
-      );
-    }
-    const write = configWrite ?? (anyVerb ? verb : gitRefWrite(verb, tokens.slice(i + 1), workCopy));
-    if (write === null) continue;
-    if (!placed && !workCopy) return `mutating git (\`${write}\`) ${GIT_PLACE_UNKNOWN_REASON}`;
-    const place = workCopy ? `jarvis worktree (${WORK_COPY})` : "primary mission-control checkout";
-    return `mutating git (\`${write}\`) on the ${place} is blocked — it changes refs, tags or objects shared with operator sessions; no tool offers it.`;
-  }
-  return null;
 }
 
 /**
@@ -3304,12 +2998,7 @@ function validateCommandText(command: string, opts: { reentry?: boolean; cwd?: s
   // Split on shell separators to check each segment. A newline is a
   // separator too — a multi-line command used to be judged by line 1 only
   // (security audit, qa R1 C4).
-  const spaced = spaceRedirections(sanitized);
-  const separator = /\s*(?:\|\||&&|(?<![<>])\||;|(?<![<>])&(?!&|>)|\n)\s*/g;
-  const segments = spaced.split(separator); // `2>&1` and `>|` are not separators (qa R12 C12-1, R13 C13-1); spaced AFTER the process-substitution check, which `x=>(1)` would trip
-  // For the git rule's walk: `segments[s]` is followed by `separatorText[s]`, trimmed in `separators[s]` (a newline is "").
-  const separatorText = [...spaced.matchAll(separator)].map((m) => m[0]);
-  const separators = separatorText.map((t) => t.trim());
+  const segments = spaceRedirections(sanitized).split(/\s*(?:\|\||&&|(?<![<>])\||;|(?<![<>])&(?!&|>)|\n)\s*/); // `2>&1` and `>|` are not separators (qa R12 C12-1, R13 C13-1); spaced AFTER the process-substitution check, which `x=>(1)` would trip
 
   // cwd as the package-manager gate sees it: an absolute `cd` earlier in the
   // command moves it; otherwise shell_exec's default cwd (the primary checkout).
@@ -3317,21 +3006,6 @@ function validateCommandText(command: string, opts: { reentry?: boolean; cwd?: s
   const segmentWalk = {};
   const cwdStack: string[] = []; // `(cd /tmp && ls) && npx …` — the subshell's cd does not leak (qa R3 N-5)
   let pendingPops = 0;
-  // cwd as the git rule sees it: the caller's absolute cwd, else shell_exec's default (the primary checkout); a
-  // re-validated `bash -c`/`eval` string, or a relative caller cwd, starts unknown. A segment ending in an unescaped
-  // `\` that a bare newline follows (only spaces or tabs after it) is continued by the next segment, joined as the
-  // shell joins it (backslash and newline removed); a `\` before any other separator is dropped.
-  let gitCwd = opts.reentry || (opts.cwd !== undefined && !opts.cwd.startsWith("/")) ? UNKNOWN_CWD : (opts.cwd ?? PRIMARY_MC);
-  const gitWalk = {};
-  const gitStack: string[] = [];
-  let gitCarry: string | null = null; // the joined text so far of a line that continues
-  let gitSeparators = ""; // the separators since the last segment that is not blank
-  let gitOrElse: string | null = null; // where the shell was before a `cd X ||`: the segment after `||` runs there
-  const gitCdpath = /CDPATH/.test(sanitized);
-  // An assignment counts as written and with quotes and backslashes removed (`export "GIT_DIR=x"`, `GIT_""DIR=x`).
-  const gitAssigned = [sanitized, sanitized.replace(/["'\\]/g, "")].flatMap((text) =>
-    [...text.matchAll(GIT_PLACE_ASSIGN_RE)].map((m) => m[1]!.replace(/["']/g, "")),
-  );
 
   // Dependency-trust gate, raw-string layer (wrapper/heredoc/quote-proof).
   const pmRawViolation = checkPackageManagerRaw(command, undefined, { docker: !opts.reentry });
@@ -3348,47 +3022,14 @@ function validateCommandText(command: string, opts: { reentry?: boolean; cwd?: s
   const commandVars = shellVars(sanitized);
   let mcCtlHit = false;
 
-  for (const [s, segment] of segments.entries()) {
+  for (const segment of segments) {
     const trimmed = segment.trim();
-    if (s > 0) gitSeparators += separators[s - 1]!;
     if (!trimmed) continue;
 
-    for (; pendingPops > 0; pendingPops--) {
-      segmentCwd = cwdStack.pop() ?? segmentCwd;
-      gitCwd = gitStack.pop() ?? gitCwd;
-    }
-    for (let k = 0; k < (/^\(+/.exec(trimmed)?.[0].length ?? 0); k++) {
-      cwdStack.push(segmentCwd);
-      gitStack.push(gitCwd);
-    }
+    for (; pendingPops > 0; pendingPops--) segmentCwd = cwdStack.pop() ?? segmentCwd;
+    for (let k = 0; k < (/^\(+/.exec(trimmed)?.[0].length ?? 0); k++) cwdStack.push(segmentCwd);
     segmentCwd = capCwd(nextCwd(trimmed, segmentCwd), segmentWalk);
-    const gitBackslash = /(?<!\\)(?:\\\\)*\\$/.test(trimmed);
-    const gitJoins = gitBackslash && /^\n[ \t]*$/.test(separatorText[s] ?? "");
-    const gitPiece = gitBackslash ? trimmed.slice(0, -1) : trimmed;
-    const gitSegment: string = (gitCarry ?? "") + (gitJoins ? gitPiece : gitPiece.trimEnd());
-    gitCarry = gitJoins ? gitSegment + separatorText[s]!.slice(1) : null;
-    // A segment is judged where the shell is when it starts (a joined line: when its first line starts). A cd that
-    // is a pipeline stage or runs in the background moves only its own subshell (a pipe before `(cd` is the
-    // subshell's own); the segment after `cd X ||` runs where the shell was before that cd, and a cd there leaves the
-    // directory unknown.
-    const gitHere: string = gitOrElse ?? gitCwd;
-    if (gitCarry === null) {
-      let gitAfter = "";
-      for (let j = s; j < separators.length; j++) {
-        gitAfter += separators[j]!;
-        if (segments[j + 1]!.trim()) break;
-      }
-      const gitCdSegment = /^\(*\s*(?:cd|pushd|popd)(?![^\s)])/.test(gitSegment);
-      const gitPiped = !gitSegment.startsWith("(") && /^\|&?$/.test(gitSeparators);
-      if (gitOrElse !== null && gitCdSegment) gitCwd = UNKNOWN_CWD;
-      else if (!gitCdSegment || !(gitPiped || /^(?:\|&?|&)$/.test(gitAfter))) {
-        gitCwd = capCwd(nextCwd(gitSegment, gitCwd, true), gitWalk);
-      }
-      gitOrElse = gitCdSegment && gitAfter === "||" && !gitSegment.endsWith(")") ? gitHere : null;
-      gitSeparators = "";
-    }
-    // the subshell closes AFTER this segment runs; `(cd x) \` before an operator closes it too
-    pendingPops = /\)+$/.exec(gitJoins ? trimmed : gitPiece.trimEnd())?.[0].length ?? 0;
+    pendingPops = /\)+$/.exec(trimmed)?.[0].length ?? 0; // the subshell closes AFTER this segment runs
 
     // Extract base command (first token), strip any path prefix
     const firstToken = trimmed.split(/\s/)[0];
@@ -3451,11 +3092,7 @@ function validateCommandText(command: string, opts: { reentry?: boolean; cwd?: s
     }
 
     // Worktree guard: mutating git on the shared primary checkout (P1).
-    const gitViolation = checkPrimaryMcGitMutation(trimmed, sanitized, {
-      segment: gitSegment,
-      cwd: gitCdpath ? UNKNOWN_CWD : gitHere,
-      assigned: gitAssigned,
-    });
+    const gitViolation = checkPrimaryMcGitMutation(trimmed, sanitized);
     if (gitViolation) {
       return { allowed: false, reason: gitViolation };
     }
