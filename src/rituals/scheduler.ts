@@ -37,14 +37,13 @@ import { createComplaintsProposals, loadComplaintsProposalsInput } from "./compl
 import { isNyseTradingDay } from "../finance/market-calendar.js";
 import { getConfig } from "../config.js";
 import { errMsg } from "../lib/err-msg.js";
-import { nowMexIsoDate } from "../lib/timezone.js";
-import { mechanicalGitEnv } from "../lib/github-authority.js";
+import { recordPreCycleCommit } from "./pre-cycle-record.js";
 
 const scheduledJobs: ScheduledTask[] = [];
 
-// Async on purpose (2026-10-26): the pre-cycle tag, tag prune and stale
-// container prune ran execFileSync on the main thread, so a slow git or docker
-// call froze every other task at ritual minutes (MCEventLoopBlock > 5 s with no
+// Async on purpose (2026-10-26): the stale container prune ran execFileSync on
+// the main thread, so a slow child call froze every other task at ritual
+// minutes (MCEventLoopBlock > 5 s with no
 // tool in the trace). Promisified children keep stdin open; each site closes it
 // right after spawn so a child that reads stdin fails fast instead of hanging.
 const execFileAsync = promisify(execFile);
@@ -503,88 +502,6 @@ export function startRitualScheduler(): void {
   }
 }
 
-// ---------------------------------------------------------------------------
-// SG5: Pre-cycle git tags for autonomous improvement rollback
-// ---------------------------------------------------------------------------
-
-const MC_DIR = "/root/claude/mission-control";
-
-/** Create an annotated git tag before autonomous improvement. Non-fatal. */
-export async function createPreCycleTag(): Promise<void> {
-  const date = nowMexIsoDate();
-  const tagName = `pre-auto-${date}`;
-
-  try {
-    // The base allow-list (not the service env) with repository hooks off.
-    const env = mechanicalGitEnv();
-    const listP = execFileAsync("git", ["tag", "-l", tagName], {
-      cwd: MC_DIR,
-      timeout: 5000,
-      encoding: "utf-8",
-      env,
-    });
-    listP.child.stdin?.end();
-    const existing = (await listP).stdout.trim();
-    if (existing) {
-      console.log(
-        `[rituals] pre-cycle tag ${tagName} already exists, skipping`,
-      );
-      return;
-    }
-
-    const tagP = execFileAsync(
-      "git",
-      ["tag", "-a", tagName, "-m", "Pre-autonomous-improvement snapshot"],
-      { cwd: MC_DIR, timeout: 10_000, encoding: "utf-8", env },
-    );
-    tagP.child.stdin?.end();
-    await tagP;
-    console.log(`[rituals] Created pre-cycle tag: ${tagName}`);
-
-    await pruneOldTags();
-  } catch (err) {
-    console.error("[rituals] Failed to create pre-cycle tag:", err);
-  }
-}
-
-/** Prune pre-auto-* tags: keep last 10, delete any older than 30 days. */
-export async function pruneOldTags(): Promise<void> {
-  try {
-    const env = mechanicalGitEnv();
-    const listP = execFileAsync(
-      "git",
-      ["tag", "-l", "pre-auto-*", "--sort=-version:refname"],
-      { cwd: MC_DIR, timeout: 5000, encoding: "utf-8", env },
-    );
-    listP.child.stdin?.end();
-    const raw = (await listP).stdout.trim();
-    const tags = raw ? raw.split("\n").filter(Boolean) : [];
-
-    if (tags.length <= 10) return;
-
-    const thirtyDaysAgo = new Date();
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-
-    for (const tag of tags.slice(10)) {
-      const dateStr = tag.replace("pre-auto-", "");
-      const tagDate = new Date(dateStr);
-      if (tagDate < thirtyDaysAgo) {
-        const delP = execFileAsync("git", ["tag", "-d", tag], {
-          cwd: MC_DIR,
-          timeout: 5000,
-          encoding: "utf-8",
-          env,
-        });
-        delP.child.stdin?.end();
-        await delP;
-        console.log(`[rituals] Pruned old tag: ${tag}`);
-      }
-    }
-  } catch (err) {
-    console.error("[rituals] Tag pruning failed:", err);
-  }
-}
-
 /** Autonomous improvement — detects issues, creates fix branch + PR. */
 function scheduleAutonomousImprovement(): void {
   // 1:36 AM Tue/Thu/Sat — after overnight tuning (1:08 AM)
@@ -593,8 +510,8 @@ function scheduleAutonomousImprovement(): void {
     "36 1 * * 2,4,6",
     async () => {
       try {
-        // SG5: Create pre-cycle snapshot tag
-        await createPreCycleTag();
+        // SG5: record the operator copy's commit as the pre-cycle safety point
+        await recordPreCycleCommit();
 
         const { createImprovementTask } =
           await import("./autonomous-improvement.js");
