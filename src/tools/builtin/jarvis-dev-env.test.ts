@@ -9,7 +9,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { promisify } from "util";
 
-const CACHE_FILE = "/root/claude/mission-control/.git/jarvis-test-cache.json";
+const CACHE_FILE =
+  "/root/claude/mission-control-jarvis/.git/jarvis-test-cache.json";
 
 const m = vi.hoisted(() => {
   // git answers: a jarvis/* branch with one changed .ts file. The protected-
@@ -65,7 +66,7 @@ const m = vi.hoisted(() => {
   const execFile = Object.assign(vi.fn(), {
     [Symbol.for("nodejs.util.promisify.custom")]: execFileAsync,
   });
-  // false → ensureJarvisWorktree runs `git worktree add` (jarvis-dev.ts:49).
+  // false → ensureJarvisWorktree runs the bootstrap (`git clone` first).
   const fsState = { worktreeExists: true };
   return {
     execFileSync,
@@ -83,7 +84,7 @@ vi.mock("child_process", async (orig) => ({
   execFile: m.execFile,
   execFileSync: m.execFileSync,
 }));
-// No real fs side effect: the test cache in the primary's .git is neither
+// No real fs side effect: the test cache in the worktree's .git is neither
 // read nor written; the worktree "exists".
 vi.mock("fs", async (orig) => {
   const actual = await orig<typeof import("fs")>();
@@ -102,6 +103,12 @@ vi.mock("fs", async (orig) => {
     }),
   };
 });
+// The bootstrap's removal and rename never reach the disk, whatever the path.
+vi.mock("fs/promises", async (orig) => ({
+  ...(await orig<typeof import("fs/promises")>()),
+  rm: vi.fn(() => Promise.resolve()),
+  rename: vi.fn(() => Promise.resolve()),
+}));
 vi.mock("../../db/index.js", () => ({ getDatabase: vi.fn() }));
 
 import { ensureJarvisWorktree, jarvisDevTool } from "./jarvis-dev.js";
@@ -303,12 +310,12 @@ describe("jarvis_dev — child env is an allow-list, never the service env (queu
     const asyncCalls = m.execFileAsync.mock.calls as unknown[][];
     const argv = (c: unknown[]) => `${c[0]} ${(c[1] as string[]).join(" ")}`;
     // All async (MCEventLoopBlock), none on execFileSync: ensureJarvisWorktree's
-    // worktree add (one-time bootstrap), changed-tests.ts's -z listings,
+    // clone (one-time bootstrap), changed-tests.ts's -z listings,
     // run() (branch/rev-parse/status/diff/ls-files/add/commit/push), the
     // porcelain read, gh, the gate.
     expect(sync).toHaveLength(0);
     for (const want of [
-      "git -C /root/claude/mission-control worktree add --detach /root/claude/mission-control-jarvis",
+      "git clone --no-hardlinks /root/claude/mission-control /root/claude/mission-control-jarvis.bootstrap",
       "git diff --name-only -z origin/main...HEAD --",
       "git ls-files -z --others --exclude-standard",
       "git branch --show-current",
@@ -342,13 +349,13 @@ describe("jarvis_dev — child env is an allow-list, never the service env (queu
     );
     const out = JSON.parse(await jarvisDevTool.execute({ action: "status" }));
     expect(out.error).toBe(
-      "jarvis worktree bootstrap failed: fatal: '/root/claude/mission-control-jarvis' already exists",
+      "jarvis worktree bootstrap failed: could not build the work copy (cloning the primary)",
     );
     expect(m.execFileAsync).toHaveBeenCalledTimes(1);
     expect(m.execFileAsync.mock.calls[0].slice(0, 3)).toEqual([
       "git",
-      ["-C", "/root/claude/mission-control", "worktree", "add", "--detach", "/root/claude/mission-control-jarvis"],
-      { timeout: 60_000, encoding: "utf-8", env: expect.any(Object) },
+      ["clone", "--no-hardlinks", "/root/claude/mission-control", "/root/claude/mission-control-jarvis.bootstrap"],
+      { timeout: 300_000, encoding: "utf-8", env: expect.any(Object) },
     ]);
     expect(end).toHaveBeenCalledTimes(1);
   });
@@ -470,11 +477,11 @@ describe("jarvis_dev action=pr — protected files are checked again before the 
 });
 
 describe("ensureJarvisWorktree — one bootstrap in flight", () => {
-  const worktreeAdds = () =>
-    (m.execFileAsync.mock.calls as unknown[][]).filter((c) =>
-      (c[1] as string[]).includes("worktree"),
+  const clones = () =>
+    (m.execFileAsync.mock.calls as unknown[][]).filter(
+      (c) => (c[1] as string[])[0] === "clone",
     ).length;
-  /** The next child (the worktree add) is held until the returned settle. */
+  /** The next child (the clone) is held until the returned settle. */
   const holdNextChild = () => {
     let settle: (err?: Error) => void = () => {};
     m.execFileAsync.mockImplementationOnce(() =>
@@ -491,16 +498,16 @@ describe("ensureJarvisWorktree — one bootstrap in flight", () => {
     for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
   };
 
-  it("two concurrent first calls run one `git worktree add` and share its outcome", async () => {
+  it("two concurrent first calls run one `git clone` and share its outcome", async () => {
     m.fsState.worktreeExists = false;
     const release = holdNextChild();
     const a = ensureJarvisWorktree();
     const b = ensureJarvisWorktree();
     await ticks();
-    expect(worktreeAdds()).toBe(1);
+    expect(clones()).toBe(1);
     release();
     await Promise.all([a, b]);
-    expect(worktreeAdds()).toBe(1);
+    expect(clones()).toBe(1);
   });
 
   it("a failed bootstrap rejects every waiter alike, then the next call retries", async () => {
@@ -510,12 +517,12 @@ describe("ensureJarvisWorktree — one bootstrap in flight", () => {
     const b = ensureJarvisWorktree();
     await ticks();
     release(new Error("fatal: synthetic checkout failure"));
-    await expect(a).rejects.toThrow("fatal: synthetic checkout failure");
-    await expect(b).rejects.toThrow("fatal: synthetic checkout failure");
-    expect(worktreeAdds()).toBe(1);
+    await expect(a).rejects.toThrow("could not build the work copy (cloning the primary)");
+    await expect(b).rejects.toThrow("could not build the work copy (cloning the primary)");
+    expect(clones()).toBe(1);
     // Cleared on settle: the next call bootstraps again (default mock: ok).
     await ensureJarvisWorktree();
-    expect(worktreeAdds()).toBe(2);
+    expect(clones()).toBe(2);
   });
 
   it("a call made mid-checkout (the directory already exists) waits for the bootstrap", async () => {
@@ -523,8 +530,8 @@ describe("ensureJarvisWorktree — one bootstrap in flight", () => {
     const release = holdNextChild();
     const first = ensureJarvisWorktree();
     await ticks();
-    expect(worktreeAdds()).toBe(1);
-    // git has created MC_DIR; the checkout into it is still running.
+    expect(clones()).toBe(1);
+    // MC_DIR now reads as present while the first bootstrap is still running.
     m.fsState.worktreeExists = true;
     let lateDone = false;
     const late = ensureJarvisWorktree().then(() => {
@@ -535,7 +542,7 @@ describe("ensureJarvisWorktree — one bootstrap in flight", () => {
     release();
     await Promise.all([first, late]);
     expect(lateDone).toBe(true);
-    expect(worktreeAdds()).toBe(1);
+    expect(clones()).toBe(1);
   });
 });
 

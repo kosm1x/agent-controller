@@ -8,6 +8,7 @@
 import { execFile } from "child_process";
 import { createHash } from "crypto";
 import { existsSync, readFileSync, symlinkSync, writeFileSync } from "fs";
+import { rename, rm } from "fs/promises";
 import { join } from "path";
 import { promisify } from "util";
 import type { Tool } from "../types.js";
@@ -38,13 +39,13 @@ import { mcProtectedPathsRefusal } from "./protected-push.js";
 // watchdog killed the gate. execFileSync here = self-killing gate.
 const execFileAsync = promisify(execFile);
 
-// P1 (2026-07-12): jarvis_dev operates in a DEDICATED linked worktree, never
-// the primary checkout — his branch creation/staging on the shared tree
-// collided with live operator sessions (two contaminated commits, branch
-// flipped underfoot). Git guarantees one-branch-one-worktree, so the split
-// is structural. The primary stays operator-only.
+// jarvis_dev works only in its own clone (MC_DIR), which keeps its own git
+// store; the primary checkout stays operator-only. This tool reads the
+// primary (clone source, origin address, node_modules) and never writes there.
 const PRIMARY_DIR = "/root/claude/mission-control";
 const MC_DIR = MC_WORKTREE_ROOT.replace(/\/$/, "");
+// The first-use copy is built here, a sibling of MC_DIR on the same disk.
+const BOOTSTRAP_DIR = `${MC_WORKTREE_ROOT.replace(/\/+$/, "")}.bootstrap`;
 const JARVIS_BRANCH_RE = /^jarvis\/(feat|fix|refactor)\/.+$/;
 
 /**
@@ -68,13 +69,47 @@ async function bootstrapJarvisWorktree(): Promise<void> {
   if (!existsSync(MC_DIR)) {
     // A one-time bootstrap (runs only while MC_DIR is missing), async all the
     // same: checking out the tree takes seconds on the service's event loop.
-    const p = execFileAsync(
-      "git",
-      ["-C", PRIMARY_DIR, "worktree", "add", "--detach", MC_DIR],
-      { timeout: 60_000, encoding: "utf-8", env: buildChildEnv() },
-    );
-    p.child.stdin?.end();
-    await p;
+    const git = async (args: string[], timeout = 60_000): Promise<string> => {
+      const p = execFileAsync("git", args, {
+        timeout,
+        encoding: "utf-8",
+        env: buildChildEnv(),
+      });
+      p.child.stdin?.end();
+      return (await p).stdout.trim();
+    };
+    // The copy is built in BOOTSTRAP_DIR and becomes MC_DIR by one rename, so
+    // MC_DIR exists only once every step succeeded. Errors are fixed
+    // sentences: the origin address never reaches one.
+    let step = "clearing an earlier attempt";
+    try {
+      await rm(BOOTSTRAP_DIR, { recursive: true, force: true });
+      step = "cloning the primary";
+      // Full store copy, loaded machine.
+      await git(
+        ["clone", "--no-hardlinks", PRIMARY_DIR, BOOTSTRAP_DIR],
+        300_000,
+      );
+      // The clone's origin is the primary's path; point it where the
+      // primary's origin points.
+      step = "setting the clone's origin";
+      const origin = await git([
+        "-C",
+        PRIMARY_DIR,
+        "remote",
+        "get-url",
+        "origin",
+      ]);
+      await git(["-C", BOOTSTRAP_DIR, "remote", "set-url", "origin", origin]);
+      // Start detached, as the actions below expect (never on a branch they
+      // did not create).
+      step = "detaching the clone";
+      await git(["-C", BOOTSTRAP_DIR, "checkout", "--detach"]);
+      step = "moving the clone into place";
+      await rename(BOOTSTRAP_DIR, MC_DIR);
+    } catch {
+      throw new Error(`could not build the work copy (${step})`);
+    }
   }
   const nm = join(MC_DIR, "node_modules");
   if (!existsSync(nm)) {
@@ -206,9 +241,7 @@ export function describeTestRunFailure(e: ExecFailure): string {
 // when nothing has changed since. The gate's related run can still take
 // minutes (a hub file selects most of the suite), which can exceed the
 // caller's per-query budget.
-// Cache lives in the PRIMARY repo's .git (a real directory) — in a linked
-// worktree `.git` is a pointer FILE, so join(MC_DIR, ".git", ...) breaks.
-const TEST_CACHE_FILE = join(PRIMARY_DIR, ".git", "jarvis-test-cache.json");
+const TEST_CACHE_FILE = join(MC_DIR, ".git", "jarvis-test-cache.json");
 export const TEST_CACHE_TTL_MS = 15 * 60 * 1000;
 
 export interface TestCacheEntry {
