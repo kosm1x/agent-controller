@@ -14,8 +14,10 @@ import { promisify } from "util";
 import { getDatabase } from "../db/index.js";
 import { getRouter } from "../messaging/index.js";
 import { mechanicalGitEnv } from "../lib/github-authority.js";
+import { MC_WORKTREE_ROOT } from "../tools/builtin/immutable-core.js";
 
-const MC_DIR = "/root/claude/mission-control";
+// The agent's work copy: the digest's `git log` runs there.
+const MC_DIR = MC_WORKTREE_ROOT.replace(/\/$/, "");
 
 // Async on purpose (2026-10-26): execFileSync blocked the event loop for the
 // child's whole run, so a slow `git log --all` froze every other task and

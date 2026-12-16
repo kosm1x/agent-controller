@@ -20,6 +20,10 @@ import {
   probeLanding,
   type LandingExec,
 } from "./landing.js";
+import {
+  MC_PRIMARY_ROOT,
+  MC_WORKTREE_ROOT,
+} from "../../tools/builtin/immutable-core.js";
 
 describe("extractLandingClaims", () => {
   it("finds remote heads named verbatim, branch/rama phrases, explicit PRs, and commit-word SHAs", () => {
@@ -215,6 +219,16 @@ describe("defaultLandingExec — GitHub reads run as the agent", () => {
     });
     expect(p.landed).toBeNull();
     expect(childMock.execFile).not.toHaveBeenCalled();
+  });
+
+  it("without a repoDir the probe's git runs in the agent's work copy, not the operator's copy", async () => {
+    vi.stubEnv("JARVIS_GH_TOKEN", "canary-gh-token");
+    await probeLanding({ text: "Todo listo.", exec: defaultLandingExec });
+    const calls = childMock.execFile.mock.calls as unknown[][];
+    expect(calls).toHaveLength(1);
+    const cwd = (calls[0][2] as { cwd?: string }).cwd;
+    expect(cwd).toBe(MC_WORKTREE_ROOT.replace(/\/$/, ""));
+    expect(cwd).not.toBe(MC_PRIMARY_ROOT.replace(/\/$/, ""));
   });
   // The env carries an empty gh config directory created on first use; when
   // it cannot be created the read answers like an unreachable remote.

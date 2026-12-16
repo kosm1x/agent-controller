@@ -84,6 +84,7 @@ vi.mock("fs", async (importOriginal) => ({
 }));
 
 import { executeDiffDigest } from "./diff-digest.js";
+import { MC_WORKTREE_ROOT } from "../tools/builtin/immutable-core.js";
 
 /** Synthetic values planted in the process env for the env case. */
 const PLANTED: Record<string, string> = {
@@ -300,7 +301,7 @@ describe("diff-digest", () => {
       ["log", "--oneline", "--since=7.days.ago", "--all", "--grep=jarvis/"],
     ]);
     expect(rest).toEqual({
-      cwd: "/root/claude/mission-control",
+      cwd: MC_WORKTREE_ROOT.replace(/\/$/, ""),
       timeout: 10_000,
       encoding: "utf-8",
     });

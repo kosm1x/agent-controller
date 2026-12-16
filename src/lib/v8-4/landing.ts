@@ -15,6 +15,7 @@
 import { execFile } from "node:child_process";
 import { buildChildEnv } from "../../mcp/env-deny.js";
 import { githubAuthority } from "../github-authority.js";
+import { MC_WORKTREE_ROOT } from "../../tools/builtin/immutable-core.js";
 
 export type LandingExec = (
   cmd: string,
@@ -75,7 +76,8 @@ export const defaultLandingExec: LandingExec = (cmd, args, opts) =>
     );
   });
 
-export const DEFAULT_LANDING_REPO_DIR = "/root/claude/mission-control";
+/** The agent's work copy, where the probe's git runs (its fetch writes to that copy's git store). */
+export const DEFAULT_LANDING_REPO_DIR = MC_WORKTREE_ROOT.replace(/\/$/, "");
 
 let execOverride: LandingExec | null = null;
 /** @internal test hook — the consumer path has no injection seam for the probe. */
