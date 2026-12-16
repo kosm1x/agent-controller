@@ -36,3 +36,6 @@ logs/
 *.md.draft
 # operator scratch probes (2026-09-06)
 tmp_*.cjs
+# the evolution log is kept on the server only (operator ruling 2026-12-16)
+docs/EVOLUTION-LOG.md
+docs/evolution-log/
