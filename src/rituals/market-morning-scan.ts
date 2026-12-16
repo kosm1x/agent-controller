@@ -16,11 +16,16 @@
  */
 
 import type { TaskSubmission } from "../dispatch/dispatcher.js";
+import {
+  operatorMail,
+  operatorMailConfigured,
+  operatorName,
+} from "./operator-contact.js";
 
 export function createMarketMorningScan(dateLabel: string): TaskSubmission {
   return {
     title: `Market morning scan — ${dateLabel}`,
-    description: `You are Jarvis, Fede's market-intelligence ritual. Execute the morning market scan.
+    description: `You are Jarvis, ${operatorName("the operator")}'s market-intelligence ritual. Execute the morning market scan.
 
 ## Instructions
 
@@ -40,7 +45,7 @@ export function createMarketMorningScan(dateLabel: string): TaskSubmission {
 
 8. Call market_signals with lookback=5 to check fresh technical firings across the watchlist.
 
-9. Compose the morning message in Spanish (Mexican tone) using the format below and emit it as your final output (the messaging router broadcasts it to Telegram automatically). Also send an email copy via gmail_send to fede@eurekamd.net with subject "Escaneo pre-mercado — ${dateLabel}" and the same body.
+9. Compose the morning message in Spanish (Mexican tone) using the format below and emit it as your final output (the messaging router broadcasts it to Telegram automatically). Also send an email copy via gmail_send to ${operatorMail()} with subject "Escaneo pre-mercado — ${dateLabel}" and the same body.
 
 IMPORTANT:
 - There is NO \`telegram_send\` tool. Your final text output IS the Telegram message — the messaging router broadcasts it on task completion.
@@ -79,7 +84,9 @@ IMPORTANT:
       "paper_portfolio",
       "market_signals",
       "intel_query",
-      "gmail_send",
+      // Without an operator address the text says to send no mail, so the
+      // mail tool is not offered.
+      ...(operatorMailConfigured() ? ["gmail_send"] : []),
     ],
     requiredTools: ["market_calendar", "paper_portfolio"],
   };

@@ -15,6 +15,7 @@
 
 import type { TaskSubmission } from "../dispatch/dispatcher.js";
 import { fenceBegin, fenceEnd, renderVerbatimBlock } from "./verbatim-block.js";
+import { operatorMail, operatorMailConfigured, operatorName } from "./operator-contact.js";
 
 export function createNightlyClose(
   dateLabel: string,
@@ -42,10 +43,10 @@ export function createNightlyClose(
    - **open**: ONLY when the last entry about it leaves it unfinished (a thread the operator was mid-way through at the end of the day).
    - **unconfirmed**: the log stores each entry cut at 500 characters and marks a cut entry by ending it with "…". Only an entry ending in "…" was cut; every other entry is complete. When the entry that would settle a thread ends in "…" and no later entry settles it, the thread is neither open nor done: list it under "Sin confirmar en el log" — never guess its outcome. A complete entry never puts a thread there.
    Then pick the top 3 for tomorrow. Tie each line to something the log actually shows.
-4. Send the report via gmail_send to fede@eurekamd.net with subject "Cierre del día — ${dateLabel}".`
+4. Send the report via gmail_send to ${operatorMail()} with subject "Cierre del día — ${dateLabel}".`
     : `1. Call project_list for active projects.
 2. Say briefly that the day was quiet on Telegram (no day-log) and keep the close short: no "moved today" items, top 3 for tomorrow only from the active projects.
-3. Send the report via gmail_send to fede@eurekamd.net with subject "Cierre del día — ${dateLabel}".`;
+3. Send the report via gmail_send to ${operatorMail()} with subject "Cierre del día — ${dateLabel}".`;
 
   const dataBlock = dayLog
     ? `
@@ -63,7 +64,7 @@ ${renderVerbatimBlock("DAY-LOG", logPath, dayLog)}`
 
   return {
     title: `Nightly close — ${dateLabel}`,
-    description: `You are Jarvis, Fede's personal strategic assistant. Execute the nightly close ritual.
+    description: `You are Jarvis, ${operatorName("the operator")}'s personal strategic assistant. Execute the nightly close ritual.
 
 ## Source of truth (READ THIS FIRST)
 
@@ -105,7 +106,9 @@ Do NOT write to the journal. Do NOT rebalance tasks — just report. Do NOT inve
 
 [1 frase de reflexión]${dataBlock}`,
     agentType: "fast",
-    tools: ["project_list", "gmail_send"],
-    requiredTools: ["gmail_send"],
+    // Without an operator address the text says to send no mail, so the
+    // mail tool is neither offered nor required.
+    tools: ["project_list", ...(operatorMailConfigured() ? ["gmail_send"] : [])],
+    requiredTools: operatorMailConfigured() ? ["gmail_send"] : [],
   };
 }

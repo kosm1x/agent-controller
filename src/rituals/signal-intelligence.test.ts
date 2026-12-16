@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { createSignalIntelligence } from "./signal-intelligence.js";
+import { OPERATOR_MAIL_ABSENT } from "./operator-contact.js";
+import { setPrivateSettingsForTest } from "../lib/private-settings.js";
+import { PRIVATE_SETTINGS_FIXTURE } from "../test-utils/private-settings-fixture.js";
 
 // 2026-11-20: Step 2 was titled "3 parallel scans" over a list of seven
 // searches, and Step 0 said to "only supplement with web searches for gaps";
@@ -85,5 +88,28 @@ describe("createSignalIntelligence — Step 2 runs every listed search", () => {
     const searches = listedSearches(step2().body);
     expect(searches.filter((s) => s.tool === "exa_search")).toHaveLength(4);
     expect(searches.filter((s) => s.tool === "web_search")).toHaveLength(3);
+  });
+});
+
+describe("createSignalIntelligence — operator mail setting absent", () => {
+  it("the text carries the fixed phrase, the fallback words and no @; gmail_send is neither offered nor required, exa_search still is", () => {
+    setPrivateSettingsForTest(null);
+    const d = prompt();
+    expect(d).toContain(OPERATOR_MAIL_ABSENT);
+    expect(d).not.toContain("@");
+    expect(d).toContain("You are Jarvis, the operator's strategic intelligence analyst.");
+    expect(d).toContain("signals relevant to the operator's active projects");
+    const absent = createSignalIntelligence("2026-11-20");
+    expect(absent.requiredTools).toEqual(["exa_search"]);
+    expect(absent.tools).not.toContain("gmail_send");
+
+    setPrivateSettingsForTest(PRIVATE_SETTINGS_FIXTURE);
+    try {
+      const present = createSignalIntelligence("2026-11-20").tools ?? [];
+      expect(present).toContain("gmail_send");
+      expect(absent.tools).toEqual(present.filter((t) => t !== "gmail_send"));
+    } finally {
+      setPrivateSettingsForTest(null);
+    }
   });
 });

@@ -15,6 +15,7 @@
  */
 
 import type { TaskSubmission } from "../dispatch/dispatcher.js";
+import { operatorMail, operatorMailConfigured, operatorName } from "./operator-contact.js";
 
 export function createSignalIntelligence(
   dateLabel: string,
@@ -22,11 +23,11 @@ export function createSignalIntelligence(
 ): TaskSubmission {
   return {
     title: `Signal intelligence — ${dateLabel}`,
-    description: `You are Jarvis, Fede's strategic intelligence analyst. Execute the daily signal intelligence scan.
+    description: `You are Jarvis, ${operatorName("the operator")}'s strategic intelligence analyst. Execute the daily signal intelligence scan.
 
 ## Objective
 
-Scan the web for signals relevant to Fede's active projects and interests.
+Scan the web for signals relevant to ${operatorName("the operator")}'s active projects and interests.
 Email a structured digest.${movesBlock}
 
 ## Step 0: Check the Intelligence Depot first
@@ -71,7 +72,7 @@ Keep only signals with priority score >= 5.0. Aim for 5-10 top signals.
 
 ## Step 4: Send digest via email
 
-Send the digest via gmail_send to fede@eurekamd.net with subject "🔍 Señales del día — ${dateLabel}".
+Send the digest via gmail_send to ${operatorMail()} with subject "🔍 Señales del día — ${dateLabel}".
 
 Format the email body in Spanish:
 
@@ -102,11 +103,13 @@ IMPORTANT:
       "web_read",
       "exa_search",
       "rss_read",
-      "gmail_send",
+      ...(operatorMailConfigured() ? ["gmail_send"] : []),
       "memory_search",
       "intel_query",
       "intel_alert_history",
     ],
-    requiredTools: ["exa_search", "gmail_send"],
+    // Without an operator address the text says to send no mail, so the
+    // mail tool is neither offered (above) nor required.
+    requiredTools: operatorMailConfigured() ? ["exa_search", "gmail_send"] : ["exa_search"],
   };
 }

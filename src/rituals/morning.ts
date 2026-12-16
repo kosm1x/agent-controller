@@ -10,6 +10,7 @@
 import { randomUUID } from "node:crypto";
 import type { TaskSubmission } from "../dispatch/dispatcher.js";
 import { fenceBegin, fenceEnd, renderVerbatimBlock } from "./verbatim-block.js";
+import { operatorMail, operatorMailConfigured, operatorName } from "./operator-contact.js";
 
 /** The YYYY-MM-DD before `dateLabel` (the scheduler loads that narrative). */
 export function previousDateLabel(dateLabel: string): string {
@@ -81,7 +82,7 @@ ${renderVerbatimBlock("NARRATIVE", narrativePath, narrative)}`
     : "";
   return {
     title: `Morning briefing — ${dateLabel}`,
-    description: `You are Jarvis, Fede's personal strategic assistant. Execute the morning briefing ritual.
+    description: `You are Jarvis, ${operatorName("the operator")}'s personal strategic assistant. Execute the morning briefing ritual.
 
 ## Source of truth (READ THIS FIRST)
 
@@ -101,7 +102,7 @@ the day-log or a project README, it does not go in the brief.
 ${narrativeStep}
 1. Call project_list to see active projects. For projects that yesterday's narrative shows active work on, call jarvis_file_read on projects/<slug>/README.md (cap at 3) for execution-level priorities.
 2. From yesterday's narrative + the active projects, determine: what's moving, what's blocked, and which active projects went quiet (no mention in the recent day-log). State only what the narrative/projects actually show.
-3. Classify today's candidate actions with the Eisenhower matrix — CRITICAL (urgent+important) / URGENT / IMPORTANT (deep-work blocks) / DELEGABLE — pulling ONLY from active project deliverables and the open threads yesterday's narrative flagged. Signals: blocking relationships, what Fede was actively working on, explicit priority in a README.
+3. Classify today's candidate actions with the Eisenhower matrix — CRITICAL (urgent+important) / URGENT / IMPORTANT (deep-work blocks) / DELEGABLE — pulling ONLY from active project deliverables and the open threads yesterday's narrative flagged. Signals: blocking relationships, what ${operatorName("the operator")} was actively working on, explicit priority in a README.
 4. Identify the top 3 actions that would make today a win — from active projects + yesterday's open threads.
 5. Call memory_search with query "evolution" in bank "operational" for skill-evolution insights from last night. If found, include a brief "Evolución del agente" section.
 6. Call intel_query with hours=12 and intel_alert_history with hours=12 for overnight depot signals. Include a "📡 Señales del Depot" section with top deltas and any active alerts.
@@ -114,7 +115,7 @@ ${narrativeStep}
    - ok:true, critic_verdict:"fail_returned_anyway" — read the critic_critique, but PROCEED to step 9 regardless. Do NOT drop the daily brief.
    - ok:false, kind:"schema"|"invariants" — fix the cited issues and call submit_report AGAIN with a fresh report_id (max 3 audit attempts per task_id).
    - ok:false, kind:"cap_exceeded" — proceed to step 9 with the latest draft.
-9. Send the briefing via gmail_send to fede@eurekamd.net with subject "Buenos días — ${dateLabel}".
+9. Send the briefing via gmail_send to ${operatorMail()} with subject "Buenos días — ${dateLabel}".
 
 IMPORTANT: submit_report is observability, NOT a delivery gate. gmail_send must run even when the audit fails. Dropping a morning brief because the critic disagreed is a worse failure mode than shipping a brief with an audit_failed flag.
 
@@ -122,7 +123,7 @@ IMPORTANT: Do NOT write to the journal. The journal is exclusively for the user'
 
 ## Email body format (Spanish, Mexican)
 
-**Buenos días, Fede.** 🗓️ ${dateLabel}
+**Buenos días, ${operatorName("operador")}.** 🗓️ ${dateLabel}
 
 **📋 Ayer**: [1-2 líneas de lo más relevante de ayer, basado en la narrativa del día. Si no hay narrativa, omitir esta línea.]
 
@@ -150,7 +151,7 @@ IMPORTANT: Do NOT write to the journal. The journal is exclusively for the user'
     tools: [
       "jarvis_file_read",
       "memory_search",
-      "gmail_send",
+      ...(operatorMailConfigured() ? ["gmail_send"] : []),
       "project_list",
       "intel_query",
       "intel_alert_history",
@@ -168,6 +169,8 @@ IMPORTANT: Do NOT write to the journal. The journal is exclusively for the user'
     // instruction in the description. jarvis_file_read left the list
     // 2026-10-03: the narrative is embedded, so the only remaining reads
     // (project READMEs) are optional — requiring one would re-run the brief.
-    requiredTools: ["gmail_send"],
+    // Without an operator address the text says to send no mail, so the
+    // mail tool is neither offered (above) nor required.
+    requiredTools: operatorMailConfigured() ? ["gmail_send"] : [],
   };
 }

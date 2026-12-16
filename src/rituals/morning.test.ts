@@ -1,7 +1,32 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect } from "vitest";
 import { createMorningBriefing } from "./morning.js";
+import { OPERATOR_MAIL_ABSENT } from "./operator-contact.js";
+import { setPrivateSettingsForTest } from "../lib/private-settings.js";
+import { PRIVATE_SETTINGS_FIXTURE } from "../test-utils/private-settings-fixture.js";
+
+afterEach(() => {
+  setPrivateSettingsForTest(null);
+});
 
 describe("createMorningBriefing", () => {
+  it("operator settings absent: the text carries the fixed phrase, the fallback words and no @; gmail_send is neither offered nor required", () => {
+    setPrivateSettingsForTest(null);
+    const submission = createMorningBriefing("2026-04-21");
+    const d = submission.description;
+    expect(d).toContain(OPERATOR_MAIL_ABSENT);
+    expect(d).not.toContain("@");
+    expect(d).toContain("You are Jarvis, the operator's personal strategic assistant.");
+    expect(d).toContain("what the operator was actively working on");
+    expect(d).toContain("**Buenos días, operador.**");
+    expect(submission.requiredTools).toEqual([]);
+    expect(submission.tools).not.toContain("gmail_send");
+
+    setPrivateSettingsForTest(PRIVATE_SETTINGS_FIXTURE);
+    const present = createMorningBriefing("2026-04-21").tools ?? [];
+    expect(present).toContain("gmail_send");
+    expect(submission.tools).toEqual(present.filter((t) => t !== "gmail_send"));
+  });
+
   it("includes learner_model_status in the tool list (v7.11 wiring)", () => {
     const submission = createMorningBriefing("2026-04-21");
     expect(submission.tools).toContain("learner_model_status");
@@ -24,10 +49,12 @@ describe("createMorningBriefing", () => {
   });
 
   it("keeps the existing required tools (regression guard — submit_report intentionally NOT here, see C2 below)", () => {
+    setPrivateSettingsForTest(PRIVATE_SETTINGS_FIXTURE);
     const submission = createMorningBriefing("2026-04-21");
     // jarvis_file_read dropped 2026-10-03: the narrative is harness-embedded,
     // README reads are optional — requiring one would re-run (re-send) the brief.
     expect(submission.requiredTools).toEqual(["gmail_send"]);
+    expect(submission.tools).toContain("gmail_send");
   });
 
   it("v7.7 Spine 1 Phase 2a: submit_report wired before gmail_send", () => {

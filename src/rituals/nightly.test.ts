@@ -7,12 +7,19 @@
  * Synthetic content only.
  */
 
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 
 vi.mock("../db/jarvis-fs.js", () => ({ getFile: vi.fn() }));
 
 import { createNightlyClose } from "./nightly.js";
 import { VERBATIM_MAX_CHARS } from "./verbatim-block.js";
+import { OPERATOR_MAIL_ABSENT } from "./operator-contact.js";
+import { setPrivateSettingsForTest } from "../lib/private-settings.js";
+import { PRIVATE_SETTINGS_FIXTURE } from "../test-utils/private-settings-fixture.js";
+
+afterEach(() => {
+  setPrivateSettingsForTest(null);
+});
 
 const DATE = "2026-10-01";
 const PATH = `logs/day-logs/${DATE}.md`;
@@ -68,6 +75,7 @@ describe("createNightlyClose — harness-embedded day-log", () => {
   });
 
   it("tool lists: no jarvis_file_read; gmail_send still required", () => {
+    setPrivateSettingsForTest(PRIVATE_SETTINGS_FIXTURE);
     const t = createNightlyClose(DATE, log);
     expect(t.tools).toEqual(["project_list", "gmail_send"]);
     expect(t.requiredTools).toEqual(["gmail_send"]);
@@ -150,12 +158,25 @@ describe("createNightlyClose — harness-embedded day-log", () => {
   });
 
   it("missing/empty log → quiet-day path decided by the harness", () => {
+    setPrivateSettingsForTest(PRIVATE_SETTINGS_FIXTURE);
     const d = createNightlyClose(DATE, null).description;
     expect(d).toContain(`\`${PATH}\` does not exist or is\n   empty`);
     expect(d).toMatch(/quiet on Telegram/);
     expect(d).not.toContain("⟦");
     expect(d).not.toMatch(/jarvis_file_read/);
     const t = createNightlyClose(DATE, null);
+    expect(t.tools).toEqual(["project_list", "gmail_send"]);
     expect(t.requiredTools).toEqual(["gmail_send"]);
+  });
+
+  it("operator settings absent: both paths carry the fixed phrase, the fallback words and no @; gmail_send is neither offered nor required", () => {
+    setPrivateSettingsForTest(null);
+    for (const t of [createNightlyClose(DATE, null), createNightlyClose(DATE, dayLog(DONE_ENTRY))]) {
+      expect(t.description).toContain(OPERATOR_MAIL_ABSENT);
+      expect(t.description).not.toContain("@");
+      expect(t.description).toContain("You are Jarvis, the operator's personal strategic assistant.");
+      expect(t.requiredTools).toEqual([]);
+      expect(t.tools).toEqual(["project_list"]);
+    }
   });
 });

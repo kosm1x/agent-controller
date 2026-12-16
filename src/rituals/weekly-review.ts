@@ -19,6 +19,7 @@
 
 import type { TaskSubmission } from "../dispatch/dispatcher.js";
 import { previousDateLabel } from "./morning.js";
+import { operatorMail, operatorMailConfigured } from "./operator-contact.js";
 import {
   fenceEnd,
   loadKbText,
@@ -95,7 +96,7 @@ ${readStep}
 3. Logros de la semana: tareas terminadas e hitos (decisiones, commits, deploys, entregas) tal como los registran los bloques, con su día. Lo que hizo Jarvis y el usuario aún no confirma va con "(hecho por Jarvis, falta tu confirmación)".
 4. Llama memory_search con query "semana" o "weekly" para recuperar contexto de la semana. Es solo contexto: un hecho que no aparece en los bloques no entra como logro ni como avance.
 5. Elige el **Foco estratégico de la próxima semana**: máximo 3 prioridades, cada una atada a un proyecto activo por su slug de project_list y a lo que los bloques muestran (un bloqueo, un hilo abierto, el siguiente hito).
-6. Envía el reporte via gmail_send a fede@eurekamd.net con asunto "Revisión Semanal — ${dateLabel}".
+6. Envía el reporte via gmail_send a ${operatorMail()} con asunto "Revisión Semanal — ${dateLabel}".
 
 No escribas en el journal: es exclusivo de la entrada personal del usuario. No reorganices tareas — solo reporta. No inventes conteos, fechas límite ni rachas.
 
@@ -125,7 +126,13 @@ No escribas en el journal: es exclusivo de la entrada personal del usuario. No r
 
 [1 frase de reflexión sobre la semana]${dataBlock}`,
     agentType: "fast",
-    tools: ["project_list", "memory_search", "gmail_send"],
-    requiredTools: ["gmail_send"],
+    // Without an operator address the text says to send no mail, so the
+    // mail tool is neither offered nor required.
+    tools: [
+      "project_list",
+      "memory_search",
+      ...(operatorMailConfigured() ? ["gmail_send"] : []),
+    ],
+    requiredTools: operatorMailConfigured() ? ["gmail_send"] : [],
   };
 }
