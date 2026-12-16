@@ -221,7 +221,7 @@ If there were zero interactions today, still append an entry noting the quiet da
     // `>`/tee/mv/cp overwrite (RITUAL_WRITABLE_DOCS, append-only gate). That closes
     // the file_write incident vector and the realistic `>` mistake — but it is NOT
     // airtight (exotic shell truncation like `truncate`/`sed -i`/`>|`/relative
-    // paths still slips the regex-based guard; durable git persistence is the real
+    // paths still slips the regex-based guard; the weekly copy is the real
     // backstop). See feedback_evolution_log_truncation.
     tools: [
       "jarvis_file_read",

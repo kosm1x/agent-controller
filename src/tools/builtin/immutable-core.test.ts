@@ -101,7 +101,7 @@ describe("isImmutableCorePath", () => {
       "src/mcp/config.ts",
       "src/mcp/manager.ts",
       "mcp-servers.json",
-      "src/rituals/evolution-log-commit.ts",
+      "src/rituals/evolution-log-snapshot.ts",
       "package.json",
       "package-lock.json",
       ".npmrc",

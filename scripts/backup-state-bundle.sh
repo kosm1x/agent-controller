@@ -69,7 +69,8 @@ fi
 # Stateful subdirs — anything in data/ that isn't the live DB or rotating backups.
 # `archive` = retention archives (deleted task/run history from src/db/retention.ts);
 # it is the ONLY copy of that data and otherwise single-disk, so it must go offsite.
-for sub in whatsapp-session jarvis graphify reflections archive; do
+# `evolution-log-snapshots` = the weekly dated copies of the evolution log.
+for sub in whatsapp-session jarvis graphify reflections archive evolution-log-snapshots; do
     src="${MC_DIR}/data/${sub}"
     if [ -d "$src" ]; then
         cp -a "$src" "${STAGE_DIR}/"
@@ -84,6 +85,14 @@ for f in mcp-servers.json .env; do
         cp -a "${MC_DIR}/${f}" "${STAGE_DIR}/"
     fi
 done
+
+# The evolution log, kept on the server only: -L copies the file behind the link, not the link.
+if [ -f "${MC_DIR}/docs/EVOLUTION-LOG.md" ]; then
+    cp -aL "${MC_DIR}/docs/EVOLUTION-LOG.md" "${STAGE_DIR}/"
+    echo "  + EVOLUTION-LOG.md $(du -sh "${STAGE_DIR}/EVOLUTION-LOG.md" | cut -f1)"
+else
+    echo "  - EVOLUTION-LOG.md missing, not bundled"
+fi
 
 # Manifest for restore reference.
 cat > "${STAGE_DIR}/MANIFEST.txt" <<EOF

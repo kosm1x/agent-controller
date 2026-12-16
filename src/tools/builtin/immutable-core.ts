@@ -118,8 +118,8 @@ export const IMMUTABLE_FILES: string[] = [
   "src/mcp/config.ts",
   "src/mcp/manager.ts",
   "mcp-servers.json",
-  // Mechanical commit.
-  "src/rituals/evolution-log-commit.ts",
+  // Mechanical weekly copy.
+  "src/rituals/evolution-log-snapshot.ts",
   // Build, dependency and test settings.
   "package.json",
   "package-lock.json",

@@ -143,11 +143,12 @@ vi.mock("child_process", async (importOriginal) => {
   };
 });
 
-// The evolution-log-commit cron's own work is pinned in its module's tests;
-// here the cron callback's await + failure recording is what is under test.
-const mockCommitEvolutionLog = vi.hoisted(() => vi.fn());
-vi.mock("./evolution-log-commit.js", () => ({
-  commitEvolutionLogIfDirty: mockCommitEvolutionLog,
+// The evolution-log-commit cron's own work (the weekly copy) is pinned in its
+// module's tests; here the cron callback's await + failure recording is what
+// is under test.
+const mockSnapshotEvolutionLog = vi.hoisted(() => vi.fn());
+vi.mock("./evolution-log-snapshot.js", () => ({
+  snapshotEvolutionLog: mockSnapshotEvolutionLog,
 }));
 
 // autonomous-improvement cron dynamic-imports this; createImprovementTask is
@@ -211,7 +212,7 @@ describe("startRitualScheduler", () => {
     //   + 1 canary + 1 memory consolidation + 1 stale-artifact-prune (v7.7.3)
     //   + 1 hindsight-cost-pull (2026-05-07, queue #4) — PM daily rebalance
     //   (F8.1c) ARCHIVED 2026-10-04, not scheduled
-    //   + 1 evolution-log-commit (weekly durability, 2026-06-17)
+    //   + 1 evolution-log-commit (weekly copy of the log, 2026-06-17)
     //   + 1 no-verdict-reminder (V8.5 4.6, 2026-07-14)
     //   + 1 jme-consolidate (JME Phase 2 nightly batch, 2026-07-14)
     expect(mockSchedule).toHaveBeenCalledTimes(20);
@@ -1450,39 +1451,45 @@ describe("autonomous-improvement cron (async record + task)", () => {
 
 describe("evolution-log-commit cron (async)", () => {
   beforeEach(() => {
-    mockCommitEvolutionLog.mockReset();
+    mockSnapshotEvolutionLog.mockReset();
     silenceConsole();
   });
   afterEach(() => restoreConsole());
 
-  it("awaits the commit result before logging it", async () => {
-    mockCommitEvolutionLog.mockResolvedValue({
-      committed: true,
-      reason: "committed",
-      hash: "abc1234",
+  it("is scheduled weekly, Sunday 03:13, under the same id", () => {
+    startRitualScheduler();
+    const call = mockSchedule.mock.calls.find((c) => c[2]?.name === "evolution-log-commit");
+    expect(call?.[0]).toBe("13 3 * * 0");
+  });
+
+  it("awaits the copy result before logging it", async () => {
+    mockSnapshotEvolutionLog.mockResolvedValue({
+      file: "EVOLUTION-LOG-2026-12-13.md",
+      bytes: 4096,
+      pruned: 0,
     });
     startRitualScheduler();
     await cronCallback("evolution-log-commit")();
-    expect(mockCommitEvolutionLog).toHaveBeenCalledTimes(1);
+    expect(mockSnapshotEvolutionLog).toHaveBeenCalledTimes(1);
     expect(console.log).toHaveBeenCalledWith(
-      "[rituals] evolution-log-commit: committed docs/EVOLUTION-LOG.md (abc1234)",
+      "[rituals] evolution-log-commit: copied EVOLUTION-LOG-2026-12-13.md (4096 bytes)",
     );
   });
 
-  it("a rejected commit reaches recordRitualFailure", async () => {
-    mockCommitEvolutionLog.mockRejectedValue(new Error("fatal: index.lock"));
+  it("a rejected copy reaches recordRitualFailure", async () => {
+    mockSnapshotEvolutionLog.mockRejectedValue(new Error("ENOENT: no such file"));
     startRitualScheduler();
     await cronCallback("evolution-log-commit")();
     expect(console.error).toHaveBeenCalledWith(
       "[rituals] evolution-log-commit failed:",
-      expect.objectContaining({ message: "fatal: index.lock" }),
+      expect.objectContaining({ message: "ENOENT: no such file" }),
     );
     expect(mockEmitEvent).toHaveBeenCalledWith(
       "schedule.run_failed",
       expect.objectContaining({
         ritual_id: "evolution-log-commit",
         phase: "execute",
-        error: expect.stringContaining("fatal: index.lock"),
+        error: expect.stringContaining("ENOENT: no such file"),
       }),
     );
   });

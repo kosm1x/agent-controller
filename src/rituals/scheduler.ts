@@ -23,7 +23,7 @@ import { createMorningBriefing, previousDateLabel } from "./morning.js";
 import { composeMorningBriefDriftSection } from "../lib/s3/delivery.js";
 import { createNightlyClose } from "./nightly.js";
 import { createEvolutionLogEntry } from "./evolution-log.js";
-import { commitEvolutionLogIfDirty } from "./evolution-log-commit.js";
+import { snapshotEvolutionLog } from "./evolution-log-snapshot.js";
 import { createDayNarrative } from "./day-narrative.js";
 import { loadKbText } from "./verbatim-block.js";
 import { createEvolutionRitual } from "./evolution.js";
@@ -467,7 +467,7 @@ export function startRitualScheduler(): void {
   scheduleKbBackup();
   scheduleKbReindex();
   scheduleAutonomousImprovement();
-  scheduleEvolutionLogCommit();
+  scheduleEvolutionLogSnapshot();
   scheduleDiffDigest();
   scheduleMemoryConsolidation();
   scheduleStaleArtifactPrune();
@@ -568,27 +568,24 @@ function scheduleKbBackup(): void {
 }
 
 /**
- * Mechanical evolution-log durability commit — no LLM. Pathspec-scoped git
- * commit of docs/EVOLUTION-LOG.md so the week's appended entries become
- * recoverable. The daily evolution-log ritual only appends (never commits);
- * this is the sanctioned committer. It runs mechanically (not as an LLM ritual)
- * because the git TOOLS can't commit mc on `main` (branch gate) and this is
- * deterministic infra. Motivating incident: 2026-06-17 truncation lost five
- * never-committed days. See feedback_evolution_log_truncation.
+ * Mechanical evolution-log weekly copy — no LLM, no git. Writes a dated copy
+ * of docs/EVOLUTION-LOG.md into the service's data folder so the week's
+ * appended entries stay recoverable after a truncation. The daily
+ * evolution-log ritual only appends; this job makes the second copy.
+ * Motivating incident: the 2026-06-17 truncation lost five days that had no
+ * other copy.
  */
-function scheduleEvolutionLogCommit(): void {
+function scheduleEvolutionLogSnapshot(): void {
   // Sunday 3:13 AM MX — after Saturday's 23:59 evolution-log entry, before the
-  // Sunday morning rituals.
+  // Sunday morning rituals. The id keeps its old name: traces and a lock test know it.
   const job = scheduleCron(
     "evolution-log-commit",
     "13 3 * * 0",
     async () => {
       try {
-        const result = await commitEvolutionLogIfDirty();
+        const result = await snapshotEvolutionLog();
         console.log(
-          result.committed
-            ? `[rituals] evolution-log-commit: committed docs/EVOLUTION-LOG.md (${result.hash})`
-            : `[rituals] evolution-log-commit: nothing to commit (${result.reason})`,
+          `[rituals] evolution-log-commit: copied ${result.file} (${result.bytes} bytes)`,
         );
       } catch (err) {
         console.error("[rituals] evolution-log-commit failed:", err);

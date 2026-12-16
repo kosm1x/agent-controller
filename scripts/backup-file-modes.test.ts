@@ -181,20 +181,90 @@ describe("scripts/backup-db.sh", () => {
   });
 });
 
+/** One archive member's content, read with the real archive tool. */
+function memberText(archive: string, name: string): string {
+  const r = spawnSync(realTar, ["-xzOf", archive, name], { env: { PATH: bin, LC_ALL: "C" }, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`reading ${name} from ${archive} failed: ${r.stderr}`);
+  return r.stdout;
+}
+
 describe("scripts/backup-state-bundle.sh", () => {
-  it("writes the archive 600 with its new members 600, keeps a copied file's mode, and removes its staging folder", () => {
+  /**
+   * A fixture checkout with the weekly evolution-log copies, the log in the
+   * given layout (behind a link, a regular file, or absent), and the bundle
+   * script's copy pointed at it.
+   */
+  function prepareBundle(log: "link" | "file" | "absent"): { dest: string; copy: string } {
     const mc = join(root, "work", "repo");
     mkdirSync(join(mc, "data", "archive"), { recursive: true });
     const copied = join(mc, "data", "archive", "tasks.jsonl.gz");
     writeFileSync(copied, "synthetic\n");
     chmodSync(copied, 0o640);
     writeFileSync(join(mc, "mcp-servers.json"), "{}\n");
+    const snapshots = join(mc, "data", "evolution-log-snapshots");
+    mkdirSync(snapshots);
+    chmodSync(snapshots, 0o700);
+    writeFileSync(join(snapshots, "EVOLUTION-LOG-2026-12-13.md"), "# log\n");
+    chmodSync(join(snapshots, "EVOLUTION-LOG-2026-12-13.md"), 0o600);
+    mkdirSync(join(mc, "docs", "evolution-log"), { recursive: true });
+    if (log === "link") {
+      writeFileSync(join(mc, "docs", "evolution-log", "EVOLUTION-LOG.md"), "# log behind the link\n");
+      chmodSync(join(mc, "docs", "evolution-log", "EVOLUTION-LOG.md"), 0o640);
+      symlinkSync("evolution-log/EVOLUTION-LOG.md", join(mc, "docs", "EVOLUTION-LOG.md"));
+    } else if (log === "file") {
+      writeFileSync(join(mc, "docs", "EVOLUTION-LOG.md"), "# log as a regular file\n");
+      chmodSync(join(mc, "docs", "EVOLUTION-LOG.md"), 0o640);
+    }
     const sibling = join(root, "work", "sibling.db");
     writeFileSync(sibling, "synthetic\n");
     const dest = join(root, "out");
     mkdirSync(dest);
     chmodSync(dest, 0o755);
     const copy = transformed("backup-state-bundle.sh", { MC_DIR: mc, DEST_DIR: dest, VLCRM_DB: sibling });
+    return { dest, copy };
+  }
+
+  /** Runs the copy, checks it succeeded quietly, and returns its output and the archive's path. */
+  function runBundle(dest: string, copy: string): { out: string; archive: string } {
+    const r = run(copy);
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).not.toMatch(/command not found/);
+    expect(r.out).not.toMatch(/^!! /m);
+    const names = readdirSync(dest);
+    expect(names, "files in the destination folder").toHaveLength(1);
+    expect(names[0]).toMatch(/^mission-control-\d{8}\.tar\.gz$/);
+    return { out: r.out, archive: join(dest, names[0]) };
+  }
+
+  it("bundles the log behind its link as a regular file with the link target's content", () => {
+    const { dest, copy } = prepareBundle("link");
+    const { out, archive } = runBundle(dest, copy);
+    expect(out).toMatch(/^ {2}\+ EVOLUTION-LOG\.md \S+$/m);
+    expect(members(archive).get("./EVOLUTION-LOG.md")).toBe("-rw-r-----");
+    expect(memberText(archive, "./EVOLUTION-LOG.md")).toBe("# log behind the link\n");
+  });
+
+  it("bundles the log as a regular file with its content", () => {
+    const { dest, copy } = prepareBundle("file");
+    const { out, archive } = runBundle(dest, copy);
+    expect(out).toMatch(/^ {2}\+ EVOLUTION-LOG\.md \S+$/m);
+    expect(out).not.toContain("EVOLUTION-LOG.md missing");
+    expect(members(archive).get("./EVOLUTION-LOG.md")).toBe("-rw-r-----");
+    expect(memberText(archive, "./EVOLUTION-LOG.md")).toBe("# log as a regular file\n");
+  });
+
+  it("with the log absent the bundle still succeeds, says so, and holds no log entry", () => {
+    const { dest, copy } = prepareBundle("absent");
+    const { out, archive } = runBundle(dest, copy);
+    expect(out).toContain("  - EVOLUTION-LOG.md missing, not bundled");
+    expect(out).not.toMatch(/^ {2}\+ EVOLUTION-LOG\.md /m);
+    const m = members(archive);
+    expect(m.has("./EVOLUTION-LOG.md")).toBe(false);
+    expect(m.get("./evolution-log-snapshots/EVOLUTION-LOG-2026-12-13.md"), "a weekly copy").toBe("-rw-------");
+  });
+
+  it("writes the archive 600 with its new members 600, keeps a copied file's mode, and removes its staging folder", () => {
+    const { dest, copy } = prepareBundle("link");
 
     const r = run(copy);
     expect(r.status, r.out).toBe(0);
@@ -216,11 +286,22 @@ describe("scripts/backup-state-bundle.sh", () => {
     const m = members(archive);
     // Not a umask check: mktemp makes the staging folder owner-only under any umask.
     expect(m.get("./"), "the staging folder").toBe("drwx------");
-    const created = [...m].filter(([n]) => n !== "./" && !n.startsWith("./archive") && n !== "./mcp-servers.json");
+    const copiedNames = ["./mcp-servers.json", "./EVOLUTION-LOG.md"];
+    const created = [...m].filter(
+      ([n]) =>
+        n !== "./" &&
+        !n.startsWith("./archive") &&
+        !n.startsWith("./evolution-log-snapshots") &&
+        !copiedNames.includes(n),
+    );
     expect(created.map(([n]) => n)).toEqual(expect.arrayContaining(["./mc.db", "./MANIFEST.txt"]));
     expect(created, "files the script created").toHaveLength(3);
     for (const [n, mo] of created) expect(mo, n).toBe("-rw-------");
     expect(m.get("./archive/tasks.jsonl.gz"), "a file copied with cp -a").toBe("-rw-r-----");
+    expect(m.get("./evolution-log-snapshots/"), "the copies folder").toBe("drwx------");
+    expect(m.get("./evolution-log-snapshots/EVOLUTION-LOG-2026-12-13.md"), "a weekly copy").toBe("-rw-------");
+    // A regular file with its target's mode: the bundle holds the log's content, not the link.
+    expect(m.get("./EVOLUTION-LOG.md"), "the log behind its link").toBe("-rw-r-----");
 
     expect(readdirSync(join(root, "tmp")).filter((n) => n.startsWith("mc-bundle-")), "staging folders left").toEqual([]);
   });
