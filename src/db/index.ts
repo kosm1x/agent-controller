@@ -1625,6 +1625,28 @@ function setUpDatabase(_db: Database.Database): void {
         );
       },
     },
+    {
+      version: 24,
+      description:
+        "mined_test_cases.source_task_id — the task a mined or rated eval case came from (positive miner: only when exactly one task sent that message; the rated-case bridge: the praised task); NULL on older rows and on the other miners' rows; storage only",
+      up: (db) => {
+        // Probe first (same reason as v7/v9): a DB pinned back below v24
+        // still carries the column. The table's CREATE (tuning-schema.ts,
+        // and the lazy one in case-miner.ts) carries the column, so only a
+        // table that already exists needs it added here.
+        const table = db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mined_test_cases'",
+          )
+          .get();
+        const cols = db
+          .prepare("PRAGMA table_info(mined_test_cases)")
+          .all() as Array<{ name: string }>;
+        if (table && !cols.some((c) => c.name === "source_task_id")) {
+          db.exec("ALTER TABLE mined_test_cases ADD COLUMN source_task_id TEXT");
+        }
+      },
+    },
   ];
   for (const m of SCHEMA_MIGRATIONS) {
     if (schemaVersion < m.version) {
@@ -1642,7 +1664,7 @@ function setUpDatabase(_db: Database.Database): void {
  * database this code has fully set up. Bump it with every appended migration
  * (index-readonly.test.ts pins it against a fresh initDatabase).
  */
-export const SCHEMA_MIGRATION_HEAD = 23;
+export const SCHEMA_MIGRATION_HEAD = 24;
 
 /**
  * Opens an EXISTING database read-only for an operator script that runs next to

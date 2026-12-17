@@ -115,7 +115,8 @@ export function ensureTuningTables(db: Database.Database): void {
       source      TEXT DEFAULT 'mined',
       active      INTEGER DEFAULT 1,
       mined_from  TEXT,
-      created_at  TEXT DEFAULT (datetime('now'))
+      created_at  TEXT DEFAULT (datetime('now')),
+      source_task_id TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_mined_cases_category
       ON mined_test_cases(category);

@@ -44,6 +44,7 @@ function getCase(caseId: string) {
         source: string;
         active: number;
         mined_from: string;
+        source_task_id: string | null;
       }
     | undefined;
 }
@@ -70,6 +71,7 @@ describe("bridgePraisedTaskToEvalCase", () => {
     expect(row!.source).toBe("flywheel");
     expect(row!.active).toBe(1);
     expect(row!.mined_from).toBe(`flywheel:excelente:${TASK}`);
+    expect(row!.source_task_id).toBe(TASK);
     expect(JSON.parse(row!.input)).toEqual({
       message: "Busca el precio actual de NVDA por favor",
     });
@@ -85,6 +87,28 @@ describe("bridgePraisedTaskToEvalCase", () => {
     const second = bridgePraisedTaskToEvalCase(TASK);
     expect(second.created).toBe(false);
     expect(second.reason).toBe("already_pinned");
+  });
+
+  it("stores the praised task's id in source_task_id; a second call for the same task changes nothing", () => {
+    seedTelemetry({ taskId: "task-zz-1" });
+    const first = bridgePraisedTaskToEvalCase("task-zz-1");
+    expect(first.created).toBe(true);
+    const before = getCase("flywheel-auto-task-zz-1");
+    expect(before!.source_task_id).toBe("task-zz-1");
+
+    // A newer telemetry row for the same task: the pin is not rewritten.
+    seedTelemetry({
+      taskId: "task-zz-1",
+      message: "zz invented newer message for the same task",
+      toolsCalled: JSON.stringify(["jarvis_read"]),
+    });
+    expect(bridgePraisedTaskToEvalCase("task-zz-1").reason).toBe(
+      "already_pinned",
+    );
+    expect(getCase("flywheel-auto-task-zz-1")).toEqual(before);
+    expect(
+      getDatabase().prepare("SELECT COUNT(*) AS n FROM mined_test_cases").get(),
+    ).toEqual({ n: 1 });
   });
 
   it("dedupes repeated tool calls in the pinned expectation", () => {

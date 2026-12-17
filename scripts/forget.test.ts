@@ -56,7 +56,7 @@ import {
 } from "../src/db/index.js";
 import { cancelPendingRegeneration } from "../src/db/jarvis-index.js";
 import { drainKbWrites } from "../src/db/kb-write-drain.js";
-import { main, PLACEHOLDER, POLICY, promptDumpPlace, scrub, textTables, type MainDeps } from "./forget.js";
+import { main, PERCASE_PLACE, PLACEHOLDER, POLICY, promptDumpPlace, scrub, textTables, type MainDeps } from "./forget.js";
 
 type Db = ReturnType<typeof getDatabase>;
 
@@ -843,6 +843,105 @@ describe("scripts/forget.ts", () => {
         "[forget] not_changed place=prompt_dumps not_set reason=assembled prompts written while prompt dumps are switched on",
       ],
       last: "[forget] dry run: nothing changed; pass --apply to remove",
+    });
+  });
+
+  it("a mined case whose only match is its source task id is listed as kept and never removed, on the dry run or on apply", async () => {
+    const c = freshCase();
+    initDatabase(c.db);
+    let pointed: number;
+    let other: number;
+    try {
+      const row = { input: "plain input", expected: "plain", mined_from: "scope_miss" };
+      pointed = seed(getDatabase(), "mined_test_cases", { ...row, case_id: "fx-pointed", source_task_id: "task-zz-qvx1" });
+      other = seed(getDatabase(), "mined_test_cases", { ...row, case_id: "fx-other", source_task_id: "task-zz-qvx2" });
+    } finally {
+      closeDatabase();
+    }
+    const args = ["--db", c.db, "--term", "task-zz-qvx1"];
+    const before = sha(c.db);
+    const dry = await run(args, c);
+    let asked = 0;
+    const r = await run([...args, "--apply"], c, {
+      readLine: async () => {
+        asked++;
+        return "forget 1";
+      },
+    });
+    const dbSame = sha(c.db) === before;
+    const left = readOnly(c.db, (db) =>
+      (db.prepare("SELECT rowid AS id FROM mined_test_cases WHERE rowid IN (?, ?) ORDER BY rowid").all(pointed, other) as Array<{ id: number }>).map(
+        (x) => x.id,
+      ),
+    );
+    const kept = `[forget] kept store=mined_test_cases rows=1 why=column_not_changed ids=${pointed}`;
+    // A row whose input holds a term is still deleted: the apply test above seeds one in every delete store.
+    expect({
+      dry: {
+        code: dry.code,
+        store: dry.out.filter((l) => l.startsWith("[forget] store=mined_test_cases ")),
+        total: dry.out.includes("[forget] mode=dry-run terms=1 to_remove=0"),
+        kept: dry.out.includes(kept),
+      },
+      apply: {
+        code: r.code,
+        prompts: asked,
+        total: r.out.includes("[forget] mode=plan terms=1 to_remove=0"),
+        kept: r.out.includes(kept),
+        last: r.out.at(-1),
+      },
+      dbSame,
+      left,
+    }).toEqual({
+      dry: { code: 0, store: [], total: true, kept: true },
+      apply: { code: 0, prompts: 0, total: true, kept: true, last: "[forget] nothing to remove" },
+      dbSame: true,
+      left: [pointed, other],
+    });
+  });
+
+  it("the per-case place reports only regular percase-*.json files in its one folder, never changing them", async () => {
+    caseNo++;
+    const dir = join(fx.root, `eval-gate-${caseNo}`);
+    mkdirSync(join(dir, "percase-sub.json"), { recursive: true });
+    const hit = join(dir, "percase-20261217T000000.json");
+    writeFileSync(hit, `{"case":"fx-1","score":1,"x":"${SEEN}"}\n`);
+    writeFileSync(join(dir, "percase-20261216T000000.json"), `{"case":"fx-2","score":0}\n`);
+    // Named like the local key and the streak record: holding the term, never opened.
+    writeFileSync(join(dir, "definition-key"), `${SEEN}\n`);
+    writeFileSync(join(dir, "streaks.json"), `{"x":"${SEEN}"}\n`);
+    // Below the folder, and a link named like a per-case file: neither is read.
+    writeFileSync(join(dir, "percase-sub.json", "percase-1.json"), `{"x":"${SEEN}"}\n`);
+    const target = join(fx.root, `link-target-${caseNo}.json`);
+    writeFileSync(target, `{"x":"${SEEN}"}\n`);
+    symlinkSync(target, join(dir, "percase-zz.json"));
+    // The real definition with only its folder moved to the temp one.
+    const place = (path: string) => () => [{ ...PERCASE_PLACE, path }];
+    const reason = `reason=${PERCASE_PLACE.why}`;
+    const c = freshCase();
+    const hitBefore = sha(hit);
+    const dirBefore = listing(dir);
+
+    const r = await run(["--db", c.db, ...termArgs], c, { places: place(dir) });
+    const missing = await run(["--db", c.db, ...termArgs], c, { places: place(join(fx.root, `no-such-${caseNo}`)) });
+
+    expect({
+      code: r.code,
+      err: r.err,
+      lines: r.out.filter((l) => l.includes("place=eval_gate_percase") || l.startsWith("[forget]   file=")),
+      hitSame: sha(hit) === hitBefore,
+      dirSame: listing(dir) === dirBefore,
+      missing: { code: missing.code, err: missing.err, lines: missing.out.filter((l) => l.includes("eval_gate_percase")) },
+    }).toEqual({
+      code: 0,
+      err: [],
+      lines: [
+        `[forget] not_changed place=eval_gate_percase matching_files=1 ${reason}`,
+        "[forget]   file=percase-20261217T000000.json",
+      ],
+      hitSame: true,
+      dirSame: true,
+      missing: { code: 0, err: [], lines: [`[forget] not_changed place=eval_gate_percase not_present ${reason}`] },
     });
   });
 

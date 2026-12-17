@@ -12,7 +12,8 @@
  * copy), then their rows in the hosted copy of the notes when that copy is
  * configured; files on the disk mirror that have no registry row are deleted
  * from disk. Protected rows and notes, links on the disk mirror, and the local
- * files named under `places`, are counted and listed, never changed.
+ * files named under `places` (in the paid eval check's folder, only its per-case
+ * files of ids and scores, links skipped), are counted and listed, never changed.
  *
  * Dry run (default): opens the database read-only and prints the counts; the
  * database file is unchanged (the database engine may leave its two side files
@@ -461,9 +462,19 @@ export function scanNotes(db: Db, terms: readonly string[], root: string): NoteS
 
 /**
  * A local place the command counts and never changes; `path` null when it is
- * not set, `unknown` when the setting that names it could not be read.
+ * not set, `unknown` when the setting that names it could not be read. With
+ * `names`, the place is one folder: only its regular files (links not followed)
+ * whose name matches are read, nothing below it.
  */
-export type Place = { role: string; path: string | null; why: string; unknown?: true };
+export type Place = { role: string; path: string | null; why: string; unknown?: true; names?: RegExp };
+
+/** The paid eval check's per-case files: only regular files named percase-*.json in that one folder. */
+export const PERCASE_PLACE: Place = {
+  role: "eval_gate_percase",
+  path: join(CODE_ROOT, "data", "eval-gate"),
+  names: /^percase-.*\.json$/,
+  why: "per-case files of the paid eval check (ids and scores), one per paid run; only files named percase-*.json are read",
+};
 
 /** The prompt-dump place from the service settings; a failure to load them leaves it not established. */
 export function promptDumpPlace(load: () => { promptDumpDir?: string | null }): Place {
@@ -479,13 +490,23 @@ export function promptDumpPlace(load: () => { promptDumpDir?: string | null }): 
 const GUNZIP_CAP = 256 * 1024 * 1024;
 
 /** The files under a place that hold a term (a `.gz` file is read unpacked), and the unreadable ones. */
-function scanPlace(path: string, terms: readonly string[]): { hits: string[]; unreadable: number } {
+function scanPlace(path: string, terms: readonly string[], only?: RegExp): { hits: string[]; unreadable: number } {
   const isDir = lstatSync(path).isDirectory();
-  const names = isDir ? filesUnder(path) : [basename(path)];
+  const names = only
+    ? isDir
+      ? readdirSync(path)
+          .filter((n) => only.test(n))
+          .sort()
+      : []
+    : isDir
+      ? filesUnder(path)
+      : [basename(path)];
   const out = { hits: [] as string[], unreadable: 0 };
   for (const name of names) {
     const file = isDir ? join(path, name) : path;
     try {
+      // A filtered folder: a link or anything but a regular file is skipped, never followed.
+      if (only && !lstatSync(file).isFile()) continue;
       const raw = readFileSync(file);
       const text = (name.endsWith(".gz") ? gunzipSync(raw, { maxOutputLength: GUNZIP_CAP }) : raw).toString("utf8");
       if (contains(name, terms) || contains(text, terms)) out.hits.push(name);
@@ -581,7 +602,7 @@ function printKept(m: MainDeps, terms: readonly string[], c: Counts): void {
       m.out(`${TAG} not_changed place=${place.role} not_present reason=${place.why}`);
       continue;
     }
-    const r = scanPlace(place.path, terms);
+    const r = scanPlace(place.path, terms, place.names);
     m.out(
       `${TAG} not_changed place=${place.role} matching_files=${r.hits.length}` +
         `${r.unreadable > 0 ? ` unreadable_files=${r.unreadable}` : ""} reason=${place.why}`,
@@ -737,6 +758,7 @@ export function realDeps(): MainDeps {
         path: join(CODE_ROOT, "tool-results"),
         why: "large tool results set aside during tasks; the service removes old ones from time to time",
       },
+      PERCASE_PLACE,
       promptDumpPlace(getConfig),
     ],
     // The search copy's own switch; the hosted copy's module reads the same key (its tests switch it by that name).

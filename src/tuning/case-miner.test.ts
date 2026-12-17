@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeAll } from "vitest";
+import Database from "better-sqlite3";
 import { initDatabase, getDatabase } from "../db/index.js";
+import { ensureTuningTables } from "../db/tuning-schema.js";
 import {
+  ensureMinedTestCasesTable,
   isHarnessTool,
   minePositiveSelections,
   mineTestCases,
@@ -19,6 +22,8 @@ function insertTelemetry(row: {
   tools_failed?: string[];
   feedback_signal?: string;
   created_at?: string;
+  /** Omitted: a fresh random id; null: a row linked to no task. */
+  task_id?: string | null;
 }): void {
   getDatabase()
     .prepare(
@@ -28,7 +33,9 @@ function insertTelemetry(row: {
        VALUES (?, ?, '[]', '[]', ?, '[]', ?, ?, ?)`,
     )
     .run(
-      `t-${Math.random().toString(36).slice(2)}`,
+      row.task_id === undefined
+        ? `t-${Math.random().toString(36).slice(2)}`
+        : row.task_id,
       row.message,
       JSON.stringify(row.tools_called),
       JSON.stringify(row.tools_failed ?? []),
@@ -217,5 +224,112 @@ describe("harness tools are never expected tools (2026-10-04)", () => {
     expect(cases.some((c) => c.input.message.includes("paso a paso"))).toBe(
       false,
     );
+  });
+});
+
+describe("source_task_id — the task a mined case came from", () => {
+  const ONE = "zz invented message one for the source pointer";
+  const TWO = "zz invented message two seen in two tasks";
+  const SAME = "zz invented message three seen twice in one task";
+  const UNLINKED = "zz invented message four with an unlinked row";
+
+  const minedFor = (msg: string) =>
+    minePositiveSelections(30, 120).find((c) => c.input.message === msg);
+  const storedFor = (msg: string) =>
+    getDatabase()
+      .prepare(
+        `SELECT source_task_id FROM mined_test_cases
+         WHERE case_id LIKE 'mined-positive-%' AND input = ?`,
+      )
+      .get(JSON.stringify({ message: msg })) as
+      | { source_task_id: string | null }
+      | undefined;
+
+  it("the lazy table and the boot table have the same columns, source_task_id a nullable TEXT", () => {
+    const shape = (ensure: (db: Database.Database) => void) => {
+      const db = new Database(":memory:");
+      try {
+        ensure(db);
+        return db.prepare("PRAGMA table_info(mined_test_cases)").all();
+      } finally {
+        db.close();
+      }
+    };
+    const lazy = shape(ensureMinedTestCasesTable);
+    expect(lazy).toEqual(shape(ensureTuningTables));
+    expect(lazy).toContainEqual(
+      expect.objectContaining({ name: "source_task_id", type: "TEXT", notnull: 0, dflt_value: null }),
+    );
+  });
+
+  beforeAll(() => {
+    // Free the positive room the ceiling test above filled.
+    getDatabase()
+      .prepare(
+        `DELETE FROM mined_test_cases WHERE case_id LIKE 'mined-positive-synth-%'`,
+      )
+      .run();
+    insertTelemetry({ message: ONE, tools_called: ["web_search"], task_id: "task-zz-1" });
+    insertTelemetry({ message: TWO, tools_called: ["web_search"], task_id: "task-zz-2" });
+    insertTelemetry({ message: TWO, tools_called: ["web_search"], task_id: "task-zz-3" });
+    insertTelemetry({ message: SAME, tools_called: ["web_search"], task_id: "task-zz-4" });
+    insertTelemetry({ message: SAME, tools_called: ["web_search"], task_id: "task-zz-4" });
+    insertTelemetry({ message: UNLINKED, tools_called: ["web_search"], task_id: "task-zz-5" });
+    insertTelemetry({ message: UNLINKED, tools_called: ["web_search"], task_id: null });
+  });
+
+  it("a case whose message one task sent carries that task's id", () => {
+    expect(minedFor(ONE)?.source_task_id).toBe("task-zz-1");
+    expect(minedFor(SAME)?.source_task_id).toBe("task-zz-4");
+  });
+
+  it("a message seen in more than one task, or in a row with no task, stores no id", () => {
+    expect(minedFor(TWO)).toBeDefined();
+    expect(minedFor(TWO)?.source_task_id).toBeNull();
+    expect(minedFor(UNLINKED)).toBeDefined();
+    expect(minedFor(UNLINKED)?.source_task_id).toBeNull();
+  });
+
+  it("mineTestCases stores the id; the other miners store NULL", () => {
+    const db = getDatabase();
+    // A scope miss and a tier mismatch, beside the negative-feedback row above.
+    db.prepare(
+      `INSERT INTO scope_telemetry
+         (task_id, message, active_groups, tools_in_scope, tools_called,
+          tools_repaired, tools_failed, feedback_signal)
+       VALUES ('task-zz-6', 'zz invented message for a scope miss', '[]', '[]', '[]', ?, '[]', 'none')`,
+    ).run(JSON.stringify([{ original: "schedule", repaired: "schedule_task" }]));
+    db.prepare(
+      `INSERT INTO tasks (task_id, title, description, status)
+       VALUES ('task-zz-7', 'Chat: zz invented tier message', 'd', 'completed')`,
+    ).run();
+    db.prepare(
+      `INSERT INTO task_outcomes (task_id, classified_as, ran_on, feedback_signal, model_tier)
+       VALUES ('task-zz-7', 'fast', 'fast', 'negative', 'flash')`,
+    ).run();
+
+    mineTestCases();
+
+    expect(storedFor(ONE)).toEqual({ source_task_id: "task-zz-1" });
+    expect(storedFor(SAME)).toEqual({ source_task_id: "task-zz-4" });
+    expect(storedFor(TWO)).toEqual({ source_task_id: null });
+    for (const prefix of ["mined-scope-miss-", "mined-feedback-neg-", "mined-tier-mismatch-"]) {
+      const rows = db
+        .prepare(
+          `SELECT source_task_id FROM mined_test_cases WHERE case_id LIKE ? || '%'`,
+        )
+        .all(prefix) as Array<{ source_task_id: string | null }>;
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((r) => r.source_task_id === null)).toBe(true);
+    }
+  });
+
+  it("INSERT OR IGNORE on an existing case keeps the stored id", () => {
+    // A second task now sends message ONE: the miner computes NULL for it,
+    // and the stored row keeps the first task's id.
+    insertTelemetry({ message: ONE, tools_called: ["web_search"], task_id: "task-zz-8" });
+    expect(minedFor(ONE)?.source_task_id).toBeNull();
+    mineTestCases();
+    expect(storedFor(ONE)).toEqual({ source_task_id: "task-zz-1" });
   });
 });

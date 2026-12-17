@@ -35,7 +35,8 @@ export function ensureMinedTestCasesTable(db: Database.Database): void {
       source      TEXT DEFAULT 'mined',
       active      INTEGER DEFAULT 1,
       mined_from  TEXT,
-      created_at  TEXT DEFAULT (datetime('now'))
+      created_at  TEXT DEFAULT (datetime('now')),
+      source_task_id TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_mined_cases_category
       ON mined_test_cases(category);
@@ -111,6 +112,8 @@ interface MinedCase {
   /** Case provenance — 'mined' (nightly miner, 90d retention) or
    *  'flywheel' (operator-pinned regression, retention-exempt). */
   source?: "mined" | "flywheel";
+  /** The task the case came from; NULL when the miner has no single one. */
+  source_task_id?: string | null;
 }
 
 function mineScopeMisses(hours: number = 24): MinedCase[] {
@@ -325,7 +328,7 @@ export function minePositiveSelections(
 
   const rows = db
     .prepare(
-      `SELECT message, tools_called
+      `SELECT message, tools_called, task_id
        FROM scope_telemetry
        WHERE created_at >= datetime('now', '-' || ? || ' days')
          AND tools_called != '[]'
@@ -333,7 +336,22 @@ export function minePositiveSelections(
          AND feedback_signal NOT IN ('negative', 'rephrase', 'implicit_rephrase')
        ORDER BY created_at DESC`,
     )
-    .all(days) as Array<{ message: string; tools_called: string }>;
+    .all(days) as Array<{
+    message: string;
+    tools_called: string;
+    task_id: string | null;
+  }>;
+
+  // One case stands for every row of the window with the same message hash;
+  // its source task is stored only when all of them carry one same task id
+  // (a row with no task id counts as another task).
+  const tasksByHash = new Map<string, Set<string | null>>();
+  for (const row of rows) {
+    const h = hashMessage(row.message.trim());
+    const ids = tasksByHash.get(h) ?? new Set<string | null>();
+    ids.add(row.task_id);
+    tasksByHash.set(h, ids);
+  }
 
   for (const row of rows) {
     if (cases.length >= room) break;
@@ -356,6 +374,7 @@ export function minePositiveSelections(
     if (seen.has(h)) continue;
     seen.add(h);
 
+    const ids = tasksByHash.get(h);
     cases.push({
       case_id: `mined-positive-${h}`,
       category: "tool_selection",
@@ -363,6 +382,7 @@ export function minePositiveSelections(
       expected: expectation,
       mined_from: `positive_selection:${tools.join(",")}`,
       weight: 0.6,
+      source_task_id: ids?.size === 1 ? ([...ids][0] ?? null) : null,
     });
   }
 
@@ -400,8 +420,8 @@ export function mineTestCases(): {
 
   const insertStmt = db.prepare(`
     INSERT OR IGNORE INTO mined_test_cases
-      (case_id, category, input, expected, weight, source, mined_from)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+      (case_id, category, input, expected, weight, source, mined_from, source_task_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   for (const c of allCases) {
@@ -417,6 +437,7 @@ export function mineTestCases(): {
         c.weight ?? 0.8,
         c.source ?? "mined",
         c.mined_from,
+        c.source_task_id ?? null,
       );
       if (result.changes > 0) {
         stats.inserted++;

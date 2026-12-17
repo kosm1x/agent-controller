@@ -118,8 +118,8 @@ export function bridgePraisedTaskToEvalCase(taskId: string): BridgeResult {
   const caseId = `flywheel-auto-${taskId}`;
   const insert = db.prepare(
     `INSERT OR IGNORE INTO mined_test_cases
-       (case_id, category, input, expected, weight, source, mined_from)
-     VALUES (?, 'tool_selection', ?, ?, 1.0, 'flywheel', ?)`,
+       (case_id, category, input, expected, weight, source, mined_from, source_task_id)
+     VALUES (?, 'tool_selection', ?, ?, 1.0, 'flywheel', ?, ?)`,
   );
   // Victim order: earliest created_at, then lowest id. The miner inserts in
   // batches that share one created_at (second resolution), so this is
@@ -141,6 +141,7 @@ export function bridgePraisedTaskToEvalCase(taskId: string): BridgeResult {
         JSON.stringify({ message }),
         JSON.stringify(expectation),
         `flywheel:excelente:${taskId}`,
+        taskId,
       );
       if (result.changes === 0) {
         return { created: false, caseId, reason: "already_pinned" };

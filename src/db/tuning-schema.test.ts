@@ -105,6 +105,7 @@ describe("ensureTuningTables (database leaf)", () => {
           ["active", "INTEGER"],
           ["mined_from", "TEXT"],
           ["created_at", "TEXT"],
+          ["source_task_id", "TEXT"],
         ],
         tune_eval_results: [
           ["id", "INTEGER"],
