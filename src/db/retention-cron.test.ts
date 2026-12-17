@@ -27,6 +27,7 @@ const ZERO: RetentionReport = {
   outcomesDeleted: 0,
   archivePath: null,
   staleBlockedClosed: 0,
+  ratedCaseKept: 0,
 };
 
 beforeEach(() => {
@@ -45,6 +46,18 @@ describe("runRetentionTick", () => {
     expect(info.mock.calls[0][0]).toBe("retention sweep complete");
     expect(info.mock.calls[0][1]).toMatchObject({
       staleBlockedClosed: 1,
+      tasksDeleted: 0,
+    });
+  });
+
+  it("logs the sweep line with ratedCaseKept when only rated-case tasks were kept", () => {
+    mockRunTasksRetention.mockReturnValue({ ...ZERO, ratedCaseKept: 2 });
+    const info = vi.fn();
+    runRetentionTick({ info, warn: () => {} });
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info.mock.calls[0][0]).toBe("retention sweep complete");
+    expect(info.mock.calls[0][1]).toMatchObject({
+      ratedCaseKept: 2,
       tasksDeleted: 0,
     });
   });

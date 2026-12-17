@@ -17,6 +17,7 @@
 import { createHash } from "node:crypto";
 import type { CaseSourceGroup, SandboxConfig } from "./types.js";
 import { parseExchanges, type Turn } from "./jev-scope-chain.js";
+import { ratedCaseTaskId } from "../db/rated-case-source.js";
 
 /** Why a case gets no request context. */
 export type ProbeContextReason =
@@ -145,9 +146,6 @@ export const HISTORY_EXCHANGES = 15;
 /** An assistant reply of an exchange older than the newest one is cut here. */
 export const OLDER_REPLY_CHARS = 3000;
 
-const AUTO_RATED_CASE_PREFIX = "flywheel-auto-";
-const AUTO_RATED_ORIGIN_PREFIX = "flywheel:excelente:";
-const HAND_RATED_ORIGIN_PREFIX = "flywheel:task:";
 const MEMORY_BANK = "mc-jarvis";
 
 /**
@@ -166,18 +164,8 @@ export function resolveCaseSource(
   deps: Pick<ProbeContextDeps, "db">,
 ): CaseSource {
   if (input.sourceGroup === "flywheel") {
-    const origin = input.minedFrom ?? null;
-    if (origin?.startsWith(HAND_RATED_ORIGIN_PREFIX)) {
-      const taskId = origin.slice(HAND_RATED_ORIGIN_PREFIX.length);
-      return taskId ? { taskId } : { reason: "no_source" };
-    }
-    const automatic =
-      origin === null || origin.startsWith(AUTO_RATED_ORIGIN_PREFIX);
-    if (automatic && input.caseId.startsWith(AUTO_RATED_CASE_PREFIX)) {
-      const taskId = input.caseId.slice(AUTO_RATED_CASE_PREFIX.length);
-      return taskId ? { taskId } : { reason: "no_source" };
-    }
-    return { reason: "no_source" };
+    const taskId = ratedCaseTaskId(input.caseId, input.minedFrom ?? null);
+    return taskId ? { taskId } : { reason: "no_source" };
   }
   if (input.sourceGroup !== "mined") return { reason: "no_source" };
   if (input.sourceTaskId) return { taskId: input.sourceTaskId };

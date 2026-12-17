@@ -418,6 +418,170 @@ describe("stale blocked close (queue 4au)", () => {
   });
 });
 
+describe("rated-case exemption (operator ruling 2026-12-17)", () => {
+  function insertCase(
+    caseId: string,
+    opts: {
+      source?: string;
+      active?: number;
+      minedFrom?: string | null;
+      sourceTaskId?: string | null;
+    } = {},
+  ): void {
+    db.prepare(
+      `INSERT INTO mined_test_cases (case_id, category, input, expected, source, active, mined_from, source_task_id)
+       VALUES (?, 'tool_selection', '{"message":"m"}', '{"tools":["t"]}', ?, ?, ?, ?)`,
+    ).run(
+      caseId,
+      opts.source ?? "flywheel",
+      opts.active ?? 1,
+      opts.minedFrom === undefined ? null : opts.minedFrom,
+      opts.sourceTaskId ?? null,
+    );
+  }
+  function insertTelemetry(taskId: string | null, at: string): void {
+    db.prepare(
+      "INSERT INTO scope_telemetry (task_id, message, created_at) VALUES (?, 'm', ?)",
+    ).run(taskId, at);
+  }
+  const taskIds = () =>
+    db
+      .prepare("SELECT task_id FROM tasks ORDER BY task_id")
+      .all()
+      .map((x) => (x as { task_id: string }).task_id);
+  const telemetryTasks = () =>
+    db
+      .prepare("SELECT task_id FROM scope_telemetry ORDER BY id")
+      .all()
+      .map((x) => (x as { task_id: string | null }).task_id);
+
+  it("keeps an old finished task of an active rated case, with its telemetry row, and counts it; nothing of it is archived", () => {
+    insertTask("task-zz-1", "completed", OLD);
+    insertTask("task-zz-2", "completed", OLD);
+    insertTelemetry("task-zz-1", OLD);
+    insertCase("flywheel-auto-task-zz-1", {
+      minedFrom: "flywheel:excelente:task-zz-1",
+    });
+
+    const r = runTasksRetention(dataDir, NOW);
+    expect(r).toMatchObject({
+      candidates: 2,
+      ratedCaseKept: 1,
+      tasksDeleted: 1,
+      skippedParents: 0,
+    });
+    expect(taskIds()).toEqual(["task-zz-1"]);
+    const archived = gunzipSync(readFileSync(r.archivePath!))
+      .toString()
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l))
+      .filter((l) => l.table === "tasks")
+      .map((l) => l.row.task_id as string);
+    expect(archived).toEqual(["task-zz-2"]);
+
+    expect(pruneTelemetry(NOW).scopeTelemetry).toBe(0);
+    expect(telemetryTasks()).toEqual(["task-zz-1"]);
+  });
+
+  it.each([
+    ["the rated case is inactive", { source: "flywheel", active: 0 }],
+    ["the case is mined, not rated", { source: "mined", active: 1 }],
+  ])("deletes the task and its telemetry row as before when %s", (_why, opts) => {
+    insertTask("task-zz-1", "completed", OLD);
+    insertTelemetry("task-zz-1", OLD);
+    insertCase("flywheel-auto-task-zz-1", {
+      ...opts,
+      minedFrom: "flywheel:excelente:task-zz-1",
+      sourceTaskId: "task-zz-1",
+    });
+
+    const r = runTasksRetention(dataDir, NOW);
+    expect(r).toMatchObject({ ratedCaseKept: 0, tasksDeleted: 1 });
+    expect(taskIds()).toEqual([]);
+    expect(pruneTelemetry(NOW).scopeTelemetry).toBe(1);
+    expect(telemetryTasks()).toEqual([]);
+  });
+
+  it("deletes the task and its telemetry row as before when no case points at it", () => {
+    insertTask("task-zz-1", "completed", OLD);
+    insertTelemetry("task-zz-1", OLD);
+    insertCase("flywheel-auto-task-zz-9", {
+      minedFrom: "flywheel:excelente:task-zz-9",
+    });
+
+    const r = runTasksRetention(dataDir, NOW);
+    expect(r).toMatchObject({ ratedCaseKept: 0, tasksDeleted: 1 });
+    expect(pruneTelemetry(NOW).scopeTelemetry).toBe(1);
+  });
+
+  it("a kept task keeps its old parent (parent rule) and loses its old child", () => {
+    insertTask("task-zz-p", "completed", OLD);
+    insertTask("task-zz-1", "completed", OLD, "task-zz-p");
+    insertTask("task-zz-c", "completed", OLD, "task-zz-1");
+    insertCase("flywheel-auto-task-zz-1", {
+      minedFrom: "flywheel:excelente:task-zz-1",
+    });
+
+    const r = runTasksRetention(dataDir, NOW);
+    expect(r).toMatchObject({
+      candidates: 3,
+      ratedCaseKept: 1,
+      skippedParents: 1,
+      tasksDeleted: 1,
+    });
+    expect(taskIds()).toEqual(["task-zz-1", "task-zz-p"]);
+  });
+
+  it("the telemetry sweep keeps only the rated request's row among old rows", () => {
+    insertCase("flywheel-auto-task-zz-1", {
+      minedFrom: "flywheel:excelente:task-zz-1",
+    });
+    insertTelemetry("task-zz-1", OLD);
+    insertTelemetry("task-zz-2", OLD);
+    insertTelemetry(null, OLD);
+    insertTelemetry("task-zz-2", RECENT);
+
+    expect(pruneTelemetry(NOW).scopeTelemetry).toBe(2);
+    expect(telemetryTasks()).toEqual(["task-zz-1", "task-zz-2"]);
+  });
+
+  it.each([
+    ["deleted", "DELETE FROM mined_test_cases"],
+    ["set inactive", "UPDATE mined_test_cases SET active = 0"],
+  ])("after the case row is %s, the next sweep deletes the task and its telemetry row", (_how, sql) => {
+    insertTask("task-zz-1", "completed", OLD);
+    insertTelemetry("task-zz-1", OLD);
+    insertCase("flywheel-auto-task-zz-1", {
+      minedFrom: "flywheel:excelente:task-zz-1",
+    });
+    expect(runTasksRetention(dataDir, NOW).tasksDeleted).toBe(0);
+    expect(pruneTelemetry(NOW).scopeTelemetry).toBe(0);
+
+    db.prepare(sql).run();
+    const r = runTasksRetention(dataDir, NOW);
+    expect(r).toMatchObject({ ratedCaseKept: 0, tasksDeleted: 1 });
+    expect(taskIds()).toEqual([]);
+    expect(pruneTelemetry(NOW).scopeTelemetry).toBe(1);
+  });
+
+  it.each([
+    ["automatic id, automatic origin", "flywheel-auto-task-zz-1", "flywheel:excelente:task-zz-1", true],
+    ["automatic id, no origin", "flywheel-auto-task-zz-1", null, true],
+    ["hand-made origin", "flywheel-zz-pin", "flywheel:task:task-zz-1", true],
+    ["automatic id, unrelated origin", "flywheel-auto-task-zz-1", "flywheel:manual", false],
+  ] as const)("resolves the request as the context rebuild does: %s", (_form, caseId, minedFrom, kept) => {
+    insertTask("task-zz-1", "completed", OLD);
+    insertTelemetry("task-zz-1", OLD);
+    insertCase(caseId, { minedFrom });
+
+    const r = runTasksRetention(dataDir, NOW);
+    expect(r.ratedCaseKept).toBe(kept ? 1 : 0);
+    expect(taskIds()).toEqual(kept ? ["task-zz-1"] : []);
+    expect(pruneTelemetry(NOW).scopeTelemetry).toBe(kept ? 0 : 1);
+  });
+});
+
 describe("pruneTelemetry (design audit D5)", () => {
   it("drops scope_telemetry older than 90 d and recall_audit older than 180 d (all-time mc-ctl readers keep their baseline), nothing else", () => {
     const D120 = "2026-03-07 00:00:00"; // 120 d before NOW: past 90, inside 180

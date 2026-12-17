@@ -57,7 +57,12 @@ export function stopRetentionCron(): void {
 export function runRetentionTick(log: RetentionLog = DEFAULT_LOG): void {
   try {
     const r = runTasksRetention();
-    if (r.tasksDeleted > 0 || r.skippedParents > 0 || r.staleBlockedClosed > 0) {
+    if (
+      r.tasksDeleted > 0 ||
+      r.skippedParents > 0 ||
+      r.staleBlockedClosed > 0 ||
+      r.ratedCaseKept > 0
+    ) {
       log.info("retention sweep complete", {
         cutoff: r.cutoff,
         tasksDeleted: r.tasksDeleted,
@@ -65,6 +70,7 @@ export function runRetentionTick(log: RetentionLog = DEFAULT_LOG): void {
         outcomesDeleted: r.outcomesDeleted,
         skippedParents: r.skippedParents,
         staleBlockedClosed: r.staleBlockedClosed,
+        ratedCaseKept: r.ratedCaseKept,
         archive: r.archivePath,
       });
     }

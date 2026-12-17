@@ -26,6 +26,10 @@
  *    are ≤30d; keeping 90d+ orphaned outcome rows only skews joins), and so
  *    are their task_completion_facts rows (neither is archived).
  *    cost_ledger is NEVER touched — spend history stays complete.
+ *  - A task an ACTIVE rated eval case resolves to is never deleted, nor its
+ *    scope_telemetry rows (operator ruling 2026-12-17): the paid check
+ *    rebuilds the case's context from them. Deactivating or deleting the
+ *    case ends it at the next sweep.
  *
  * Disk note: SQLite reuses freed pages, so the file stops GROWING but does
  * not shrink without a manual VACUUM (operator action — blocks writes).
@@ -42,6 +46,7 @@ import {
 import { join } from "node:path";
 import { getDatabase, writeWithRetry } from "./index.js";
 import { errMsg } from "../lib/err-msg.js";
+import { ratedCaseTaskId } from "./rated-case-source.js";
 
 /** Keep sweep archives for a year, then drop them (best-effort). */
 const ARCHIVE_RETENTION_MS = 365 * 86_400_000;
@@ -122,6 +127,27 @@ export interface RetentionReport {
   archivePath: string | null;
   /** `blocked` rows idle > STALE_BLOCKED_DAYS closed as `cancelled` this run. */
   staleBlockedClosed: number;
+  /** Candidates kept because an active rated case resolves to them. */
+  ratedCaseKept: number;
+}
+
+/**
+ * The task ids the active rated cases resolve to, by the same rule the paid
+ * check's context rebuild uses (`ratedCaseTaskId`). Mined cases and inactive
+ * rated cases give none.
+ */
+function ratedCaseTaskIds(db: ReturnType<typeof getDatabase>): Set<string> {
+  const rows = db
+    .prepare(
+      "SELECT case_id, mined_from FROM mined_test_cases WHERE source = 'flywheel' AND active = 1",
+    )
+    .all() as Array<{ case_id: string; mined_from: string | null }>;
+  const ids = new Set<string>();
+  for (const r of rows) {
+    const id = ratedCaseTaskId(r.case_id, r.mined_from);
+    if (id) ids.add(id);
+  }
+  return ids;
 }
 
 /**
@@ -150,10 +176,15 @@ export function pruneTelemetry(now = new Date()): { scopeTelemetry: number; reca
   const db = getDatabase();
   let scopeTelemetry = 0;
   let recallAudit = 0;
+  // The rows of a request an active rated case resolves to stay; a row
+  // without a task is pruned by age as before.
   writeWithRetry(() => {
+    const kept = JSON.stringify([...ratedCaseTaskIds(db)]);
     scopeTelemetry = db
-      .prepare("DELETE FROM scope_telemetry WHERE created_at < ?")
-      .run(cutoffFor(now, SCOPE_TELEMETRY_RETENTION_DAYS)).changes;
+      .prepare(
+        "DELETE FROM scope_telemetry WHERE created_at < ? AND (task_id IS NULL OR task_id NOT IN (SELECT value FROM json_each(?)))",
+      )
+      .run(cutoffFor(now, SCOPE_TELEMETRY_RETENTION_DAYS), kept).changes;
   });
   writeWithRetry(() => {
     recallAudit = db
@@ -210,6 +241,7 @@ export function runTasksRetention(
     outcomesDeleted: 0,
     archivePath: null,
     staleBlockedClosed,
+    ratedCaseKept: 0,
   };
   if (candidates.length === 0) return report;
 
@@ -217,6 +249,11 @@ export function runTasksRetention(
   // delete set (in-flight or too recent). Loop because removing a parent
   // can expose ITS parent to the same rule.
   const deletable = new Set(candidates.map((c) => c.task_id));
+  // A task kept for an active rated case leaves the set BEFORE the fixpoint,
+  // so the parent rule keeps its ancestors too.
+  for (const id of ratedCaseTaskIds(db)) {
+    if (deletable.delete(id)) report.ratedCaseKept++;
+  }
   const childrenByParent = db
     .prepare(
       `SELECT parent_task_id AS parent, task_id AS child FROM tasks
