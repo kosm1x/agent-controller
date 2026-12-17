@@ -2,8 +2,8 @@
   "baselineFormat": 2,
   "scoringVersion": 5,
   "definitionKeyId": "3915888afa86b4d4",
-  "epsilon": 4.5,
-  "capturedAt": "2026-12-17T19:26:24.818Z",
+  "epsilon": 4,
+  "capturedAt": "2026-12-17T23:32:51.265Z",
   "model": "INFERENCE_PRIMARY_PROVIDER=claude-sdk",
   "classifierPromptSha256": "c6dafa59ef488366ad0e18fd5a0299e239ab53a7438b5ac0528f648272f3c96b",
   "classifierJevEnabled": true,
@@ -526,7 +526,7 @@
         "at": "2026-12-17"
       },
       "38a333f11f7c27d2": {
-        "score": 0,
+        "score": 1,
         "weight": 1,
         "source": "flywheel",
         "def": "ba5135c983fec9ce",
@@ -1065,7 +1065,7 @@
         "at": "2026-12-17"
       },
       "ae1f4fe934ac19bd": {
-        "score": 0,
+        "score": 1,
         "weight": 0.6,
         "source": "mined",
         "def": "22e332b4041f8fbd",
@@ -1149,7 +1149,7 @@
         "at": "2026-12-17"
       },
       "bf6018fec136d057": {
-        "score": 0,
+        "score": 1,
         "weight": 0.6,
         "source": "mined",
         "def": "8e86adbc1c47d9b8",
