@@ -5,7 +5,7 @@
  * Creates the data directory and runs schema.sql on first access.
  */
 
-import { mkdirSync, readFileSync } from "fs";
+import { mkdirSync, readFileSync, statSync } from "fs";
 import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import BetterSqlite3 from "better-sqlite3";
@@ -54,12 +54,38 @@ export function initDatabase(dbPath: string): Database.Database {
   return _db;
 }
 
+// Smallest page-cache ceiling (KiB): a small store keeps the fixed 64 MB it always had.
+const STORE_CACHE_FLOOR_KIB = 64000;
+// Ceiling per byte of store file: a quarter of headroom for growth between restarts.
+const STORE_CACHE_GROWTH = 1.25;
+// Largest page-cache ceiling (KiB, 1.5 GiB): bounds the process; a bigger store is not fully covered.
+const STORE_CACHE_CEILING_KIB = 1572864;
+
+/** Page-cache ceiling in KiB for a store file of `fileBytes` bytes (floor for 0 or a non-number). */
+export function storeCacheKib(fileBytes: number): number {
+  if (!Number.isFinite(fileBytes) || fileBytes <= 0) return STORE_CACHE_FLOOR_KIB;
+  const kib = Math.ceil((fileBytes * STORE_CACHE_GROWTH) / 1024);
+  return Math.min(
+    STORE_CACHE_CEILING_KIB,
+    Math.max(STORE_CACHE_FLOOR_KIB, kib),
+  );
+}
+
 /** Pragmas, schema and migrations for a freshly opened connection. */
 function setUpDatabase(_db: Database.Database): void {
   // Performance pragmas
   _db.pragma("journal_mode = WAL");
   _db.pragma("synchronous = NORMAL");
-  _db.pragma("cache_size = -64000"); // 64MB
+  let storeBytes: number;
+  try {
+    storeBytes = _db.memory ? 0 : statSync(_db.name).size;
+  } catch {
+    // A path that cannot be stat-ed has no size to cover: the floor applies.
+    storeBytes = 0;
+  }
+  // A ceiling, not an allocation: pages are held only once read. Sized to the
+  // file so a page read once stays in the process instead of the OS cache.
+  _db.pragma(`cache_size = -${storeCacheKib(storeBytes)}`);
   _db.pragma("busy_timeout = 1000"); // Short: surface contention fast, retry at app level
   _db.pragma("foreign_keys = ON");
   // Cap the WAL file left behind after a checkpoint (it otherwise keeps its
