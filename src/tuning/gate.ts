@@ -428,6 +428,12 @@ export function preSpendRefusal(opts: {
 export const MIN_PROBED_SHARE = 0.5;
 
 /**
+ * Minimum summed weight (today's weights) of the SCORED shared tool_selection
+ * rows a compare needs for a verdict ({@link sharedFloorRefusal}).
+ */
+export const MIN_SCORED_TOOL_WEIGHT = 30.0;
+
+/**
  * A capture (`--update-baseline` / `--reset-baseline`) refuses a run in which any tool_selection probe ERRORED
  * (an errored probe scores 0: an inference outage would otherwise become a ~0
  * incumbent), or that probed no tool_selection case, or fewer than
@@ -1180,7 +1186,7 @@ export interface ReferenceFlip {
 export interface SharedComparison {
   /** Scored rows today, per part. */
   active: PartCounts;
-  /** Rows with a reference of the same definition (the only ones judged). */
+  /** Rows with a reference of the same definition, scored (the only ones judged); `notReproduced` rows are not in it. */
   shared: PartCounts;
   /** Rows with no reference: scored and reported, never judged. */
   newCases: PartCounts;
@@ -1200,6 +1206,14 @@ export interface SharedComparison {
   flips: ReferenceFlip[];
   /** Shared rows scored above their reference. */
   improved: number;
+  /**
+   * Shared tool_selection rows whose reference is exactly 0 (a miss): not
+   * scored (in neither composite, no flip, no improvement). Counted per
+   * source; `hitNow` = how many of them hit in this run (shown only).
+   */
+  notReproduced: { total: number; bySource: Record<CaseSourceGroup, number>; hitNow: number };
+  /** Summed today's weight of the scored shared tool_selection rows. */
+  scoredToolWeight: number;
 }
 
 const FLIP_SOURCE_ORDER: Record<CaseSourceGroup, number> = { flywheel: 0, mined: 1, seed: 2 };
@@ -1214,7 +1228,9 @@ const FLIP_SOURCE_ORDER: Record<CaseSourceGroup, number> = { flywheel: 0, mined:
  * classification score 0/1, so a hit that became a miss; scope rows have
  * partial credit). Flips are ordered by part (tool_selection, scope_prompt,
  * scope_accuracy, classification), then source (flywheel, mined, seed), then
- * case id.
+ * case id. A shared tool_selection row whose reference is exactly 0 is not
+ * reproduced: it enters neither side, counts no flip and no improvement, and
+ * is counted in `notReproduced` (a partial reference is scored as usual).
  */
 export function compareShared(
   references: CaseReferences,
@@ -1231,6 +1247,8 @@ export function compareShared(
     gone: 0,
     flips: [] as ReferenceFlip[],
     improved: 0,
+    notReproduced: { total: 0, bySource: { seed: 0, mined: 0, flywheel: 0 }, hitNow: 0 },
+    scoredToolWeight: 0,
   };
   const incumbentRows: CaseScore[] = [];
   const candidateRows: CaseScore[] = [];
@@ -1253,8 +1271,15 @@ export function compareShared(
       out.changed[c.category]++;
       continue;
     }
+    if (c.category === "tool_selection" && ref!.score === 0) {
+      out.notReproduced.total++;
+      out.notReproduced.bySource[def.source]++;
+      if (c.score >= 1 && c.details.error === undefined) out.notReproduced.hitNow++;
+      continue;
+    }
     out.shared[c.category]++;
     const weight = c.weight ?? 1.0;
+    if (c.category === "tool_selection") out.scoredToolWeight += weight;
     if (Math.abs(ref!.weight - weight) > 1e-9) out.weightChanged++;
     incumbentRows.push({ caseId: c.caseId, category: c.category, score: ref!.score, weight, details: {} });
     candidateRows.push({ ...c, weight });
@@ -1295,27 +1320,43 @@ export function compareShared(
 /**
  * Enough shared cases for a verdict? Every part with scored rows today needs
  * at least one shared row (an empty part would score 0 in the formula), and
- * the shared tool_selection rows must be at least {@link MIN_PROBED_SHARE} of
- * today's probed ones. Null = may judge; else the reason to exit 2, naming
- * the capture command.
+ * the shared tool_selection rows (scored plus not reproduced) must be at
+ * least {@link MIN_PROBED_SHARE} of today's probed ones; and the scored
+ * tool_selection weight must be at least {@link MIN_SCORED_TOOL_WEIGHT}.
+ * Null = may judge; else the reason(s) to exit 2.
  */
 export function sharedFloorRefusal(cmp: SharedComparison): string | null {
   const problems: string[] = [];
   const probed = cmp.active.tool_selection;
-  if (cmp.shared.tool_selection < MIN_PROBED_SHARE * probed) {
+  const accounted = cmp.shared.tool_selection + cmp.notReproduced.total;
+  if (accounted < MIN_PROBED_SHARE * probed) {
     problems.push(
-      `tool_selection shared ${cmp.shared.tool_selection} of ${probed} probed (need >= ${MIN_PROBED_SHARE * 100}%)`,
+      `tool_selection shared ${accounted} of ${probed} probed (need >= ${MIN_PROBED_SHARE * 100}%)`,
     );
   }
   for (const part of REFERENCE_CATEGORIES) {
-    // tool_selection: the share rule above already covers "none shared".
+    // tool_selection: "none scored" is refused by the share rule above or the scored-weight floor below.
     if (part === "tool_selection") continue;
     if (cmp.active[part] > 0 && cmp.shared[part] === 0) {
       problems.push(`${part} has no shared case (${cmp.active[part]} scored today)`);
     }
   }
-  if (problems.length === 0) return null;
-  return `the per-case references cover too little of today's population (${problems.join("; ")}); add references for the new cases first: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`;
+  const reasons: string[] = [];
+  if (problems.length > 0) {
+    reasons.push(
+      `the per-case references cover too little of today's population (${problems.join("; ")}); add references for the new cases first: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`,
+    );
+  }
+  // Same 1e-9 tolerance as a changed weight; a weight that is not a number is refused.
+  const weight = cmp.scoredToolWeight;
+  if (!(weight + 1e-9 >= MIN_SCORED_TOOL_WEIGHT)) {
+    // Rounded down, so a refused weight never prints as the floor.
+    const shown = (Math.floor(weight * 100 + 1e-9) / 100).toFixed(2);
+    reasons.push(
+      `too few reproducible tool_selection references (scored tool_selection weight ${shown}, need >= ${MIN_SCORED_TOOL_WEIGHT.toFixed(1)}; ${cmp.notReproduced.total} not reproduced, not scored)`,
+    );
+  }
+  return reasons.length > 0 ? reasons.join("; ") : null;
 }
 
 /** Most flip rows printed; the per-case file has them all. */
@@ -1342,8 +1383,10 @@ export function sharedComparisonLines(
 ): string[] {
   const n = cmp.newCases;
   const by = cmp.newToolSelection.bySource;
+  const nr = cmp.notReproduced;
   const lines = [
     `  per-case reference: tool_selection shared ${cmp.shared.tool_selection} of ${cmp.active.tool_selection} probed (definition changed ${cmp.changed.tool_selection}, weight changed ${cmp.weightChanged}, referenced but not active today ${cmp.gone})`,
+    `  not reproduced (reference = miss, not scored): ${nr.total} (flywheel ${nr.bySource.flywheel}, mined ${nr.bySource.mined}, seed ${nr.bySource.seed}); hit this run: ${nr.hitNow}`,
     `  shared: scope_prompt ${cmp.shared.scope_prompt} of ${cmp.active.scope_prompt} · scope_accuracy ${cmp.shared.scope_accuracy} of ${cmp.active.scope_accuracy} · classification ${cmp.shared.classification} of ${cmp.active.classification}`,
     `  new since the reference (scored, not judged): tool_selection ${n.tool_selection} (hit ${cmp.newToolSelection.hits} of ${n.tool_selection}; flywheel ${by.flywheel}, mined ${by.mined}, seed ${by.seed}) · scope_prompt ${n.scope_prompt} · scope_accuracy ${n.scope_accuracy} · classification ${n.classification}`,
   ];
@@ -1375,22 +1418,34 @@ export function sharedComparisonLines(
 
 /**
  * Per-case output rows with their reference: status (shared / new /
- * changed), the reference score (null when none) and whether the row is a
- * flip. Excluded rows and a baseline without references: rows unchanged.
+ * changed), the reference score (null when none), whether the row is a
+ * flip, and `notReproduced: true` on a shared tool_selection row whose
+ * reference is 0 (not scored, {@link compareShared}). Excluded rows and a
+ * baseline without references: rows unchanged.
  */
 export function percaseReferenceRows(
   rows: CaseScore[],
   references: CaseReferences | undefined,
   defs: ReadonlyMap<string, CaseDefinition>,
-): Array<CaseScore & { reference?: { status: ReferenceStatus; score: number | null; flip: boolean } }> {
+): Array<
+  CaseScore & {
+    reference?: { status: ReferenceStatus; score: number | null; flip: boolean; notReproduced?: true };
+  }
+> {
   if (!references) return rows;
   return rows.map((c) => {
     if (c.excluded) return c;
     const { status, ref } = referenceStatus(references, c, defs);
     const score = ref ? ref.score : null;
+    const notReproduced = status === "shared" && c.category === "tool_selection" && score === 0;
     return {
       ...c,
-      reference: { status, score, flip: status === "shared" && c.score < (score as number) },
+      reference: {
+        status,
+        score,
+        flip: status === "shared" && c.score < (score as number),
+        ...(notReproduced && { notReproduced: true as const }),
+      },
     };
   });
 }
@@ -1717,6 +1772,11 @@ export interface GateDecision {
     floor: number;
     regressed: boolean;
   };
+  /**
+   * Compare runs that reached a verdict: how many shared rows the composites
+   * scored, and how many shared rows were not reproduced (not scored).
+   */
+  scored?: { shared: number; notReproduced: number };
 }
 
 /**
@@ -1751,7 +1811,15 @@ export function gateDecision(i: GateDecisionInput): GateDecision {
   const hasBase = baseScopePrompt !== undefined;
   const hasRun = run.subscores.scopePrompt !== undefined;
   const composite = compareToBaseline(run.compositeScore, incumbent.compositeScore, i.epsilon);
-  const out: GateDecision = { action: "pass", reasons: [], composite };
+  const out: GateDecision = {
+    action: "pass",
+    reasons: [],
+    composite,
+    scored: {
+      shared: Object.values(i.shared.shared).reduce((n, x) => n + x, 0),
+      notReproduced: i.shared.notReproduced.total,
+    },
+  };
   if (composite.regressed) {
     out.reasons.push(
       `composite ${composite.overall.toFixed(2)} < threshold ${composite.threshold.toFixed(2)} (incumbent ${composite.incumbent.toFixed(2)} - epsilon ${composite.epsilon})`,
@@ -1781,13 +1849,16 @@ export function gateDecision(i: GateDecisionInput): GateDecision {
 
 /**
  * The lines a compare that reached a verdict prints (pass / fail): the
- * shared-population composite, threshold, scope_prompt floor and verdict.
+ * shared-population composite (with how many shared cases it scored and how
+ * many were not reproduced), threshold, scope_prompt floor and verdict.
  */
 export function verdictLines(decision: GateDecision): string[] {
   const g = decision.composite!;
   const pr = decision.prompt;
+  const s = decision.scored!;
   return [
     `\n  shared-population incumbent ${g.incumbent.toFixed(2)}  candidate ${g.overall.toFixed(2)}  delta ${g.delta >= 0 ? "+" : ""}${g.delta.toFixed(2)}`,
+    `  composite on ${s.shared} scored shared cases (${s.notReproduced} not reproduced, not scored)`,
     `  threshold ${g.threshold.toFixed(2)} (incumbent - epsilon ${g.epsilon})`,
     pr
       ? `  scope_prompt incumbent ${pr.incumbent.toFixed(2)}  candidate ${pr.candidate.toFixed(2)}  delta ${pr.delta >= 0 ? "+" : ""}${pr.delta.toFixed(2)}  floor ${pr.floor.toFixed(2)} (incumbent - prompt epsilon ${pr.epsilon})`

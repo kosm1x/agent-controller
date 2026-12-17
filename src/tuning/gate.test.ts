@@ -29,6 +29,7 @@ import {
   preSpendRefusal,
   baselineCaptureRefusal,
   MIN_PROBED_SHARE,
+  MIN_SCORED_TOOL_WEIGHT,
   caseIdDigest,
   populationDigests,
   populationDrift,
@@ -1056,6 +1057,8 @@ describe("--prompt-epsilon + gateDecision (queue 3j R1 W1/W3)", () => {
       },
       flips: [],
       improved: 0,
+      notReproduced: { total: 0, bySource: { seed: 0, mined: 0, flywheel: 0 }, hitNow: 0 },
+      scoredToolWeight: 10,
     };
   };
   const input = (o: Partial<GateDecisionInput> = {}): GateDecisionInput => ({
@@ -1219,6 +1222,9 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       promptEpsilon: SCOPE_PROMPT_EPSILON,
       ...o,
     });
+  /** {@link sharedFloorRefusal}'s scored-weight reason. */
+  const weightFloorReason = (weight: string, notReproduced: number) =>
+    `too few reproducible tool_selection references (scored tool_selection weight ${weight}, need >= 30.0; ${notReproduced} not reproduced, not scored)`;
   const allRefs = (r: CaseReferences) =>
     Object.fromEntries(Object.entries(r).flatMap(([cat, m]) => Object.entries(m ?? {}).map(([d, v]) => [`${cat}:${d}`, v])));
 
@@ -1231,11 +1237,17 @@ describe("per-case references (GATE2 2026-12-14)", () => {
 
     const cmp = compareShared(base.references!, runB(), defsB);
     expect(cmp.candidate.compositeScore - cmp.incumbent.compositeScore).toBe(0);
-    expect(cmp.incumbent.compositeScore).toBeCloseTo(80, 10);
-    expect([cmp.active.tool_selection, cmp.shared.tool_selection, cmp.newCases.tool_selection, cmp.gone]).toEqual([5, 4, 1, 1]);
+    // t3 (reference 0) is not reproduced: the scored tool_selection rows are t1, t2, t4
+    expect(cmp.incumbent.compositeScore).toBeCloseTo(92.5, 10);
+    expect([cmp.active.tool_selection, cmp.shared.tool_selection, cmp.newCases.tool_selection, cmp.gone]).toEqual([5, 3, 1, 1]);
+    expect(cmp.notReproduced).toEqual({ total: 1, bySource: { seed: 1, mined: 0, flywheel: 0 }, hitNow: 0 });
+    expect(cmp.scoredToolWeight).toBe(3);
     expect(cmp.newToolSelection).toEqual({ hits: 0, bySource: { seed: 0, mined: 0, flywheel: 1 } });
     expect(cmp.flips).toEqual([]);
-    const d = decide(cmp);
+    // this fixture's scored tool_selection weight (3) is below MIN_SCORED_TOOL_WEIGHT: the
+    // weight floor is its only objection, so the verdict is taken with the floor set aside
+    expect(sharedFloorRefusal(cmp)).toBe(weightFloorReason("3.00", 1));
+    const d = decide(cmp, { floorRefusal: null });
     expect(d.action).toBe("pass");
     expect(d.composite!.delta).toBe(0);
 
@@ -1270,13 +1282,15 @@ describe("per-case references (GATE2 2026-12-14)", () => {
 
   it("sample PASS lines (the swap run)", () => {
     const cmp = compareShared(refA().references!, runB(), defsB);
-    expect([...sharedComparisonLines(cmp), ...verdictLines(decide(cmp))]).toEqual([
-      "  per-case reference: tool_selection shared 4 of 5 probed (definition changed 0, weight changed 0, referenced but not active today 1)",
+    expect([...sharedComparisonLines(cmp), ...verdictLines(decide(cmp, { floorRefusal: null }))]).toEqual([
+      "  per-case reference: tool_selection shared 3 of 5 probed (definition changed 0, weight changed 0, referenced but not active today 1)",
+      "  not reproduced (reference = miss, not scored): 1 (flywheel 0, mined 0, seed 1); hit this run: 0",
       "  shared: scope_prompt 2 of 2 · scope_accuracy 2 of 2 · classification 1 of 1",
       "  new since the reference (scored, not judged): tool_selection 1 (hit 0 of 1; flywheel 1, mined 0, seed 0) · scope_prompt 0 · scope_accuracy 0 · classification 0",
       "  flips reference-hit -> candidate-miss: 0 (tool_selection 0, scope_prompt 0, scope_accuracy 0, classification 0); miss -> hit: 0",
-      "\n  shared-population incumbent 80.00  candidate 80.00  delta +0.00",
-      "  threshold 78.00 (incumbent - epsilon 2)",
+      "\n  shared-population incumbent 92.50  candidate 92.50  delta +0.00",
+      "  composite on 8 scored shared cases (1 not reproduced, not scored)",
+      "  threshold 90.50 (incumbent - epsilon 2)",
       "  scope_prompt incumbent 75.00  candidate 75.00  delta +0.00  floor 65.00 (incumbent - prompt epsilon 10)",
       "\nVERDICT: PASS — no regression beyond tolerance on the shared cases.",
     ]);
@@ -1293,7 +1307,8 @@ describe("per-case references (GATE2 2026-12-14)", () => {
             : r,
     );
     const cmp = compareShared(refA().references!, runC, defsB);
-    const d = decide(cmp);
+    expect(sharedFloorRefusal(cmp)).toBe(weightFloorReason("3.00", 1));
+    const d = decide(cmp, { floorRefusal: null });
     expect(d.action).toBe("fail");
     // a FAIL writes nothing and prints nothing about the baseline (the file is never even read)
     const never = () => {
@@ -1302,16 +1317,17 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(
       adoptionOnPass({ action: d.action, epsilonFlag: false, promptEpsilonFlag: false, experiment: false, keyId: KEY_ID, readFresh: never, next: never }),
     ).toBeNull();
-    expect([...sharedComparisonLines(cmp).slice(3), ...verdictLines(d)]).toEqual([
+    expect([...sharedComparisonLines(cmp).slice(4), ...verdictLines(d)]).toEqual([
       "  flips reference-hit -> candidate-miss: 3 (tool_selection 2, scope_prompt 1, scope_accuracy 0, classification 0); miss -> hit: 0",
       "    t1  tool_selection  seed  reference 1.00 -> now 0.00  called-nothing",
       "    t2  tool_selection  seed  reference 1.00 -> now 0.00  violation",
       "    sc-2  scope_prompt  seed  reference 1.00 -> now 0.00",
       "  (a single flip can be run-to-run noise; the verdict is the shared-population delta)",
-      "\n  shared-population incumbent 80.00  candidate 47.50  delta -32.50",
-      "  threshold 78.00 (incumbent - epsilon 2)",
+      "\n  shared-population incumbent 92.50  candidate 51.67  delta -40.83",
+      "  composite on 8 scored shared cases (1 not reproduced, not scored)",
+      "  threshold 90.50 (incumbent - epsilon 2)",
       "  scope_prompt incumbent 75.00  candidate 25.00  delta -50.00  floor 65.00 (incumbent - prompt epsilon 10)",
-      "\nVERDICT: FAIL — composite 47.50 < threshold 78.00 (incumbent 80.00 - epsilon 2); scope_prompt 25.00 < floor 65.00 (incumbent 75.00 - prompt epsilon 10). Do NOT ship this change.",
+      "\nVERDICT: FAIL — composite 51.67 < threshold 90.50 (incumbent 92.50 - epsilon 2); scope_prompt 25.00 < floor 65.00 (incumbent 75.00 - prompt epsilon 10). Do NOT ship this change.",
     ]);
   });
 
@@ -1319,7 +1335,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     const onlyT1: CaseReferences = { tool_selection: { [caseIdDigest("t1")]: refA().references!.tool_selection![caseIdDigest("t1")] } };
     const cmp = compareShared(onlyT1, runB(), defsB);
     const reason =
-      "the per-case references cover too little of today's population (tool_selection shared 1 of 5 probed (need >= 50%); scope_prompt has no shared case (2 scored today); scope_accuracy has no shared case (2 scored today); classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first)";
+      "the per-case references cover too little of today's population (tool_selection shared 1 of 5 probed (need >= 50%); scope_prompt has no shared case (2 scored today); scope_accuracy has no shared case (2 scored today); classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first); too few reproducible tool_selection references (scored tool_selection weight 1.00, need >= 30.0; 0 not reproduced, not scored)";
     expect(sharedFloorRefusal(cmp)).toBe(reason);
     expect(decide(cmp)).toEqual({ action: "refuse", reasons: [reason] });
   });
@@ -1329,17 +1345,17 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     // classification case redefined: no shared classification row
     const defsCl = caseDefinitions([...seedDefs, D("flywheel-auto-9", "tool_selection", "flywheel"), D("sc-1", "scope_accuracy"), D("sc-2", "scope_accuracy"), { ...D("cl-1", "classification"), expected: { agent_type: "heavy" } }], KEY);
     expect(sharedFloorRefusal(compareShared(refs, runB(), defsCl))).toBe(
-      `the per-case references cover too little of today's population (classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (${CAPTURE_TREE_NOTE})`,
+      `the per-case references cover too little of today's population (classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (${CAPTURE_TREE_NOTE}); ${weightFloorReason("3.00", 1)}`,
     );
-    // 2 of 4 probed shared = exactly half: allowed; 1 of 4: refused
+    // 2 of 4 probed shared = exactly half: allowed (only the scored-weight floor of this small fixture remains); 1 of 4: refused
     const two: CaseReferences = { ...refs, tool_selection: { [caseIdDigest("t1")]: refs.tool_selection![caseIdDigest("t1")], [caseIdDigest("t2")]: refs.tool_selection![caseIdDigest("t2")] } };
     const runFour = runB().filter((r) => r.caseId !== "flywheel-auto-9");
-    expect(sharedFloorRefusal(compareShared(two, runFour, defsB))).toBeNull();
+    expect(sharedFloorRefusal(compareShared(two, runFour, defsB))).toBe(weightFloorReason("2.00", 0));
     const one: CaseReferences = { ...refs, tool_selection: { [caseIdDigest("t1")]: refs.tool_selection![caseIdDigest("t1")] } };
     expect(sharedFloorRefusal(compareShared(one, runFour, defsB))).toMatch(/tool_selection shared 1 of 4 probed/);
     // a part with no rows today on either side is no problem (scope_prompt absent: the free pass)
     const noPrompt = runB().filter((r) => r.category !== "scope_prompt");
-    expect(sharedFloorRefusal(compareShared(refs, noPrompt, defsB))).toBeNull();
+    expect(sharedFloorRefusal(compareShared(refs, noPrompt, defsB))).toBe(weightFloorReason("3.00", 1));
   });
 
   it("the free pre-spend check applies the floor with the case definitions", async () => {
@@ -1350,7 +1366,10 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     });
     // the free pass makes no classifier call: no scope_prompt rows
     const freeRows = runB().filter((r) => r.category !== "scope_prompt");
-    expect(await preSpendPopulationRefusal(base, free(freeRows), defsB)).toBeNull();
+    expect(await preSpendPopulationRefusal(base, free(freeRows), defsB)).toBe(weightFloorReason("3.00", 1));
+    // weight 10 on each tool_selection row: the scored t1, t2, t4 reach 30.0
+    const heavyRows = freeRows.map((r) => (r.category === "tool_selection" ? { ...r, weight: 10 } : r));
+    expect(await preSpendPopulationRefusal(base, free(heavyRows), defsB)).toBeNull();
     const onlyT1 = { ...base, references: { tool_selection: { [caseIdDigest("t1")]: base.references!.tool_selection![caseIdDigest("t1")] } } };
     expect(await preSpendPopulationRefusal(onlyT1, free(freeRows), defsB)).toMatch(/cover too little/);
   });
@@ -1364,7 +1383,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     const freeRows = runB().filter((r) => r.category !== "scope_prompt");
     const noPromptRefs = { ...base, references: { ...base.references!, scope_prompt: undefined } };
     expect(await preSpendPopulationRefusal(noPromptRefs, free(freeRows), defsB)).toBe(
-      `the per-case references cover too little of today's population (scope_prompt has no shared case (2 scored today)); add references for the new cases first: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`,
+      `the per-case references cover too little of today's population (scope_prompt has no shared case (2 scored today)); add references for the new cases first: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE}); ${weightFloorReason("3.00", 1)}`,
     );
     // the stand-in rows are counted, never added to the free result
     expect(freeRows.some((r) => r.category === "scope_prompt")).toBe(false);
@@ -1384,7 +1403,8 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     const defsT2 = caseDefinitions([...seedDefs.filter((x) => x.case_id !== "t2"), D("t2", "tool_selection", "seed", ["another_tool"]), D("flywheel-auto-9", "tool_selection", "flywheel"), ...otherDefs], KEY);
     const runT2 =runB().map((r) => (r.caseId === "t2" ? miss("t2") : r));
     const cmp = compareShared(base.references!, runT2, defsT2);
-    expect([cmp.shared.tool_selection, cmp.changed.tool_selection]).toEqual([3, 1]);
+    // t3 (reference 0) is not reproduced; t2 is changed; t1, t4 are scored
+    expect([cmp.shared.tool_selection, cmp.changed.tool_selection, cmp.notReproduced.total]).toEqual([2, 1, 1]);
     expect(cmp.flips).toEqual([]);
     expect(cmp.candidate.compositeScore - cmp.incumbent.compositeScore).toBe(0);
     const w = write({ prior: base, perCase: runT2, defs: defsT2, probedIds: probed(runT2) });
@@ -1423,8 +1443,12 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(w.baseline.references!.tool_selection![caseIdDigest("t3")].score).toBe(0);
     expect(w.baseline.references!.tool_selection![caseIdDigest("x-err")]).toBeUndefined();
     expect([w.added, w.rereferenced, w.kept]).toEqual([0, 0, 10]);
-    // a better score is counted, not a flip
-    expect(compareShared(base.references!, better, defsA).improved).toBe(1);
+    // t3's reference is 0: its hit is shown as not reproduced, never counted as an improvement
+    const cmp = compareShared(base.references!, better, defsA);
+    expect([cmp.improved, cmp.notReproduced.hitNow]).toEqual([0, 1]);
+    // a better score on a scored row is counted, not a flip
+    const betterScope = runA().map((r) => (r.caseId === "sc-2" && r.category === "scope_accuracy" ? row("sc-2", "scope_accuracy", 1) : r));
+    expect(compareShared(base.references!, betterScope, defsA).improved).toBe(1);
   });
 
   it("reset rebuilds every reference from the run and reports what it discarded; append onto a format-1 prior is a first full capture", () => {
@@ -1602,6 +1626,123 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(by("sc-1", "scope_prompt").reference).toEqual({ status: "shared", score: 0.5, flip: false });
     expect(by("t9")).toEqual(excluded);
     expect(percaseReferenceRows(runC, undefined, defsB)).toEqual(runC);
+  });
+
+  it("C: per-case file rows carry notReproduced exactly on the shared tool_selection rows whose reference is 0", () => {
+    const refs = refA().references!;
+    // t3 (reference 0) hits today; flywheel-auto-9 (no reference) misses
+    const runH = runB().map((r) => (r.caseId === "t3" ? hit("t3") : r));
+    const out = percaseReferenceRows(runH, refs, defsB);
+    expect(out.find((r) => r.caseId === "t3")!.reference).toEqual({ status: "shared", score: 0, flip: false, notReproduced: true });
+    expect(out.filter((r) => r.reference?.notReproduced).map((r) => r.caseId)).toEqual(["t3"]);
+    // the markers are exactly the rows compareShared leaves unscored
+    expect(compareShared(refs, runH, defsB).notReproduced.total).toBe(1);
+  });
+
+  describe("C: tool_selection references of 0 are not reproduced and not scored", () => {
+    const defsC = caseDefinitions(
+      [
+        D("p-1", "tool_selection"),
+        D("p-half", "tool_selection"),
+        D("s-0", "tool_selection"),
+        D("m-0", "tool_selection", "mined"),
+        D("flywheel-auto-0", "tool_selection", "flywheel"),
+      ],
+      KEY,
+    );
+    const refsOf = (perCase: CaseScore[], defs: ReadonlyMap<string, CaseDefinition>) =>
+      nextBaseline({ prior: {}, mode: "append", perCase, defs, probedIds: probed(perCase), excludedIds: [], scopePromptIds: [], keyId: KEY_ID, capturedAt: "2026-12-17T00:00:00.000Z", model: "m", classifierPromptSha256: "x", classifierJevEnabled: false }).baseline.references!;
+    /** References 1 (weight 2), 0.5 (weight 1) and three of 0, one per source. */
+    const refsC = refsOf(
+      [hit("p-1", 2), row("p-half", "tool_selection", 0.5), miss("s-0"), miss("m-0"), miss("flywheel-auto-0")],
+      defsC,
+    );
+    /** Today: p-1 hits, p-half misses (a flip below 0.5), m-0 as given, the other zeros miss. */
+    const runToday = (m0: CaseScore) => [hit("p-1", 2), miss("p-half"), miss("s-0"), m0, miss("flywheel-auto-0")];
+
+    it("only the 1 and the 0.5 are scored; composites equal the hand computation; per-source counts", () => {
+      const cmp = compareShared(refsC, runToday(miss("m-0")), defsC);
+      // tool_selection carries 0.5 of the composite (no other part has rows)
+      expect(cmp.incumbent.compositeScore).toBeCloseTo(((1 * 2 + 0.5 * 1) / 3) * 100 * 0.5, 10);
+      expect(cmp.candidate.compositeScore).toBeCloseTo(((1 * 2 + 0 * 1) / 3) * 100 * 0.5, 10);
+      expect([cmp.active.tool_selection, cmp.shared.tool_selection, cmp.scoredToolWeight]).toEqual([5, 2, 3]);
+      expect(cmp.notReproduced).toEqual({ total: 3, bySource: { seed: 1, mined: 1, flywheel: 1 }, hitNow: 0 });
+      expect(cmp.flips.map((f) => [f.caseId, f.reference, f.candidate])).toEqual([["p-half", 0.5, 0]]);
+      expect(cmp.improved).toBe(0);
+    });
+
+    it("a 0-reference case that hits now changes neither composite, nor flips, nor improvements; it is counted as a hit this run", () => {
+      const missed = compareShared(refsC, runToday(miss("m-0")), defsC);
+      const hitNow = compareShared(refsC, runToday(hit("m-0")), defsC);
+      expect(hitNow.candidate).toEqual(missed.candidate);
+      expect(hitNow.incumbent).toEqual(missed.incumbent);
+      expect(hitNow.flips).toEqual(missed.flips);
+      expect([hitNow.improved, hitNow.notReproduced.hitNow]).toEqual([0, 1]);
+      // an errored row is never a hit
+      expect(compareShared(refsC, runToday(hit("m-0", 1)).map((r) => (r.caseId === "m-0" ? { ...r, details: { ...r.details, error: "TypeError" } } : r)), defsC).notReproduced.hitNow).toBe(0);
+    });
+
+    it("the compare prints the not-reproduced line with 0 such cases and with some", () => {
+      const some = sharedComparisonLines(compareShared(refsC, runToday(hit("m-0")), defsC));
+      expect(some[1]).toBe("  not reproduced (reference = miss, not scored): 3 (flywheel 1, mined 1, seed 1); hit this run: 1");
+      const noZeros = refsOf([hit("p-1", 2), row("p-half", "tool_selection", 0.5)], defsC);
+      const none = sharedComparisonLines(compareShared(noZeros, [hit("p-1", 2), miss("p-half")], defsC));
+      expect(none[1]).toBe("  not reproduced (reference = miss, not scored): 0 (flywheel 0, mined 0, seed 0); hit this run: 0");
+    });
+
+    it("the verdict names the scored shared cases and the not-reproduced ones; the decision is the composite rule", () => {
+      const cmp = compareShared(refsC, runToday(hit("m-0")), defsC);
+      const d = decide(cmp, { floorRefusal: null });
+      expect(d.scored).toEqual({ shared: 2, notReproduced: 3 });
+      // 33.33 < 41.67 - 2: FAIL on the scored cases alone
+      expect(d.action).toBe("fail");
+      expect(verdictLines(d)[1]).toBe("  composite on 2 scored shared cases (3 not reproduced, not scored)");
+    });
+
+    it("the probed-share floor counts not-reproduced cases as accounted for: 62 of 160 references at 0 (plus 40 new cases) do not trip it", () => {
+      const ids = Array.from({ length: 200 }, (_, n) => `c-${String(n).padStart(3, "0")}`);
+      const defs = caseDefinitions(ids.map((id) => D(id, "tool_selection")), KEY);
+      // 160 referenced: the first 62 as a miss, the next 98 as a hit; the last 40 are new
+      const refRun = ids.slice(0, 160).map((id, n) => (n < 62 ? miss(id) : hit(id)));
+      const refs = refsOf(refRun, defs);
+      const cmp = compareShared(refs, ids.map((id) => hit(id)), defs);
+      expect([cmp.active.tool_selection, cmp.shared.tool_selection, cmp.notReproduced.total, cmp.newCases.tool_selection]).toEqual([200, 98, 62, 40]);
+      // scored alone: 98 of 200 (< 50 %); scored + not reproduced: 160 of 200
+      expect(cmp.shared.tool_selection).toBeLessThan(MIN_PROBED_SHARE * 200);
+      expect(sharedFloorRefusal(cmp)).toBeNull();
+    });
+
+    it("the scored-weight floor: 29.9 refuses with no verdict, 30.0 passes; not-reproduced weight never counts", () => {
+      expect(MIN_SCORED_TOOL_WEIGHT).toBe(30);
+      const defs = caseDefinitions([D("a", "tool_selection"), D("z", "tool_selection")], KEY);
+      const refs = refsOf([hit("a", 30), miss("z", 5)], defs);
+      const at = (w: number) => compareShared(refs, [hit("a", w), hit("z", 5)], defs);
+      expect(at(29.9).scoredToolWeight).toBe(29.9);
+      expect(sharedFloorRefusal(at(29.9))).toBe(weightFloorReason("29.90", 1));
+      expect(decide(at(29.9))).toEqual({ action: "refuse", reasons: [weightFloorReason("29.90", 1)] });
+      expect(sharedFloorRefusal(at(30))).toBeNull();
+      expect(decide(at(30)).action).toBe("pass");
+    });
+
+    it("the scored-weight floor passes a summed 30.0: 25 rows of weight 1.2 and 150 rows of weight 0.2", () => {
+      const sumOf = (n: number, w: number) => {
+        const ids = Array.from({ length: n }, (_, k) => `w-${String(k).padStart(3, "0")}`);
+        const defs = caseDefinitions(ids.map((id) => D(id, "tool_selection")), KEY);
+        const refs = refsOf(ids.map((id) => hit(id, w)), defs);
+        return compareShared(refs, ids.map((id) => hit(id, w)), defs);
+      };
+      const a = sumOf(25, 1.2);
+      // the float sum lands just below 30
+      expect(a.scoredToolWeight).toBeLessThan(30);
+      expect(sharedFloorRefusal(a)).toBeNull();
+      expect(sharedFloorRefusal(sumOf(150, 0.2))).toBeNull();
+    });
+
+    it("the scored-weight floor refuses a weight that is not a number, and prints a refused weight rounded down", () => {
+      const cmp = compareShared(refsC, runToday(miss("m-0")), defsC);
+      expect(sharedFloorRefusal({ ...cmp, scoredToolWeight: Number.NaN })).toBe(weightFloorReason("NaN", 3));
+      expect(sharedFloorRefusal({ ...cmp, scoredToolWeight: 29.996 })).toBe(weightFloorReason("29.99", 3));
+    });
   });
 
   it("F5 adoptionOnPass: only a default compare's PASS writes; a FAIL, a refusal, a capture, an epsilon flag, a prompt-epsilon flag or an experiment writes nothing", () => {
@@ -1783,7 +1924,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     const refs = refA().references!;
     const otherKey = caseDefinitions([...seedDefs, D("m-easy", "tool_selection", "mined"), ...otherDefs], KEY2);
     const cmp = compareShared(refs, runA(), otherKey);
-    expect([cmp.shared.tool_selection, cmp.newCases.tool_selection, cmp.gone]).toEqual([4, 1, 1]);
+    expect([cmp.shared.tool_selection, cmp.notReproduced.total, cmp.newCases.tool_selection, cmp.gone]).toEqual([3, 1, 1, 1]);
     expect(localKeyPlan({ mode: "compare", baseline: refA(), key: { state: "absent" } })).toEqual({
       action: "refuse",
       reason: LOCAL_KEY_LOST,
@@ -1883,7 +2024,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(scopePromptDrift(b, ["sc-1", "sc-2"], defsAll)).toEqual({ newSinceBaseline: 0, goneSinceBaseline: 1 });
     // gone: m-easy (retired) and m-sc's two rows; flywheel-auto-9 is matched through its keyed id
     const cmp = compareShared(b.references!, runB(), defsB);
-    expect([cmp.gone, cmp.shared.tool_selection, cmp.newCases.tool_selection]).toEqual([3, 5, 0]);
+    expect([cmp.gone, cmp.shared.tool_selection, cmp.notReproduced.total, cmp.newCases.tool_selection]).toEqual([3, 3, 2, 0]);
   });
 
   it("K2: every category's reference map is written with its keys sorted (and categories in a fixed order) — the file order never follows case-id order", () => {
