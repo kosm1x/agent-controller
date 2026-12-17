@@ -362,6 +362,26 @@ export const CAPTURE_TREE_NOTE =
 export const SECOND_HIT_REMEDY = `run ${CAPTURE_COMMAND} once more (${CAPTURE_TREE_NOTE}): a tool_selection reference of 0 becomes 1 only when its case hits in two consecutive recorded runs`;
 
 /**
+ * A capture flag (`--update-baseline` appends, `--reset-baseline` rebuilds)
+ * without `--run`: refused (exit 2, before the snapshot) naming the flag and
+ * the command to run instead, since a run without `--run` is DRY and writes
+ * no reference. Null = no capture flag, or `--run` was given.
+ */
+export function captureWithoutRunRefusal(
+  a: Pick<EvalGateArgs, "run" | "updateBaseline" | "resetBaseline">,
+): string | null {
+  if (a.run || (!a.updateBaseline && !a.resetBaseline)) return null;
+  const dry = "without --run the gate makes a DRY run (exit 3) and writes no reference";
+  const reset = "npm run eval:gate -- --run --reset-baseline";
+  if (a.updateBaseline && a.resetBaseline) {
+    return `--update-baseline and --reset-baseline need --run (and never go together): ${dry}; run ${CAPTURE_COMMAND} to append, or ${reset} to rebuild every reference (${CAPTURE_TREE_NOTE})`;
+  }
+  return a.updateBaseline
+    ? `--update-baseline needs --run: ${dry}; run ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`
+    : `--reset-baseline needs --run: ${dry}; run ${reset} (${CAPTURE_TREE_NOTE})`;
+}
+
+/**
  * How a refusal names an unreadable baseline: the error's name, and for a
  * malformed format-2 file the shape detail too ({@link referencesShapeError};
  * it quotes only the public file's own keys).
@@ -1375,7 +1395,7 @@ export function sharedFloorRefusal(cmp: SharedComparison): string | null {
     // Rounded down, so a refused weight never prints as the floor.
     const shown = (Math.floor(weight * 100 + 1e-9) / 100).toFixed(2);
     reasons.push(
-      `too few reproducible tool_selection references (scored tool_selection weight ${shown}, need >= ${MIN_SCORED_TOOL_WEIGHT.toFixed(1)}; ${cmp.notReproduced.total} not reproduced, not scored)${cmp.notReproduced.total > 0 ? `; ${SECOND_HIT_REMEDY}` : ""}`,
+      `too few reproducible tool_selection references (scored tool_selection weight ${shown}, need >= ${MIN_SCORED_TOOL_WEIGHT.toFixed(1)}; ${cmp.notReproduced.total} not reproduced, not scored)${cmp.notReproduced.total > 0 ? `; ${SECOND_HIT_REMEDY}; then run the compare again` : ""}`,
     );
   }
   return reasons.length > 0 ? reasons.join("; ") : null;
@@ -1918,16 +1938,35 @@ export function percaseOutputRows<T extends { details: Record<string, unknown> }
  */
 export function percaseOutRefusal(
   file: string,
-  deps: {
-    repoRoot: string;
-    /** fs.realpathSync — throws when the path does not exist. */
-    realpath: (p: string) => string;
-    /** fs.lstatSync(p).isSymbolicLink(), false when absent. */
-    isSymlink: (p: string) => boolean;
-    /** `git check-ignore -q <dir>` succeeded. */
-    isGitIgnored: (dir: string) => boolean;
-  },
+  deps: PathCheckDeps,
 ): string | null {
+  return pathCheck(file, deps)?.reason ?? null;
+}
+
+/** The injected I/O of {@link percaseOutRefusal} and {@link pathCheck}. */
+export interface PathCheckDeps {
+  repoRoot: string;
+  /** fs.realpathSync — throws when the path does not exist. */
+  realpath: (p: string) => string;
+  /** fs.lstatSync(p).isSymbolicLink(), false when absent. */
+  isSymlink: (p: string) => boolean;
+  /** `git check-ignore -q <dir>` succeeded. */
+  isGitIgnored: (dir: string) => boolean;
+}
+
+/**
+ * {@link percaseOutRefusal}'s check with what its refusal is about, in this
+ * order: `"missing"` when the repo's `data/` or the path's folder does not
+ * resolve and that folder is not a link (a dangling folder link is
+ * `"folder"`); `"folder"` when the folder resolves outside `data/`; `"file"`
+ * when the folder exists inside `data/` and the entry at the path itself is
+ * a link; `"folder"` when the folder is not git-ignored (tested after the
+ * link, so a link in such a folder is `"file"`). Null = allowed.
+ */
+export function pathCheck(
+  file: string,
+  deps: PathCheckDeps,
+): { reason: string; about: "file" | "folder" | "missing" } | null {
   const abs = resolvePath(deps.repoRoot, file);
   let dataReal: string;
   let dirReal: string;
@@ -1935,17 +1974,59 @@ export function percaseOutRefusal(
     dataReal = deps.realpath(joinPath(deps.repoRoot, "data"));
     dirReal = deps.realpath(dirnamePath(abs));
   } catch {
-    return `parent directory of ${abs} (or the repo's data/) does not exist`;
+    return {
+      reason: `parent directory of ${abs} (or the repo's data/) does not exist`,
+      about: deps.isSymlink(dirnamePath(abs)) ? "folder" : "missing",
+    };
   }
   const rel = relativePath(dataReal, dirReal);
   if (rel === ".." || rel.startsWith("../") || isAbsolutePath(rel)) {
-    return `${abs} is outside the repo's data/ directory`;
+    return { reason: `${abs} is outside the repo's data/ directory`, about: "folder" };
   }
-  if (deps.isSymlink(abs)) return `${abs} is a symlink`;
+  if (deps.isSymlink(abs)) return { reason: `${abs} is a symlink`, about: "file" };
   if (!deps.isGitIgnored(dirReal)) {
-    return `${dirReal} is not gitignored`;
+    return { reason: `${dirReal} is not gitignored`, about: "folder" };
   }
   return null;
+}
+
+/** The files `--percase-out` never writes: the local key and the streak record (repository-relative). */
+export const PERCASE_RESERVED_PATHS = [LOCAL_KEY_PATH, STREAK_RECORD_PATH] as const;
+
+/**
+ * The per-case write never empties a file that is a reserved file
+ * ({@link PERCASE_RESERVED_PATHS}) under any name: `target` is the `fstat` of
+ * the per-case file opened without truncation (or a `stat` of an existing
+ * one before the spend), `reserved` the device and inode of each reserved
+ * file that exists. Refused when it is the same file as one of them, or has
+ * more than one hard link. Null = may be truncated and written.
+ */
+export function percaseTargetRefusal(
+  target: { dev: number; ino: number; nlink: number },
+  reserved: Array<{ dev: number; ino: number }>,
+): string | null {
+  if (reserved.some((r) => r.dev === target.dev && r.ino === target.ino)) {
+    return "it is the same file as a reserved path";
+  }
+  if (target.nlink > 1) {
+    return `it has ${target.nlink} hard links; the per-case output is written only to a file with one`;
+  }
+  return null;
+}
+
+/**
+ * `--percase-out` never names the local key ({@link LOCAL_KEY_PATH}) or the
+ * streak record ({@link STREAK_RECORD_PATH}): the path, resolved against the
+ * repository root like both of those (dot segments, a leading `./`, an
+ * absolute spelling and a trailing slash resolve to the same path), is
+ * compared with theirs. Paths only, no file-system call. Null = allowed.
+ */
+export function percaseOutReservedRefusal(file: string, repoRoot: string): string | null {
+  const abs = resolvePath(repoRoot, file);
+  const reserved = PERCASE_RESERVED_PATHS.map((p) => resolvePath(repoRoot, p));
+  return reserved.includes(abs)
+    ? `${abs} is a reserved path; leave --percase-out out for the default data/eval-gate/percase-<UTC yyyymmddThhmmss>.json, or name another file`
+    : null;
 }
 
 /** The file-system calls of {@link writePrivateFile} (node:fs's, injected so the writer is tested). */

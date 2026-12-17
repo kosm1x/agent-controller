@@ -10,6 +10,7 @@ import {
   closeSync,
   constants as fsConstants,
   fchmodSync,
+  fstatSync,
   fsyncSync,
   linkSync,
   mkdirSync,
@@ -37,6 +38,11 @@ import {
   SCORING_VERSION,
   scoringVersionMismatch,
   percaseOutRefusal,
+  percaseOutReservedRefusal,
+  percaseTargetRefusal,
+  PERCASE_RESERVED_PATHS,
+  pathCheck,
+  captureWithoutRunRefusal,
   parseEvalGateArgs,
   preSpendRefusal,
   baselineCaptureRefusal,
@@ -337,6 +343,167 @@ describe("percaseOutRefusal (--percase-out)", () => {
 
   it("refuses a missing parent directory", () => {
     expect(percaseOutRefusal("data/nope/p.json", deps)).toMatch(/does not exist/);
+  });
+
+  it("pathCheck: the same reasons as percaseOutRefusal; a link at the path itself (its folder allowed) is about the file", () => {
+    for (const p of ["data/out/p.json", "data/out/link.json", "data/escape/p.json", "data/tracked/p.json", "data/nope/p.json", "src/p.json"]) {
+      expect(pathCheck(p, deps)?.reason ?? null).toBe(percaseOutRefusal(p, deps));
+    }
+    expect(pathCheck("data/out/p.json", deps)).toBeNull();
+    expect(pathCheck("data/out/link.json", deps)).toEqual({ reason: `${join(repo, "data", "out", "link.json")} is a symlink`, about: "file" });
+  });
+
+  it("pathCheck: a folder that leaves data/ (a link at its path too), is not ignored, or is a dangling link is about the folder", () => {
+    symlinkSync(join(repo, "outside", "g.json"), join(repo, "outside", "l.json"));
+    expect(pathCheck("data/escape/p.json", deps)?.about).toBe("folder");
+    // a link at the path behind a folder that leaves data/: still the folder (nothing is removed through it)
+    expect(pathCheck("data/escape/l.json", deps)).toEqual({ reason: `${join(repo, "data", "escape", "l.json")} is outside the repo's data/ directory`, about: "folder" });
+    expect(pathCheck("src/p.json", deps)?.about).toBe("folder");
+    expect(pathCheck("data/tracked/p.json", deps)?.about).toBe("folder");
+    // a folder that is a link to nothing: the folder, with the missing-folder reason
+    symlinkSync(join(repo, "nowhere"), join(repo, "data", "dangling"));
+    expect(pathCheck("data/dangling/p.json", deps)).toEqual({
+      reason: `parent directory of ${join(repo, "data", "dangling", "p.json")} (or the repo's data/) does not exist`,
+      about: "folder",
+    });
+  });
+
+  it("pathCheck: a missing folder is its own case, with the same reason as percaseOutRefusal", () => {
+    expect(pathCheck("data/nope/p.json", deps)).toEqual({
+      reason: `parent directory of ${join(repo, "data", "nope", "p.json")} (or the repo's data/) does not exist`,
+      about: "missing",
+    });
+    expect(percaseOutRefusal("data/nope/p.json", deps)).toBe(pathCheck("data/nope/p.json", deps)!.reason);
+  });
+
+  it("pathCheck: a link at the path in a folder git does not ignore gives the link reason, about the file", () => {
+    symlinkSync(join(repo, "outside", "f.json"), join(repo, "data", "tracked", "link.json"));
+    expect(pathCheck("data/tracked/link.json", deps)).toEqual({ reason: `${join(repo, "data", "tracked", "link.json")} is a symlink`, about: "file" });
+  });
+});
+
+describe("percaseOutReservedRefusal (the per-case output never names the local key or the streak record)", () => {
+  const repo = "/repo/mc";
+  const reason = (abs: string) =>
+    `${abs} is a reserved path; leave --percase-out out for the default data/eval-gate/percase-<UTC yyyymmddThhmmss>.json, or name another file`;
+
+  it("the local key's path in every spelling", () => {
+    const abs = `${repo}/data/eval-gate/definition-key`;
+    for (const p of [
+      LOCAL_KEY_PATH,
+      "data/./eval-gate/../eval-gate/definition-key",
+      "./data/eval-gate/definition-key",
+      abs,
+      "data/eval-gate/definition-key/",
+    ]) {
+      expect(percaseOutReservedRefusal(p, repo)).toBe(reason(abs));
+    }
+  });
+
+  it("the streak record's path in every spelling", () => {
+    const abs = `${repo}/data/eval-gate/streaks.json`;
+    for (const p of [
+      STREAK_RECORD_PATH,
+      "data/eval-gate/./../eval-gate/streaks.json",
+      "./data/eval-gate/streaks.json",
+      abs,
+      "data/eval-gate/streaks.json/",
+    ]) {
+      expect(percaseOutReservedRefusal(p, repo)).toBe(reason(abs));
+    }
+  });
+
+  it("a sibling file in the same folder and the default per-case path are allowed", () => {
+    expect(percaseOutReservedRefusal("data/eval-gate/percase-x.json", repo)).toBeNull();
+    expect(percaseOutReservedRefusal("data/eval-gate/definition-key.old", repo)).toBeNull();
+    expect(percaseOutReservedRefusal("data/eval-gate/streaks.json.bak", repo)).toBeNull();
+    // another letter case names another file
+    expect(percaseOutReservedRefusal("data/eval-gate/Definition-Key", repo)).toBeNull();
+    expect(percaseOutReservedRefusal("data/eval-gate/Streaks.json", repo)).toBeNull();
+    expect(percaseOutReservedRefusal(defaultPercasePath(new Date("2026-12-17T10:11:12Z")), repo)).toBeNull();
+  });
+});
+
+describe("percaseTargetRefusal (the per-case write never empties the local key or the streak record under any name)", () => {
+  const SAME = "it is the same file as a reserved path";
+  const TWO_LINKS = "it has 2 hard links; the per-case output is written only to a file with one";
+  const key = { dev: 1, ino: 10 };
+  const rec = { dev: 1, ino: 20 };
+
+  it("the same file as the key or the record, or a file with more than one hard link, is refused; an ordinary file is not", () => {
+    expect(percaseTargetRefusal({ dev: 1, ino: 10, nlink: 1 }, [key, rec])).toBe(SAME);
+    expect(percaseTargetRefusal({ dev: 1, ino: 20, nlink: 1 }, [key, rec])).toBe(SAME);
+    expect(percaseTargetRefusal({ dev: 1, ino: 30, nlink: 2 }, [key, rec])).toBe(TWO_LINKS);
+    expect(percaseTargetRefusal({ dev: 1, ino: 30, nlink: 1 }, [key, rec])).toBeNull();
+    // the same inode on another device is another file
+    expect(percaseTargetRefusal({ dev: 2, ino: 10, nlink: 1 }, [key, rec])).toBeNull();
+    // no reserved file exists
+    expect(percaseTargetRefusal({ dev: 1, ino: 10, nlink: 1 }, [])).toBeNull();
+    expect(PERCASE_RESERVED_PATHS).toEqual([LOCAL_KEY_PATH, STREAK_RECORD_PATH]);
+  });
+
+  it("real files opened as the per-case write opens them (no truncation): the key under a linked folder name or a second hard link is refused and its bytes are unchanged", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "gate-same-file-")));
+    try {
+      mkdirSync(join(root, "data", "eval-gate"), { recursive: true });
+      mkdirSync(join(root, "data", "out"));
+      const keyPath = join(root, LOCAL_KEY_PATH);
+      writeFileSync(keyPath, "k\n", { mode: 0o600 });
+      symlinkSync(join(root, "data", "eval-gate"), join(root, "data", "alias"));
+      linkSync(keyPath, join(root, "data", "out", "key-again.json"));
+      writeFileSync(join(root, "data", "out", "a.json"), "a\n");
+      linkSync(join(root, "data", "out", "a.json"), join(root, "data", "out", "b.json"));
+      // the record does not exist: only the key is in the list
+      const ids = PERCASE_RESERVED_PATHS.flatMap((p) => {
+        const s = statSync(join(root, p), { throwIfNoEntry: false });
+        return s ? [{ dev: s.dev, ino: s.ino }] : [];
+      });
+      expect(ids).toHaveLength(1);
+      const flags = fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW;
+      const decide = (rel: string) => {
+        const fd = openSync(join(root, rel), flags, 0o600);
+        try {
+          return percaseTargetRefusal(fstatSync(fd), ids);
+        } finally {
+          closeSync(fd);
+        }
+      };
+      expect(decide("data/alias/definition-key")).toBe(SAME);
+      expect(decide("data/out/key-again.json")).toBe(SAME);
+      expect(decide("data/out/b.json")).toBe(TWO_LINKS);
+      expect(readFileSync(keyPath, "utf8")).toBe("k\n");
+      expect(readFileSync(join(root, "data", "out", "a.json"), "utf8")).toBe("a\n");
+      // a new per-case file, and an existing one with one name, may be written
+      expect(decide("data/out/p.json")).toBeNull();
+      expect(decide("data/out/p.json")).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("captureWithoutRunRefusal (a capture flag needs --run)", () => {
+  const dry = "without --run the gate makes a DRY run (exit 3) and writes no reference";
+  const reset = "npm run eval:gate -- --run --reset-baseline";
+
+  it("--update-baseline alone, --reset-baseline alone and both alone are refused naming the flag and the command to run", () => {
+    expect(captureWithoutRunRefusal({ run: false, updateBaseline: true })).toBe(
+      `--update-baseline needs --run: ${dry}; run ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`,
+    );
+    expect(captureWithoutRunRefusal({ run: false, updateBaseline: false, resetBaseline: true })).toBe(
+      `--reset-baseline needs --run: ${dry}; run ${reset} (${CAPTURE_TREE_NOTE})`,
+    );
+    expect(captureWithoutRunRefusal({ run: false, updateBaseline: true, resetBaseline: true })).toBe(
+      `--update-baseline and --reset-baseline need --run (and never go together): ${dry}; run ${CAPTURE_COMMAND} to append, or ${reset} to rebuild every reference (${CAPTURE_TREE_NOTE})`,
+    );
+  });
+
+  it("with --run, or with neither capture flag, it is null", () => {
+    expect(captureWithoutRunRefusal({ run: true, updateBaseline: true })).toBeNull();
+    expect(captureWithoutRunRefusal({ run: true, updateBaseline: false, resetBaseline: true })).toBeNull();
+    expect(captureWithoutRunRefusal({ run: true, updateBaseline: true, resetBaseline: true })).toBeNull();
+    expect(captureWithoutRunRefusal({ run: false, updateBaseline: false })).toBeNull();
+    expect(captureWithoutRunRefusal({ run: false, updateBaseline: false, resetBaseline: false })).toBeNull();
   });
 });
 
@@ -1262,7 +1429,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     });
   /** {@link sharedFloorRefusal}'s scored-weight reason. */
   const weightFloorReason = (weight: string, notReproduced: number) =>
-    `too few reproducible tool_selection references (scored tool_selection weight ${weight}, need >= 30.0; ${notReproduced} not reproduced, not scored)${notReproduced > 0 ? `; ${SECOND_HIT_REMEDY}` : ""}`;
+    `too few reproducible tool_selection references (scored tool_selection weight ${weight}, need >= 30.0; ${notReproduced} not reproduced, not scored)${notReproduced > 0 ? `; ${SECOND_HIT_REMEDY}; then run the compare again` : ""}`;
   const allRefs = (r: CaseReferences) =>
     Object.fromEntries(Object.entries(r).flatMap(([cat, m]) => Object.entries(m ?? {}).map(([d, v]) => [`${cat}:${d}`, v])));
 
@@ -2383,7 +2550,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
 
       // a default compare: refused before the spend by the scored-weight floor, with the way out
       expect(await preSpendPopulationRefusal(reset.baseline, freeRun, defs)).toBe(
-        "too few reproducible tool_selection references (scored tool_selection weight 0.00, need >= 30.0; 40 not reproduced, not scored); run npm run eval:gate -- --run --update-baseline once more (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first): a tool_selection reference of 0 becomes 1 only when its case hits in two consecutive recorded runs",
+        "too few reproducible tool_selection references (scored tool_selection weight 0.00, need >= 30.0; 40 not reproduced, not scored); run npm run eval:gate -- --run --update-baseline once more (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first): a tool_selection reference of 0 becomes 1 only when its case hits in two consecutive recorded runs; then run the compare again",
       );
 
       // the way out, --run --update-baseline: the pre-spend baseline check lets it through, and the
@@ -2431,7 +2598,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       const withOne = compareShared(b2.references!, [...ids, "t3"].map((id) => hit(id)), defsA);
       expect(withOne.notReproduced.total).toBe(1);
       expect(sharedFloorRefusal(withOne)).toBe(
-        `too few reproducible tool_selection references (scored tool_selection weight 3.00, need >= 30.0; 1 not reproduced, not scored); ${SECOND_HIT_REMEDY}`,
+        `too few reproducible tool_selection references (scored tool_selection weight 3.00, need >= 30.0; 1 not reproduced, not scored); ${SECOND_HIT_REMEDY}; then run the compare again`,
       );
     });
 
@@ -2680,7 +2847,7 @@ describe("writePrivateFile (the one writer of the local key and the streak recor
     expect(readdirSync(d)).not.toContain("fresh-key");
   });
 
-  it("a regular file already at the temp name: the call fails with EEXIST and nothing is written to that file", () => {
+  it("a regular file already at the temp name: the call fails with EEXIST, nothing is written to that file, and the file at the temp name is removed", () => {
     for (const [name, mode] of [["definition-key", "create-only"], ["streaks.json", "replace"]] as const) {
       const d = fresh();
       const target = join(d, name);

@@ -198,6 +198,7 @@
  *   npm run eval:gate -- --run --update-baseline   # append references for cases that have none
  *   npm run eval:gate -- --run --reset-baseline    # rebuild every reference from this run
  *       # (alone with --run: refuses --update-baseline, the epsilon flags and experiments)
+ *   # --update-baseline or --reset-baseline without --run exits 2 before the snapshot (DRY writes nothing)
  *   npm run eval:gate -- --run --epsilon=1.0       # override tolerance for this
  *       # compare run (a number >= 0; refused with a capture; a PASS adds no reference)
  *   npm run eval:gate -- --run --prompt-epsilon=5  # override the scope_prompt floor
@@ -254,6 +255,7 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
+  ftruncateSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -263,6 +265,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -290,7 +293,12 @@ const {
   parseEpsilonFlag,
   parsePromptEpsilon,
   parseStreakRecord,
+  captureWithoutRunRefusal,
+  pathCheck,
   percaseOutRefusal,
+  percaseOutReservedRefusal,
+  percaseTargetRefusal,
+  PERCASE_RESERVED_PATHS,
   preSpendRefusal,
   readBaseline,
   SCORING_VERSION,
@@ -378,6 +386,10 @@ function badFlag(msg: string): never {
   console.error(`[eval-gate] ${msg}`);
   process.exit(2);
 }
+{
+  const refusal = captureWithoutRunRefusal({ run: doRun, updateBaseline: doUpdate, resetBaseline: doReset });
+  if (refusal) badFlag(refusal);
+}
 if (probeSystem !== undefined && probeSystem !== "jarvis") {
   badFlag(`--probe-system takes only "jarvis" (got "${probeSystem}")`);
 }
@@ -455,11 +467,29 @@ if (doRun) {
   // An existing folder too (a symlink is refused by the path checks below).
   if (!lstatSync(gateDir).isSymbolicLink()) chmodSync(gateDir, 0o700);
 }
+/** Device and inode of each reserved file (src/tuning/gate.ts PERCASE_RESERVED_PATHS) that exists. */
+const reservedFileIds = () =>
+  PERCASE_RESERVED_PATHS.flatMap((p) => {
+    const s = statSync(join(REPO_ROOT, p), { throwIfNoEntry: false });
+    return s ? [{ dev: s.dev, ino: s.ino }] : [];
+  });
 let percaseOutPath: string | undefined;
 if (percaseFile !== undefined) {
+  const reserved = percaseOutReservedRefusal(percaseFile, REPO_ROOT);
+  if (reserved) badFlag(`--percase-out refused: ${reserved}`);
   const refusal = percaseOutRefusal(percaseFile, percaseDeps);
   if (refusal) badFlag(`--percase-out refused: ${refusal}`);
   percaseOutPath = resolve(REPO_ROOT, percaseFile);
+  // An existing per-case file: the same file check as at the write, now.
+  let sameFile: string | null = null;
+  try {
+    const existing = statSync(percaseOutPath, { throwIfNoEntry: false });
+    sameFile = existing ? percaseTargetRefusal(existing, reservedFileIds()) : null;
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    badFlag(`--percase-out refused: ${percaseOutPath} could not be checked against the reserved files (${typeof code === "string" ? code : "error"})`);
+  }
+  if (sameFile) badFlag(`--percase-out refused: ${percaseOutPath}: ${sameFile}`);
 }
 
 // A compare run needs per-case references, an append a prior it can extend:
@@ -866,13 +896,6 @@ async function main(): Promise<void> {
     process.exit(3);
   }
 
-  if (doUpdate && !doRun) {
-    console.error(
-      "[eval-gate] --update-baseline requires --run (never write a baseline from a mock score).",
-    );
-    process.exit(2);
-  }
-
   // A compare run's scored population is decided before any probe: check it
   // against the baseline's, and the shared-case floor, for free (mock
   // inference) BEFORE spending.
@@ -919,40 +942,59 @@ async function main(): Promise<void> {
     // Tool names and scores only — the evaluators put no message text in
     // `details`, and an evaluator error is reduced to its class name. The
     // path is re-checked now (the run took minutes) and opened without
-    // following a symlink.
+    // following a symlink and without emptying it: the open file is emptied
+    // and written only when it is not a reserved file under any name
+    // (src/tuning/gate.ts percaseTargetRefusal). The reserved files are
+    // looked up before the open: a failed look-up refuses the write, and
+    // the run carries on.
     const refusal = percaseOutRefusal(percaseFile, percaseDeps);
     if (refusal) {
       console.error(`[eval-gate] --percase-out refused at write time: ${refusal}. Nothing written.`);
     } else {
-      const fd = openSync(
-        percaseOutPath,
-        fsConstants.O_CREAT |
-          fsConstants.O_WRONLY |
-          fsConstants.O_TRUNC |
-          fsConstants.O_NOFOLLOW,
-        0o600,
-      );
+      let reservedIds: Array<{ dev: number; ino: number }> | null = null;
+      let sameFile: string | null = null;
       try {
-        fchmodSync(fd, 0o600);
-        writeSync(
-          fd,
-          JSON.stringify(
-            percaseOutputRows(
-              percaseReferenceRows(
-                [...res.perCase, ...res.reachability.excludedCases],
-                // an experiment without the local key: rows carry no reference
-                defs ? references : undefined,
-                defs ?? new Map(),
-              ),
-            ),
-            null,
-            2,
-          ) + "\n",
-        );
-      } finally {
-        closeSync(fd);
+        reservedIds = reservedFileIds();
+      } catch (err) {
+        const code = (err as { code?: unknown } | null)?.code;
+        sameFile = `the reserved files could not be checked (${typeof code === "string" ? code : "error"})`;
       }
-      console.log(`[eval-gate] per-case results (mode 600): ${percaseOutPath}`);
+      if (reservedIds) {
+        const fd = openSync(
+          percaseOutPath,
+          fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+          0o600,
+        );
+        try {
+          sameFile = percaseTargetRefusal(fstatSync(fd), reservedIds);
+          if (!sameFile) {
+            ftruncateSync(fd, 0);
+            fchmodSync(fd, 0o600);
+            writeSync(
+              fd,
+              JSON.stringify(
+                percaseOutputRows(
+                  percaseReferenceRows(
+                    [...res.perCase, ...res.reachability.excludedCases],
+                    // an experiment without the local key: rows carry no reference
+                    defs ? references : undefined,
+                    defs ?? new Map(),
+                  ),
+                ),
+                null,
+                2,
+              ) + "\n",
+            );
+          }
+        } finally {
+          closeSync(fd);
+        }
+      }
+      if (sameFile) {
+        console.error(`[eval-gate] --percase-out refused at write time: ${percaseOutPath}: ${sameFile}. Nothing written.`);
+      } else {
+        console.log(`[eval-gate] per-case results (mode 600): ${percaseOutPath}`);
+      }
     }
   }
 
@@ -1050,7 +1092,8 @@ async function main(): Promise<void> {
     // A record this run should have written but did not is removed, so a
     // later hit never counts as the second in a row across a run that was not
     // recorded. If a link is at the record's path, the link itself is removed,
-    // never the file it points to.
+    // never the file it points to. When the path was refused for its folder,
+    // or the folder is missing (src/tuning/gate.ts pathCheck), nothing is removed.
     const removeOlderRecord = (): string => {
       try {
         rmSync(STREAK_FILE, { force: true });
@@ -1059,10 +1102,24 @@ async function main(): Promise<void> {
       }
       return "the older record was removed, so the next run starts it empty (this only delays raising a miss reference)";
     };
-    const refusal = percaseOutRefusal(STREAK_RECORD_PATH, percaseDeps);
-    if (refusal) {
+    const refused = pathCheck(STREAK_RECORD_PATH, percaseDeps);
+    if (refused?.about === "file") {
+      let removed = true;
+      try {
+        rmSync(STREAK_FILE, { force: true });
+      } catch {
+        removed = false;
+      }
       console.error(
-        `[eval-gate] the streak record was not written: its path was refused at write time (${refusal}); ${removeOlderRecord()}; the next run refuses before any spend until the path is fixed.`,
+        `[eval-gate] the streak record was not written: its path was refused at write time (${refused.reason}); ${removed ? "the link at its path was removed, so the next run starts a new record (this only delays raising a miss reference)" : "the link at its path could not be removed: delete it before the next run; the next run refuses before any spend until then"}.`,
+      );
+    } else if (refused?.about === "missing") {
+      console.error(
+        `[eval-gate] the streak record was not written: its folder was missing at write time (${refused.reason}); there is nothing to remove.`,
+      );
+    } else if (refused) {
+      console.error(
+        `[eval-gate] the streak record was not written: its path was refused at write time (${refused.reason}); the older record was not removed: delete it before the next run; the next run refuses before any spend until the path is fixed.`,
       );
     } else {
       try {

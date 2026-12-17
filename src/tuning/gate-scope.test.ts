@@ -284,6 +284,101 @@ describe("wireEvalGateProjectScopeGroups", () => {
     expect(src.match(/\bkeyText\b/g)).toHaveLength(3);
   });
 
+  it("a capture flag without --run and a reserved per-case path are refused in the flag block, before the snapshot", () => {
+    const src = readFileSync(join(process.cwd(), "scripts", "eval-gate.ts"), "utf-8");
+    const block = src.indexOf("// Flag checks BEFORE the ~400 MB snapshot and any spend.");
+    const snap = src.indexOf("const snapDir = mkdtempSync(");
+    const capture = src.indexOf(
+      "  const refusal = captureWithoutRunRefusal({ run: doRun, updateBaseline: doUpdate, resetBaseline: doReset });\n  if (refusal) badFlag(refusal);\n",
+    );
+    expect(block).toBeGreaterThan(-1);
+    expect(capture).toBeGreaterThan(src.indexOf("function badFlag(msg: string): never {", block));
+    expect(capture).toBeLessThan(snap);
+    expect(src.match(/captureWithoutRunRefusal\(/g)).toHaveLength(1);
+    // the later check it makes unreachable is gone; a plain DRY run still exits 3
+    expect(src).not.toContain("--update-baseline requires --run");
+    expect(src).toContain("multi-round cost not yet measured, expect more). exit 3.`,\n    );\n    process.exit(3);\n");
+    // the reserved per-case path, right where the per-case path is checked
+    const reserved = src.indexOf(
+      "  const reserved = percaseOutReservedRefusal(percaseFile, REPO_ROOT);\n  if (reserved) badFlag(`--percase-out refused: ${reserved}`);\n  const refusal = percaseOutRefusal(percaseFile, percaseDeps);\n",
+    );
+    expect(reserved).toBeGreaterThan(block);
+    expect(reserved).toBeLessThan(snap);
+    expect(src.match(/percaseOutReservedRefusal\(/g)).toHaveLength(1);
+    // the local key's file name occurs once (a comment)
+    expect(src.split("definition-key")).toHaveLength(2);
+  });
+
+  it("the streak record refused at write time: the link at its path is removed only when the refusal is about that entry", () => {
+    const src = readFileSync(join(process.cwd(), "scripts", "eval-gate.ts"), "utf-8");
+    const check = src.indexOf("    const refused = pathCheck(STREAK_RECORD_PATH, percaseDeps);\n");
+    expect(check).toBeGreaterThan(-1);
+    expect(src.match(/pathCheck\(/g)).toHaveLength(1);
+    const fileCase = src.indexOf('    if (refused?.about === "file") {\n', check);
+    const missingCase = src.indexOf('    } else if (refused?.about === "missing") {\n', fileCase);
+    const folderCase = src.indexOf("    } else if (refused) {\n", missingCase);
+    const writeCase = src.indexOf("    } else {\n", folderCase);
+    expect(fileCase).toBe(check + "    const refused = pathCheck(STREAK_RECORD_PATH, percaseDeps);\n".length);
+    expect(missingCase).toBeGreaterThan(fileCase);
+    expect(folderCase).toBeGreaterThan(missingCase);
+    expect(writeCase).toBeGreaterThan(folderCase);
+    const file = src.slice(fileCase, missingCase);
+    const missing = src.slice(missingCase, folderCase);
+    const folder = src.slice(folderCase, writeCase);
+    expect(file).toContain("        rmSync(STREAK_FILE, { force: true });\n");
+    expect(file).toContain("the link at its path was removed, so the next run starts a new record");
+    expect(file).not.toContain("until the path is fixed");
+    expect(missing).not.toMatch(/rmSync|removeOlderRecord/);
+    expect(missing).toContain(
+      "        `[eval-gate] the streak record was not written: its folder was missing at write time (${refused.reason}); there is nothing to remove.`,\n",
+    );
+    expect(missing).not.toContain("next run");
+    expect(missing).not.toContain("delete it");
+    expect(folder).not.toMatch(/rmSync|removeOlderRecord/);
+    expect(folder).toContain("the older record was not removed: delete it before the next run; the next run refuses before any spend until the path is fixed.");
+    // the failed write still removes the older record
+    const write = src.slice(writeCase, src.indexOf("  if (decision.action === \"refuse\") {", writeCase));
+    expect(write).toContain("could not be written (${typeof code === \"string\" ? code : \"error\"}); ${removeOlderRecord()}.`,");
+  });
+
+  it("the per-case write opens without emptying the file and empties it only after the same-file check; an existing per-case file is checked before the snapshot", () => {
+    const src = readFileSync(join(process.cwd(), "scripts", "eval-gate.ts"), "utf-8");
+    const snap = src.indexOf("const snapDir = mkdtempSync(");
+    expect(src).not.toContain("O_TRUNC");
+    // before the spend: an existing per-case file against the reserved files
+    // (a failed look-up or stat other than "does not exist" ends through badFlag, never an uncaught throw)
+    const pre = src.indexOf(
+      "  let sameFile: string | null = null;\n  try {\n    const existing = statSync(percaseOutPath, { throwIfNoEntry: false });\n    sameFile = existing ? percaseTargetRefusal(existing, reservedFileIds()) : null;\n  } catch (err) {\n    const code = (err as { code?: unknown } | null)?.code;\n    badFlag(`--percase-out refused: ${percaseOutPath} could not be checked against the reserved files (${typeof code === \"string\" ? code : \"error\"})`);\n  }\n  if (sameFile) badFlag(`--percase-out refused: ${percaseOutPath}: ${sameFile}`);\n",
+    );
+    expect(pre).toBeGreaterThan(src.indexOf("  percaseOutPath = resolve(REPO_ROOT, percaseFile);\n"));
+    expect(pre).toBeLessThan(snap);
+    expect(src).toContain("    const s = statSync(join(REPO_ROOT, p), { throwIfNoEntry: false });\n");
+    expect(src).toContain("  PERCASE_RESERVED_PATHS.flatMap((p) => {\n");
+    expect(src.match(/reservedFileIds\(\)/g)).toHaveLength(2);
+    // at the write: the reserved files looked up first (a failure refuses the write: nothing opened,
+    // one line, the run carries on), then open (no truncation), fstat check, and only then truncate and write
+    const lookup = src.indexOf(
+      "      let reservedIds: Array<{ dev: number; ino: number }> | null = null;\n      let sameFile: string | null = null;\n      try {\n        reservedIds = reservedFileIds();\n      } catch (err) {\n        const code = (err as { code?: unknown } | null)?.code;\n        sameFile = `the reserved files could not be checked (${typeof code === \"string\" ? code : \"error\"})`;\n      }\n      if (reservedIds) {\n",
+    );
+    const open = src.indexOf(
+      "        const fd = openSync(\n          percaseOutPath,\n          fsConstants.O_CREAT | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,\n          0o600,\n        );\n",
+      lookup,
+    );
+    const check = src.indexOf("          sameFile = percaseTargetRefusal(fstatSync(fd), reservedIds);\n          if (!sameFile) {\n            ftruncateSync(fd, 0);\n", open);
+    const write = src.indexOf("            writeSync(\n              fd,\n", check);
+    const line = src.indexOf(
+      "      if (sameFile) {\n        console.error(`[eval-gate] --percase-out refused at write time: ${percaseOutPath}: ${sameFile}. Nothing written.`);\n      } else {\n",
+      write,
+    );
+    expect(lookup).toBeGreaterThan(snap);
+    expect(open).toBeGreaterThan(lookup);
+    expect(check).toBeGreaterThan(open);
+    expect(write).toBeGreaterThan(check);
+    expect(line).toBeGreaterThan(write);
+    expect(src.match(/ftruncateSync\(/g)).toHaveLength(1);
+    expect(src.match(/percaseTargetRefusal\(/g)).toHaveLength(2);
+  });
+
   it("queue 4e: printBreakdown lists the non-exact scope_prompt rows via scopePromptRowLines, only when rows exist", () => {
     const src = readFileSync(join(process.cwd(), "scripts", "eval-gate.ts"), "utf-8");
     const start = src.indexOf("function printBreakdown(r: EvalResult): void {");
