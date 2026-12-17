@@ -92,9 +92,10 @@
  *    mode 600 in a mode-700 git-ignored folder (an existing folder is
  *    tightened to 700; a key file with any group or other bit is refused,
  *    never used), made when none exists and no reference needs an older one
- *    (written whole to an exclusive temp file beside it, then hard-linked
- *    into place, so no reader sees a partial key; a failed create, a lost
- *    race included, is exit 2); checked
+ *    (written whole to an exclusive temp file beside it, flushed to disk,
+ *    then hard-linked into place, so no reader sees a partial key and an
+ *    existing key is never replaced; a failed create, a lost race included,
+ *    is exit 2); checked
  *    before any spend; never printed, never in argv, the environment, the
  *    baseline or the per-case file. Every write stores the key's id
  *    (`definitionKeyId`, an HMAC of a fixed label). A compare or an append
@@ -116,7 +117,8 @@
  *    Writing references:
  *      --update-baseline  appends: references for cases that have none (and
  *                         for changed definitions); an existing reference of
- *                         an unchanged case is never touched. Against a
+ *                         an unchanged case is never lowered (only a
+ *                         tool_selection 0 is raised, see below). Against a
  *                         format-1 or absent file it is the first full capture.
  *      --reset-baseline   rebuilds every reference from this run (the only way
  *                         across a scoring change or an unreadable file).
@@ -125,6 +127,19 @@
  *      that same run, and prints "baseline gained N reference(s) from this
  *      PASS"; commit the file. A FAIL, an exit 2, an experiment or an epsilon
  *      flag writes nothing.
+ *    A tool_selection reference is 1 only for a case that hit in two
+ *      consecutive recorded scored runs with the same definition: a new or
+ *      changed case, and every case of a --reset-baseline, is written as 0
+ *      unless so, and an append or a PASS raises an existing 0 to 1 once so
+ *      (a reference is never lowered by either). The streaks live in a LOCAL
+ *      record, data/eval-gate/streaks.json (digests only, mode 600, beside
+ *      the key, never committed; its path is checked before any spend like
+ *      the per-case file's), written by every default --run that reaches
+ *      PASS, FAIL or a capture, or no verdict only for drift or too few
+ *      shared cases — never by an experiment, a DRY run or a run with an
+ *      errored probe. A record that is unreadable as content (not JSON,
+ *      another format, key or scoring) is read as empty with one line: an
+ *      empty or lost record only delays a raise.
  *    Every write merges onto a FRESH read of the file made at write time (a
  *    reference written by another run meanwhile is kept). If that read is
  *    unreadable, holds another scoring, or is no longer per-case, a PASS
@@ -216,7 +231,9 @@
  *       the local definition key missing, unreadable or malformed while the
  *       baseline was made with one, or the baseline made with another key
  *       (compare and append; names copying that key, else --reset-baseline), a key file open to
- *       group or others, a failed key create, its path not git-ignored, a case the
+ *       group or others, a failed key create, its path not git-ignored, the
+ *       streak record's path refused (a link, outside data/, not git-ignored),
+ *       not a regular file or unreadable, a case the
  *       baseline probed is now excluded or too few shared cases (checked
  *       with a free mock pass). After the run: an append whose file changed
  *       during the run (see above); any tool_selection probe
@@ -236,6 +253,7 @@ import {
   existsSync,
   fchmodSync,
   fstatSync,
+  fsyncSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -261,17 +279,23 @@ requireOperatorContext("eval-gate", { tty: false });
 // 0) Arguments first: a malformed flag exits 2 before anything is read or spent.
 const {
   defaultPercasePath,
+  LOCAL_KEY_MODE_FIX,
   LOCAL_KEY_PATH,
   LocalDefinitionKey,
+  localKeyId,
   localKeyPlan,
   readLocalKey,
   parseEvalGateArgs,
   parseProbeRounds,
   parseEpsilonFlag,
   parsePromptEpsilon,
+  parseStreakRecord,
   percaseOutRefusal,
   preSpendRefusal,
   readBaseline,
+  SCORING_VERSION,
+  STREAK_RECORD_PATH,
+  writePrivateFile,
 } = await import("../src/tuning/gate.js");
 const parsedArgs = parseEvalGateArgs(process.argv.slice(2));
 if (!parsedArgs.ok) {
@@ -473,28 +497,27 @@ function readLocalKeyFile(): { text: string; mode: number } {
     closeSync(fd);
   }
 }
-// Written whole under a temp name in the same folder, then hard-linked to the
-// key path: a reader never sees an empty or partial key, and a lost race is
-// linkSync's EEXIST (exit 2 below). The temp name is removed in every outcome.
+/** node:fs calls of the private-file writer (src/tuning/gate.ts writePrivateFile). */
+const privateFileDeps = {
+  openSync,
+  fchmodSync,
+  writeSync,
+  fsyncSync,
+  closeSync,
+  linkSync,
+  renameSync,
+  rmSync,
+  constants: fsConstants,
+  tempTag: () => `${process.pid}.${randomBytes(6).toString("hex")}`,
+};
+// Written whole under a temp name in the same folder, flushed, then
+// hard-linked to the key path (writePrivateFile "create-only"): a reader never
+// sees an empty or partial key, an existing key is never replaced, and a lost
+// race is the link step's EEXIST (exit 2 below). The temp name is removed in
+// every outcome.
 function createLocalKeyFile(): LocalKey {
   const keyText = randomBytes(32).toString("hex");
-  const tmpKey = `${LOCAL_KEY_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    const fd = openSync(
-      tmpKey,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
-      0o600,
-    );
-    try {
-      fchmodSync(fd, 0o600);
-      writeSync(fd, `${keyText}\n`);
-    } finally {
-      closeSync(fd);
-    }
-    linkSync(tmpKey, LOCAL_KEY_FILE);
-  } finally {
-    rmSync(tmpKey, { force: true });
-  }
+  writePrivateFile(LOCAL_KEY_FILE, `${keyText}\n`, privateFileDeps, "create-only");
   return LocalDefinitionKey.parse(keyText)!;
 }
 let localKey: LocalKey | null = null;
@@ -515,8 +538,49 @@ if (doRun) {
       const code = (err as { code?: unknown } | null)?.code;
       badFlag(`NO VERDICT (nothing spent): could not create the local definition key (${typeof code === "string" ? code : "error"}). exit 2.`);
     }
-    console.log(`[eval-gate] made a new local definition key (${LOCAL_KEY_PATH}, mode 600; keep it, never commit it)`);
+    console.log(
+      `[eval-gate] made a new local definition key (${LOCAL_KEY_PATH}) with mode 600: readable by its owner only; if its mode ever lets anyone else in, the gate refuses it until you run, from the repository root: ${LOCAL_KEY_MODE_FIX}. Keep it; never commit it.`,
+    );
   }
+}
+
+// The local streak record of consecutive tool_selection hits
+// (src/tuning/gate.ts nextStreakRecord), beside the key: its path checked like
+// the per-case one and read BEFORE any spend — a link, a non-regular file or
+// a read error refuses (exit 2); a content problem reads as an empty record
+// with one line. An experiment never reads or writes it.
+const STREAK_FILE = join(REPO_ROOT, STREAK_RECORD_PATH);
+/** The streak record's text, null when there is none; throws for a link, a non-regular file or a read error. */
+function readStreakFile(): string | null {
+  const notRegular = () => Object.assign(new Error("not a regular file"), { code: "not a regular file" });
+  try {
+    if (!lstatSync(STREAK_FILE).isFile()) throw notRegular();
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === "ENOENT") return null;
+    throw err;
+  }
+  const fd = openSync(STREAK_FILE, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    if (!fstatSync(fd).isFile()) throw notRegular();
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+let streakRead: { record: StreakRecord; line: string | null; existed: boolean } | null = null;
+if (doRun && !experiment && localKey) {
+  const streakPathRefusal = percaseOutRefusal(STREAK_RECORD_PATH, percaseDeps);
+  if (streakPathRefusal) badFlag(`NO VERDICT (nothing spent): streak record path refused: ${streakPathRefusal}. exit 2.`);
+  let streakText: string | null = null;
+  try {
+    streakText = readStreakFile();
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    badFlag(`NO VERDICT (nothing spent): could not read the streak record ${STREAK_RECORD_PATH} (${typeof code === "string" ? code : "error"}). exit 2.`);
+  }
+  streakRead = { ...parseStreakRecord(streakText, localKeyId(localKey), SCORING_VERSION), existed: streakText !== null };
+  // A content problem is said now; the line of a record made for the first time once it is written.
+  if (streakRead.existed && streakRead.line) console.log(streakRead.line);
 }
 
 // 2) Init a SNAPSHOT of the db BEFORE importing any runtime that calls
@@ -554,8 +618,8 @@ const {
   compareShared,
   gateDecision,
   isPerCaseBaseline,
-  localKeyId,
   nextBaseline,
+  nextStreakRecord,
   resolveEpsilon,
   baselineCaptureRefusal,
   countErroredProbes,
@@ -571,8 +635,8 @@ const {
   scopePromptRefusal,
   sharedComparisonLines,
   sharedFloorRefusal,
+  streakRecordWrite,
   DEFAULT_PROBE_ROUNDS,
-  SCORING_VERSION,
   toolSelectionBreakdown,
   verdictLines,
   writePrior,
@@ -582,6 +646,7 @@ import type {
   EvalBaseline,
   LocalDefinitionKey as LocalKey,
   SharedComparison,
+  StreakRecord,
 } from "../src/tuning/gate.js";
 
 /**
@@ -902,6 +967,10 @@ async function main(): Promise<void> {
     throw new Error("no local definition key past the pre-spend check");
   }
   const keyId = localKeyId(localKey);
+  if (!streakRead) {
+    throw new Error("no streak record read past the pre-spend check");
+  }
+  const priorStreaks = streakRead;
 
   const { probedIds, excludedIds, scopePromptIds } = populationIds(res);
   const errored = countErroredProbes(res.perCase);
@@ -951,6 +1020,63 @@ async function main(): Promise<void> {
     promptEpsilon,
   });
 
+  // The streak record after this run (every tool_selection case probed now),
+  // and whether this run records it (src/tuning/gate.ts streakRecordWrite):
+  // written before any baseline write, which raises a reference of 0 to 1
+  // only for a case at two consecutive hits. A failed write never changes the
+  // verdict or the exit code; the older record is removed so that it can
+  // only delay a raise.
+  const streaks = nextStreakRecord({
+    prev: priorStreaks.record,
+    perCase: res.perCase,
+    defs,
+    keyId,
+    runAt: new Date().toISOString(),
+  });
+  const recordStreaks = streakRecordWrite({
+    run: doRun,
+    experiment,
+    erroredProbes: errored,
+    action: decision.action,
+    inputs: {
+      updateBaseline: doCapture,
+      promptRefusal: scopePromptRefusal(res.perCase, nScopeCases),
+      driftError,
+      floorRefusal,
+      shared,
+    },
+  });
+  if (recordStreaks) {
+    // A record this run should have written but did not is removed, so a
+    // later hit never counts as the second in a row across a run that was not
+    // recorded. If a link is at the record's path, the link itself is removed,
+    // never the file it points to.
+    const removeOlderRecord = (): string => {
+      try {
+        rmSync(STREAK_FILE, { force: true });
+      } catch {
+        return "the older record could not be removed either: delete it before the next run";
+      }
+      return "the older record was removed, so the next run starts it empty (this only delays raising a miss reference)";
+    };
+    const refusal = percaseOutRefusal(STREAK_RECORD_PATH, percaseDeps);
+    if (refusal) {
+      console.error(
+        `[eval-gate] the streak record was not written: its path was refused at write time (${refusal}); ${removeOlderRecord()}; the next run refuses before any spend until the path is fixed.`,
+      );
+    } else {
+      try {
+        writePrivateFile(STREAK_FILE, JSON.stringify(streaks, null, 2) + "\n", privateFileDeps, "replace");
+        if (!priorStreaks.existed && priorStreaks.line) console.log(priorStreaks.line);
+      } catch (err) {
+        const code = (err as { code?: unknown } | null)?.code;
+        console.error(
+          `[eval-gate] the streak record ${STREAK_RECORD_PATH} could not be written (${typeof code === "string" ? code : "error"}); ${removeOlderRecord()}.`,
+        );
+      }
+    }
+  }
+
   if (decision.action === "refuse") {
     console.error(
       `\n[eval-gate] ${doCapture ? "refusing to capture" : "NO VERDICT"}: ${decision.reasons.join("; ")}.${doCapture ? " Baseline NOT written." : ""} exit 2.`,
@@ -977,6 +1103,7 @@ async function main(): Promise<void> {
         : "unknown",
       classifierPromptSha256,
       classifierJevEnabled,
+      streaks,
     });
 
   // ---- capture: --update-baseline appends, --reset-baseline rebuilds ----

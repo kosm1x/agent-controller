@@ -6,13 +6,25 @@
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fsyncSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   lstatSync,
   readFileSync,
+  writeFileSync,
+  writeSync,
 } from "node:fs";
 import { createHash, createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -84,12 +96,23 @@ import {
   sharedComparisonLines,
   sharedFloorRefusal,
   verdictLines,
+  assertReferencesNotLowered,
+  emptyStreakRecord,
+  nextStreakRecord,
+  parseStreakRecord,
+  streakRecordWrite,
+  writePrivateFile,
+  LOCAL_KEY_MODE_FIX,
+  SECOND_HIT_REMEDY,
+  STREAK_RECORD_PATH,
   type BaselineWriteInput,
   type CaseDefinition,
   type CaseReferences,
   type EvalBaseline,
   type GateDecisionInput,
+  type PrivateFileDeps,
   type SharedComparison,
+  type StreakRecord,
 } from "./gate.js";
 import { computeCompositeScore } from "./scorer.js";
 import type { CaseScore, CaseSourceGroup, TestCase } from "./types.js";
@@ -403,6 +426,19 @@ const KEY_HEX = "ab".repeat(32);
 const KEY = LocalDefinitionKey.parse(KEY_HEX)!;
 const KEY2 = LocalDefinitionKey.parse("cd".repeat(32))!;
 const KEY_ID = localKeyId(KEY);
+
+/**
+ * The streak record after two recorded runs with these same rows: every hit
+ * among them is at two consecutive hits (a write references it as 1).
+ */
+function twoHitStreaks(
+  perCase: CaseScore[],
+  defs: ReadonlyMap<string, CaseDefinition>,
+  keyId: string = KEY_ID,
+): StreakRecord {
+  const once = nextStreakRecord({ prev: emptyStreakRecord(keyId, SCORING_VERSION), perCase, defs, keyId, runAt: "2026-12-13T00:00:00.000Z" });
+  return nextStreakRecord({ prev: once, perCase, defs, keyId, runAt: "2026-12-14T00:00:00.000Z" });
+}
 
 /** Seed definitions of synthetic tool_selection (`ts`) and scope_accuracy (`sc`) case ids. */
 const popDefs = (ts: string[], sc: string[] = []) =>
@@ -1204,6 +1240,8 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       model: "INFERENCE_PRIMARY_PROVIDER=claude-sdk",
       classifierPromptSha256: "abc",
       classifierJevEnabled: false,
+      // unless a test passes its own record: every hit of the run is a second consecutive hit
+      streaks: twoHitStreaks(o.perCase ?? runA(), o.defs ?? defsA, o.keyId ?? KEY_ID),
       ...o,
     });
   const refA = (): EvalBaseline => write().baseline;
@@ -1224,7 +1262,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     });
   /** {@link sharedFloorRefusal}'s scored-weight reason. */
   const weightFloorReason = (weight: string, notReproduced: number) =>
-    `too few reproducible tool_selection references (scored tool_selection weight ${weight}, need >= 30.0; ${notReproduced} not reproduced, not scored)`;
+    `too few reproducible tool_selection references (scored tool_selection weight ${weight}, need >= 30.0; ${notReproduced} not reproduced, not scored)${notReproduced > 0 ? `; ${SECOND_HIT_REMEDY}` : ""}`;
   const allRefs = (r: CaseReferences) =>
     Object.fromEntries(Object.entries(r).flatMap(([cat, m]) => Object.entries(m ?? {}).map(([d, v]) => [`${cat}:${d}`, v])));
 
@@ -1260,7 +1298,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       adoptionOnPass({ action: d.action, epsilonFlag: false, promptEpsilonFlag: false, experiment: false, keyId: KEY_ID, readFresh: () => base, next }),
     ).toEqual({
       write: w.baseline,
-      line: "[eval-gate] baseline gained 1 reference(s) from this PASS (commit src/tuning/eval-baseline.json)",
+      line: "[eval-gate] baseline gained 1 reference(s) from this PASS; raised from miss: 0 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)",
     });
     const before = allRefs(base.references!);
     const after = allRefs(w.baseline.references!);
@@ -1276,7 +1314,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     // the retired case keeps its reference (not compared while inactive)
     expect(after[`tool_selection:${kid("m-easy")}`]).toEqual(before[`tool_selection:${kid("m-easy")}`]);
     expect(baselineWriteLine(w, "pass")).toBe(
-      "[eval-gate] baseline gained 1 reference(s) from this PASS (commit src/tuning/eval-baseline.json)",
+      "[eval-gate] baseline gained 1 reference(s) from this PASS; raised from miss: 0 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)",
     );
   });
 
@@ -1436,10 +1474,14 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(cmp.incumbent.subscores.scopePrompt).toBe(75);
   });
 
-  it("append never touches an existing reference of an unchanged case, whatever this run scored; errored rows are never referenced", () => {
+  it("append never touches an existing reference of an unchanged case, whatever this run scored (a first hit on a reference of 0 included); errored rows are never referenced", () => {
     const base = refA();
     const better = runA().map((r) => (r.caseId === "t3" ? hit("t3") : r));
-    const w = write({ prior: base, perCase: [...better, miss("x-err", 1, { error: "TypeError" })], defs: caseDefinitions([...seedDefs, D("m-easy", "tool_selection", "mined"), D("x-err", "tool_selection"), ...otherDefs], KEY) });
+    const perCase = [...better, miss("x-err", 1, { error: "TypeError" })];
+    const defs = caseDefinitions([...seedDefs, D("m-easy", "tool_selection", "mined"), D("x-err", "tool_selection"), ...otherDefs], KEY);
+    // t3's hit is its first in a row (one recorded run): its reference of 0 stays
+    const firstHit = nextStreakRecord({ prev: emptyStreakRecord(KEY_ID, SCORING_VERSION), perCase, defs, keyId: KEY_ID, runAt: "2026-12-14T00:00:00.000Z" });
+    const w = write({ prior: base, perCase, defs, streaks: firstHit });
     expect(w.baseline.references!.tool_selection![caseIdDigest("t3")].score).toBe(0);
     expect(w.baseline.references!.tool_selection![caseIdDigest("x-err")]).toBeUndefined();
     expect([w.added, w.rereferenced, w.kept]).toEqual([0, 0, 10]);
@@ -1458,7 +1500,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(r.baseline.references!.tool_selection![caseIdDigest("t3")].score).toBe(1);
     expect([r.discarded, r.added]).toEqual([10, 10]);
     expect(baselineWriteLine(r, "reset")).toBe(
-      "[eval-gate] RESET: 10 reference(s) discarded, 10 written (commit src/tuning/eval-baseline.json)",
+      "[eval-gate] RESET: 10 reference(s) discarded, 10 written; raised from miss: 0 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)",
     );
     const first = write({ prior: { overall: 78.6, scoringVersion: 4, epsilon: 1.5, toolSelectionProbedIds: ["zz"] } });
     expect([first.added, first.kept]).toEqual([10, 0]);
@@ -1466,24 +1508,25 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(first.baseline.overall).toBeUndefined();
     expect(first.baseline.toolSelectionProbedIds).not.toContain("zz");
     expect(baselineWriteLine(first, "append")).toBe(
-      "[eval-gate] references: added 10, re-referenced 0 changed case(s), kept 0 unchanged (commit src/tuning/eval-baseline.json)",
+      "[eval-gate] references: added 10, re-referenced 0 changed case(s), kept 0 unchanged; raised from miss: 0 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)",
     );
-    // G4 N1: a first capture says so after ONE prefix
+    // G4 N1: a first capture says so after ONE prefix: what the file held, that its content was replaced in place, and where the old one is
     expect(baselineWriteLine(first, "append", true)).toBe(
-      "[eval-gate] first per-case capture. references: added 10, re-referenced 0 changed case(s), kept 0 unchanged (commit src/tuning/eval-baseline.json)",
+      "[eval-gate] first per-case capture: src/tuning/eval-baseline.json held no per-case references (it was absent or an older aggregate-only file); its old content was replaced in place, not moved beside it (git history keeps it if it was committed). references: added 10, re-referenced 0 changed case(s), kept 0 unchanged; raised from miss: 0 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)",
     );
   });
 
   it("G4 N2: a PASS line counts added references and re-referenced changed cases apart", () => {
-    const w = (added: number, rereferenced: number) => ({ baseline: {}, added, rereferenced, kept: 0, discarded: 0 });
+    const w = (added: number, rereferenced: number) => ({ baseline: {}, added, rereferenced, kept: 0, discarded: 0, raisedFromMiss: 0, waitingForSecondHit: 0 });
+    const tail = "; raised from miss: 0 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)";
     expect(baselineWriteLine(w(2, 0), "pass")).toBe(
-      "[eval-gate] baseline gained 2 reference(s) from this PASS (commit src/tuning/eval-baseline.json)",
+      `[eval-gate] baseline gained 2 reference(s) from this PASS${tail}`,
     );
     expect(baselineWriteLine(w(0, 3), "pass")).toBe(
-      "[eval-gate] baseline re-referenced 3 changed case(s) from this PASS (commit src/tuning/eval-baseline.json)",
+      `[eval-gate] baseline re-referenced 3 changed case(s) from this PASS${tail}`,
     );
     expect(baselineWriteLine(w(1, 1), "pass")).toBe(
-      "[eval-gate] baseline gained 1 reference(s), re-referenced 1 changed case(s) from this PASS (commit src/tuning/eval-baseline.json)",
+      `[eval-gate] baseline gained 1 reference(s), re-referenced 1 changed case(s) from this PASS${tail}`,
     );
   });
 
@@ -1604,7 +1647,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       D("flywheel-auto-1", "tool_selection", "flywheel"),
     ], KEY);
     const all =[...ids, "m-1", "flywheel-auto-1"];
-    const refs = nextBaseline({ prior: {}, mode: "append", perCase: all.map((id) => hit(id)), defs, probedIds: all, excludedIds: [], scopePromptIds: [], keyId: KEY_ID, capturedAt: "2026-12-14T00:00:00.000Z", model: "m", classifierPromptSha256: "x", classifierJevEnabled: false }).baseline.references!;
+    const refs = nextBaseline({ prior: {}, mode: "append", perCase: all.map((id) => hit(id)), defs, probedIds: all, excludedIds: [], scopePromptIds: [], keyId: KEY_ID, capturedAt: "2026-12-14T00:00:00.000Z", model: "m", classifierPromptSha256: "x", classifierJevEnabled: false, streaks: twoHitStreaks(all.map((id) => hit(id)), defs) }).baseline.references!;
     const cmp = compareShared(refs, all.map((id) => miss(id)), defs);
     expect(cmp.flips.map((f) => f.caseId).slice(0, 3)).toEqual(["flywheel-auto-1", "m-1", "s-00"]);
     expect(cmp.flips).toHaveLength(25);
@@ -1651,11 +1694,17 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       KEY,
     );
     const refsOf = (perCase: CaseScore[], defs: ReadonlyMap<string, CaseDefinition>) =>
-      nextBaseline({ prior: {}, mode: "append", perCase, defs, probedIds: probed(perCase), excludedIds: [], scopePromptIds: [], keyId: KEY_ID, capturedAt: "2026-12-17T00:00:00.000Z", model: "m", classifierPromptSha256: "x", classifierJevEnabled: false }).baseline.references!;
+      nextBaseline({ prior: {}, mode: "append", perCase, defs, probedIds: probed(perCase), excludedIds: [], scopePromptIds: [], keyId: KEY_ID, capturedAt: "2026-12-17T00:00:00.000Z", model: "m", classifierPromptSha256: "x", classifierJevEnabled: false, streaks: twoHitStreaks(perCase, defs) }).baseline.references!;
+    /** A write references a partial tool_selection score as 0: a partial reference is set directly. */
+    const withPartial = (refs: CaseReferences, id: string, score: number): CaseReferences => ({
+      ...refs,
+      tool_selection: { ...refs.tool_selection, [caseIdDigest(id)]: { ...refs.tool_selection![caseIdDigest(id)], score } },
+    });
     /** References 1 (weight 2), 0.5 (weight 1) and three of 0, one per source. */
-    const refsC = refsOf(
-      [hit("p-1", 2), row("p-half", "tool_selection", 0.5), miss("s-0"), miss("m-0"), miss("flywheel-auto-0")],
-      defsC,
+    const refsC = withPartial(
+      refsOf([hit("p-1", 2), row("p-half", "tool_selection", 0.5), miss("s-0"), miss("m-0"), miss("flywheel-auto-0")], defsC),
+      "p-half",
+      0.5,
     );
     /** Today: p-1 hits, p-half misses (a flip below 0.5), m-0 as given, the other zeros miss. */
     const runToday = (m0: CaseScore) => [hit("p-1", 2), miss("p-half"), miss("s-0"), m0, miss("flywheel-auto-0")];
@@ -1685,7 +1734,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     it("the compare prints the not-reproduced line with 0 such cases and with some", () => {
       const some = sharedComparisonLines(compareShared(refsC, runToday(hit("m-0")), defsC));
       expect(some[1]).toBe("  not reproduced (reference = miss, not scored): 3 (flywheel 1, mined 1, seed 1); hit this run: 1");
-      const noZeros = refsOf([hit("p-1", 2), row("p-half", "tool_selection", 0.5)], defsC);
+      const noZeros = withPartial(refsOf([hit("p-1", 2), row("p-half", "tool_selection", 0.5)], defsC), "p-half", 0.5);
       const none = sharedComparisonLines(compareShared(noZeros, [hit("p-1", 2), miss("p-half")], defsC));
       expect(none[1]).toBe("  not reproduced (reference = miss, not scored): 0 (flywheel 0, mined 0, seed 0); hit this run: 0");
     });
@@ -1959,7 +2008,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       line: "[eval-gate] The PASS stands, but no reference was added: src/tuning/eval-baseline.json now holds references made with another local definition key (it changed during the run).",
     });
     expect(LOCAL_KEY_MISMATCH).toBe(
-      `this checkout's local definition key (data/eval-gate/definition-key) is not the one these references were made with (they were made with another key; with this key every rated and mined case would read as changed); if another checkout holds the key these references were made with, copy its data/eval-gate/definition-key here (mode 600) and rerun; only if that key is gone, rebuild every reference: npm run eval:gate -- --run --reset-baseline (if the key file exists, move it aside first; ${CAPTURE_TREE_NOTE})`,
+      `this checkout's local definition key (data/eval-gate/definition-key) is not the one these references were made with (they were made with another key; with this key every rated and mined case would read as changed); if another checkout holds the key these references were made with, copy its data/eval-gate/definition-key here (mode 600) and rerun; only if that key is gone, rebuild every reference: if a key file is at data/eval-gate/definition-key, first rename it within the same folder (for example to definition-key.old; the gate never overwrites a key file and makes a new one only where none exists), then rebuild in two capture runs: npm run eval:gate -- --run --reset-baseline (${CAPTURE_TREE_NOTE}), then ${SECOND_HIT_REMEDY}; commit src/tuning/eval-baseline.json after each`,
     );
   });
 
@@ -2062,6 +2111,377 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       }
     }
   });
+
+  describe("tool_selection hit streaks: a reference is 1 only after two consecutive hits", () => {
+    const R1 = "2026-12-15T00:00:00.000Z";
+    const R2 = "2026-12-16T00:00:00.000Z";
+    const R3 = "2026-12-17T00:00:00.000Z";
+    /** The streak record after ONE recorded run with these rows (every hit at a streak of 1). */
+    const oneRun = (rows: CaseScore[], defs: ReadonlyMap<string, CaseDefinition> = defsA): StreakRecord =>
+      nextStreakRecord({ prev: emptyStreakRecord(KEY_ID, SCORING_VERSION), perCase: rows, defs, keyId: KEY_ID, runAt: R1 });
+    const streakOf = (r: StreakRecord, id: string, defs: ReadonlyMap<string, CaseDefinition> = defsA) => {
+      const d = defs.get(definitionKey("tool_selection", id))!;
+      return r.cases[d.id]?.streak;
+    };
+    const defOf = (id: string) => defsA.get(definitionKey("tool_selection", id))!;
+    /** runA with t3 a hit (its reference from runA is 0). */
+    const t3Hits = (): CaseScore[] => runA().map((r) => (r.caseId === "t3" ? hit("t3") : r));
+    /** `refs` with the tool_selection reference of seed case `id` set to `score` (same definition). */
+    const withPartialRef = (refs: CaseReferences, id: string, score: number): CaseReferences => ({
+      ...refs,
+      tool_selection: { ...refs.tool_selection, [caseIdDigest(id)]: { ...refs.tool_selection![caseIdDigest(id)]!, score } },
+    });
+
+    it("streak transitions: a hit counts on the previous recorded run only (same stamp, definition, key and scoring version); anything else is 0; unprobed cases are dropped", () => {
+      const rows1 = [
+        hit("t1"),
+        miss("t2"),
+        row("t3", "tool_selection", 0.5),
+        { ...hit("t4"), excluded: true },
+        row("m-easy", "tool_selection", 1, 0.8, { hitRound: 1, error: "TypeError: x" }),
+        ...common(),
+      ];
+      const s1 = nextStreakRecord({ prev: emptyStreakRecord(KEY_ID, SCORING_VERSION), perCase: rows1, defs: defsA, keyId: KEY_ID, runAt: R1 });
+      expect(s1).toMatchObject({ format: 1, keyId: KEY_ID, scoringVersion: SCORING_VERSION, lastRunAt: R1 });
+      // only tool_selection rows are recorded: a hit is 1; miss, partial, excluded and errored are 0
+      expect(Object.keys(s1.cases)).toHaveLength(5);
+      expect(["t1", "t2", "t3", "t4", "m-easy"].map((id) => streakOf(s1, id))).toEqual([1, 0, 0, 0, 0]);
+      expect(Object.keys(s1.cases)).toEqual(Object.keys(s1.cases).sort());
+      for (const e of Object.values(s1.cases)) expect(e.lastRunAt).toBe(R1);
+      // digests only: the id digest key and the definition digest
+      expect(s1.cases[defOf("m-easy").id]!.def).toBe(defOf("m-easy").def);
+      expect(JSON.stringify(s1)).not.toContain("m-easy");
+
+      // second run: t1 hits again → 2; t2 hits after a miss → 1; t3 not probed → dropped
+      const s2 = nextStreakRecord({ prev: s1, perCase: [hit("t1"), hit("t2")], defs: defsA, keyId: KEY_ID, runAt: R2 });
+      expect(Object.keys(s2.cases)).toHaveLength(2);
+      expect(["t1", "t2", "t3"].map((id) => streakOf(s2, id))).toEqual([2, 1, undefined]);
+      // third: capped at 2; a miss resets to 0
+      const s3 = nextStreakRecord({ prev: s2, perCase: [hit("t1"), miss("t2")], defs: defsA, keyId: KEY_ID, runAt: R3 });
+      expect(["t1", "t2"].map((id) => streakOf(s3, id))).toEqual([2, 0]);
+
+      // an entry not set by the record's last run does not count: it starts over at 1
+      const t1 = defOf("t1");
+      const stale: StreakRecord = { ...s2, cases: { [t1.id]: { def: t1.def, streak: 2, lastRunAt: R1 } } };
+      expect(streakOf(nextStreakRecord({ prev: stale, perCase: [hit("t1")], defs: defsA, keyId: KEY_ID, runAt: R3 }), "t1")).toBe(1);
+      // a changed definition, another key, another scoring version: start over at 1
+      const changed: StreakRecord = { ...s2, cases: { ...s2.cases, [t1.id]: { def: "0".repeat(16), streak: 2, lastRunAt: R2 } } };
+      expect(streakOf(nextStreakRecord({ prev: changed, perCase: [hit("t1")], defs: defsA, keyId: KEY_ID, runAt: R3 }), "t1")).toBe(1);
+      expect(streakOf(nextStreakRecord({ prev: { ...s2, keyId: localKeyId(KEY2) }, perCase: [hit("t1")], defs: defsA, keyId: KEY_ID, runAt: R3 }), "t1")).toBe(1);
+      expect(streakOf(nextStreakRecord({ prev: { ...s2, scoringVersion: SCORING_VERSION - 1 }, perCase: [hit("t1")], defs: defsA, keyId: KEY_ID, runAt: R3 }), "t1")).toBe(1);
+      // sanity: the same previous record, unchanged, carries
+      expect(streakOf(nextStreakRecord({ prev: s2, perCase: [hit("t1")], defs: defsA, keyId: KEY_ID, runAt: R3 }), "t1")).toBe(2);
+    });
+
+    it("parse: a good record reads back; absent, not JSON, another format / key / scoring version or a wrong shape read as EMPTY with one plain line, never a refusal", () => {
+      const good = oneRun(runA());
+      expect(parseStreakRecord(JSON.stringify(good, null, 2) + "\n", KEY_ID, SCORING_VERSION)).toEqual({ record: good, line: null });
+      const empty = emptyStreakRecord(KEY_ID, SCORING_VERSION);
+      expect(empty).toEqual({ format: 1, keyId: KEY_ID, scoringVersion: SCORING_VERSION, lastRunAt: "", cases: {} });
+      const tail =
+        "an empty or lost record only delays raising a miss reference to 1 (that needs two consecutive hits); it never raises or lowers a reference by itself.";
+      expect(parseStreakRecord(null, KEY_ID, SCORING_VERSION)).toEqual({
+        record: empty,
+        line: `[eval-gate] streak record ${STREAK_RECORD_PATH}: none existed, so it started empty (no case had a hit streak) and this run created it (mode 600, never committed); ${tail}`,
+      });
+      const bad = (text: string, why: string) =>
+        expect(parseStreakRecord(text, KEY_ID, SCORING_VERSION)).toEqual({
+          record: empty,
+          line: `[eval-gate] streak record data/eval-gate/streaks.json ${why}, so it is read as empty (no case has a hit streak) and replaced by the next recorded run; ${tail}`,
+        });
+      const [digest, entry] = Object.entries(good.cases)[0]!;
+      const shape = "is malformed (a case entry is not a 16-hex digest with a 16-hex def, a streak of 0, 1 or 2 and a lastRunAt string)";
+      bad("{not json", "is not valid JSON");
+      bad("", "is not valid JSON");
+      bad("[]", "is not an object");
+      bad("null", "is not an object");
+      bad(JSON.stringify({ ...good, format: 2 }), "has another format (expected 1)");
+      bad(JSON.stringify({ ...good, keyId: localKeyId(KEY2) }), "was made with another local definition key");
+      bad(JSON.stringify({ ...good, scoringVersion: SCORING_VERSION - 1 }), `comes from another scoring version (expected ${SCORING_VERSION})`);
+      bad(JSON.stringify({ ...good, lastRunAt: 5 }), "is malformed (lastRunAt is not a string)");
+      bad(JSON.stringify({ ...good, cases: [] }), "is malformed (cases is not an object)");
+      bad(JSON.stringify({ ...good, cases: { [digest]: { ...entry, streak: 3 } } }), shape);
+      bad(JSON.stringify({ ...good, cases: { [digest]: { ...entry, def: "not-hex" } } }), shape);
+      bad(JSON.stringify({ ...good, cases: { "t1-plain-id": entry } }), shape);
+      bad(JSON.stringify({ ...good, cases: { [digest]: { ...entry, lastRunAt: null } } }), shape);
+      // the line never quotes the file's content
+      expect(parseStreakRecord('{"secret-ish": 1', KEY_ID, SCORING_VERSION).line).not.toContain("secret-ish");
+    });
+
+    it("raise only at a streak of 2 on append and PASS adoption; a FAIL writes no reference but records the streaks; an experiment, an errored probe or a DRY run records nothing", () => {
+      const base = refA();
+      expect(base.references!.tool_selection![caseIdDigest("t3")]!.score).toBe(0);
+      // first hit in a row: the reference of 0 stays
+      const once = write({ prior: base, perCase: t3Hits(), streaks: oneRun(t3Hits()) });
+      expect(once.baseline.references!.tool_selection![caseIdDigest("t3")]!.score).toBe(0);
+      expect([once.raisedFromMiss, once.kept, once.added]).toEqual([0, 10, 0]);
+      // second consecutive hit: raised to 1 (weight and date from this run; source and definition kept)
+      const twice = write({ prior: base, perCase: t3Hits(), capturedAt: "2026-12-16T09:00:00.000Z", streaks: twoHitStreaks(t3Hits(), defsA) });
+      expect(twice.baseline.references!.tool_selection![caseIdDigest("t3")]).toEqual({
+        ...base.references!.tool_selection![caseIdDigest("t3")]!,
+        score: 1,
+        at: "2026-12-16",
+      });
+      expect([twice.raisedFromMiss, twice.kept, twice.added, twice.rereferenced]).toEqual([1, 9, 0, 0]);
+      expect(baselineWriteLine(twice, "append")).toContain("raised from miss: 1 (two consecutive hits)");
+
+      // PASS adoption: the same rule
+      const adopt = (streaks: StreakRecord) =>
+        adoptionOnPass({
+          action: "pass",
+          epsilonFlag: false,
+          promptEpsilonFlag: false,
+          experiment: false,
+          keyId: KEY_ID,
+          readFresh: () => base,
+          next: (prior) => write({ prior, perCase: t3Hits(), streaks }),
+        });
+      expect(adopt(oneRun(t3Hits()))).toEqual({ line: "[eval-gate] baseline unchanged: every scored case already has a reference." });
+      const raised = adopt(twoHitStreaks(t3Hits(), defsA))!;
+      expect(raised.write!.references!.tool_selection![caseIdDigest("t3")]!.score).toBe(1);
+      expect(raised.line).toBe(
+        "[eval-gate] baseline gained no new reference from this PASS; raised from miss: 1 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)",
+      );
+      // a FAIL and an experiment write no reference
+      for (const action of ["fail", "refuse"] as const) {
+        expect(adoptionOnPass({ action, epsilonFlag: false, promptEpsilonFlag: false, experiment: false, keyId: KEY_ID, readFresh: () => base, next: () => twice })).toBeNull();
+      }
+      expect(adoptionOnPass({ action: "pass", epsilonFlag: false, promptEpsilonFlag: false, experiment: true, keyId: KEY_ID, readFresh: () => base, next: () => twice })!.write).toBeUndefined();
+
+      // when the streak record is written
+      const cmp = compareShared(base.references!, t3Hits(), defsA);
+      const inputs = { updateBaseline: false, promptRefusal: null, driftError: null, floorRefusal: null, shared: cmp };
+      const plan = (o: Partial<Parameters<typeof streakRecordWrite>[0]> = {}) =>
+        streakRecordWrite({ run: true, experiment: false, erroredProbes: 0, action: "pass", inputs, ...o });
+      expect(plan()).toBe(true);
+      expect(plan({ action: "fail" })).toBe(true);
+      expect(plan({ action: "capture", inputs: { ...inputs, updateBaseline: true, shared: null } })).toBe(true);
+      // no verdict only for drift or the shared-case floor: its outcomes are real
+      expect(plan({ action: "refuse", inputs: { ...inputs, driftError: "drift" } })).toBe(true);
+      expect(plan({ action: "refuse", inputs: { ...inputs, floorRefusal: "too few" } })).toBe(true);
+      // any other no-verdict: not written
+      expect(plan({ action: "refuse" })).toBe(false);
+      expect(plan({ action: "refuse", inputs: { ...inputs, updateBaseline: true, shared: null, driftError: "drift" } })).toBe(false);
+      expect(plan({ action: "refuse", inputs: { ...inputs, shared: null, driftError: "drift" } })).toBe(false);
+      expect(plan({ action: "refuse", inputs: { ...inputs, promptRefusal: "prompt", floorRefusal: "too few" } })).toBe(false);
+      // an experiment, an errored probe or a DRY run: never, whatever the verdict
+      for (const action of ["pass", "fail", "capture"] as const) {
+        expect(plan({ action, experiment: true })).toBe(false);
+        expect(plan({ action, erroredProbes: 1 })).toBe(false);
+        expect(plan({ action, run: false })).toBe(false);
+      }
+    });
+
+    it("an append or a PASS adoption never lowers a reference of an unchanged definition, and a write that would throws", () => {
+      const base = refA();
+      // t1 (reference 1) misses, p reference 0.5 stays even for a confirmed hit (only a 0 is raised)
+      const missesT1 = runA().map((r) => (r.caseId === "t1" ? miss("t1") : r));
+      const w = write({ prior: base, perCase: missesT1, streaks: twoHitStreaks(missesT1, defsA) });
+      expect(w.baseline.references!.tool_selection![caseIdDigest("t1")]).toEqual(base.references!.tool_selection![caseIdDigest("t1")]);
+      expect([w.raisedFromMiss, w.kept]).toEqual([0, 10]);
+      const adopted = adoptionOnPass({
+        action: "pass", epsilonFlag: false, promptEpsilonFlag: false, experiment: false, keyId: KEY_ID,
+        readFresh: () => base,
+        next: (prior) => write({ prior, perCase: missesT1, streaks: twoHitStreaks(missesT1, defsA) }),
+      });
+      expect(adopted).toEqual({ line: "[eval-gate] baseline unchanged: every scored case already has a reference." });
+      const partial = withPartialRef(base.references!, "t2", 0.5);
+      const kept = write({ prior: { ...base, references: partial }, streaks: twoHitStreaks(runA(), defsA) });
+      expect(kept.baseline.references!.tool_selection![caseIdDigest("t2")]!.score).toBe(0.5);
+
+      // the assertion: lowering a reference of the same definition throws; another definition or an equal score does not
+      const refs = base.references!;
+      const lowered = withPartialRef(refs, "t1", 0);
+      expect(() => assertReferencesNotLowered(refs, lowered)).toThrow(
+        `tool_selection reference ${caseIdDigest("t1")} would be lowered from 1 to 0; an append or a PASS adoption never lowers a reference`,
+      );
+      const t1 = refs.tool_selection![caseIdDigest("t1")]!;
+      const otherDef = { ...lowered, tool_selection: { ...lowered.tool_selection, [caseIdDigest("t1")]: { ...t1, score: 0, def: "0".repeat(16) } } };
+      expect(() => assertReferencesNotLowered(refs, otherDef)).not.toThrow();
+      expect(() => assertReferencesNotLowered(refs, refs)).not.toThrow();
+      expect(() => assertReferencesNotLowered(undefined, lowered)).not.toThrow();
+      // the PASS adoption runs it on what it would write
+      expect(() =>
+        adoptionOnPass({
+          action: "pass", epsilonFlag: false, promptEpsilonFlag: false, experiment: false, keyId: KEY_ID,
+          readFresh: () => base,
+          next: () => ({ ...w, baseline: { ...w.baseline, references: lowered }, added: 1 }),
+        }),
+      ).toThrow("would be lowered from 1 to 0");
+    });
+
+    it("a new case's hit is written 0 with a streak of 1; a reset with no previous run writes every tool_selection reference 0; after a scored hit run, a reset writes the second hit 1", () => {
+      const base = refA();
+      // a new flywheel case hits once: referenced 0, counted as waiting
+      const firstHit = runB().map((r) => (r.caseId === "flywheel-auto-9" ? hit("flywheel-auto-9") : r));
+      const streaks = nextStreakRecord({ prev: emptyStreakRecord(KEY_ID, SCORING_VERSION), perCase: firstHit, defs: defsB, keyId: KEY_ID, runAt: R1 });
+      expect(streakOf(streaks, "flywheel-auto-9", defsB)).toBe(1);
+      const w = write({ prior: base, perCase: firstHit, defs: defsB, probedIds: probed(firstHit), streaks });
+      expect(w.baseline.references!.tool_selection![kid("flywheel-auto-9")]!.score).toBe(0);
+      expect([w.added, w.waitingForSecondHit, w.raisedFromMiss]).toEqual([1, 1, 0]);
+      expect(baselineWriteLine(w, "append")).toBe(
+        "[eval-gate] references: added 1, re-referenced 0 changed case(s), kept 9 unchanged; raised from miss: 0 (two consecutive hits); new, waiting for a second hit: 1 (commit src/tuning/eval-baseline.json)",
+      );
+      // a changed definition is re-referenced the same way
+      const defsChanged = caseDefinitions([...seedDefs.map((d) => (d.case_id === "t1" ? D("t1", "tool_selection", "seed", ["other_tool"]) : d)), D("m-easy", "tool_selection", "mined"), ...otherDefs], KEY);
+      const rerun = write({ prior: base, defs: defsChanged, streaks: oneRun(runA(), defsChanged) });
+      expect(rerun.rereferenced).toBe(1);
+      expect(rerun.baseline.references!.tool_selection![caseIdDigest("t1")]!.score).toBe(0);
+      expect(rerun.waitingForSecondHit).toBe(1);
+
+      // reset with no previous recorded run: every tool_selection reference is 0; other categories take this run's scores
+      const reset0 = write({ prior: base, mode: "reset", streaks: oneRun(runA()) });
+      expect(Object.values(reset0.baseline.references!.tool_selection!).map((r) => r.score)).toEqual([0, 0, 0, 0, 0]);
+      expect([reset0.discarded, reset0.waitingForSecondHit, reset0.raisedFromMiss]).toEqual([10, 4, 0]);
+      for (const cat of ["scope_accuracy", "scope_prompt", "classification"] as const) {
+        expect(reset0.baseline.references![cat]).toEqual(base.references![cat]);
+      }
+      // after a scored run in which they hit, the second hit is written 1 (t3 missed: 0)
+      const reset2 = write({ prior: base, mode: "reset", streaks: twoHitStreaks(runA(), defsA) });
+      expect(reset2.baseline.references!.tool_selection).toEqual(base.references!.tool_selection);
+      expect(reset2.baseline.references!.tool_selection![caseIdDigest("t1")]!.score).toBe(1);
+      expect(reset2.baseline.references!.tool_selection![caseIdDigest("t3")]!.score).toBe(0);
+      expect([reset2.waitingForSecondHit, reset2.raisedFromMiss]).toEqual([0, 0]);
+      // a record made with another key confirms nothing
+      const reset2k = write({ prior: base, mode: "reset", streaks: twoHitStreaks(runA(), defsA, localKeyId(KEY2)) });
+      expect(Object.values(reset2k.baseline.references!.tool_selection!).map((r) => r.score)).toEqual([0, 0, 0, 0, 0]);
+    });
+
+    it("a new rated case that hit once leaves the next compare's composites exactly as without it", () => {
+      const base = refA();
+      const rated = runB().map((r) => (r.caseId === "flywheel-auto-9" ? hit("flywheel-auto-9") : r));
+      const firstStreaks = nextStreakRecord({ prev: emptyStreakRecord(KEY_ID, SCORING_VERSION), perCase: rated, defs: defsB, keyId: KEY_ID, runAt: R1 });
+      const withIt = write({ prior: base, perCase: rated, defs: defsB, probedIds: probed(rated), streaks: firstStreaks }).baseline.references!;
+      expect(withIt.tool_selection![kid("flywheel-auto-9")]).toBeDefined();
+      // the next run: the rated case hits again, t2 misses (so the scored mean is not all ones)
+      const next = rated.map((r) => (r.caseId === "t2" ? miss("t2") : r));
+      const a = compareShared(withIt, next, defsB);
+      const b = compareShared(base.references!, next, defsB);
+      expect(a.candidate.compositeScore).toBe(b.candidate.compositeScore);
+      expect(a.incumbent.compositeScore).toBe(b.incumbent.compositeScore);
+      expect(a.scoredToolWeight).toBe(b.scoredToolWeight);
+      expect(a.notReproduced.hitNow).toBe(b.notReproduced.hitNow + 1);
+    });
+
+    it("after a reset that wrote every tool_selection reference 0, a compare refuses before the spend and names one more capture run; that capture run is not refused before the spend, reaches a capture and raises every case that hits again", async () => {
+      const ids = Array.from({ length: 40 }, (_, k) => `w-${k}`);
+      const defs = caseDefinitions(ids.map((id) => D(id, "tool_selection")), KEY);
+      const hits = (): CaseScore[] => ids.map((id) => hit(id));
+      const freeRun = async () => ({
+        perCase: hits(),
+        reachability: { casesExcluded: 0, excludedCases: [], slotsOffered: 0, slotsNotRegistered: 0, slotsScopedOut: 0 },
+      });
+      // the reset run: every case hit once; its streak record is written (a capture), every reference is 0
+      const capturePlan = { run: true, experiment: false, erroredProbes: 0, action: "capture" as const };
+      const captureInputs = { updateBaseline: true, promptRefusal: null, driftError: null, floorRefusal: null, shared: null };
+      expect(streakRecordWrite({ ...capturePlan, inputs: captureInputs })).toBe(true);
+      const rec1 = nextStreakRecord({ prev: emptyStreakRecord(KEY_ID, SCORING_VERSION), perCase: hits(), defs, keyId: KEY_ID, runAt: R1 });
+      const reset = write({ prior: {}, mode: "reset", perCase: hits(), defs, probedIds: ids, scopePromptIds: [], streaks: rec1, capturedAt: R1 });
+      expect(Object.values(reset.baseline.references!.tool_selection!).map((r) => r.score)).toEqual(ids.map(() => 0));
+      expect(reset.waitingForSecondHit).toBe(40);
+      expect(baselineWriteLine(reset, "reset").endsWith(`(commit src/tuning/eval-baseline.json); then ${SECOND_HIT_REMEDY}`)).toBe(true);
+
+      // a default compare: refused before the spend by the scored-weight floor, with the way out
+      expect(await preSpendPopulationRefusal(reset.baseline, freeRun, defs)).toBe(
+        "too few reproducible tool_selection references (scored tool_selection weight 0.00, need >= 30.0; 40 not reproduced, not scored); run npm run eval:gate -- --run --update-baseline once more (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first): a tool_selection reference of 0 becomes 1 only when its case hits in two consecutive recorded runs",
+      );
+
+      // the way out, --run --update-baseline: the pre-spend baseline check lets it through, and the
+      // pre-spend population and floor check runs for a compare only (gate-scope.test.ts pins that
+      // condition in the script: `if (!doCapture && !experiment) {`)
+      expect(preSpendRefusal({ run: true, updateBaseline: true, experiment: false, baseline: reset.baseline, baselinePath: "src/tuning/eval-baseline.json" })).toBeNull();
+      // after the paid run it is a capture although the floor would refuse a compare
+      const second = hits().map((r) => (r.caseId === "w-0" ? miss("w-0") : r));
+      const cmp = compareShared(reset.baseline.references!, second, defs);
+      expect(sharedFloorRefusal(cmp)).not.toBeNull();
+      const d = gateDecision({
+        updateBaseline: true,
+        captureRefusal: baselineCaptureRefusal(40, 40, 0),
+        erroredRefusal: null,
+        promptRefusal: null,
+        driftError: null,
+        floorRefusal: sharedFloorRefusal(cmp),
+        shared: cmp,
+        epsilon: 2,
+        promptEpsilon: SCOPE_PROMPT_EPSILON,
+      });
+      expect(d).toEqual({ action: "capture", reasons: [] });
+      expect(streakRecordWrite({ ...capturePlan, action: d.action, inputs: captureInputs })).toBe(true);
+      // its write raises every case that hit again; the one that missed stays 0
+      const rec2 = nextStreakRecord({ prev: rec1, perCase: second, defs, keyId: KEY_ID, runAt: R2 });
+      const app = write({ prior: reset.baseline, perCase: second, defs, probedIds: ids, scopePromptIds: [], streaks: rec2, capturedAt: R2 });
+      expect([app.raisedFromMiss, app.kept, app.added, app.waitingForSecondHit]).toEqual([39, 1, 0, 0]);
+      const after = app.baseline.references!.tool_selection!;
+      expect(after[caseIdDigest("w-0")]!.score).toBe(0);
+      for (const id of ids.slice(1)) expect(after[caseIdDigest(id)]!.score).toBe(1);
+      // ...and the next compare is no longer refused before the spend
+      expect(await preSpendPopulationRefusal(app.baseline, freeRun, defs)).toBeNull();
+    });
+
+    it("the scored-weight floor names one more capture run only when references are not reproduced", () => {
+      const ids = ["t1", "t2", "t4"];
+      const b1 = write({ perCase: ids.map((id) => hit(id)), probedIds: ids, scopePromptIds: [] }).baseline;
+      const without = compareShared(b1.references!, ids.map((id) => hit(id)), defsA);
+      expect(without.notReproduced.total).toBe(0);
+      expect(sharedFloorRefusal(without)).toBe(
+        "too few reproducible tool_selection references (scored tool_selection weight 3.00, need >= 30.0; 0 not reproduced, not scored)",
+      );
+      // t3 added after its first hit: a reference of 0, not reproduced
+      const b2 = write({ prior: b1, perCase: [hit("t3")], probedIds: ["t3"], scopePromptIds: [], streaks: oneRun([hit("t3")]) }).baseline;
+      const withOne = compareShared(b2.references!, [...ids, "t3"].map((id) => hit(id)), defsA);
+      expect(withOne.notReproduced.total).toBe(1);
+      expect(sharedFloorRefusal(withOne)).toBe(
+        `too few reproducible tool_selection references (scored tool_selection weight 3.00, need >= 30.0; 1 not reproduced, not scored); ${SECOND_HIT_REMEDY}`,
+      );
+    });
+
+    it("a partial tool_selection score is never written as a reference: a new case in append and in reset, and a changed definition, are written 0", () => {
+      const defsP = caseDefinitions([...seedDefs, D("m-easy", "tool_selection", "mined"), D("p-new", "tool_selection"), ...otherDefs], KEY);
+      const rows = (): CaseScore[] => [...runA(), row("p-new", "tool_selection", 0.5)];
+      const base = refA();
+      // every hit of the run at two consecutive hits: only the partial is in question
+      const app = write({ prior: base, perCase: rows(), defs: defsP, probedIds: probed(rows()), streaks: twoHitStreaks(rows(), defsP) });
+      expect(app.baseline.references!.tool_selection![caseIdDigest("p-new")]!.score).toBe(0);
+      expect([app.added, app.waitingForSecondHit]).toEqual([1, 0]);
+      const reset = write({ prior: base, mode: "reset", perCase: rows(), defs: defsP, probedIds: probed(rows()), streaks: twoHitStreaks(rows(), defsP) });
+      expect(reset.baseline.references!.tool_selection![caseIdDigest("p-new")]!.score).toBe(0);
+      expect(reset.baseline.references!.tool_selection![caseIdDigest("t1")]!.score).toBe(1);
+      // a changed definition that scored 0.5
+      const defsC1 = caseDefinitions([...seedDefs.map((d) => (d.case_id === "t1" ? D("t1", "tool_selection", "seed", ["other_tool"]) : d)), D("m-easy", "tool_selection", "mined"), ...otherDefs], KEY);
+      const partialT1 = runA().map((r) => (r.caseId === "t1" ? row("t1", "tool_selection", 0.5) : r));
+      const changed = write({ prior: base, perCase: partialT1, defs: defsC1, streaks: twoHitStreaks(partialT1, defsC1) });
+      expect(changed.rereferenced).toBe(1);
+      expect(changed.baseline.references!.tool_selection![caseIdDigest("t1")]!.score).toBe(0);
+      // other categories still take a partial score (scope_accuracy 0.5)
+      expect(reset.baseline.references!.scope_accuracy![caseIdDigest("sc-2")]!.score).toBe(0.5);
+    });
+
+    it("the write line counts raised and waiting cases, zero included, in every mode", () => {
+      const w = { baseline: {}, added: 2, rereferenced: 1, kept: 7, discarded: 3, raisedFromMiss: 4, waitingForSecondHit: 5 };
+      const tail = "; raised from miss: 4 (two consecutive hits); new, waiting for a second hit: 5 (commit src/tuning/eval-baseline.json)";
+      expect(baselineWriteLine(w, "append")).toBe(`[eval-gate] references: added 2, re-referenced 1 changed case(s), kept 7 unchanged${tail}`);
+      expect(baselineWriteLine(w, "pass")).toBe(`[eval-gate] baseline gained 2 reference(s), re-referenced 1 changed case(s) from this PASS${tail}`);
+      // a reset or a first capture with cases waiting says how they become 1 (one more capture run)
+      const remedy =
+        "; then run npm run eval:gate -- --run --update-baseline once more (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first): a tool_selection reference of 0 becomes 1 only when its case hits in two consecutive recorded runs";
+      expect(`; then ${SECOND_HIT_REMEDY}`).toBe(remedy);
+      expect(baselineWriteLine(w, "reset")).toBe(`[eval-gate] RESET: 3 reference(s) discarded, 3 written${tail}${remedy}`);
+      expect(baselineWriteLine(w, "append", true)).toBe(
+        `[eval-gate] first per-case capture: src/tuning/eval-baseline.json held no per-case references (it was absent or an older aggregate-only file); its old content was replaced in place, not moved beside it (git history keeps it if it was committed). references: added 2, re-referenced 1 changed case(s), kept 7 unchanged${tail}${remedy}`,
+      );
+      const zero = { ...w, raisedFromMiss: 0, waitingForSecondHit: 0 };
+      const zeroTail = "; raised from miss: 0 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)";
+      expect(baselineWriteLine(zero, "append")).toBe(
+        "[eval-gate] references: added 2, re-referenced 1 changed case(s), kept 7 unchanged; raised from miss: 0 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)",
+      );
+      // nothing waiting: no remedy, in a reset or a first capture
+      expect(baselineWriteLine(zero, "reset")).toBe(`[eval-gate] RESET: 3 reference(s) discarded, 3 written${zeroTail}`);
+      expect(baselineWriteLine(zero, "append", true).endsWith(`kept 7 unchanged${zeroTail}`)).toBe(true);
+      expect(baselineWriteLine({ ...zero, added: 0, rereferenced: 0, raisedFromMiss: 1 }, "pass")).toBe(
+        "[eval-gate] baseline gained no new reference from this PASS; raised from miss: 1 (two consecutive hits); new, waiting for a second hit: 0 (commit src/tuning/eval-baseline.json)",
+      );
+    });
+  });
 });
 
 describe("F1 local definition key (read, plan; the script owns the file)", () => {
@@ -2109,11 +2529,11 @@ describe("F1 local definition key (read, plan; the script owns the file)", () =>
   });
 
   it("a compare or an append against mined / flywheel references with no usable key refuses before spend — never 'all changed, re-reference'", () => {
-    // G3: it names the move-aside step and the capture tree
+    // G3: it names the move-aside step (what, where), the capture tree, the two capture runs a rebuild takes and what to commit
     expect(LOCAL_KEY_LOST).toBe(
-      "the local definition key (data/eval-gate/definition-key) is missing, unreadable or malformed, so the references of rated and mined cases cannot be matched (they are never re-referenced as changed); if another checkout holds the key these references were made with, copy its data/eval-gate/definition-key here (mode 600) and rerun; only if that key is gone, rebuild every reference: npm run eval:gate -- --run --reset-baseline (if the key file exists, move it aside first; run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first)",
+      "the local definition key (data/eval-gate/definition-key) is missing, unreadable or malformed, so the references of rated and mined cases cannot be matched (they are never re-referenced as changed); if another checkout holds the key these references were made with, copy its data/eval-gate/definition-key here (mode 600) and rerun; only if that key is gone, rebuild every reference: if a key file is at data/eval-gate/definition-key, first rename it within the same folder (for example to definition-key.old; the gate never overwrites a key file and makes a new one only where none exists), then rebuild in two capture runs: npm run eval:gate -- --run --reset-baseline (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first), then run npm run eval:gate -- --run --update-baseline once more (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first): a tool_selection reference of 0 becomes 1 only when its case hits in two consecutive recorded runs; commit src/tuning/eval-baseline.json after each",
     );
-    expect(LOCAL_KEY_MISMATCH.endsWith(`--reset-baseline (if the key file exists, move it aside first; ${CAPTURE_TREE_NOTE})`)).toBe(true);
+    expect(LOCAL_KEY_MISMATCH.endsWith(`then rebuild in two capture runs: npm run eval:gate -- --run --reset-baseline (${CAPTURE_TREE_NOTE}), then ${SECOND_HIT_REMEDY}; commit src/tuning/eval-baseline.json after each`)).toBe(true);
     // K1: copying the key that made the references comes first (it costs nothing); a rebuild only without it
     for (const r of [LOCAL_KEY_LOST, LOCAL_KEY_MISMATCH]) {
       const copy = r.indexOf("if another checkout holds the key these references were made with, copy its data/eval-gate/definition-key here (mode 600) and rerun; only if that key is gone, rebuild every reference:");
@@ -2138,7 +2558,7 @@ describe("F1 local definition key (read, plan; the script owns the file)", () =>
       for (const m of ["compare", "append", "reset", "experiment"] as const) {
         expect(localKeyPlan({ mode: m, baseline: null, key: r })).toEqual({
           action: "refuse",
-          reason: `the local definition key (data/eval-gate/definition-key) is open to group or others (mode ${(mode & 0o777).toString(8).padStart(4, "0")}) and is never used so; move it aside or fix its mode (chmod 600), then rerun`,
+          reason: `the local definition key (data/eval-gate/definition-key) has mode ${(mode & 0o777).toString(8).padStart(4, "0")}: users other than its owner have permissions on it, so it is never used; make it readable by its owner only, from the repository root: chmod 600 data/eval-gate/definition-key, then rerun`,
         });
       }
     }
@@ -2180,5 +2600,150 @@ describe("F1 local definition key (read, plan; the script owns the file)", () =>
   it("an experiment never makes a key: without a usable one its per-case rows carry no reference", () => {
     expect(localKeyPlan({ mode: "experiment", baseline: keyed(), key: { state: "absent" } })).toEqual({ action: "none" });
     expect(localKeyPlan({ mode: "experiment", baseline: null, key: { state: "unusable", reason: "x" } })).toEqual({ action: "none" });
+  });
+});
+
+describe("writePrivateFile (the one writer of the local key and the streak record)", () => {
+  let root: string;
+  let n = 0;
+  let dir: string;
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "gate-private-"));
+  });
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+  /** A fresh folder per check. */
+  const fresh = () => {
+    dir = join(root, `d${n++}`);
+    mkdirSync(dir);
+    return dir;
+  };
+  const realDeps = (calls: string[] = []): PrivateFileDeps => {
+    const log =
+      <A extends unknown[], R>(name: string, f: (...a: A) => R) =>
+      (...a: A): R => {
+        calls.push(name);
+        return f(...a);
+      };
+    return {
+      openSync: log("open", (p: string, flags: number, mode: number) => openSync(p, flags, mode)),
+      fchmodSync: log("fchmod", (fd: number, mode: number) => fchmodSync(fd, mode)),
+      writeSync: log("write", (fd: number, text: string) => writeSync(fd, text)),
+      fsyncSync: log("fsync", (fd: number) => fsyncSync(fd)),
+      closeSync: log("close", (fd: number) => closeSync(fd)),
+      linkSync: log("link", (a: string, b: string) => linkSync(a, b)),
+      renameSync: log("rename", (a: string, b: string) => renameSync(a, b)),
+      rmSync: log("rm", (p: string, o: { force: true }) => rmSync(p, o)),
+      constants: fsConstants,
+      tempTag: () => "42.abc",
+    };
+  };
+  const modeOf = (p: string) => statSync(p).mode & 0o777;
+
+  it("create-only: writes the file whole with mode 600, flushed before it is closed, hard-linked into place; the temp name is gone", () => {
+    const d = fresh();
+    const key = join(d, "definition-key");
+    const calls: string[] = [];
+    writePrivateFile(key, "k\n", realDeps(calls), "create-only");
+    expect(readFileSync(key, "utf8")).toBe("k\n");
+    expect(modeOf(key)).toBe(0o600);
+    expect(readdirSync(d)).toEqual(["definition-key"]);
+    expect(calls).toEqual(["open", "fchmod", "write", "fsync", "close", "link", "rm"]);
+    // the fix line the key's mode messages name
+    expect(LOCAL_KEY_MODE_FIX).toBe(`chmod 600 ${LOCAL_KEY_PATH}`);
+  });
+
+  it("create-only never replaces or truncates an existing target, nor follows a link there; the temp name is gone after the refused link step", () => {
+    const d = fresh();
+    const key = join(d, "definition-key");
+    writeFileSync(key, "old key\n");
+    chmodSync(key, 0o600);
+    expect(() => writePrivateFile(key, "new\n", realDeps(), "create-only")).toThrow(/EEXIST/);
+    expect(readFileSync(key, "utf8")).toBe("old key\n");
+    expect(readdirSync(d)).toEqual(["definition-key"]);
+    // a link at the target: refused, the link and the file it names untouched
+    const other = join(d, "other");
+    writeFileSync(other, "other\n");
+    const linked = join(d, "linked-key");
+    symlinkSync(other, linked);
+    expect(() => writePrivateFile(linked, "new\n", realDeps(), "create-only")).toThrow(/EEXIST/);
+    expect(lstatSync(linked).isSymbolicLink()).toBe(true);
+    expect(readFileSync(other, "utf8")).toBe("other\n");
+    expect(readdirSync(d).sort()).toEqual(["definition-key", "linked-key", "other"]);
+    // a link already at the temp name: never followed (exclusive, no-follow open)
+    const victim = join(d, "victim");
+    writeFileSync(victim, "victim\n");
+    symlinkSync(victim, join(d, "fresh-key.42.abc.tmp"));
+    expect(() => writePrivateFile(join(d, "fresh-key"), "new\n", realDeps(), "create-only")).toThrow(/EEXIST/);
+    expect(readFileSync(victim, "utf8")).toBe("victim\n");
+    expect(readdirSync(d)).not.toContain("fresh-key");
+  });
+
+  it("a regular file already at the temp name: the call fails with EEXIST and nothing is written to that file", () => {
+    for (const [name, mode] of [["definition-key", "create-only"], ["streaks.json", "replace"]] as const) {
+      const d = fresh();
+      const target = join(d, name);
+      writeFileSync(join(d, `${name}.42.abc.tmp`), "someone else's\n");
+      const calls: string[] = [];
+      expect(() => writePrivateFile(target, "new\n", realDeps(calls), mode)).toThrow(/EEXIST/);
+      // the exclusive open fails: no mode change, write, flush or placing step; only the temp name's removal
+      expect(calls).toEqual(["open", "rm"]);
+      expect(readdirSync(d)).toEqual([]);
+    }
+  });
+
+  it("a write error or a short write leaves no temp name and no target", () => {
+    const d = fresh();
+    const target = join(d, "streaks.json");
+    const failing = { ...realDeps(), writeSync: () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); } };
+    expect(() => writePrivateFile(target, "{}\n", failing, "replace")).toThrow("disk full");
+    expect(readdirSync(d)).toEqual([]);
+    const short = { ...realDeps(), writeSync: (fd: number, text: string) => writeSync(fd, text.slice(0, 1)) };
+    expect(() => writePrivateFile(join(d, "definition-key"), "abc\n", short, "create-only")).toThrow("short write to the temp file");
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it("replace: renames over the streak record (mode 600, a link there replaced, not followed) and accepts no other file name — never the key", () => {
+    const d = fresh();
+    const target = join(d, "streaks.json");
+    writeFileSync(target, "old\n");
+    chmodSync(target, 0o644);
+    const calls: string[] = [];
+    writePrivateFile(target, "new\n", realDeps(calls), "replace");
+    expect(readFileSync(target, "utf8")).toBe("new\n");
+    expect(modeOf(target)).toBe(0o600);
+    expect(readdirSync(d)).toEqual(["streaks.json"]);
+    expect(calls).toEqual(["open", "fchmod", "write", "fsync", "close", "rename", "rm"]);
+    // a link at the record's path is replaced by the file; what it named is untouched
+    const other = join(d, "other");
+    writeFileSync(other, "other\n");
+    rmSync(target);
+    symlinkSync(other, target);
+    writePrivateFile(target, "newer\n", realDeps(), "replace");
+    expect(lstatSync(target).isSymbolicLink()).toBe(false);
+    expect(readFileSync(target, "utf8")).toBe("newer\n");
+    expect(readFileSync(other, "utf8")).toBe("other\n");
+    // the key (or any other name) is refused before anything is opened
+    const key = join(d, "definition-key");
+    writeFileSync(key, "old key\n");
+    for (const p of [key, join(d, "streaks.json.bak"), join(d, "percase.json")]) {
+      const c: string[] = [];
+      expect(() => writePrivateFile(p, "x\n", realDeps(c), "replace")).toThrow(/^replace mode writes only streaks\.json, never /);
+      expect(c).toEqual([]);
+    }
+    expect(readFileSync(key, "utf8")).toBe("old key\n");
+    expect(readdirSync(d).sort()).toEqual(["definition-key", "other", "streaks.json"]);
+    expect(STREAK_RECORD_PATH).toBe("data/eval-gate/streaks.json");
+  });
+
+  it("a temp tag outside letters, digits, dots and dashes is refused before anything is opened", () => {
+    const d = fresh();
+    const c: string[] = [];
+    expect(() => writePrivateFile(join(d, "streaks.json"), "x\n", { ...realDeps(c), tempTag: () => "../x" }, "replace")).toThrow(
+      "the temp name tag must be letters, digits, dots or dashes",
+    );
+    expect(c).toEqual([]);
+    expect(readdirSync(d)).toEqual([]);
   });
 });

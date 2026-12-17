@@ -6,8 +6,10 @@
  * inheritance, DB reads, scoring (via the existing eval-runner), file writes
  * and printing; this module owns "is the baseline comparable?", the per-case
  * comparison ("did the candidate regress past tolerance on the cases that
- * have a fixed reference?"), how references are added or rebuilt, and "may
- * --percase-out write there?" (that one with its file-system checks injected).
+ * have a fixed reference?"), how references are added or rebuilt, the local
+ * streak record of consecutive tool_selection hits, "may --percase-out write
+ * there?" and the one private-file writer (those two with their file-system
+ * calls injected).
  *
  * Per-case comparison (baseline format 2, GATE2 2026-12-14): the baseline
  * stores one fixed reference score per case. A compare run scores the
@@ -17,7 +19,9 @@
  * "excelente" pin, a retired mined case) never moves the delta. Cases with no
  * reference are scored and reported, never judged, until a capture or a
  * default PASS adds their reference. Existing references never change except
- * by `--reset-baseline` or when a case's definition changed.
+ * by `--reset-baseline`, when a case's definition changed, or when a
+ * tool_selection reference of 0 is raised to 1 after the case hit in two
+ * consecutive scored runs ({@link nextStreakRecord}); a write never lowers one.
  *
  * The baseline file is public. A seed case (public id and text) is stored
  * under a plain sha256 of its id, with a plain sha256 definition digest. A
@@ -43,6 +47,7 @@ import type {
 } from "./types.js";
 import { computeCompositeScore } from "./scorer.js";
 import {
+  basename as basenamePath,
   dirname as dirnamePath,
   isAbsolute as isAbsolutePath,
   join as joinPath,
@@ -347,6 +352,14 @@ export const CAPTURE_COMMAND = "npm run eval:gate -- --run --update-baseline";
 /** Which tree a capture must run on (a capture over the candidate would reference the candidate). */
 export const CAPTURE_TREE_NOTE =
   "run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first";
+
+/**
+ * The way out when tool_selection references of 0 leave too little to score
+ * (after a reset, a first capture or a rebuilt key): one more capture run, in
+ * which a case that hit in the previous recorded run and hits again is raised
+ * to 1 ({@link nextBaseline}).
+ */
+export const SECOND_HIT_REMEDY = `run ${CAPTURE_COMMAND} once more (${CAPTURE_TREE_NOTE}): a tool_selection reference of 0 becomes 1 only when its case hits in two consecutive recorded runs`;
 
 /**
  * How a refusal names an unreadable baseline: the error's name, and for a
@@ -1072,10 +1085,19 @@ export function localKeyMismatch(b: EvalBaseline | null | Error, keyId: string):
 }
 
 /**
- * The tail of the lost-key and other-key refusals: copying the key that made
- * the references costs nothing; only without it, how to rebuild, and on which tree.
+ * The line that restores the key file's owner-only mode, run from the
+ * repository root ({@link readLocalKey} refuses a key with any group or
+ * other permission bit).
  */
-const RECOVER_KEY_OR_REBUILD = `if another checkout holds the key these references were made with, copy its ${LOCAL_KEY_PATH} here (mode 600) and rerun; only if that key is gone, rebuild every reference: npm run eval:gate -- --run --reset-baseline (if the key file exists, move it aside first; ${CAPTURE_TREE_NOTE})`;
+export const LOCAL_KEY_MODE_FIX = `chmod 600 ${LOCAL_KEY_PATH}`;
+
+/**
+ * The tail of the lost-key and other-key refusals: copying the key that made
+ * the references costs nothing; only without it, what to move aside (the gate
+ * never overwrites a key file and makes one only where none exists), how to
+ * rebuild, on which tree, and what to commit.
+ */
+const RECOVER_KEY_OR_REBUILD = `if another checkout holds the key these references were made with, copy its ${LOCAL_KEY_PATH} here (mode 600) and rerun; only if that key is gone, rebuild every reference: if a key file is at ${LOCAL_KEY_PATH}, first rename it within the same folder (for example to definition-key.old; the gate never overwrites a key file and makes a new one only where none exists), then rebuild in two capture runs: npm run eval:gate -- --run --reset-baseline (${CAPTURE_TREE_NOTE}), then ${SECOND_HIT_REMEDY}; commit src/tuning/eval-baseline.json after each`;
 
 /** The refusal of a compare or append whose keyed references cannot be matched. */
 export const LOCAL_KEY_LOST = `the local definition key (${LOCAL_KEY_PATH}) is missing, unreadable or malformed, so the references of rated and mined cases cannot be matched (they are never re-referenced as changed); ${RECOVER_KEY_OR_REBUILD}`;
@@ -1111,7 +1133,7 @@ export function localKeyPlan(i: {
   if (i.key.state === "exposed") {
     return {
       action: "refuse",
-      reason: `the local definition key (${LOCAL_KEY_PATH}) is open to group or others (mode ${i.key.mode.toString(8).padStart(4, "0")}) and is never used so; move it aside or fix its mode (chmod 600), then rerun`,
+      reason: `the local definition key (${LOCAL_KEY_PATH}) has mode ${i.key.mode.toString(8).padStart(4, "0")}: users other than its owner have permissions on it, so it is never used; make it readable by its owner only, from the repository root: ${LOCAL_KEY_MODE_FIX}, then rerun`,
     };
   }
   if (i.key.state === "ok") {
@@ -1353,7 +1375,7 @@ export function sharedFloorRefusal(cmp: SharedComparison): string | null {
     // Rounded down, so a refused weight never prints as the floor.
     const shown = (Math.floor(weight * 100 + 1e-9) / 100).toFixed(2);
     reasons.push(
-      `too few reproducible tool_selection references (scored tool_selection weight ${shown}, need >= ${MIN_SCORED_TOOL_WEIGHT.toFixed(1)}; ${cmp.notReproduced.total} not reproduced, not scored)`,
+      `too few reproducible tool_selection references (scored tool_selection weight ${shown}, need >= ${MIN_SCORED_TOOL_WEIGHT.toFixed(1)}; ${cmp.notReproduced.total} not reproduced, not scored)${cmp.notReproduced.total > 0 ? `; ${SECOND_HIT_REMEDY}` : ""}`,
     );
   }
   return reasons.length > 0 ? reasons.join("; ") : null;
@@ -1450,6 +1472,180 @@ export function percaseReferenceRows(
   });
 }
 
+// ------------------------------------------- tool_selection hit streaks
+
+/**
+ * Repo-relative path of the local streak record, beside the local key (the
+ * folder is git-ignored; the file is never committed).
+ */
+export const STREAK_RECORD_PATH = "data/eval-gate/streaks.json";
+
+/** Shape generation of the streak record. */
+export const STREAK_RECORD_FORMAT = 1;
+
+/** One tool_selection case in the streak record. */
+export interface StreakEntry {
+  /** Its definition digest ({@link CaseDefinition.def}) in the run that set the streak. */
+  def: string;
+  /** Consecutive recorded scored runs (at most 2) in which it hit with this definition. */
+  streak: 0 | 1 | 2;
+  /** Stamp of the run that set it. */
+  lastRunAt: string;
+}
+
+/**
+ * The local record of consecutive tool_selection hits: digests only (the
+ * case's id digest and definition digest, as in the baseline), no ids, no
+ * text. Holds exactly the tool_selection cases of the last recorded run.
+ */
+export interface StreakRecord {
+  format: typeof STREAK_RECORD_FORMAT;
+  /** {@link localKeyId} of the key its digests were made with. */
+  keyId: string;
+  /** {@link SCORING_VERSION} of the run that wrote it. */
+  scoringVersion: number;
+  /** Stamp of the run that wrote it ("" in an empty record). */
+  lastRunAt: string;
+  /** Case id digest ({@link CaseDefinition.id}) → its streak. */
+  cases: Record<string, StreakEntry>;
+}
+
+/** A record with no case (no streak), for this key and scoring version. */
+export function emptyStreakRecord(keyId: string, scoringVersion: number): StreakRecord {
+  return { format: STREAK_RECORD_FORMAT, keyId, scoringVersion, lastRunAt: "", cases: {} };
+}
+
+/** A hit, for the streak: score exactly 1, no error, not excluded. */
+function isStreakHit(c: CaseScore): boolean {
+  return c.score === 1 && c.details.error === undefined && !c.excluded;
+}
+
+const STREAK_LOSS_NOTE =
+  "an empty or lost record only delays raising a miss reference to 1 (that needs two consecutive hits); it never raises or lowers a reference by itself";
+
+/**
+ * Read the streak record's text (null = no file) against today's key id and
+ * scoring version. A file that is not JSON, has another format, another key
+ * id, another scoring version or a wrong shape reads as an EMPTY record with
+ * one line saying why — never a refusal; so does an absent file, with the
+ * line that says it is created by this run. `line` is null for a good record.
+ */
+export function parseStreakRecord(
+  text: string | null,
+  keyId: string,
+  scoringVersion: number,
+): { record: StreakRecord; line: string | null } {
+  const empty = emptyStreakRecord(keyId, scoringVersion);
+  if (text === null) {
+    return {
+      record: empty,
+      line: `[eval-gate] streak record ${STREAK_RECORD_PATH}: none existed, so it started empty (no case had a hit streak) and this run created it (mode 600, never committed); ${STREAK_LOSS_NOTE}.`,
+    };
+  }
+  const why = streakRecordProblem(text, keyId, scoringVersion);
+  if (why === null) return { record: JSON.parse(text) as StreakRecord, line: null };
+  return {
+    record: empty,
+    line: `[eval-gate] streak record ${STREAK_RECORD_PATH} ${why}, so it is read as empty (no case has a hit streak) and replaced by the next recorded run; ${STREAK_LOSS_NOTE}.`,
+  };
+}
+
+/** Null when `text` is a good streak record for this key and scoring version; else what is wrong. */
+function streakRecordProblem(text: string, keyId: string, scoringVersion: number): string | null {
+  let r: unknown;
+  try {
+    r = JSON.parse(text);
+  } catch {
+    return "is not valid JSON";
+  }
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  if (!isObject(r)) return "is not an object";
+  if (r.format !== STREAK_RECORD_FORMAT) return `has another format (expected ${STREAK_RECORD_FORMAT})`;
+  if (r.keyId !== keyId) return "was made with another local definition key";
+  if (r.scoringVersion !== scoringVersion) return `comes from another scoring version (expected ${scoringVersion})`;
+  if (typeof r.lastRunAt !== "string") return "is malformed (lastRunAt is not a string)";
+  if (!isObject(r.cases)) return "is malformed (cases is not an object)";
+  for (const [digest, e] of Object.entries(r.cases)) {
+    if (
+      !HEX16.test(digest) ||
+      !isObject(e) ||
+      typeof e.def !== "string" ||
+      !HEX16.test(e.def) ||
+      !(e.streak === 0 || e.streak === 1 || e.streak === 2) ||
+      typeof e.lastRunAt !== "string"
+    ) {
+      return "is malformed (a case entry is not a 16-hex digest with a 16-hex def, a streak of 0, 1 or 2 and a lastRunAt string)";
+    }
+  }
+  return null;
+}
+
+/**
+ * The streak record after this run. Every tool_selection row of the run is
+ * recorded under its id digest with today's definition digest: a hit (score
+ * exactly 1, no error, not excluded) gets min(2, previous streak + 1), where
+ * the previous streak counts only when the case was recorded by the previous
+ * recorded run (its stamp equals the record's), with the same definition, in
+ * a record of this key and scoring version — else it starts over at 1; any
+ * other outcome (miss, partial score, excluded, errored) gets 0. A case with
+ * no row in this run is dropped (it starts over when it comes back).
+ */
+export function nextStreakRecord(i: {
+  prev: StreakRecord;
+  perCase: CaseScore[];
+  defs: ReadonlyMap<string, CaseDefinition>;
+  keyId: string;
+  /** This run's stamp (ISO time). */
+  runAt: string;
+}): StreakRecord {
+  const sameKind = i.prev.keyId === i.keyId && i.prev.scoringVersion === SCORING_VERSION;
+  const cases: Record<string, StreakEntry> = {};
+  for (const c of i.perCase) {
+    if (c.category !== "tool_selection") continue;
+    const d = definitionOf(i.defs, c);
+    const p = sameKind ? i.prev.cases[d.id] : undefined;
+    const carried =
+      p !== undefined && p.lastRunAt === i.prev.lastRunAt && p.def === d.def ? p.streak : 0;
+    cases[d.id] = {
+      def: d.def,
+      streak: isStreakHit(c) ? (Math.min(2, carried + 1) as 1 | 2) : 0,
+      lastRunAt: i.runAt,
+    };
+  }
+  return {
+    format: STREAK_RECORD_FORMAT,
+    keyId: i.keyId,
+    scoringVersion: SCORING_VERSION,
+    lastRunAt: i.runAt,
+    cases: Object.fromEntries(Object.entries(cases).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+  };
+}
+
+/**
+ * Whether a run writes the streak record: a scored default run (`--run`, not
+ * an experiment, no errored tool_selection probe) that reached a decision —
+ * PASS, FAIL or a capture — or a compare with no verdict only because of
+ * population drift and/or the shared-case floor (its outcomes are real).
+ * Never a DRY run, an experiment, a run with an errored probe, a refused
+ * capture, a compare without per-case references or one whose scope_prompt
+ * replay was refused.
+ */
+export function streakRecordWrite(i: {
+  run: boolean;
+  experiment: boolean;
+  erroredProbes: number;
+  action: GateAction;
+  /** The {@link gateDecision} inputs that tell a refusal's cause. */
+  inputs: Pick<GateDecisionInput, "updateBaseline" | "promptRefusal" | "driftError" | "floorRefusal" | "shared">;
+}): boolean {
+  if (!i.run || i.experiment || i.erroredProbes > 0) return false;
+  if (i.action !== "refuse") return true;
+  const r = i.inputs;
+  if (r.updateBaseline || r.shared === null || r.promptRefusal !== null) return false;
+  return r.driftError !== null || r.floorRefusal !== null;
+}
+
 export interface BaselineWriteInput {
   /** The prior file, read fresh at write time ({@link writePrior}). */
   prior: Partial<EvalBaseline>;
@@ -1467,6 +1663,12 @@ export interface BaselineWriteInput {
   model: string;
   classifierPromptSha256: string;
   classifierJevEnabled: boolean;
+  /**
+   * The streak record AFTER this run ({@link nextStreakRecord}, made with
+   * `keyId`): a tool_selection reference is written as 1 only for a case that
+   * hit in this run with a streak of 2 there ({@link confirmedHit}).
+   */
+  streaks: StreakRecord;
 }
 
 export interface BaselineWriteResult {
@@ -1479,17 +1681,61 @@ export interface BaselineWriteResult {
   kept: number;
   /** reset only: prior references dropped. */
   discarded: number;
+  /** Existing tool_selection references of 0 raised to 1: the case hit in two consecutive scored runs. */
+  raisedFromMiss: number;
+  /** tool_selection references written as 0 for a case that hit in this run but not in the scored run before. */
+  waitingForSecondHit: number;
+}
+
+/**
+ * True when this row hit (score exactly 1, no error, not excluded) and the
+ * streak record after this run, made with `keyId`, holds the case with
+ * today's definition at a streak of 2: it hit in two consecutive scored runs.
+ */
+function confirmedHit(
+  streaks: StreakRecord,
+  keyId: string,
+  c: CaseScore,
+  def: CaseDefinition,
+): boolean {
+  const entry = streaks.keyId === keyId ? streaks.cases[def.id] : undefined;
+  return isStreakHit(c) && entry !== undefined && entry.def === def.def && entry.streak === 2;
+}
+
+/**
+ * Throws when `next` holds a tool_selection reference lower than the `prior`
+ * reference of the same case and definition. An append or a PASS adoption
+ * never lowers one, so a throw here is a bug in the write, never an outcome.
+ */
+export function assertReferencesNotLowered(
+  prior: CaseReferences | undefined,
+  next: CaseReferences,
+): void {
+  for (const [digest, before] of Object.entries(prior?.tool_selection ?? {})) {
+    const after = next.tool_selection?.[digest];
+    if (after && after.def === before.def && after.score < before.score) {
+      throw new Error(
+        `tool_selection reference ${digest} would be lowered from ${before.score} to ${after.score}; an append or a PASS adoption never lowers a reference`,
+      );
+    }
+  }
 }
 
 /**
  * The next baseline file. append (`--update-baseline`, and a default PASS):
  * every existing reference with today's definition is kept unchanged — a
  * fixed reference per case, so an accepted small loss never lowers the bar —
- * a case with none gets this run's score, a case whose definition changed is
- * re-referenced, and references of cases absent today stay. A prior without
- * references (format 1, absent, unreadable) makes the append a first full
- * capture. reset (`--reset-baseline`): every reference from this run. Rows
- * whose evaluation errored are never referenced. Epsilon carries over.
+ * except a tool_selection reference of 0 whose case hit with a streak of 2,
+ * which is raised to 1; a case with none gets this run's score, a case whose
+ * definition changed is re-referenced, and references of cases absent today
+ * stay. A prior without references (format 1, absent, unreadable) makes the
+ * append a first full capture. reset (`--reset-baseline`): every reference
+ * from this run. A tool_selection reference written from this run (new,
+ * changed or reset) is 1 only for a hit with a streak of 2, else 0 (a hit,
+ * a partial score or a miss); the other categories take this run's score.
+ * Rows whose evaluation errored are never referenced. Epsilon carries over.
+ * An append that would lower a tool_selection reference throws
+ * ({@link assertReferencesNotLowered}).
  */
 export function nextBaseline(i: BaselineWriteInput): BaselineWriteResult {
   const priorRefs =
@@ -1504,23 +1750,34 @@ export function nextBaseline(i: BaselineWriteInput): BaselineWriteResult {
   let added = 0;
   let rereferenced = 0;
   let kept = 0;
+  let raisedFromMiss = 0;
+  let waitingForSecondHit = 0;
   for (const c of i.perCase) {
     if (c.excluded || c.details.error !== undefined) continue;
-    const { status, def } = referenceStatus(references, c, i.defs);
+    const { status, def, ref } = referenceStatus(references, c, i.defs);
+    const tool = c.category === "tool_selection";
+    const confirmed = tool && confirmedHit(i.streaks, i.keyId, c, def);
     if (status === "shared") {
-      kept++;
+      if (confirmed && ref!.score === 0) {
+        references.tool_selection![def.id] = { ...ref!, score: 1, weight: c.weight ?? 1.0, at };
+        raisedFromMiss++;
+      } else {
+        kept++;
+      }
       continue;
     }
     if (status === "new") added++;
     else rereferenced++;
+    if (tool && !confirmed && isStreakHit(c)) waitingForSecondHit++;
     (references[c.category] ??= {})[def.id] = {
-      score: c.score,
+      score: tool ? (confirmed ? 1 : 0) : c.score,
       weight: c.weight ?? 1.0,
       source: def.source,
       def: def.def,
       at,
     };
   }
+  if (priorRefs) assertReferencesNotLowered(priorRefs, references);
   let discarded = 0;
   if (i.mode === "reset" && isPerCaseBaseline(i.prior as EvalBaseline)) {
     for (const category of REFERENCE_CATEGORIES) {
@@ -1577,6 +1834,8 @@ export function nextBaseline(i: BaselineWriteInput): BaselineWriteResult {
     rereferenced,
     kept,
     discarded,
+    raisedFromMiss,
+    waitingForSecondHit,
   };
 }
 
@@ -1588,8 +1847,11 @@ export function nextBaseline(i: BaselineWriteInput): BaselineWriteResult {
  * experiment), merged onto a FRESH read of the file ({@link writePrior}: a
  * reference that appeared during the run is kept). `readFresh` and `next`
  * (nextBaseline in append mode from that prior) are called only then. The
- * script only writes `write` (when present) and prints `line`; a PASS that
- * writes nothing still exits 0.
+ * write also carries the raises of tool_selection references of 0 whose case
+ * hit in two consecutive scored runs, and throws if it would lower a
+ * tool_selection reference ({@link assertReferencesNotLowered}). The script
+ * only writes `write` (when present) and prints `line`; a PASS that writes
+ * nothing still exits 0.
  */
 export function adoptionOnPass(i: {
   action: GateAction;
@@ -1612,7 +1874,8 @@ export function adoptionOnPass(i: {
     return { line: `[eval-gate] The PASS stands, but no reference was added: ${p.refusal}.` };
   }
   const w = i.next(p.prior);
-  if (w.added + w.rereferenced === 0) {
+  assertReferencesNotLowered(p.prior.references, w.baseline.references ?? {});
+  if (w.added + w.rereferenced + w.raisedFromMiss === 0) {
     return { line: "[eval-gate] baseline unchanged: every scored case already has a reference." };
   }
   return { write: w.baseline, line: baselineWriteLine(w, "pass") };
@@ -1683,6 +1946,67 @@ export function percaseOutRefusal(
     return `${dirReal} is not gitignored`;
   }
   return null;
+}
+
+/** The file-system calls of {@link writePrivateFile} (node:fs's, injected so the writer is tested). */
+export interface PrivateFileDeps {
+  openSync: (path: string, flags: number, mode: number) => number;
+  fchmodSync: (fd: number, mode: number) => void;
+  writeSync: (fd: number, text: string) => number;
+  fsyncSync: (fd: number) => void;
+  closeSync: (fd: number) => void;
+  linkSync: (existingPath: string, newPath: string) => void;
+  renameSync: (oldPath: string, newPath: string) => void;
+  rmSync: (path: string, options: { force: true }) => void;
+  constants: { O_CREAT: number; O_EXCL: number; O_WRONLY: number; O_NOFOLLOW: number };
+  /** The unique part of the temp name: letters, digits, dots and dashes only. */
+  tempTag: () => string;
+}
+
+/**
+ * Write a private file (mode 600) whole: `text` goes to a NEW temp file
+ * beside `path` (`<path>.<tag>.tmp`, created exclusively, never through a
+ * link), flushed to disk before it is closed, then put in place:
+ *  - "create-only": hard-linked to `path`, so an existing `path` (a file or
+ *    a link) is never replaced or truncated — the link step fails (EEXIST)
+ *    and the error is thrown to the caller;
+ *  - "replace": renamed over `path`. Only a target named like the streak
+ *    record ({@link STREAK_RECORD_PATH}) is accepted, so this mode can never
+ *    replace the local key file ({@link LOCAL_KEY_PATH}) or any other.
+ * No reader ever sees an empty or partial file; the temp name is removed in
+ * every outcome, and nothing is ever opened for writing at `path` itself.
+ */
+export function writePrivateFile(
+  path: string,
+  text: string,
+  deps: PrivateFileDeps,
+  mode: "create-only" | "replace",
+): void {
+  if (mode === "replace" && basenamePath(path) !== basenamePath(STREAK_RECORD_PATH)) {
+    throw new Error(`replace mode writes only ${basenamePath(STREAK_RECORD_PATH)}, never ${basenamePath(path)}`);
+  }
+  const tag = deps.tempTag();
+  if (!/^[A-Za-z0-9.-]+$/.test(tag)) {
+    throw new Error("the temp name tag must be letters, digits, dots or dashes");
+  }
+  const tmp = `${path}.${tag}.tmp`;
+  const { O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW } = deps.constants;
+  try {
+    const fd = deps.openSync(tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600);
+    try {
+      deps.fchmodSync(fd, 0o600);
+      if (deps.writeSync(fd, text) !== Buffer.byteLength(text)) {
+        throw new Error("short write to the temp file");
+      }
+      deps.fsyncSync(fd);
+    } finally {
+      deps.closeSync(fd);
+    }
+    if (mode === "create-only") deps.linkSync(tmp, path);
+    else deps.renameSync(tmp, path);
+  } finally {
+    deps.rmSync(tmp, { force: true });
+  }
 }
 
 /**
@@ -1871,7 +2195,11 @@ export function verdictLines(decision: GateDecision): string[] {
 
 /**
  * The line a written baseline prints (capture, reset, or a PASS adopting new
- * cases); `firstCapture`: an append onto a file without references.
+ * cases), with the tool_selection references raised from 0 and the new ones
+ * written as 0 that wait for a second consecutive hit; `firstCapture`: an
+ * append onto a file without per-case references (absent, or an older
+ * aggregate-only file), whose content the write replaces in place. A reset
+ * or a first capture with cases waiting ends with {@link SECOND_HIT_REMEDY}.
  */
 export function baselineWriteLine(
   w: BaselineWriteResult,
@@ -1879,17 +2207,23 @@ export function baselineWriteLine(
   firstCapture = false,
 ): string {
   const n = w.added + w.rereferenced;
+  const streaks = `raised from miss: ${w.raisedFromMiss} (two consecutive hits); new, waiting for a second hit: ${w.waitingForSecondHit}`;
   if (mode === "pass") {
     const parts = [
       ...(w.added > 0 ? [`gained ${w.added} reference(s)`] : []),
       ...(w.rereferenced > 0 ? [`re-referenced ${w.rereferenced} changed case(s)`] : []),
     ];
-    return `[eval-gate] baseline ${parts.join(", ")} from this PASS (commit src/tuning/eval-baseline.json)`;
+    return `[eval-gate] baseline ${parts.length > 0 ? parts.join(", ") : "gained no new reference"} from this PASS; ${streaks} (commit src/tuning/eval-baseline.json)`;
   }
+  // After a reset or a first capture the hits wait at 0: say how they become 1.
+  const remedy = w.waitingForSecondHit > 0 ? `; then ${SECOND_HIT_REMEDY}` : "";
   if (mode === "reset") {
-    return `[eval-gate] RESET: ${w.discarded} reference(s) discarded, ${n} written (commit src/tuning/eval-baseline.json)`;
+    return `[eval-gate] RESET: ${w.discarded} reference(s) discarded, ${n} written; ${streaks} (commit src/tuning/eval-baseline.json)${remedy}`;
   }
-  return `[eval-gate] ${firstCapture ? "first per-case capture. " : ""}references: added ${w.added}, re-referenced ${w.rereferenced} changed case(s), kept ${w.kept} unchanged (commit src/tuning/eval-baseline.json)`;
+  const first = firstCapture
+    ? "first per-case capture: src/tuning/eval-baseline.json held no per-case references (it was absent or an older aggregate-only file); its old content was replaced in place, not moved beside it (git history keeps it if it was committed). "
+    : "";
+  return `[eval-gate] ${first}references: added ${w.added}, re-referenced ${w.rereferenced} changed case(s), kept ${w.kept} unchanged; ${streaks} (commit src/tuning/eval-baseline.json)${firstCapture ? remedy : ""}`;
 }
 
 export type Verdict = "PASS" | "FAIL";

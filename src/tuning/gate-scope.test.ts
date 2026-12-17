@@ -236,24 +236,32 @@ describe("wireEvalGateProjectScopeGroups", () => {
     expect(snap).toBeGreaterThan(plan);
     expect(src).toContain('if (plan.action === "refuse") badFlag(`NO VERDICT (nothing spent): ${plan.reason}. exit 2.`);');
     expect(src).toContain('    mode: experiment ? "experiment" : doReset ? "reset" : doUpdate ? "append" : "compare",\n');
-    // K4: written whole to a temp name in the same folder (exclusive, mode 600, never following a
-    // link), then hard-linked to the key path (a lost race is EEXIST); the temp name is removed in
-    // every outcome, and the key path itself is never opened for writing nor removed
+    // K4: the key goes through the shared private-file writer in create-only mode (exclusive temp
+    // file of mode 600 beside it, never following a link, flushed, then hard-linked: a lost race is
+    // EEXIST; gate.test.ts tests the writer); the key path itself is never opened for writing nor removed
     const cStart = src.indexOf("function createLocalKeyFile(): LocalKey {");
     const create = src.slice(cStart, src.indexOf("\n}\n", cStart));
-    const order = [
-      'const tmpKey = `${LOCAL_KEY_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;',
-      "  try {\n    const fd = openSync(\n      tmpKey,\n      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,\n      0o600,\n    );",
-      "      fchmodSync(fd, 0o600);\n      writeSync(fd, `${keyText}\\n`);\n    } finally {\n      closeSync(fd);\n    }\n    linkSync(tmpKey, LOCAL_KEY_FILE);\n  } finally {\n    rmSync(tmpKey, { force: true });\n  }",
-    ].map((s) => create.indexOf(s));
-    expect(order[0]).toBeGreaterThan(-1);
-    expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(create.match(/LOCAL_KEY_FILE/g)).toHaveLength(2); // the temp name's prefix and the link target
-    expect(src.match(/linkSync\(/g)).toHaveLength(1);
+    expect(create).toContain('  writePrivateFile(LOCAL_KEY_FILE, `${keyText}\\n`, privateFileDeps, "create-only");\n');
+    expect(create.match(/LOCAL_KEY_FILE/g)).toHaveLength(1); // the writer's target only
+    // the key's path has exactly these uses in the script: its definition, the no-follow read, the
+    // writer's target and the existence check (LOCAL_KEY_FILE); the import, that definition, the path
+    // check and the "made a new key" line (LOCAL_KEY_PATH). A new direct use of the key file fails here.
+    expect(src.match(/\bLOCAL_KEY_FILE\b/g)).toHaveLength(4);
+    expect(src).toContain("const LOCAL_KEY_FILE = join(REPO_ROOT, LOCAL_KEY_PATH);\n");
+    expect(src).toContain("  const fd = openSync(LOCAL_KEY_FILE, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);\n");
+    expect(src).toContain("    key: readLocalKey(() => (existsSync(LOCAL_KEY_FILE) ? readLocalKeyFile() : null)),\n");
+    expect(src.match(/\bLOCAL_KEY_PATH\b/g)).toHaveLength(4);
+    // the only other writer call is the streak record's, in replace mode (the writer accepts only that name)
+    expect(src.match(/writePrivateFile\(/g)).toHaveLength(2);
+    expect(src).toContain('writePrivateFile(STREAK_FILE, JSON.stringify(streaks, null, 2) + "\\n", privateFileDeps, "replace");');
+    expect(src).toContain("  fsyncSync,\n  closeSync,\n  linkSync,\n");
+    expect(src.match(/linkSync\(/g)).toBeNull();
     // the definitions take the key, and so does its public id (G1); no other use of it
     expect(src).toContain("const defs = localKey ? caseDefinitions(allCases, localKey) : undefined;");
     expect(src).toContain("  const keyId = localKeyId(localKey);\n");
-    expect(src.match(/\blocalKey\b/g)).toHaveLength(7);
+    // ...and the streak record's key id, read before the spend
+    expect(src).toContain("parseStreakRecord(streakText, localKeyId(localKey), SCORING_VERSION)");
+    expect(src.match(/\blocalKey\b/g)).toHaveLength(9);
     // every write and the adoption carry this run's key id (a file made with another is not written onto)
     expect(src).toContain("      keyId,\n      capturedAt: new Date().toISOString(),\n");
     // G4 N6: the folder is tightened to 700 on every --run; the key is read without following a
