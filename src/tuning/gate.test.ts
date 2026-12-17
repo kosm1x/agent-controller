@@ -61,6 +61,7 @@ import {
   toolSelectionBreakdown,
   priorBaseline,
   populationIds,
+  isLeftOut,
   preSpendPopulationRefusal,
   scopePromptRefusal,
   scopePromptBreakdown,
@@ -81,7 +82,7 @@ import {
   adoptionOnPass,
   baselineErrorLabel,
   baselineWriteLine,
-  caseDefinitions,
+  caseDefinitions as caseDefinitionsWith,
   holdsKeyedReferences,
   keyedCaseIdDigest,
   keyedDefinitionDigest,
@@ -89,6 +90,9 @@ import {
   localKeyMismatch,
   localKeyPlan,
   populationLists,
+  probeContextLines,
+  scopedOutSlots,
+  PROBE_SYSTEM_SUPERSEDED,
   readLocalKey,
   referencesShapeError,
   seedDefinitionDigest,
@@ -99,6 +103,7 @@ import {
   isPerCaseBaseline,
   nextBaseline,
   percaseReferenceRows,
+  percaseStaleLine,
   sharedComparisonLines,
   sharedFloorRefusal,
   verdictLines,
@@ -122,6 +127,20 @@ import {
 } from "./gate.js";
 import { computeCompositeScore } from "./scorer.js";
 import type { CaseScore, CaseSourceGroup, TestCase } from "./types.js";
+
+/** The context word of a case probed from its message (probe-context.ts `probeContextWord`). */
+const MESSAGE_WORD = "message";
+
+/**
+ * {@link caseDefinitionsWith} with every rated / mined tool_selection case
+ * probed from its message; the tests of the context word call it directly.
+ */
+function caseDefinitions<T extends Parameters<typeof caseDefinitionsWith>[0][number]>(
+  cases: T[],
+  key: LocalDefinitionKey,
+): Map<string, CaseDefinition> {
+  return caseDefinitionsWith(cases, key, () => MESSAGE_WORD);
+}
 
 describe("compareToBaseline", () => {
   it("PASSes when the candidate exactly matches the incumbent", () => {
@@ -208,23 +227,39 @@ describe("resolveEpsilon", () => {
 });
 
 describe("scoringVersionMismatch (2026-10-04)", () => {
-  it("the current scoring generation is 4 (scope_prompt, queue 3j)", () => {
-    expect(SCORING_VERSION).toBe(4);
+  it("the current scoring generation is 5 (probe context, 2026-12-17)", () => {
+    expect(SCORING_VERSION).toBe(5);
   });
 
-  it("the committed baseline: refusal is null when it has format 2, else it equals the capture message", () => {
+  it("the committed baseline: refusal is null when it has format 2 and this scoring; a format-2 file of version 4 is refused naming --reset-baseline, which rebuilds it; else it equals the capture message", () => {
     const committed = readBaseline(() =>
       readFileSync(new URL("./eval-baseline.json", import.meta.url), "utf8"),
     );
     expect(committed).not.toBeInstanceOf(Error);
     const b = committed as EvalBaseline;
-    const refusal = preSpendRefusal({
-      run: true,
-      updateBaseline: false,
-      experiment: false,
-      baseline: committed,
-      baselinePath: "/repo/src/tuning/eval-baseline.json",
-    });
+    const at = (o: { updateBaseline?: boolean; resetBaseline?: boolean } = {}) =>
+      preSpendRefusal({
+        run: true,
+        updateBaseline: false,
+        experiment: false,
+        baseline: committed,
+        baselinePath: "/repo/src/tuning/eval-baseline.json",
+        ...o,
+      });
+    const refusal = at();
+    if (b.baselineFormat === BASELINE_FORMAT && b.scoringVersion === 4) {
+      // Captured before the probe context: compare and append refuse before
+      // any spend naming the rebuild; --reset-baseline rebuilds it.
+      expect(isPerCaseBaseline(b)).toBe(true);
+      expect(refusal).toBe(
+        "baseline captured under an older scoring (scoringVersion 4, current 5); rebuild every reference with --run --reset-baseline",
+      );
+      expect(at({ updateBaseline: true })).toBe(
+        "its references come from another scoring and cannot be appended to (baseline captured under an older scoring (scoringVersion 4, current 5)); rebuild every reference with --run --reset-baseline",
+      );
+      expect(at({ resetBaseline: true })).toBeNull();
+      return;
+    }
     expect(b.scoringVersion).toBe(SCORING_VERSION);
     if (b.baselineFormat === BASELINE_FORMAT) {
       expect(isPerCaseBaseline(b)).toBe(true);
@@ -254,7 +289,7 @@ describe("scoringVersionMismatch (2026-10-04)", () => {
         baselinePath: "/repo/src/tuning/eval-baseline.json",
       }),
     ).toBe(
-      "baseline captured under an older scoring (scoringVersion 3, current 4); re-capture with --run --update-baseline",
+      "baseline captured under an older scoring (scoringVersion 3, current 5); re-capture with --run --update-baseline",
     );
   });
 
@@ -262,7 +297,7 @@ describe("scoringVersionMismatch (2026-10-04)", () => {
     const msg = scoringVersionMismatch({ overall: 36.7 });
     expect(msg).toMatch(/older scoring/);
     expect(msg).toMatch(/re-capture with --run --update-baseline/);
-    expect(msg).toMatch(/scoringVersion 1, current 4/);
+    expect(msg).toMatch(/scoringVersion 1, current 5/);
   });
 
   it("an explicitly older version is refused the same way", () => {
@@ -517,7 +552,7 @@ describe("parseEvalGateArgs (N2)", () => {
         "--epsilon=1.5",
         "--percase-out=data/x/y.json",
         "--cases-file=/tmp/ids.json",
-        "--probe-system=jarvis",
+        "--probe-rounds=2",
       ]),
     ).toEqual({
       ok: true,
@@ -527,7 +562,7 @@ describe("parseEvalGateArgs (N2)", () => {
         epsilon: "1.5",
         percaseOut: "data/x/y.json",
         casesFile: "/tmp/ids.json",
-        probeSystem: "jarvis",
+        probeRounds: "2",
       },
     });
     expect(parseEvalGateArgs([])).toEqual({
@@ -549,7 +584,7 @@ describe("parseEvalGateArgs (N2)", () => {
 
   it("rejects a valueless value flag (space-separated form)", () => {
     for (const argv of [
-      ["--run", "--probe-system", "jarvis"],
+      ["--run", "--probe-rounds", "2"],
       ["--cases-file", "x"],
       ["--percase-out="],
       ["--epsilon"],
@@ -557,11 +592,26 @@ describe("parseEvalGateArgs (N2)", () => {
       const r = parseEvalGateArgs(argv);
       expect(r.ok).toBe(false);
     }
-    const r = parseEvalGateArgs(["--probe-system", "jarvis"]);
+    const r = parseEvalGateArgs(["--probe-rounds", "2"]);
     expect(r).toEqual({
       ok: false,
-      error: "--probe-system needs a value: --probe-system=<value>",
+      error: "--probe-rounds needs a value: --probe-rounds=<value>",
     });
+  });
+
+  it("--probe-system is refused in every spelling with one line: scoring version 5 superseded it", () => {
+    expect(PROBE_SYSTEM_SUPERSEDED).toBe(
+      "--probe-system is superseded: since scoring version 5 every tool_selection case is probed with the current system text (a rated or mined case with its request's context when it can be rebuilt); drop the flag",
+    );
+    for (const argv of [
+      ["--run", "--probe-system=jarvis"],
+      ["--probe-system", "jarvis"],
+      ["--probe-system"],
+      ["--probe-system="],
+      ["--run", "--cases-file=/tmp/ids.json", "--probe-system=other"],
+    ]) {
+      expect(parseEvalGateArgs(argv)).toEqual({ ok: false, error: PROBE_SYSTEM_SUPERSEDED });
+    }
   });
 
   it("rejects unknown flags, positional args and valued boolean flags", () => {
@@ -720,15 +770,54 @@ describe("preSpendRefusal (W4: checked before any inference)", () => {
 
 describe("baselineCaptureRefusal (W2)", () => {
   it("refuses zero probed cases", () => {
-    expect(baselineCaptureRefusal(0, 0, 0)).toMatch(/^refusing to capture: probed 0 of 0/);
-    expect(baselineCaptureRefusal(0, 10, 0)).not.toBeNull();
+    expect(baselineCaptureRefusal(0, 0, 0, 0)).toMatch(/^refusing to capture: probed 0 of 0/);
+    expect(baselineCaptureRefusal(0, 10, 0, 0)).not.toBeNull();
   });
 
   it("refuses fewer than half the active tool_selection cases, allows exactly half and more", () => {
     expect(MIN_PROBED_SHARE).toBe(0.5);
-    expect(baselineCaptureRefusal(49, 100, 0)).toMatch(/probed 49 of 100/);
-    expect(baselineCaptureRefusal(50, 100, 0)).toBeNull();
-    expect(baselineCaptureRefusal(166, 188, 0)).toBeNull();
+    expect(baselineCaptureRefusal(49, 100, 0, 0)).toMatch(/probed 49 of 100/);
+    expect(baselineCaptureRefusal(50, 100, 0, 0)).toBeNull();
+    expect(baselineCaptureRefusal(166, 188, 0, 0)).toBeNull();
+  });
+
+  it("E3: erased (left-out) cases are subtracted from the active count once", () => {
+    // 100 active, 4 erased: 48 probed of 96 is exactly half — allowed; subtracted twice (92) or not at all (100) would differ
+    expect(baselineCaptureRefusal(48, 100, 0, 4)).toBeNull();
+    expect(baselineCaptureRefusal(47, 100, 0, 4)).toBe(
+      "refusing to capture: probed 47 of 96 active tool_selection cases (need > 0 and >= 50%) — fix the registry/scoping first",
+    );
+    expect(baselineCaptureRefusal(46, 100, 0, 8)).toBeNull();
+    expect(baselineCaptureRefusal(45, 100, 0, 8)).toMatch(/probed 45 of 92 active/);
+    // the same count the run's populationIds gives
+    const zz = (caseId: string, score: number, details: Record<string, unknown>, excluded?: true): CaseScore => ({
+      caseId,
+      category: "tool_selection",
+      score,
+      weight: 1,
+      details,
+      ...(excluded && { excluded }),
+    });
+    const run = {
+      perCase: [zz("t1", 1, {})],
+      reachability: {
+        casesExcluded: 2,
+        excludedCases: [
+          zz("t2", 0, { notReproducible: "source_gone" }, true),
+          zz("t3", 0, { notRegistered: ["t3_tool"], scopedOut: [], offered: [] }, true),
+        ],
+        slotsOffered: 0,
+        slotsNotRegistered: 1,
+        slotsScopedOut: 0,
+      },
+    };
+    const { probedIds, leftOut } = populationIds(run);
+    expect(leftOut.total).toBe(1);
+    expect(isLeftOut(run.reachability.excludedCases[0])).toBe(true);
+    expect(isLeftOut(run.reachability.excludedCases[1])).toBe(false);
+    // 3 active, 1 erased: probed 1 of 2 is exactly half
+    expect(baselineCaptureRefusal(probedIds.length, 3, 0, leftOut.total)).toBeNull();
+    expect(baselineCaptureRefusal(probedIds.length, 3, 0, 0)).toMatch(/probed 1 of 3 active/);
   });
 });
 
@@ -770,6 +859,7 @@ describe("population digests + drift (W3)", () => {
     const drift = populationDrift(baseline, ["s-1", "s-3", "s-4"], ["s-5"], drift4);
     expect(drift).toEqual({
       newlyExcluded: [],
+      changedNowExcluded: 0,
       newlyProbed: 1,
       newSinceBaseline: 2,
       goneSinceBaseline: 1,
@@ -806,6 +896,7 @@ describe("population digests + drift (W3)", () => {
     const baseline = populationLists(drift4, ["s-1"], ["s-3"], []);
     expect(populationDrift(baseline, ["s-1"], ["s-3"], drift4)).toEqual({
       newlyExcluded: [],
+      changedNowExcluded: 0,
       newlyProbed: 0,
       newSinceBaseline: 0,
       goneSinceBaseline: 0,
@@ -858,11 +949,11 @@ describe("errored probes (R2-W1)", () => {
   });
 
   it("capture refuses ANY errored probe, even with a full probed population", () => {
-    expect(baselineCaptureRefusal(188, 188, 1)).toBe(
+    expect(baselineCaptureRefusal(188, 188, 1, 0)).toBe(
       "refusing to capture: 1 tool_selection probe(s) errored — a baseline must come from a clean run",
     );
-    expect(baselineCaptureRefusal(163, 188, 163)).toMatch(/163 tool_selection probe\(s\) errored/);
-    expect(baselineCaptureRefusal(188, 188, 0)).toBeNull();
+    expect(baselineCaptureRefusal(163, 188, 163, 0)).toMatch(/163 tool_selection probe\(s\) errored/);
+    expect(baselineCaptureRefusal(188, 188, 0, 0)).toBeNull();
   });
 
   it("compare gives no verdict when any probe errored", () => {
@@ -1061,7 +1152,7 @@ describe("pre-spend population check (R2-N1)", () => {
           slotsScopedOut: 0,
         },
       }),
-    ).toEqual({ probedIds: ["s-1"], excludedIds: ["s-2"], scopePromptIds: [] });
+    ).toEqual({ probedIds: ["s-1"], excludedIds: ["s-2"], scopePromptIds: [], leftOut: { total: 0, byReason: {} } });
     expect(
       populationIds({
         perCase: [
@@ -1080,6 +1171,53 @@ describe("pre-spend population check (R2-N1)", () => {
     ).toEqual(["sc-1"]);
   });
 
+  /** A row the runner left out because its source was erased (eval-runner `details.notReproducible`). */
+  const erasedRow = (caseId: string, reason = "erased"): CaseScore => ({
+    ...ts(caseId, true),
+    details: { notReproducible: reason, tokensUsed: 0, sourceGroup: "mined", context: "v1", notRegistered: [], scopedOut: [], offered: [] },
+  });
+
+  it("an erased case is absent from the run: in neither id list, counted per reason beside them", () => {
+    expect(
+      populationIds({
+        perCase: [ts("s-1")],
+        reachability: {
+          casesExcluded: 4,
+          excludedCases: [ts("s-2", true), erasedRow("m-1"), erasedRow("m-2"), erasedRow("m-3", "zz_other")],
+          slotsOffered: 0,
+          slotsNotRegistered: 0,
+          slotsScopedOut: 0,
+        },
+      }),
+    ).toEqual({
+      probedIds: ["s-1"],
+      excludedIds: ["s-2"],
+      scopePromptIds: [],
+      leftOut: { total: 3, byReason: { erased: 2, zz_other: 1 } },
+    });
+  });
+
+  it("an erased case the baseline probed never makes a drift refusal (it counts as gone), before or after the spend", async () => {
+    const defs = popDefs(["s-1", "m-1"]);
+    const baseline = populationLists(defs, ["s-1", "m-1"], [], []);
+    const run = async () => {
+      const r = await free(["s-1"], [])();
+      return { ...r, reachability: { ...r.reachability, casesExcluded: 1, excludedCases: [erasedRow("m-1")] } };
+    };
+    expect(await preSpendPopulationRefusal(baseline, run, defs)).toBeNull();
+    const { probedIds, excludedIds } = populationIds(await run());
+    expect(populationDrift(baseline, probedIds, excludedIds, defs)).toEqual({
+      newlyExcluded: [],
+      changedNowExcluded: 0,
+      newlyProbed: 0,
+      newSinceBaseline: 0,
+      goneSinceBaseline: 1,
+      error: null,
+    });
+    // the same case excluded for another reason (nothing checkable offered) IS drift
+    expect(await preSpendPopulationRefusal(baseline, free(["s-1"], ["m-1"]), defs)).toMatch(/now excluded: m-1\)$/);
+  });
+
   it("refuses before spend when a baseline-probed case is now excluded", async () => {
     const defs = popDefs(["s-1", "s-2"]);
     const baseline = populationLists(defs, ["s-1", "s-2"], [], []);
@@ -1094,6 +1232,100 @@ describe("pre-spend population check (R2-N1)", () => {
     expect(
       await preSpendPopulationRefusal(baseline, free(["s-1", "s-9"], ["s-3"]), defs),
     ).toBeNull();
+  });
+});
+
+describe("probeContextLines (scoring v5)", () => {
+  const row = (caseId: string, details: Record<string, unknown>, excluded = false): CaseScore => ({
+    caseId,
+    category: "tool_selection",
+    score: excluded ? 0 : 1,
+    weight: 1,
+    ...(excluded ? { excluded: true } : {}),
+    details: { context: "v1", ...details },
+  });
+  const probedDetails = (turns: number, chars: number, offered: number, minimal: number) => ({
+    historyTurns: turns,
+    systemChars: chars,
+    toolsOffered: offered,
+    toolsDeferred: minimal,
+  });
+  const result = (perCase: CaseScore[], excludedCases: CaseScore[]) => ({
+    perCase,
+    reachability: { casesExcluded: excludedCases.length, excludedCases, slotsOffered: 0, slotsNotRegistered: 0, slotsScopedOut: 0 },
+  });
+  const sample = () =>
+    result(
+      [
+        row("task-zz-1", { contextFrom: "request", ...probedDetails(4, 1000, 12, 3), toolsNotRegistered: 1 }),
+        row("task-zz-2", { contextFrom: "request", ...probedDetails(2, 900, 10, 2) }),
+        row("t-zz-seed", { contextFrom: "message", ...probedDetails(0, 500, 8, 1) }),
+        row("m-zz-1", { contextFrom: "message", noRequestContext: "source_gone", ...probedDetails(0, 400, 7, 0) }),
+        row("m-zz-2", { contextFrom: "message", noRequestContext: "no_source", ...probedDetails(1, 300, 6, 0) }),
+        row("m-zz-3", { contextFrom: "message", noRequestContext: "ambiguous", ...probedDetails(0, 200, 5, 0) }),
+        row("m-zz-4", { contextFrom: "message", noRequestContext: "no_tools", ...probedDetails(0, 100, 4, 0) }),
+        row("m-zz-5", { contextFrom: "message", noRequestContext: "zz_unknown", ...probedDetails(0, 50, 3, 0) }),
+        // not a tool_selection row, and a row without context: not counted
+        { caseId: "sc-zz", category: "scope_accuracy", score: 1, details: {} },
+        { caseId: "t-zz-bare", category: "tool_selection", score: 1, details: { historyTurns: 99 } },
+      ],
+      [
+        row("task-zz-3", { contextFrom: "request", notRegistered: [], scopedOut: ["zz_tool"] }, true),
+        row("t-zz-cut", { contextFrom: "message", notRegistered: ["zz_other"], scopedOut: [] }, true),
+        row("m-zz-6", { notReproducible: "erased", sourceGroup: "mined", notRegistered: [], scopedOut: [], offered: [] }, true),
+        row("flywheel-auto-zz", { notReproducible: "erased", sourceGroup: "flywheel", notRegistered: [], scopedOut: [], offered: [] }, true),
+      ],
+    );
+
+  it("counts request / message per reason / erased and sums the probed rows' numbers", () => {
+    expect(probeContextLines(sample())).toEqual([
+      "  probe context: request's context 3 case(s) (1 of them excluded)   message only 7 case(s) (1 of them excluded; seed 2, source gone 1, no source 1, ambiguous 1, no tools 1, other 1)   left out as erased 2",
+      "  probed with context: history turns 7   system chars 3450   tools offered 55   tools sent minimal 6",
+    ]);
+  });
+
+  it("scopedOutSlots splits the scoped-out slots: request-path cuts are 'not in the request's tool list'; the two add up", () => {
+    const cuts = (n: number) => Array.from({ length: n }, (_, i) => `zz_cut_${i}`);
+    const r = result(
+      [
+        row("task-zz-1", { contextFrom: "request", scopedOut: cuts(2) }),
+        row("t-zz-1", { contextFrom: "message", scopedOut: cuts(1) }),
+        row("t-zz-2", { scopedOut: cuts(4) }),
+        // another category's field is not a slot
+        { caseId: "sc-zz", category: "scope_accuracy", score: 1, details: { scopedOut: cuts(9), contextFrom: "request" } },
+      ],
+      [
+        row("task-zz-2", { contextFrom: "request", scopedOut: cuts(3) }, true),
+        row("t-zz-3", { contextFrom: "message", scopedOut: cuts(5) }, true),
+        row("m-zz-9", { notReproducible: "erased", scopedOut: [] }, true),
+      ],
+    );
+    expect(scopedOutSlots(r)).toEqual({ scopedOut: 10, notInRequestList: 5 });
+    expect(scopedOutSlots(result([], []))).toEqual({ scopedOut: 0, notInRequestList: 0 });
+  });
+
+  it("a run whose rows carry no context says so in one line", () => {
+    expect(probeContextLines(result([{ caseId: "t-zz", category: "tool_selection", score: 1, details: {} }], []))).toEqual([
+      "  probe context: none (no tool_selection row carried a context)",
+    ]);
+    expect(probeContextLines(result([], []))).toEqual(["  probe context: none (no tool_selection row carried a context)"]);
+  });
+
+  it("canary: no case id and no text of a row reaches the lines, whatever details carries", () => {
+    const s = sample();
+    const canary = "zzCANARYzz";
+    const withText = (c: CaseScore): CaseScore => ({
+      ...c,
+      details: { ...c.details, message: canary, sourceTaskId: canary, tools: [canary], error: canary },
+    });
+    const out = probeContextLines({
+      perCase: s.perCase.map(withText),
+      reachability: { ...s.reachability, excludedCases: s.reachability.excludedCases.map(withText) },
+    }).join("\n");
+    expect(out).toBe(probeContextLines(s).join("\n"));
+    expect(out).not.toContain(canary);
+    for (const c of [...s.perCase, ...s.reachability.excludedCases]) expect(out).not.toContain(c.caseId);
+    expect(out).not.toMatch(/zz/);
   });
 });
 
@@ -1250,6 +1482,7 @@ describe("--prompt-epsilon + gateDecision (queue 3j R1 W1/W3)", () => {
       newToolSelection: { hits: 0, bySource: { seed: 0, mined: 0, flywheel: 0 } },
       weightChanged: 0,
       gone: 0,
+      goneToolSelection: 0,
       incumbent: {
         compositeScore: 85,
         subscores: { toolSelection: 70, scopeAccuracy: 100, classification: 100, ...(incumbentPrompt !== null && { scopePrompt: incumbentPrompt }) },
@@ -1427,9 +1660,12 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       promptEpsilon: SCOPE_PROMPT_EPSILON,
       ...o,
     });
-  /** {@link sharedFloorRefusal}'s scored-weight reason. */
-  const weightFloorReason = (weight: string, notReproduced: number) =>
-    `too few reproducible tool_selection references (scored tool_selection weight ${weight}, need >= 30.0; ${notReproduced} not reproduced, not scored)${notReproduced > 0 ? `; ${SECOND_HIT_REMEDY}; then run the compare again` : ""}`;
+  /** {@link sharedFloorRefusal}'s last clause: the cause (changed / absent tool_selection references) and the capture remedy. */
+  const floorCause = (changed: number, absent: number) =>
+    `not usable of the baseline's tool_selection references: ${changed} because their definition changed, ${absent} because their case is absent from this run (erased, aged out, retired or excluded); neither is a regression or drift; a capture run adds references for the changed and new cases: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`;
+  /** {@link sharedFloorRefusal}'s scored-weight reason, then the cause clause (`absent` = tool_selection references with no row today). */
+  const weightFloorReason = (weight: string, notReproduced: number, absent = 0) =>
+    `too few reproducible tool_selection references (scored tool_selection weight ${weight}, need >= 30.0; ${notReproduced} not reproduced, not scored)${notReproduced > 0 ? `; ${SECOND_HIT_REMEDY}; then run the compare again` : ""}; ${floorCause(0, absent)}`;
   const allRefs = (r: CaseReferences) =>
     Object.fromEntries(Object.entries(r).flatMap(([cat, m]) => Object.entries(m ?? {}).map(([d, v]) => [`${cat}:${d}`, v])));
 
@@ -1444,14 +1680,14 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(cmp.candidate.compositeScore - cmp.incumbent.compositeScore).toBe(0);
     // t3 (reference 0) is not reproduced: the scored tool_selection rows are t1, t2, t4
     expect(cmp.incumbent.compositeScore).toBeCloseTo(92.5, 10);
-    expect([cmp.active.tool_selection, cmp.shared.tool_selection, cmp.newCases.tool_selection, cmp.gone]).toEqual([5, 3, 1, 1]);
+    expect([cmp.active.tool_selection, cmp.shared.tool_selection, cmp.newCases.tool_selection, cmp.gone, cmp.goneToolSelection]).toEqual([5, 3, 1, 1, 1]);
     expect(cmp.notReproduced).toEqual({ total: 1, bySource: { seed: 1, mined: 0, flywheel: 0 }, hitNow: 0 });
     expect(cmp.scoredToolWeight).toBe(3);
     expect(cmp.newToolSelection).toEqual({ hits: 0, bySource: { seed: 0, mined: 0, flywheel: 1 } });
     expect(cmp.flips).toEqual([]);
     // this fixture's scored tool_selection weight (3) is below MIN_SCORED_TOOL_WEIGHT: the
     // weight floor is its only objection, so the verdict is taken with the floor set aside
-    expect(sharedFloorRefusal(cmp)).toBe(weightFloorReason("3.00", 1));
+    expect(sharedFloorRefusal(cmp)).toBe(weightFloorReason("3.00", 1, 1));
     const d = decide(cmp, { floorRefusal: null });
     expect(d.action).toBe("pass");
     expect(d.composite!.delta).toBe(0);
@@ -1475,7 +1711,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       score: 0,
       weight: 1,
       source: "flywheel",
-      def: keyedDefinitionDigest(KEY, D("flywheel-auto-9", "tool_selection", "flywheel")),
+      def: keyedDefinitionDigest(KEY, D("flywheel-auto-9", "tool_selection", "flywheel"), MESSAGE_WORD),
       at: "2026-12-15",
     });
     // the retired case keeps its reference (not compared while inactive)
@@ -1512,7 +1748,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
             : r,
     );
     const cmp = compareShared(refA().references!, runC, defsB);
-    expect(sharedFloorRefusal(cmp)).toBe(weightFloorReason("3.00", 1));
+    expect(sharedFloorRefusal(cmp)).toBe(weightFloorReason("3.00", 1, 1));
     const d = decide(cmp, { floorRefusal: null });
     expect(d.action).toBe("fail");
     // a FAIL writes nothing and prints nothing about the baseline (the file is never even read)
@@ -1540,7 +1776,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     const onlyT1: CaseReferences = { tool_selection: { [caseIdDigest("t1")]: refA().references!.tool_selection![caseIdDigest("t1")] } };
     const cmp = compareShared(onlyT1, runB(), defsB);
     const reason =
-      "the per-case references cover too little of today's population (tool_selection shared 1 of 5 probed (need >= 50%); scope_prompt has no shared case (2 scored today); scope_accuracy has no shared case (2 scored today); classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first); too few reproducible tool_selection references (scored tool_selection weight 1.00, need >= 30.0; 0 not reproduced, not scored)";
+      "the per-case references cover too little of today's population (tool_selection shared 1 of 5 probed (need >= 50%); scope_prompt has no shared case (2 scored today); scope_accuracy has no shared case (2 scored today); classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first); too few reproducible tool_selection references (scored tool_selection weight 1.00, need >= 30.0; 0 not reproduced, not scored); not usable of the baseline's tool_selection references: 0 because their definition changed, 0 because their case is absent from this run (erased, aged out, retired or excluded); neither is a regression or drift; a capture run adds references for the changed and new cases: npm run eval:gate -- --run --update-baseline (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first)";
     expect(sharedFloorRefusal(cmp)).toBe(reason);
     expect(decide(cmp)).toEqual({ action: "refuse", reasons: [reason] });
   });
@@ -1550,7 +1786,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     // classification case redefined: no shared classification row
     const defsCl = caseDefinitions([...seedDefs, D("flywheel-auto-9", "tool_selection", "flywheel"), D("sc-1", "scope_accuracy"), D("sc-2", "scope_accuracy"), { ...D("cl-1", "classification"), expected: { agent_type: "heavy" } }], KEY);
     expect(sharedFloorRefusal(compareShared(refs, runB(), defsCl))).toBe(
-      `the per-case references cover too little of today's population (classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (${CAPTURE_TREE_NOTE}); ${weightFloorReason("3.00", 1)}`,
+      `the per-case references cover too little of today's population (classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (${CAPTURE_TREE_NOTE}); ${weightFloorReason("3.00", 1, 1)}`,
     );
     // 2 of 4 probed shared = exactly half: allowed (only the scored-weight floor of this small fixture remains); 1 of 4: refused
     const two: CaseReferences = { ...refs, tool_selection: { [caseIdDigest("t1")]: refs.tool_selection![caseIdDigest("t1")], [caseIdDigest("t2")]: refs.tool_selection![caseIdDigest("t2")] } };
@@ -1560,7 +1796,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(sharedFloorRefusal(compareShared(one, runFour, defsB))).toMatch(/tool_selection shared 1 of 4 probed/);
     // a part with no rows today on either side is no problem (scope_prompt absent: the free pass)
     const noPrompt = runB().filter((r) => r.category !== "scope_prompt");
-    expect(sharedFloorRefusal(compareShared(refs, noPrompt, defsB))).toBe(weightFloorReason("3.00", 1));
+    expect(sharedFloorRefusal(compareShared(refs, noPrompt, defsB))).toBe(weightFloorReason("3.00", 1, 1));
   });
 
   it("the free pre-spend check applies the floor with the case definitions", async () => {
@@ -1571,7 +1807,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     });
     // the free pass makes no classifier call: no scope_prompt rows
     const freeRows = runB().filter((r) => r.category !== "scope_prompt");
-    expect(await preSpendPopulationRefusal(base, free(freeRows), defsB)).toBe(weightFloorReason("3.00", 1));
+    expect(await preSpendPopulationRefusal(base, free(freeRows), defsB)).toBe(weightFloorReason("3.00", 1, 1));
     // weight 10 on each tool_selection row: the scored t1, t2, t4 reach 30.0
     const heavyRows = freeRows.map((r) => (r.category === "tool_selection" ? { ...r, weight: 10 } : r));
     expect(await preSpendPopulationRefusal(base, free(heavyRows), defsB)).toBeNull();
@@ -1588,7 +1824,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     const freeRows = runB().filter((r) => r.category !== "scope_prompt");
     const noPromptRefs = { ...base, references: { ...base.references!, scope_prompt: undefined } };
     expect(await preSpendPopulationRefusal(noPromptRefs, free(freeRows), defsB)).toBe(
-      `the per-case references cover too little of today's population (scope_prompt has no shared case (2 scored today)); add references for the new cases first: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE}); ${weightFloorReason("3.00", 1)}`,
+      `the per-case references cover too little of today's population (scope_prompt has no shared case (2 scored today)); add references for the new cases first: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE}); ${weightFloorReason("3.00", 1, 1)}`,
     );
     // the stand-in rows are counted, never added to the free result
     expect(freeRows.some((r) => r.category === "scope_prompt")).toBe(false);
@@ -1828,21 +2064,89 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     const refs = refA().references!;
     const runC = runB().map((r) => (r.caseId === "t1" ? miss("t1") : r));
     const excluded: CaseScore = { ...row("t9", "tool_selection", 0), excluded: true };
-    const out = percaseReferenceRows([...runC, excluded], refs, defsB);
+    const out = percaseReferenceRows([...runC, excluded], refs, SCORING_VERSION, defsB);
     const by = (id: string, cat = "tool_selection") => out.find((r) => r.caseId === id && r.category === cat)!;
     expect(by("t1").reference).toEqual({ status: "shared", score: 1, flip: true });
     expect(by("t2").reference).toEqual({ status: "shared", score: 1, flip: false });
     expect(by("flywheel-auto-9").reference).toEqual({ status: "new", score: null, flip: false });
     expect(by("sc-1", "scope_prompt").reference).toEqual({ status: "shared", score: 0.5, flip: false });
     expect(by("t9")).toEqual(excluded);
-    expect(percaseReferenceRows(runC, undefined, defsB)).toEqual(runC);
+    expect(percaseReferenceRows(runC, undefined, SCORING_VERSION, defsB)).toEqual(runC);
+    expect(percaseStaleLine(refs, SCORING_VERSION)).toBeNull();
+    expect(percaseStaleLine(undefined, 4)).toBeNull();
+  });
+
+  it("E1: references of another scoring version are never compared — a version-4 seed reference at 1 and a version-5 miss: no flip, status 'stale', and one fixed line", () => {
+    const base = refA();
+    expect(base.references!.tool_selection![caseIdDigest("t1")]!.score).toBe(1);
+    const runC = runA().map((r) => (r.caseId === "t1" ? miss("t1") : r));
+    const excluded: CaseScore = { ...row("t9", "tool_selection", 0), excluded: true };
+    for (const version of [SCORING_VERSION - 1, SCORING_VERSION + 1, undefined]) {
+      const out = percaseReferenceRows([...runC, excluded], base.references, version, defsA);
+      for (const r of out.filter((x) => !x.excluded)) {
+        expect(r.reference).toEqual({ status: "stale", score: null, flip: false });
+      }
+      expect(out.find((r) => r.caseId === "t9")).toEqual(excluded);
+    }
+    expect(percaseStaleLine(base.references, 4)).toBe(
+      '[eval-gate] per-case results: the stored references are of another scoring version (scoringVersion 4, current 5) and were not used; every scored row\'s reference status is "stale" (no reference score, no flip).',
+    );
+    expect(percaseStaleLine(base.references, undefined)).toMatch(/\(scoringVersion not recorded, current 5\)/);
+    // the current version: as before, t1 is a flip
+    const now = percaseReferenceRows(runC, base.references, SCORING_VERSION, defsA);
+    expect(now.find((r) => r.caseId === "t1")!.reference).toEqual({ status: "shared", score: 1, flip: true });
+  });
+
+  describe("E2: the floors stay; a refusal names the references lost to a changed definition or an absent case, and the capture remedy", () => {
+    /** `nSeed` seed cases of weight 1 plus one keyed (mined) case of weight 1, all referenced at 1. */
+    const story = (nSeed: number) => {
+      const seeds = Array.from({ length: nSeed }, (_, n) => `s-${String(n).padStart(2, "0")}`);
+      const all = [...seeds, "m-k"];
+      const tcs = [...seeds.map((id) => D(id, "tool_selection")), D("m-k", "tool_selection", "mined")];
+      const defs = caseDefinitions(tcs, KEY);
+      const perCase = all.map((id) => hit(id));
+      const refs = nextBaseline({ prior: {}, mode: "append", perCase, defs, probedIds: all, excludedIds: [], scopePromptIds: [], keyId: KEY_ID, capturedAt: "2026-12-17T00:00:00.000Z", model: "m", classifierPromptSha256: "x", classifierJevEnabled: false, streaks: twoHitStreaks(perCase, defs) }).baseline.references!;
+      /** m-k's definition today is not the referenced one (another context word). */
+      const defsChanged = caseDefinitionsWith(tcs, KEY, (tc) => (tc.case_id === "m-k" ? `request:${"c".repeat(64)}` : MESSAGE_WORD));
+      return {
+        changed: compareShared(refs, perCase, defsChanged),
+        // m-k erased: left out of the run, so it has no row
+        absent: compareShared(refs, perCase.filter((r) => r.caseId !== "m-k"), defs),
+      };
+    };
+    const below = (changed: number, absent: number) =>
+      `too few reproducible tool_selection references (scored tool_selection weight 29.00, need >= 30.0; 0 not reproduced, not scored); ${floorCause(changed, absent)}`;
+
+    it("(i) 29 seed cases plus one keyed case at the floor: the keyed case's definition changed → refused, naming 1 changed definition and the capture command", () => {
+      const { changed } = story(29);
+      expect([changed.changed.tool_selection, changed.goneToolSelection, changed.scoredToolWeight]).toEqual([1, 0, 29]);
+      const reason = sharedFloorRefusal(changed)!;
+      expect(reason).toBe(below(1, 0));
+      expect(reason).toContain("1 because their definition changed, 0 because their case is absent from this run");
+      expect(reason.endsWith(`a capture run adds references for the changed and new cases: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`)).toBe(true);
+    });
+
+    it("(ii) the keyed case erased (absent from the run) → refused, naming 1 absent case", () => {
+      const { absent } = story(29);
+      expect([absent.changed.tool_selection, absent.goneToolSelection, absent.scoredToolWeight]).toEqual([0, 1, 29]);
+      expect(sharedFloorRefusal(absent)).toBe(below(0, 1));
+      expect(sharedFloorRefusal(absent)).toContain("0 because their definition changed, 1 because their case is absent from this run");
+    });
+
+    it("(iii) one seed case more: neither story refuses", () => {
+      const { changed, absent } = story(30);
+      expect(changed.scoredToolWeight).toBe(30);
+      expect(absent.scoredToolWeight).toBe(30);
+      expect(sharedFloorRefusal(changed)).toBeNull();
+      expect(sharedFloorRefusal(absent)).toBeNull();
+    });
   });
 
   it("C: per-case file rows carry notReproduced exactly on the shared tool_selection rows whose reference is 0", () => {
     const refs = refA().references!;
     // t3 (reference 0) hits today; flywheel-auto-9 (no reference) misses
     const runH = runB().map((r) => (r.caseId === "t3" ? hit("t3") : r));
-    const out = percaseReferenceRows(runH, refs, defsB);
+    const out = percaseReferenceRows(runH, refs, SCORING_VERSION, defsB);
     expect(out.find((r) => r.caseId === "t3")!.reference).toEqual({ status: "shared", score: 0, flip: false, notReproduced: true });
     expect(out.filter((r) => r.reference?.notReproduced).map((r) => r.caseId)).toEqual(["t3"]);
     // the markers are exactly the rows compareShared leaves unscored
@@ -2019,7 +2323,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       [new SyntaxError("x"), "src/tuning/eval-baseline.json became unreadable during the run (SyntaxError)"],
       [null, "src/tuning/eval-baseline.json is no longer a per-case baseline (it changed during the run)"],
       [{ overall: 80, scoringVersion: 4 }, "src/tuning/eval-baseline.json is no longer a per-case baseline (it changed during the run)"],
-      [{ ...stale, scoringVersion: 3 }, "src/tuning/eval-baseline.json now holds references from another scoring (baseline captured under an older scoring (scoringVersion 3, current 4))"],
+      [{ ...stale, scoringVersion: 3 }, "src/tuning/eval-baseline.json now holds references from another scoring (baseline captured under an older scoring (scoringVersion 3, current 5))"],
     ] as Array<[EvalBaseline | null | Error, string]>) {
       expect(adoptionOnPass({ ...ok, readFresh: () => f })).toEqual({
         line: `[eval-gate] The PASS stands, but no reference was added: ${why}.`,
@@ -2043,8 +2347,8 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(writePrior({ mode: "append", preRunPerCase: false, fresh: new TypeError("x"), keyId })).toEqual({
       refusal: "src/tuning/eval-baseline.json became unreadable during the run (TypeError)",
     });
-    expect(writePrior({ mode: "append", preRunPerCase: false, fresh: { ...fresh, scoringVersion: 5 }, keyId })).toEqual({
-      refusal: "src/tuning/eval-baseline.json now holds references from another scoring (baseline captured under a NEWER scoring (scoringVersion 5, current 4))",
+    expect(writePrior({ mode: "append", preRunPerCase: false, fresh: { ...fresh, scoringVersion: 6 }, keyId })).toEqual({
+      refusal: "src/tuning/eval-baseline.json now holds references from another scoring (baseline captured under a NEWER scoring (scoringVersion 6, current 5))",
     });
     // G1: a file rewritten with another key during the run is never written onto
     expect(writePrior({ mode: "append", preRunPerCase: true, fresh, keyId: localKeyId(KEY2) })).toEqual({
@@ -2070,26 +2374,251 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(defs.get(definitionKey("scope_accuracy", "sc-1"))).toEqual({ id: caseIdDigest("sc-1"), def: seedDefinitionDigest(D("sc-1", "scope_accuracy")), source: "seed" });
   });
 
-  it("F1 keyed digest (mined / flywheel): changes with the key, the case id and the expected answer — never with the input", () => {
+  it("F1 keyed digest (mined / flywheel): changes with the key, the case id, the expected answer and the context word — never with the input", () => {
     const m = D("m-1", "tool_selection", "mined");
-    const k = keyedDefinitionDigest(KEY, m);
+    const k = keyedDefinitionDigest(KEY, m, MESSAGE_WORD);
     expect(k).toMatch(/^[0-9a-f]{16}$/);
-    expect(keyedDefinitionDigest(KEY2, m)).not.toBe(k);
-    expect(keyedDefinitionDigest(KEY, { ...m, case_id: "m-2" })).not.toBe(k);
-    expect(keyedDefinitionDigest(KEY, { ...m, expected: { tools: ["other_tool"] } })).not.toBe(k);
-    expect(keyedDefinitionDigest(KEY, { ...m, input: { message: "another message" } } as typeof m)).toBe(k);
-    // exactly HMAC-SHA256(key, [id, category, expected]), recomputed here
+    expect(keyedDefinitionDigest(KEY2, m, MESSAGE_WORD)).not.toBe(k);
+    expect(keyedDefinitionDigest(KEY, { ...m, case_id: "m-2" }, MESSAGE_WORD)).not.toBe(k);
+    expect(keyedDefinitionDigest(KEY, { ...m, expected: { tools: ["other_tool"] } }, MESSAGE_WORD)).not.toBe(k);
+    expect(keyedDefinitionDigest(KEY, { ...m, input: { message: "another message" } } as typeof m, MESSAGE_WORD)).toBe(k);
+    // exactly HMAC-SHA256(key, [id, category, expected, "ctx:v1", word]), recomputed here
     expect(k).toBe(
-      createHmac("sha256", Buffer.from(KEY_HEX, "hex")).update(JSON.stringify([m.case_id, m.category, m.expected])).digest("hex").slice(0, 16),
+      createHmac("sha256", Buffer.from(KEY_HEX, "hex")).update(JSON.stringify([m.case_id, m.category, m.expected, "ctx:v1", MESSAGE_WORD])).digest("hex").slice(0, 16),
     );
     // caseDefinitions: seed plain, mined and flywheel keyed
     const f = D("flywheel-auto-1", "tool_selection", "flywheel");
     const defs = caseDefinitions([m, f, D("t1", "tool_selection")], KEY);
     expect(defs.get(definitionKey("tool_selection", "m-1"))).toEqual({ id: keyedCaseIdDigest(KEY, "m-1"), def: k, source: "mined" });
-    expect(defs.get(definitionKey("tool_selection", "flywheel-auto-1"))).toEqual({ id: keyedCaseIdDigest(KEY, "flywheel-auto-1"), def: keyedDefinitionDigest(KEY, f), source: "flywheel" });
+    expect(defs.get(definitionKey("tool_selection", "flywheel-auto-1"))).toEqual({ id: keyedCaseIdDigest(KEY, "flywheel-auto-1"), def: keyedDefinitionDigest(KEY, f, MESSAGE_WORD), source: "flywheel" });
     expect(defs.get(definitionKey("tool_selection", "t1"))!.def).toBe(seedDefinitionDigest(D("t1", "tool_selection")));
     // two mined cases with the same tools never share a value
-    expect(keyedDefinitionDigest(KEY, { ...D("m-2", "tool_selection", "mined"), expected: m.expected })).not.toBe(k);
+    expect(keyedDefinitionDigest(KEY, { ...D("m-2", "tool_selection", "mined"), expected: m.expected }, MESSAGE_WORD)).not.toBe(k);
+  });
+
+  it("v5 context word: a keyed tool_selection digest differs between two words and is equal for equal words; it is not the version-4 digest", () => {
+    const m = D("m-1", "tool_selection", "mined");
+    const words = [MESSAGE_WORD, "erased", `request:${"1".repeat(64)}`, `request:${"2".repeat(64)}`];
+    const digests = words.map((w) => keyedDefinitionDigest(KEY, m, w));
+    expect(new Set(digests).size).toBe(words.length);
+    for (const [i, w] of words.entries()) expect(keyedDefinitionDigest(KEY, { ...m }, w)).toBe(digests[i]);
+    // the version-4 digest of this case (HMAC over [id, category, expected]), taken before the change
+    expect(keyedDefinitionDigest(KEY, m, null)).toBe("d96eb725b201fef6");
+    expect(digests).not.toContain("d96eb725b201fef6");
+    // caseDefinitions asks the word of a rated / mined tool_selection case only, and uses it
+    const asked: string[] = [];
+    const cases = [m, D("flywheel-auto-1", "tool_selection", "flywheel"), D("t1", "tool_selection"), D("m-sc", "scope_accuracy", "mined"), D("m-cl", "classification", "mined")];
+    const defs = caseDefinitionsWith(cases, KEY, (tc) => {
+      asked.push(tc.case_id);
+      return `request:${tc.case_id}`;
+    });
+    expect(asked).toEqual(["m-1", "flywheel-auto-1"]);
+    expect(defs.get(definitionKey("tool_selection", "m-1"))!.def).toBe(keyedDefinitionDigest(KEY, m, "request:m-1"));
+    expect(defs.get(definitionKey("tool_selection", "m-1"))!.def).not.toBe(caseDefinitions(cases, KEY).get(definitionKey("tool_selection", "m-1"))!.def);
+  });
+
+  it("v5: seed digests and keyed digests of the other categories are byte-equal to version 4 (literals taken before the change)", () => {
+    const defs = caseDefinitionsWith(
+      [D("t1", "tool_selection"), D("sc-1", "scope_accuracy"), D("m-sc", "scope_accuracy", "mined"), D("m-cl", "classification", "mined")],
+      KEY,
+      () => "request:zz-never-used",
+    );
+    expect(defs.get(definitionKey("tool_selection", "t1"))!.def).toBe("fe178d76b6f0cb30");
+    expect(defs.get(definitionKey("scope_accuracy", "sc-1"))!.def).toBe("77b2d8764f344b9b");
+    expect(defs.get(definitionKey("scope_accuracy", "m-sc"))!.def).toBe("370c32c26b1de7c5");
+    expect(defs.get(definitionKey("classification", "m-cl"))!.def).toBe("e3108f332c858b06");
+    expect(keyedDefinitionDigest(KEY, D("m-sc", "scope_accuracy", "mined"), null)).toBe("370c32c26b1de7c5");
+    // the keyed id digest is unchanged too
+    expect(defs.get(definitionKey("scope_accuracy", "m-sc"))!.id).toBe(keyedCaseIdDigest(KEY, "m-sc"));
+    expect(keyedCaseIdDigest(KEY, "m-1")).toBe("b0cab42a3565efce");
+  });
+
+  it("v5: a case whose context word changed is another case — not compared, re-referenced alone (at 0) by a capture, its streak restarted; every other reference unchanged", () => {
+    const req = `request:${"a".repeat(64)}`;
+    const withWord = (word: string) =>
+      caseDefinitionsWith([...seedDefs, D("m-easy", "tool_selection", "mined"), ...otherDefs], KEY, (tc) => (tc.case_id === "m-easy" ? word : MESSAGE_WORD));
+    const defsReq = withWord(req);
+    const base = write({ defs: defsReq }).baseline;
+    expect(base.references!.tool_selection![kid("m-easy")]).toMatchObject({ score: 1, def: keyedDefinitionDigest(KEY, D("m-easy", "tool_selection", "mined"), req) });
+    // its request aged out: probed from its message now, and missed
+    const defsMsg = withWord(MESSAGE_WORD);
+    const runMsg = runA().map((r) => (r.caseId === "m-easy" ? miss("m-easy", 0.8) : r));
+    const cmp = compareShared(base.references!, runMsg, defsMsg);
+    expect(cmp.changed.tool_selection).toBe(1);
+    expect(cmp.flips).toEqual([]);
+    expect(cmp.candidate.compositeScore - cmp.incumbent.compositeScore).toBe(0);
+    // the verdict is what it would be without the case
+    const without = compareShared(base.references!, runMsg.filter((r) => r.caseId !== "m-easy"), defsMsg);
+    expect([cmp.candidate.compositeScore, cmp.incumbent.compositeScore]).toEqual([without.candidate.compositeScore, without.incumbent.compositeScore]);
+    for (const mode of ["append", "reset"] as const) {
+      const w = write({ prior: base, mode, perCase: runMsg, defs: defsMsg, streaks: twoHitStreaks(runMsg, defsMsg) });
+      expect(w.baseline.references!.tool_selection![kid("m-easy")]).toEqual({
+        score: 0,
+        weight: 0.8,
+        source: "mined",
+        def: keyedDefinitionDigest(KEY, D("m-easy", "tool_selection", "mined"), MESSAGE_WORD),
+        at: "2026-12-14",
+      });
+      if (mode === "append") expect([w.added, w.rereferenced, w.kept]).toEqual([0, 1, 9]);
+      const before = allRefs(base.references!);
+      const after = allRefs(w.baseline.references!);
+      for (const [k, v] of Object.entries(before)) if (k !== `tool_selection:${kid("m-easy")}`) expect(after[k]).toEqual(v);
+    }
+    // a hit under the new word starts its streak over at 1
+    const s1 = twoHitStreaks(runA(), defsReq);
+    expect(s1.cases[kid("m-easy")].streak).toBe(2);
+    const s2 = nextStreakRecord({ prev: s1, perCase: runA(), defs: defsMsg, keyId: KEY_ID, runAt: "2026-12-15T00:00:00.000Z" });
+    expect(s2.cases[kid("m-easy")].streak).toBe(1);
+  });
+
+  it("v5: an erased case's stored reference survives every capture mode it can meet as absent: an append keeps it (never lowered) with its population entries; nothing compares it", () => {
+    const base = refA();
+    // m-easy erased: the runner leaves it out (excluded, details.notReproducible), so it is in no list
+    const erased: CaseScore = { ...hit("m-easy", 0.8), score: 0, excluded: true, details: { notReproducible: "erased", context: "v1" } };
+    const perCase = runA().filter((r) => r.caseId !== "m-easy");
+    const ids = populationIds({
+      perCase,
+      reachability: { casesExcluded: 1, excludedCases: [erased], slotsOffered: 0, slotsNotRegistered: 0, slotsScopedOut: 0 },
+    });
+    expect(ids.excludedIds).toEqual([]);
+    expect(ids.leftOut).toEqual({ total: 1, byReason: { erased: 1 } });
+    const defsErased = caseDefinitionsWith([...seedDefs, D("m-easy", "tool_selection", "mined"), ...otherDefs], KEY, (tc) => (tc.case_id === "m-easy" ? "erased" : MESSAGE_WORD));
+    // compare: counted as gone, never compared, never a drift error
+    const cmp = compareShared(base.references!, perCase, defsErased);
+    expect(cmp.gone).toBe(1);
+    expect(cmp.changed.tool_selection).toBe(0);
+    expect(populationDrift(base, ids.probedIds, ids.excludedIds, defsErased).error).toBeNull();
+    // append: the reference and the population entry stay exactly as they were
+    const w = write({ prior: base, perCase, defs: defsErased, probedIds: ids.probedIds, excludedIds: ids.excludedIds, streaks: twoHitStreaks(perCase, defsErased) });
+    expect(w.baseline.references!.tool_selection![kid("m-easy")]).toEqual(base.references!.tool_selection![kid("m-easy")]);
+    expect(w.baseline.references!.tool_selection![kid("m-easy")].score).toBe(1);
+    expect(w.baseline.toolSelectionProbedIds).toContain(kid("m-easy"));
+    expect(w.baseline.toolSelectionExcludedIds).not.toContain(kid("m-easy"));
+    expect(w.rereferenced).toBe(0);
+    // reset: only this run's references and lists (the erased one is discarded)
+    const r = write({ prior: base, mode: "reset", perCase, defs: defsErased, probedIds: ids.probedIds, excludedIds: ids.excludedIds, streaks: twoHitStreaks(perCase, defsErased) });
+    expect(r.baseline.references!.tool_selection![kid("m-easy")]).toBeUndefined();
+    expect(r.baseline.toolSelectionProbedIds).not.toContain(kid("m-easy"));
+    // streak: its entry is dropped
+    expect(nextStreakRecord({ prev: twoHitStreaks(runA(), defsA), perCase, defs: defsErased, keyId: KEY_ID, runAt: "2026-12-15T00:00:00.000Z" }).cases[kid("m-easy")]).toBeUndefined();
+  });
+
+  describe("D2: a baseline-probed case whose definition changed and that is now excluded is a count, never drift", () => {
+    const NEW_WORD = `request:${"b".repeat(64)}`;
+    /** m-easy's definition is not the one its stored reference was made with (refA used the message word). */
+    const defsChanged = caseDefinitionsWith([...seedDefs, D("m-easy", "tool_selection", "mined"), ...otherDefs], KEY, (tc) =>
+      tc.case_id === "m-easy" ? NEW_WORD : MESSAGE_WORD,
+    );
+    /** A row excluded by the pre-check: its expected tool was cut. */
+    const excl = (id: string): CaseScore => ({
+      ...miss(id),
+      excluded: true,
+      details: { notRegistered: [], scopedOut: [`${id}_tool`], offered: [], contextFrom: "message" },
+    });
+    const freeRun = (out: string[]) => async () => ({
+      perCase: runA().filter((r) => !out.includes(r.caseId)),
+      reachability: { casesExcluded: out.length, excludedCases: out.map(excl), slotsOffered: 0, slotsNotRegistered: 0, slotsScopedOut: out.length },
+    });
+    const notDrift = (r: string | null) => expect(r ?? "").not.toMatch(/scoping\/registry changed/);
+
+    it("(a) definition changed, now excluded: no drift error before or after the spend; counted", async () => {
+      const base = refA();
+      expect(base.toolSelectionProbedIds).toContain(kid("m-easy"));
+      notDrift(await preSpendPopulationRefusal(base, freeRun(["m-easy"]), defsChanged));
+      const { probedIds, excludedIds } = populationIds(await freeRun(["m-easy"])());
+      expect(populationDrift(base, probedIds, excludedIds, defsChanged)).toEqual({
+        newlyExcluded: [],
+        changedNowExcluded: 1,
+        newlyProbed: 0,
+        newSinceBaseline: 0,
+        goneSinceBaseline: 0,
+        error: null,
+      });
+      // the same case with its reference's definition: drift, as before
+      expect(populationDrift(base, probedIds, excludedIds, defsA).error).toMatch(/now excluded: m-easy\)$/);
+    });
+
+    it("(c) one changed and one unchanged case both now excluded: the error names only the unchanged one", async () => {
+      const base = refA();
+      const { probedIds, excludedIds } = populationIds(await freeRun(["m-easy", "t4"])());
+      const drift = populationDrift(base, probedIds, excludedIds, defsChanged);
+      expect(drift.newlyExcluded).toEqual(["t4"]);
+      expect(drift.changedNowExcluded).toBe(1);
+      expect(drift.error).toBe(
+        "scoping/registry changed the scored population: fix it or re-capture (1 case(s) the baseline probed are now excluded: t4)",
+      );
+      expect(await preSpendPopulationRefusal(base, freeRun(["m-easy", "t4"]), defsChanged)).toBe(drift.error);
+    });
+
+    it("(e) a baseline-probed case without a stored reference counts as drift, as before", async () => {
+      const base = refA();
+      const rest = Object.fromEntries(Object.entries(base.references!.tool_selection!).filter(([d]) => d !== kid("m-easy")));
+      const noRef: EvalBaseline = { ...base, references: { ...base.references, tool_selection: rest } };
+      const { probedIds, excludedIds } = populationIds(await freeRun(["m-easy"])());
+      const drift = populationDrift(noRef, probedIds, excludedIds, defsChanged);
+      expect([drift.newlyExcluded, drift.changedNowExcluded]).toEqual([["m-easy"], 0]);
+      expect(await preSpendPopulationRefusal(noRef, freeRun(["m-easy"]), defsChanged)).toMatch(/now excluded: m-easy\)$/);
+      // and a baseline with no references at all (format 1 lists only)
+      const listsOnly = populationLists(defsChanged, probed(runA()), [], []);
+      expect(populationDrift(listsOnly, probedIds, excludedIds, defsChanged).newlyExcluded).toEqual(["m-easy"]);
+    });
+
+    it("(d) a capture: its old reference stays under its old definition only (never one of the new); its population entry moves to the excluded ids; its streak entry is dropped; reset discards it", async () => {
+      const base = refA();
+      const run = await freeRun(["m-easy"])();
+      const { probedIds, excludedIds } = populationIds(run);
+      const oldRef = base.references!.tool_selection![kid("m-easy")];
+      const newDef = defsChanged.get(definitionKey("tool_selection", "m-easy"))!.def;
+      expect(oldRef.def).not.toBe(newDef);
+      const streaks = twoHitStreaks(run.perCase, defsChanged);
+      const capture = (o: Partial<BaselineWriteInput> = {}) =>
+        write({ prior: base, perCase: run.perCase, defs: defsChanged, probedIds, excludedIds, streaks, ...o });
+      // append (--update-baseline)
+      const a = capture();
+      expect(a.baseline.references!.tool_selection![kid("m-easy")]).toEqual(oldRef);
+      expect(a.rereferenced).toBe(0);
+      expect(a.baseline.toolSelectionProbedIds).not.toContain(kid("m-easy"));
+      expect(a.baseline.toolSelectionExcludedIds).toContain(kid("m-easy"));
+      // the next compare: the stored reference is "changed" for that case, never shared
+      expect(compareShared(a.baseline.references!, [...run.perCase, hit("m-easy", 0.8)], defsChanged).changed.tool_selection).toBe(1);
+      // and it is no longer baseline-probed: excluded again is neither drift nor a count
+      expect(populationDrift(a.baseline, probedIds, excludedIds, defsChanged)).toMatchObject({ newlyExcluded: [], changedNowExcluded: 0, error: null });
+      // reset (--reset-baseline)
+      const r = capture({ mode: "reset" });
+      expect(r.baseline.references!.tool_selection![kid("m-easy")]).toBeUndefined();
+      expect(r.baseline.toolSelectionProbedIds).not.toContain(kid("m-easy"));
+      expect(r.baseline.toolSelectionExcludedIds).toEqual([kid("m-easy")]);
+      // streak: dropped (an excluded case is not in the run's rows)
+      const prev = twoHitStreaks(runA(), defsA);
+      expect(prev.cases[kid("m-easy")]).toBeDefined();
+      expect(nextStreakRecord({ prev, perCase: run.perCase, defs: defsChanged, keyId: KEY_ID, runAt: "2026-12-15T00:00:00.000Z" }).cases[kid("m-easy")]).toBeUndefined();
+      // adoption on PASS: the same append onto a fresh read; written only when it adds, re-references or raises
+      const adopt = (perCase: CaseScore[], defs: ReadonlyMap<string, CaseDefinition>, ex: string[]) =>
+        adoptionOnPass({
+          action: "pass",
+          epsilonFlag: false,
+          promptEpsilonFlag: false,
+          experiment: false,
+          keyId: KEY_ID,
+          readFresh: () => base,
+          next: (prior) => capture({ prior, perCase, defs, probedIds: probed(perCase), excludedIds: ex, streaks: twoHitStreaks(perCase, defs) }),
+        });
+      // nothing to add: the file is not written; the case stays in the probed list and the next compare counts it again (not drift)
+      expect(adopt(run.perCase, defsChanged, excludedIds)).toEqual({
+        line: "[eval-gate] baseline unchanged: every scored case already has a reference.",
+      });
+      // with a new case to add: written, the same as the append above for this case
+      const defsPlus = caseDefinitionsWith(
+        [...seedDefs, D("m-easy", "tool_selection", "mined"), D("flywheel-auto-9", "tool_selection", "flywheel"), ...otherDefs],
+        KEY,
+        (tc) => (tc.case_id === "m-easy" ? NEW_WORD : MESSAGE_WORD),
+      );
+      const withNew = [...run.perCase, miss("flywheel-auto-9")];
+      const w = adopt(withNew, defsPlus, excludedIds)!.write!;
+      expect(w.references!.tool_selection![kid("m-easy")]).toEqual(oldRef);
+      expect(w.toolSelectionProbedIds).not.toContain(kid("m-easy"));
+      expect(w.toolSelectionExcludedIds).toContain(kid("m-easy"));
+    });
   });
 
   it("F1 the written baseline holds no unkeyed digest of any mined or flywheel case, and never the key", () => {
@@ -2099,6 +2628,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
         [tc.category, tc.input, tc.expected],
         [tc.case_id, tc.category, tc.expected],
         [tc.case_id, tc.category, tc.input, tc.expected],
+        [tc.case_id, tc.category, tc.expected, "ctx:v1", MESSAGE_WORD],
       ]
         .map((x) => createHash("sha256").update(JSON.stringify(x)).digest("hex"))
         // G2: nor a plain digest of the id itself
@@ -2120,8 +2650,8 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     expect(values.filter((v) => /^[0-9a-f]{16}$/.test(v)).length).toBeGreaterThan(10);
     expect(values.filter((v) => v.length >= 8 && unkeyed.some((u) => u.startsWith(v)))).toEqual([]);
     // both non-seed references are there, keyed
-    expect(both.references!.tool_selection![kid("m-easy")].def).toBe(keyedDefinitionDigest(KEY, nonSeed[0]));
-    expect(both.references!.tool_selection![kid("flywheel-auto-9")].def).toBe(keyedDefinitionDigest(KEY, nonSeed[1]));
+    expect(both.references!.tool_selection![kid("m-easy")].def).toBe(keyedDefinitionDigest(KEY, nonSeed[0], MESSAGE_WORD));
+    expect(both.references!.tool_selection![kid("flywheel-auto-9")].def).toBe(keyedDefinitionDigest(KEY, nonSeed[1], MESSAGE_WORD));
     expect(JSON.stringify(both)).not.toContain(KEY_HEX);
     // the key never serializes or prints its bytes
     expect(JSON.stringify({ k: KEY })).toBe('{"k":"[local definition key]"}');
@@ -2550,7 +3080,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
 
       // a default compare: refused before the spend by the scored-weight floor, with the way out
       expect(await preSpendPopulationRefusal(reset.baseline, freeRun, defs)).toBe(
-        "too few reproducible tool_selection references (scored tool_selection weight 0.00, need >= 30.0; 40 not reproduced, not scored); run npm run eval:gate -- --run --update-baseline once more (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first): a tool_selection reference of 0 becomes 1 only when its case hits in two consecutive recorded runs; then run the compare again",
+        "too few reproducible tool_selection references (scored tool_selection weight 0.00, need >= 30.0; 40 not reproduced, not scored); run npm run eval:gate -- --run --update-baseline once more (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first): a tool_selection reference of 0 becomes 1 only when its case hits in two consecutive recorded runs; then run the compare again; " + floorCause(0, 0),
       );
 
       // the way out, --run --update-baseline: the pre-spend baseline check lets it through, and the
@@ -2563,7 +3093,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       expect(sharedFloorRefusal(cmp)).not.toBeNull();
       const d = gateDecision({
         updateBaseline: true,
-        captureRefusal: baselineCaptureRefusal(40, 40, 0),
+        captureRefusal: baselineCaptureRefusal(40, 40, 0, 0),
         erroredRefusal: null,
         promptRefusal: null,
         driftError: null,
@@ -2591,14 +3121,14 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       const without = compareShared(b1.references!, ids.map((id) => hit(id)), defsA);
       expect(without.notReproduced.total).toBe(0);
       expect(sharedFloorRefusal(without)).toBe(
-        "too few reproducible tool_selection references (scored tool_selection weight 3.00, need >= 30.0; 0 not reproduced, not scored)",
+        `too few reproducible tool_selection references (scored tool_selection weight 3.00, need >= 30.0; 0 not reproduced, not scored); ${floorCause(0, 0)}`,
       );
       // t3 added after its first hit: a reference of 0, not reproduced
       const b2 = write({ prior: b1, perCase: [hit("t3")], probedIds: ["t3"], scopePromptIds: [], streaks: oneRun([hit("t3")]) }).baseline;
       const withOne = compareShared(b2.references!, [...ids, "t3"].map((id) => hit(id)), defsA);
       expect(withOne.notReproduced.total).toBe(1);
       expect(sharedFloorRefusal(withOne)).toBe(
-        `too few reproducible tool_selection references (scored tool_selection weight 3.00, need >= 30.0; 1 not reproduced, not scored); ${SECOND_HIT_REMEDY}; then run the compare again`,
+        `too few reproducible tool_selection references (scored tool_selection weight 3.00, need >= 30.0; 1 not reproduced, not scored); ${SECOND_HIT_REMEDY}; then run the compare again; ${floorCause(0, 0)}`,
       );
     });
 
@@ -2671,7 +3201,7 @@ describe("F1 local definition key (read, plan; the script owns the file)", () =>
       expect(r.state).toBe("ok");
       // the same key: the same digest
       const m = { case_id: "m-1", category: "tool_selection" as const, expected: { tools: ["x"] } };
-      expect(keyedDefinitionDigest((r as { key: LocalDefinitionKey }).key, m)).toBe(keyedDefinitionDigest(KEY, m));
+      expect(keyedDefinitionDigest((r as { key: LocalDefinitionKey }).key, m, MESSAGE_WORD)).toBe(keyedDefinitionDigest(KEY, m, MESSAGE_WORD));
     }
     for (const text of ["", KEY_HEX.toUpperCase(), KEY_HEX.slice(1), `${KEY_HEX}0`, ` ${KEY_HEX}`, `${KEY_HEX}\n\n`, `${KEY_HEX.slice(2)}zz`]) {
       expect(readLocalKey(file600(text))).toEqual({ state: "unusable", reason: "not 64 hex characters" });

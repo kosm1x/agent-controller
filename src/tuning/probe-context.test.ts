@@ -9,8 +9,11 @@ import {
   channelTagOf,
   leavesCaseOut,
   makeProbeContext,
+  memoProbeContext,
+  probeContextWord,
   resolveCaseSource,
   type ProbeCaseInput,
+  type ProbeContext,
   type ProbeContextDeps,
   type ProbeDb,
 } from "./probe-context.js";
@@ -733,6 +736,137 @@ describe("makeProbeContext", () => {
       buildProbeSystem(["zz_tool_a"], MSG, deps),
     );
     expect(calls.kbSplit[0]).toEqual([["zz_tool_a"], MSG]);
+  });
+});
+
+describe("probeContextWord", () => {
+  const okCtx = (over: Partial<Extract<ProbeContext, { ok: true }>> = {}): ProbeContext => ({
+    ok: true,
+    system: { stable: "zz stable", variable: ["zz variable"] },
+    history: [
+      { role: "user", content: "zz q1" },
+      { role: "assistant", content: "zz a1" },
+      { role: "user", content: "zz q2" },
+      { role: "assistant", content: "zz a2" },
+    ],
+    tools: ["zz_tool_a", "zz_tool_b"],
+    requestTools: ["zz_tool_a", "zz_tool_b"],
+    sourceTaskId: "task-zz-1",
+    gaps: [],
+    counts: { historyTurns: 4, systemChars: 9, toolsOffered: 2, toolsNotRegistered: 0 },
+    ...over,
+  });
+
+  it("a request's context: 'request:' + 64 hex, equal for equal input", () => {
+    const w = probeContextWord(okCtx());
+    expect(w).toMatch(/^request:[0-9a-f]{64}$/);
+    expect(probeContextWord(okCtx())).toBe(w);
+    // the system text, the source id, the gaps and the counts are not part of it
+    expect(
+      probeContextWord(
+        okCtx({
+          system: { stable: "zz other", variable: [] },
+          sourceTaskId: "task-zz-2",
+          gaps: ["org_persona"],
+          counts: { historyTurns: 0, systemChars: 0, toolsOffered: 0, toolsNotRegistered: 1 },
+        }),
+      ),
+    ).toBe(w);
+  });
+
+  it("is the stored request's, not the registry's: equal when only the registry differs", () => {
+    // the same stored request; one offered tool is no longer registered
+    const today = okCtx({ tools: ["zz_tool_a"], counts: { historyTurns: 4, systemChars: 9, toolsOffered: 1, toolsNotRegistered: 1 } });
+    expect(probeContextWord(today)).toBe(probeContextWord(okCtx()));
+    // over the real builder: the same rows, a registry without zz_tool_b
+    addTask("task-zz-1", { tools: ["zz_tool_a", "zz_tool_b"], threadId: THREAD });
+    addTelemetry("task-zz-1", MSG);
+    addExchange(["telegram"], "zz q", "zz a", "2026-01-10 11:00:00");
+    const full = buildProbeContext(mined(), makeDeps().deps);
+    const cut = buildProbeContext(mined(), makeDeps({ registered: new Set(["zz_tool_a", "zz_read"]) }).deps);
+    expect(full.ok && cut.ok).toBe(true);
+    expect(cut.ok && cut.tools).toEqual(["zz_tool_a"]);
+    expect(cut.ok && cut.requestTools).toEqual(["zz_tool_a", "zz_tool_b"]);
+    expect(full.ok && full.requestTools).toEqual(["zz_tool_a", "zz_tool_b"]);
+    expect(probeContextWord(cut)).toBe(probeContextWord(full));
+  });
+
+  it("changes when one history turn, the turn order or one stored tool changes", () => {
+    const base = okCtx();
+    const w = probeContextWord(base);
+    const history = (base as Extract<ProbeContext, { ok: true }>).history;
+    const variants: ProbeContext[] = [
+      okCtx({ history: history.map((t, i) => (i === 2 ? { ...t, content: "zz q2 changed" } : t)) }),
+      okCtx({ history: history.map((t, i) => (i === 1 ? { ...t, role: "user" as const } : t)) }),
+      okCtx({ history: [history[2], history[3], history[0], history[1]] }),
+      okCtx({ history: history.slice(2) }),
+      okCtx({ requestTools: ["zz_tool_a", "zz_read"] }),
+      okCtx({ requestTools: ["zz_tool_b", "zz_tool_a"] }),
+      okCtx({ requestTools: ["zz_tool_a"] }),
+    ];
+    const words = variants.map(probeContextWord);
+    for (const v of words) expect(v).not.toBe(w);
+    expect(new Set(words).size).toBe(words.length);
+  });
+
+  it("fixed words for the answers without request context: 'erased' when left out, else 'message'", () => {
+    for (const reason of ["no_source", "source_gone", "ambiguous", "no_tools"] as const) {
+      expect(probeContextWord({ ok: false, reason, leaveOut: false })).toBe("message");
+    }
+    expect(probeContextWord({ ok: false, reason: "erased", leaveOut: true })).toBe("erased");
+  });
+});
+
+describe("memoProbeContext", () => {
+  const tc = (caseId: string): TestCase => ({
+    case_id: caseId,
+    category: "tool_selection",
+    input: { message: `zz message of ${caseId}` },
+    expected: { tools: ["zz_tool_a"] },
+    weight: 1,
+    source: "mined",
+    active: true,
+  });
+
+  it("calls the inner forCase once per case id and never mixes two cases", () => {
+    const asked: string[] = [];
+    const answers: Record<string, ProbeContext> = {
+      "task-zz-1": { ok: false, reason: "source_gone", leaveOut: false },
+      "task-zz-2": { ok: false, reason: "erased", leaveOut: true },
+    };
+    const memo = memoProbeContext({
+      forCase: (c) => {
+        asked.push(c.case_id);
+        return answers[c.case_id];
+      },
+      systemFor: () => ({ stable: "zz", variable: [] }),
+    });
+    for (let n = 0; n < 3; n++) {
+      expect(memo.forCase(tc("task-zz-1"))).toBe(answers["task-zz-1"]);
+      expect(memo.forCase(tc("task-zz-2"))).toBe(answers["task-zz-2"]);
+    }
+    expect(asked).toEqual(["task-zz-1", "task-zz-2"]);
+    // the same case with another text keeps its first answer (one snapshot per process)
+    expect(memo.forCase({ ...tc("task-zz-1"), input: { message: "zz other" } })).toBe(answers["task-zz-1"]);
+    expect(asked).toEqual(["task-zz-1", "task-zz-2"]);
+  });
+
+  it("over the real context: each case gets its own answer; systemFor passes through every call", () => {
+    addTask("task-zz-1", { tools: ["zz_tool_a"], threadId: THREAD });
+    addTelemetry("task-zz-1", MSG);
+    const { deps, calls } = makeDeps();
+    const memo = memoProbeContext(makeProbeContext(deps));
+    const a = tc("mined-zz-a");
+    const withSource = { ...a, input: { message: MSG }, sourceGroup: "mined" as const, sourceTaskId: "task-zz-1" };
+    const seed = tc("seed-zz");
+    const first = memo.forCase(withSource);
+    expect(first.ok).toBe(true);
+    expect(memo.forCase(seed)).toEqual({ ok: false, reason: "no_source", leaveOut: false });
+    expect(memo.forCase(withSource)).toBe(first);
+    expect(memo.systemFor(["zz_tool_a"], MSG)).toEqual(buildProbeSystem(["zz_tool_a"], MSG, deps));
+    const before = calls.kbSplit.length;
+    memo.systemFor(["zz_tool_a"], MSG);
+    expect(calls.kbSplit.length).toBe(before + 1);
   });
 });
 

@@ -35,7 +35,9 @@
  *    job. So:
  *      * only expected tools that were OFFERED (in the definitions sent) are
  *        scored; an expected tool this process never registered, or that the
- *        message's regex scoping cut, is "unreachable" and not scored;
+ *        message's regex scoping cut (for a case probed with its request's
+ *        context: that is not in the request's tool list), is "unreachable"
+ *        and not scored;
  *      * a case with nothing checkable offered (no expected tool, no
  *        forbidden tool) is EXCLUDED — not probed, not scored (neither 0
  *        nor 1) — and counted; one whose only offered tool is a forbidden
@@ -50,9 +52,25 @@
  *        called other, called nothing, errored — a partition of the probed
  *        cases) plus each group's weighted subscore.
  *    Every run PRINTS the case counts, the excluded cases and the unreachable
- *    slots (not registered / scoped out), so a shrinking scored population is
- *    visible, never silent. `--percase-out` keeps the per-case detail
+ *    slots (not registered / scoped out / not in the request's tool list),
+ *    and the cases left out as erased (counted in the probe-context lines,
+ *    never as excluded), so a shrinking scored population is visible, never
+ *    silent. `--percase-out` keeps the per-case detail
  *    (`proportionalScore` = the old hits/n rule, for comparison).
+ *  - Probe context (scoring version 5): every tool_selection probe gets the
+ *    CURRENT code's system text for its tool list; a rated or mined case is
+ *    probed with the context of the request it came from (that request's
+ *    tool list and the stored exchanges of its thread before it) when it can
+ *    be rebuilt from the snapshot, else from its own message like a seed
+ *    case; a case whose source was erased is left out (absent from the run
+ *    for every population rule). How a rated or mined case is probed is part
+ *    of its keyed definition, so a case whose request context changed in any
+ *    way (its request aged out, an exchange deleted, another tool list) is
+ *    another case: never compared against the old reference, referenced anew
+ *    by the next capture. src/tuning/probe-context.ts builds the context, once
+ *    per case for all passes; every run prints the counts (request / message
+ *    per reason / erased, history turns, system characters, tools offered and
+ *    sent minimal) and once the blocks the probe never builds.
  *  - Scope prompt (scoring version 4, queue 3j): under --run every active
  *    scope_accuracy case is ALSO replayed through `classifyScopeGroups`
  *    (the LIVE `classifierSystemPrompt()`, record-derived GROUPS lines
@@ -64,7 +82,7 @@
  *    verdict and no capture (like an errored probe); the baseline records
  *    the replayed population (`scopePromptCaseIds`), and a baseline without
  *    it exits 2 before any spend. DRY and the pre-spend pass never call it;
- *    EXPERIMENT runs (`--cases-file`, `--probe-system`, `--probe-rounds`) do
+ *    EXPERIMENT runs (`--cases-file`, `--probe-rounds`) do
  *    spend them (one per active scope case in the run). Because the
  *    composite epsilon would hide a prompt regression of up to ~13 subscore
  *    points, a compare run also FAILS when the shared scope_prompt subscore
@@ -83,7 +101,8 @@
  *    file is public. A seed case (public id and text) is stored under a
  *    plain sha256 of its id, with a plain sha256 of (category, message,
  *    expected). A mined or flywheel case is stored under an HMAC of its id,
- *    with an HMAC over (case id, category, expected), both with a LOCAL key,
+ *    with an HMAC over (case id, category, expected, and for a tool_selection
+ *    case how it is probed), both with a LOCAL key,
  *    data/eval-gate/definition-key; every population list holds the same
  *    digests. So per reference a reader of the file learns a keyed id, a
  *    keyed definition digest, hit or miss, the weight, the source group and
@@ -111,7 +130,9 @@
  *    scored and reported ("new since the reference"), never judged. A
  *    compare exits 2 before the verdict when the shared cases are too few:
  *    any scored part without a shared case, or shared tool_selection cases
- *    under 50 % of today's probed ones. It also lists the flips (a shared
+ *    under 50 % of today's probed ones (the refusal also counts the
+ *    references lost to a changed definition or an absent case, and names
+ *    the capture run). It also lists the flips (a shared
  *    case scored below its reference: flywheel first, at most 20 printed, all
  *    in the per-case file); flips never fail the gate by themselves.
  *    Writing references:
@@ -173,9 +194,12 @@
  *    and flywheel cases, as above) of the probed and excluded tool_selection
  *    case ids (merged by every append). A compare run
  *    in which a case the baseline PROBED is now EXCLUDED exits 2 (scoping or
- *    the registry moved the population) — checked for free before the paid
+ *    the registry moved the population), unless its definition changed (its
+ *    reference is another case's: counted and printed, never drift) —
+ *    checked for free before the paid
  *    run, with the shared-case floor, and again after it; new and removed
- *    cases are printed as counts. An errored probe (scored 0) means no
+ *    cases are printed as counts (a case left out as erased counts as
+ *    removed, never as now excluded). An errored probe (scored 0) means no
  *    verdict and no write, and an errored row is never referenced. The
  *    baseline is written atomically (temp file + rename); a corrupt one is
  *    rebuilt only by --reset-baseline.
@@ -193,8 +217,9 @@
  * USAGE
  *   npm run eval:gate                        # DRY: free evals only, no spend, exit 3
  *   npm run eval:gate -- --run               # REAL: up to probeRounds model turns per PROBED tool-selection case (default 3), PASS/FAIL.
- *       # ~$5.60 / ~15 min was measured with ONE round at 263 cases (2026-09-19);
- *       # the multi-round cost is not yet measured (expect more).
+ *       # ~$5.60 / ~15 min was measured with ONE round of a bare probe (no
+ *       # system text, no history) at 263 cases (2026-09-19); the cost with
+ *       # context (scoring version 5) is not measured yet.
  *   npm run eval:gate -- --run --update-baseline   # append references for cases that have none
  *   npm run eval:gate -- --run --reset-baseline    # rebuild every reference from this run
  *       # (alone with --run: refuses --update-baseline, the epsilon flags and experiments)
@@ -206,18 +231,20 @@
  *   npm run eval:gate -- --run --percase-out=data/predeploy/eval-percase.json
  *       # per-case results go here instead of the default
  *       # data/eval-gate/percase-<UTC yyyymmddThhmmss>.json, written by EVERY
- *       # --run (tool names + scores + each row's reference, no messages;
+ *       # --run (tool names + scores + each row's reference — status "stale",
+ *       # with no score and no flip, when the stored references are of another
+ *       # scoring version, as an experiment or a reset may read them; no messages;
  *       # mode 600; only under the repo's gitignored data/; checked before any
  *       # spend; excluded cases included with `excluded: true`; never pruned)
  *   Flags take --flag=value; an unknown flag or a valueless value flag
- *   (`--probe-system jarvis`) exits 2 before anything is spent.
- *   EXPERIMENT (exit 4, no verdict; refuses --update-baseline):
+ *   (`--probe-rounds 1`) exits 2 before anything is spent.
+ *   EXPERIMENT (exit 4, no verdict; refuses --update-baseline; probed with
+ *   context like any run):
  *   npm run eval:gate -- --run --cases-file=<json array of case ids>
  *   npm run eval:gate -- --run --probe-rounds=<1-5>   # rounds per probe other
  *       # than the default 3 (1 = the pre-v3 first-round-only probe)
- *   npm run eval:gate -- --run --probe-system=jarvis   # probe gets the external
- *       # Jarvis system prompt (system-prompt.ts buildExternalJarvisSystemPrompt);
- *       # off by default — the default probe sends no system message
+ *   --probe-system is refused (exit 2): scoring version 5 superseded it, every
+ *   probe now gets the current system text.
  *
  * EXIT CODES
  *   0 = PASS, on the shared cases (composite >= incumbent - epsilon AND
@@ -243,7 +270,7 @@
  *       than active scope_accuracy cases (same);
  *       a capture probed 0 or < 50 % of active tool_selection cases
  *       (nothing written); the drift and shared-case re-check; no cases; thrown.
- *   3 = DRY (no --run)  |  4 = EXPERIMENT run scored (--cases-file / --probe-system /
+ *   3 = DRY (no --run)  |  4 = EXPERIMENT run scored (--cases-file /
  *       non-default --probe-rounds), no verdict
  */
 
@@ -275,6 +302,7 @@ import { join, resolve } from "node:path";
 import { execFileSync, execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { requireOperatorContext } from "../src/lib/operator-gate.js";
+import { PLACEHOLDER } from "../src/lib/erase-marker.js";
 
 // S6 item 3c: operator context only (login session or operator unit), before any db/KB side effect.
 requireOperatorContext("eval-gate", { tty: false });
@@ -318,7 +346,6 @@ const {
   promptEpsilon: promptEpsilonArg,
   percaseOut,
   casesFile,
-  probeSystem,
   probeRounds: probeRoundsArg,
 } = parsedArgs.args;
 const parsedRounds = parseProbeRounds(probeRoundsArg);
@@ -373,7 +400,6 @@ const livePid = loadLiveEnv();
 // against (or a write of) the incumbent, which was captured on neither.
 const experiment =
   casesFile !== undefined ||
-  probeSystem !== undefined ||
   parsedRounds.experiment;
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -390,15 +416,12 @@ function badFlag(msg: string): never {
   const refusal = captureWithoutRunRefusal({ run: doRun, updateBaseline: doUpdate, resetBaseline: doReset });
   if (refusal) badFlag(refusal);
 }
-if (probeSystem !== undefined && probeSystem !== "jarvis") {
-  badFlag(`--probe-system takes only "jarvis" (got "${probeSystem}")`);
-}
 if (
   doReset &&
   (doUpdate || epsilonArg !== undefined || promptEpsilonArg !== undefined || experiment)
 ) {
   badFlag(
-    "--reset-baseline stands alone with --run: it refuses --update-baseline, --epsilon, --prompt-epsilon, --cases-file, --probe-system and a non-default --probe-rounds (it rebuilds every reference from one full default-probe run).",
+    "--reset-baseline stands alone with --run: it refuses --update-baseline, --epsilon, --prompt-epsilon, --cases-file and a non-default --probe-rounds (it rebuilds every reference from one full default-probe run).",
   );
 }
 /** A capture writes references and gives no verdict: --update-baseline (append) or --reset-baseline (rebuild). */
@@ -415,7 +438,7 @@ if (promptEpsilonArg !== undefined && doUpdate) {
 }
 if (experiment && doUpdate) {
   badFlag(
-    "--update-baseline refuses --cases-file / --probe-system / a non-default --probe-rounds: the incumbent is the full default-probe run.",
+    "--update-baseline refuses --cases-file / a non-default --probe-rounds: the incumbent is the full default-probe run.",
   );
 }
 let caseIds: string[] | undefined;
@@ -647,6 +670,7 @@ const {
   caseDefinitions,
   compareShared,
   gateDecision,
+  isLeftOut,
   isPerCaseBaseline,
   nextBaseline,
   nextStreakRecord,
@@ -655,10 +679,13 @@ const {
   countErroredProbes,
   erroredProbeRefusal,
   percaseReferenceRows,
+  percaseStaleLine,
   populationDrift,
   populationIds,
   preSpendPopulationRefusal,
   percaseOutputRows,
+  probeContextLines,
+  scopedOutSlots,
   scopePromptBreakdown,
   scopePromptDrift,
   scopePromptRowLines,
@@ -728,24 +755,30 @@ function printBreakdown(r: EvalResult): void {
 function printReachability(r: EvalResult): void {
   const probed = r.perCase.filter((c) => c.category === "tool_selection");
   const re = r.reachability;
+  // A case left out as erased is counted in the probe context lines, not here.
+  const excludedCases = re.excludedCases.filter((c) => !isLeftOut(c));
   console.log(
-    `  tool_selection: probed ${probed.length}   excluded ${re.casesExcluded} (nothing checkable offered — not scored)`,
+    `  tool_selection: probed ${probed.length}   excluded ${excludedCases.length} (nothing checkable offered — not scored)`,
   );
+  const cutSlots = scopedOutSlots(r);
   console.log(
-    `  expected-tool slots: offered ${re.slotsOffered}   not registered ${re.slotsNotRegistered}   scoped out ${re.slotsScopedOut}`,
+    `  expected-tool slots: offered ${re.slotsOffered}   not registered ${re.slotsNotRegistered}   scoped out ${cutSlots.scopedOut}   not in the request's tool list ${cutSlots.notInRequestList}`,
   );
-  if (re.casesExcluded > 0) {
+  for (const line of probeContextLines(r)) console.log(line);
+  if (excludedCases.length > 0) {
     const tally = new Map<string, number>();
-    for (const c of re.excludedCases) {
+    for (const c of excludedCases) {
+      // On the request path the tool list is the request's, not the scoping's.
+      const cut = c.details.contextFrom === "request" ? "not in the request's tool list" : "scoped out";
       for (const k of ["notRegistered", "scopedOut"] as const) {
         for (const t of (c.details[k] as string[] | undefined) ?? []) {
-          const key = `${t} (${k === "notRegistered" ? "not registered" : "scoped out"})`;
+          const key = `${t} (${k === "notRegistered" ? "not registered" : cut})`;
           tally.set(key, (tally.get(key) ?? 0) + 1);
         }
       }
     }
     console.log(
-      `  excluded cases: ${re.excludedCases.map((c) => c.caseId).join(", ")}`,
+      `  excluded cases: ${excludedCases.map((c) => c.caseId).join(", ")}`,
     );
     console.log(
       `  their unreachable tools: ${[...tally].map(([k, n]) => `${k} x${n}`).join(", ")}`,
@@ -790,11 +823,6 @@ async function main(): Promise<void> {
     ? allCases.filter((c) => caseIds!.includes(c.case_id))
     : allCases;
   const nCases = cases.length;
-  // Today's definition of every active case: a reference of another
-  // definition is another case (never compared). Mined / flywheel digests
-  // need the local key; only an experiment can run without one (DRY never
-  // reads definitions).
-  const defs = localKey ? caseDefinitions(allCases, localKey) : undefined;
   const nToolSel = cases.filter((c) => c.category === "tool_selection").length;
   nScopeCases = cases.filter((c) => c.category === "scope_accuracy").length;
 
@@ -863,17 +891,24 @@ async function main(): Promise<void> {
       `[eval-gate] EXPERIMENT: --probe-rounds=${probeRounds} (default ${DEFAULT_PROBE_ROUNDS})`,
     );
   }
-  if (probeSystem === "jarvis") {
-    const { buildExternalJarvisSystemPrompt } =
-      await import("../src/messaging/router.js");
-    sandbox.probeSystemPrompt = (tools) => {
-      const { stable, variable } = buildExternalJarvisSystemPrompt(tools);
-      return variable ? `${stable}\n\n${variable}` : stable;
-    };
-    console.log(
-      "[eval-gate] EXPERIMENT: probe gets the external Jarvis system prompt (--probe-system=jarvis)",
-    );
-  }
+  // Scoring version 5: every tool_selection case is probed with the current
+  // system text, a rated or mined one with its request's context when the
+  // snapshot can rebuild it (src/tuning/probe-context.ts, over the snapshot
+  // opened above and the tools registered above). One answer per case for
+  // the definitions and all three passes (DRY, pre-spend, paid).
+  const { loadProbeContextDeps, makeProbeContext, memoProbeContext, probeContextWord, PROBE_CONTEXT_GAPS } =
+    await import("../src/tuning/probe-context.js");
+  const probeContext = memoProbeContext(makeProbeContext(await loadProbeContextDeps(PLACEHOLDER)));
+  sandbox.probeContext = probeContext;
+  console.log(
+    `[eval-gate] probe context v1; blocks of the live prompt it never builds: ${PROBE_CONTEXT_GAPS.join(", ")} (and org_persona for a mail thread)`,
+  );
+  // Today's definition of every active case: a reference of another
+  // definition is another case (never compared); a rated or mined
+  // tool_selection case's includes how it is probed. Mined / flywheel digests
+  // need the local key; only an experiment can run without one (DRY never
+  // reads definitions).
+  const defs = localKey ? caseDefinitions(allCases, localKey, (tc) => probeContextWord(probeContext.forCase(tc))) : undefined;
   const filter = caseIds ? { caseIds } : undefined;
   const mockInfer = async () => ({ toolsCalled: [], tokensUsed: 0 });
 
@@ -891,7 +926,7 @@ async function main(): Promise<void> {
     );
     printReachability(res);
     console.log(
-      `\n[eval-gate] Harness wired OK. Pass --run for the real gate (up to ${probeRounds} model turns per probed case; ~$5.60 / ~15 min was measured with ONE round at 263 cases on 2026-09-19 — multi-round cost not yet measured, expect more). exit 3.`,
+      `\n[eval-gate] Harness wired OK. Pass --run for the real gate (up to ${probeRounds} model turns per probed case, each with its context; ~$5.60 / ~15 min was measured with ONE round of a bare probe at 263 cases on 2026-09-19 — the cost with context is not measured yet). exit 3.`,
     );
     process.exit(3);
   }
@@ -935,6 +970,10 @@ async function main(): Promise<void> {
     isPerCaseBaseline(baselineRead)
       ? baselineRead.references
       : undefined;
+  // Its scoring version: references of another one are never compared (an
+  // experiment or a reset reaches here without the pre-spend refusal).
+  const referencesScoringVersion =
+    baselineRead !== null && !(baselineRead instanceof Error) ? baselineRead.scoringVersion : undefined;
 
   if (percaseFile !== undefined && percaseOutPath) {
     // Scored cases, then excluded ones (`excluded: true`); each scored row
@@ -978,6 +1017,7 @@ async function main(): Promise<void> {
                     [...res.perCase, ...res.reachability.excludedCases],
                     // an experiment without the local key: rows carry no reference
                     defs ? references : undefined,
+                    referencesScoringVersion,
                     defs ?? new Map(),
                   ),
                 ),
@@ -994,13 +1034,15 @@ async function main(): Promise<void> {
         console.error(`[eval-gate] --percase-out refused at write time: ${percaseOutPath}: ${sameFile}. Nothing written.`);
       } else {
         console.log(`[eval-gate] per-case results (mode 600): ${percaseOutPath}`);
+        const stale = percaseStaleLine(defs ? references : undefined, referencesScoringVersion);
+        if (stale) console.log(stale);
       }
     }
   }
 
   if (experiment) {
     console.log(
-      "\n[eval-gate] EXPERIMENT run (--cases-file / --probe-system / --probe-rounds): scored, no verdict, baseline untouched. exit 4.",
+      "\n[eval-gate] EXPERIMENT run (--cases-file / --probe-rounds): scored, no verdict, baseline untouched. exit 4.",
     );
     process.exit(4);
   }
@@ -1014,7 +1056,8 @@ async function main(): Promise<void> {
   }
   const priorStreaks = streakRead;
 
-  const { probedIds, excludedIds, scopePromptIds } = populationIds(res);
+  // A case left out as erased is absent from the run: out of the population and of the active count.
+  const { probedIds, excludedIds, scopePromptIds, leftOut } = populationIds(res);
   const errored = countErroredProbes(res.perCase);
   console.log(`  errored tool_selection probes: ${errored}`);
 
@@ -1028,7 +1071,7 @@ async function main(): Promise<void> {
     const drift = populationDrift(baseline, probedIds, excludedIds, defs);
     driftError = drift.error;
     console.log(
-      `\n  population vs baseline: ${drift.newSinceBaseline} new case(s), ${drift.goneSinceBaseline} removed/deactivated, ${drift.newlyProbed} baseline-excluded now probed, ${drift.newlyExcluded.length} baseline-probed now excluded`,
+      `\n  population vs baseline: ${drift.newSinceBaseline} new case(s), ${drift.goneSinceBaseline} removed/deactivated, ${drift.newlyProbed} baseline-excluded now probed, ${drift.newlyExcluded.length} baseline-probed now excluded, ${drift.changedNowExcluded} baseline-probed now excluded with a changed definition (not drift)`,
     );
     const promptDrift = scopePromptDrift(baseline, scopePromptIds, defs);
     console.log(
@@ -1052,7 +1095,7 @@ async function main(): Promise<void> {
   // One pure decision (src/tuning/gate.ts gateDecision): capture / pass / fail / refuse.
   const decision = gateDecision({
     updateBaseline: doCapture,
-    captureRefusal: baselineCaptureRefusal(probedIds.length, nToolSel, errored),
+    captureRefusal: baselineCaptureRefusal(probedIds.length, nToolSel, errored, leftOut.total),
     erroredRefusal: erroredProbeRefusal(errored),
     promptRefusal: scopePromptRefusal(res.perCase, nScopeCases),
     driftError,

@@ -900,6 +900,7 @@ describe("probe with the source request's context (sandbox.probeContext)", () =>
       { role: "assistant", content: "zz earlier reply" },
     ],
     tools,
+    requestTools: [...tools, "zz_gone_tool"],
     sourceTaskId: "task-zz-canary",
     gaps: [],
     counts: { historyTurns: 2, systemChars: 0, toolsOffered: tools.length, toolsNotRegistered: 1 },

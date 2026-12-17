@@ -160,8 +160,12 @@ export function isPerCaseBaseline(
  *      scored with the scope_accuracy metric; it takes 0.15 of the scope
  *      weight in the composite (regex scope 0.15). The baseline records the
  *      replayed population (`scopePromptCaseIds`).
+ *  5 — 2026-12-17: every tool_selection case is probed with the current
+ *      system text; a rated or mined case with its request's context (tool
+ *      list, earlier exchanges) when that can be rebuilt, else from its
+ *      message; an erased case is left out (src/tuning/probe-context.ts).
  */
-export const SCORING_VERSION = 4;
+export const SCORING_VERSION = 5;
 
 /**
  * Null when the baseline was captured under the current scoring, else the
@@ -186,7 +190,6 @@ export interface EvalGateArgs {
   promptEpsilon?: string;
   percaseOut?: string;
   casesFile?: string;
-  probeSystem?: string;
   probeRounds?: string;
 }
 
@@ -200,9 +203,12 @@ const GATE_VALUE_FLAGS = {
   "--prompt-epsilon": "promptEpsilon",
   "--percase-out": "percaseOut",
   "--cases-file": "casesFile",
-  "--probe-system": "probeSystem",
   "--probe-rounds": "probeRounds",
 } as const;
+
+/** The one line a `--probe-system` flag gets (exit 2): scoring version 5 superseded it. */
+export const PROBE_SYSTEM_SUPERSEDED =
+  "--probe-system is superseded: since scoring version 5 every tool_selection case is probed with the current system text (a rated or mined case with its request's context when it can be rebuilt); drop the flag";
 
 /** Model rounds per tool_selection probe in a gate run (scoring version 3). */
 export const DEFAULT_PROBE_ROUNDS = 3;
@@ -314,10 +320,11 @@ export function toolSelectionBreakdown(
 
 /**
  * Parse `scripts/eval-gate.ts` arguments. Value flags take `--flag=value`
- * only; an unknown flag, a value flag without `=value` (`--probe-system
- * jarvis` would otherwise run the DEFAULT probe and leave `jarvis` stray), a
+ * only; an unknown flag, a value flag without `=value` (`--probe-rounds
+ * 1` would otherwise run the DEFAULT probe and leave `1` stray), a
  * boolean flag given a value, or a positional argument is an error — the
- * script exits 2 before any spend.
+ * script exits 2 before any spend. `--probe-system`, in any spelling, is
+ * refused with {@link PROBE_SYSTEM_SUPERSEDED}.
  */
 export function parseEvalGateArgs(
   argv: string[],
@@ -326,6 +333,9 @@ export function parseEvalGateArgs(
   for (const a of argv) {
     const eq = a.indexOf("=");
     const name = eq === -1 ? a : a.slice(0, eq);
+    if (name === "--probe-system") {
+      return { ok: false, error: PROBE_SYSTEM_SUPERSEDED };
+    }
     if (name in GATE_BOOL_FLAGS) {
       if (eq !== -1) return { ok: false, error: `${name} takes no value` };
       args[GATE_BOOL_FLAGS[name as keyof typeof GATE_BOOL_FLAGS]] = true;
@@ -471,19 +481,23 @@ export const MIN_SCORED_TOOL_WEIGHT = 30.0;
  * (an errored probe scores 0: an inference outage would otherwise become a ~0
  * incumbent), or that probed no tool_selection case, or fewer than
  * {@link MIN_PROBED_SHARE} of the active ones: a collapsed population would
- * become an incumbent everything later PASSes against. Null = may write; else
- * the reason to exit 2 with nothing written.
+ * become an incumbent everything later PASSes against. The active ones are
+ * the active tool_selection cases less the `leftOut` ones (erased, absent
+ * from the run: {@link populationIds}), subtracted here once. Null = may
+ * write; else the reason to exit 2 with nothing written.
  */
 export function baselineCaptureRefusal(
   probed: number,
   activeToolSelection: number,
   errored: number,
+  leftOut: number,
 ): string | null {
   if (errored > 0) {
     return `refusing to capture: ${errored} tool_selection probe(s) errored — a baseline must come from a clean run`;
   }
-  if (probed === 0 || probed < MIN_PROBED_SHARE * activeToolSelection) {
-    return `refusing to capture: probed ${probed} of ${activeToolSelection} active tool_selection cases (need > 0 and >= ${MIN_PROBED_SHARE * 100}%) — fix the registry/scoping first`;
+  const active = activeToolSelection - leftOut;
+  if (probed === 0 || probed < MIN_PROBED_SHARE * active) {
+    return `refusing to capture: probed ${probed} of ${active} active tool_selection cases (need > 0 and >= ${MIN_PROBED_SHARE * 100}%) — fix the registry/scoping first`;
   }
   return null;
 }
@@ -738,22 +752,141 @@ export function writePrior(i: {
 // --------------------------------------------------- scored population
 
 /**
+ * True for a row the runner left out without a probe because its source was
+ * erased (`details.notReproducible`): absent from the run for every
+ * population rule and every print. The one predicate (gate and script).
+ */
+export function isLeftOut(c: Pick<CaseScore, "details">): boolean {
+  return c.details.notReproducible !== undefined;
+}
+
+/**
  * Probed / excluded tool_selection case ids of a result (reachability needs no
  * inference), and the scope_prompt (replayed) case ids — empty for a run
- * without the prompt scorer (DRY, pre-spend).
+ * without the prompt scorer (DRY, pre-spend). A case the runner left out
+ * because its source was erased (`details.notReproducible`) is, for every
+ * population rule, absent from the run: it is in neither list, only counted
+ * in `leftOut` (per reason). So it never reads as newly excluded (drift), its
+ * reference is neither compared nor lowered, and an append keeps its
+ * reference and population entries as they are (a reset drops them).
  */
 export function populationIds(
   r: Pick<EvalResult, "perCase" | "reachability">,
-): { probedIds: string[]; excludedIds: string[]; scopePromptIds: string[] } {
+): {
+  probedIds: string[];
+  excludedIds: string[];
+  scopePromptIds: string[];
+  leftOut: { total: number; byReason: Record<string, number> };
+} {
+  const byReason: Record<string, number> = {};
+  let total = 0;
+  for (const c of r.reachability.excludedCases) {
+    if (!isLeftOut(c)) continue;
+    const reason = String(c.details.notReproducible);
+    byReason[reason] = (byReason[reason] ?? 0) + 1;
+    total++;
+  }
   return {
     probedIds: r.perCase
       .filter((c) => c.category === "tool_selection")
       .map((c) => c.caseId),
-    excludedIds: r.reachability.excludedCases.map((c) => c.caseId),
+    excludedIds: r.reachability.excludedCases
+      .filter((c) => !isLeftOut(c))
+      .map((c) => c.caseId),
     scopePromptIds: r.perCase
       .filter((c) => c.category === "scope_prompt")
       .map((c) => c.caseId),
+    leftOut: { total, byReason },
   };
+}
+
+/**
+ * The printed lines of the probe context (fixed words and numbers only, read
+ * from the per-case `details` the runner wrote with `probeContext` set; never
+ * a case id, never text): how many tool_selection cases were probed with their
+ * request's context and how many from their message (per reason: a seed case
+ * has none; a rated or mined one says why its request context could not be
+ * rebuilt), each with how many of them were excluded (nothing checkable
+ * offered); how many were left out as erased; and over the probed rows, the
+ * totals of history turns, system characters, tools offered and tools sent
+ * minimal (deferred). A run whose rows carry no context: one line saying so.
+ */
+export function probeContextLines(
+  r: Pick<EvalResult, "perCase" | "reachability">,
+): string[] {
+  const rows = [...r.perCase, ...r.reachability.excludedCases].filter(
+    (c) => c.category === "tool_selection" && c.details.context === "v1",
+  );
+  if (rows.length === 0) {
+    return ["  probe context: none (no tool_selection row carried a context)"];
+  }
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  const MESSAGE_REASONS = ["source_gone", "no_source", "ambiguous", "no_tools"] as const;
+  const reasonWords: Record<(typeof MESSAGE_REASONS)[number], string> = {
+    source_gone: "source gone",
+    no_source: "no source",
+    ambiguous: "ambiguous",
+    no_tools: "no tools",
+  };
+  const reasons: Record<string, number> = { seed: 0, other: 0 };
+  for (const k of MESSAGE_REASONS) reasons[k] = 0;
+  let request = 0;
+  let requestExcluded = 0;
+  let message = 0;
+  let messageExcluded = 0;
+  let erased = 0;
+  let turns = 0;
+  let chars = 0;
+  let offered = 0;
+  let minimal = 0;
+  for (const c of rows) {
+    if (isLeftOut(c)) {
+      erased++;
+      continue;
+    }
+    if (c.details.contextFrom === "request") {
+      request++;
+      if (c.excluded) requestExcluded++;
+    } else {
+      message++;
+      if (c.excluded) messageExcluded++;
+      const why = c.details.noRequestContext;
+      if (why === undefined) reasons.seed++;
+      else if ((MESSAGE_REASONS as readonly unknown[]).includes(why)) reasons[why as string]++;
+      else reasons.other++;
+    }
+    if (!c.excluded) {
+      turns += num(c.details.historyTurns);
+      chars += num(c.details.systemChars);
+      offered += num(c.details.toolsOffered);
+      minimal += num(c.details.toolsDeferred);
+    }
+  }
+  return [
+    `  probe context: request's context ${request} case(s) (${requestExcluded} of them excluded)   message only ${message} case(s) (${messageExcluded} of them excluded; seed ${reasons.seed}, ${MESSAGE_REASONS.map((k) => `${reasonWords[k]} ${reasons[k]}`).join(", ")}, other ${reasons.other})   left out as erased ${erased}`,
+    `  probed with context: history turns ${turns}   system chars ${chars}   tools offered ${offered}   tools sent minimal ${minimal}`,
+  ];
+}
+
+/**
+ * The reachability's `slotsScopedOut` split the way the excluded tally names
+ * it: an expected tool cut from a row probed with its request's context is
+ * "not in the request's tool list" (that list is the request's, not the
+ * scoping's); any other cut is "scoped out". Over the tool_selection rows,
+ * probed and excluded; the two add up to `slotsScopedOut`.
+ */
+export function scopedOutSlots(
+  r: Pick<EvalResult, "perCase" | "reachability">,
+): { scopedOut: number; notInRequestList: number } {
+  let scopedOut = 0;
+  let notInRequestList = 0;
+  for (const c of [...r.perCase, ...r.reachability.excludedCases]) {
+    if (c.category !== "tool_selection") continue;
+    const n = Array.isArray(c.details.scopedOut) ? c.details.scopedOut.length : 0;
+    if (c.details.contextFrom === "request") notInRequestList += n;
+    else scopedOut += n;
+  }
+  return { scopedOut, notInRequestList };
 }
 
 /**
@@ -843,8 +976,10 @@ export function scopePromptDrift(
 }
 
 export interface PopulationDrift {
-  /** Current ids (raw) the baseline PROBED that this run EXCLUDED. */
+  /** Current ids (raw) the baseline PROBED that this run EXCLUDED, with the definition of their stored reference (or none stored). */
   newlyExcluded: string[];
+  /** Cases the baseline probed that this run excluded whose definition is no longer their stored reference's: changed cases, a count, never drift. */
+  changedNowExcluded: number;
   /** Baseline-excluded cases this run probed. */
   newlyProbed: number;
   /** Cases in this run the baseline never saw (the mined set grows). */
@@ -858,11 +993,15 @@ export interface PopulationDrift {
 /**
  * Compare this run's tool_selection population with the baseline's. A case
  * the baseline probed that is now EXCLUDED means scoping or the registry
- * changed what is scored — no PASS/FAIL. New and removed cases are counts
- * only (the mined set changes nightly).
+ * changed what is scored — no PASS/FAIL — unless its definition is no longer
+ * the one its stored reference was made with (the compare's "changed",
+ * {@link referenceStatus}): that is another case, counted in
+ * `changedNowExcluded`, never drift. A case without a stored reference
+ * counts as drift. New and removed cases are counts only (the mined set
+ * changes nightly).
  */
 export function populationDrift(
-  baseline: Pick<EvalBaseline, "toolSelectionProbedIds" | "toolSelectionExcludedIds">,
+  baseline: Pick<EvalBaseline, "toolSelectionProbedIds" | "toolSelectionExcludedIds" | "references">,
   probedIds: string[],
   excludedIds: string[],
   defs: ReadonlyMap<string, CaseDefinition>,
@@ -870,7 +1009,13 @@ export function populationDrift(
   const baseProbed = new Set(baseline.toolSelectionProbedIds ?? []);
   const baseExcluded = new Set(baseline.toolSelectionExcludedIds ?? []);
   const idOf = (id: string) => caseIdOf(defs, "tool_selection", id);
-  const newlyExcluded = excludedIds.filter((id) => baseProbed.has(idOf(id)));
+  const refs = baseline.references;
+  const changed = (id: string) =>
+    refs !== undefined &&
+    referenceStatus(refs, { category: "tool_selection", caseId: id }, defs).status === "changed";
+  const probedNowExcluded = excludedIds.filter((id) => baseProbed.has(idOf(id)));
+  const newlyExcluded = probedNowExcluded.filter((id) => !changed(id));
+  const changedNowExcluded = probedNowExcluded.length - newlyExcluded.length;
   const newlyProbed = probedIds.filter((id) => baseExcluded.has(idOf(id))).length;
   const current = new Set([...probedIds, ...excludedIds].map(idOf));
   let newSinceBaseline = 0;
@@ -883,6 +1028,7 @@ export function populationDrift(
   }
   return {
     newlyExcluded,
+    changedNowExcluded,
     newlyProbed,
     newSinceBaseline,
     goneSinceBaseline,
@@ -996,16 +1142,27 @@ export function seedDefinitionDigest(
 
 /**
  * A mined or flywheel case's definition digest: HMAC-SHA256 with the local
- * key over [case id, category, expected], 16 hex. The input (a real message)
- * is never part of it: the id already fixes the message. The id is: two cases
- * with the same tools never share a value. Without the key, a reader of the
- * public file can neither confirm a guessed message nor try every tool set.
+ * key over [case id, category, expected], 16 hex; for a tool_selection case
+ * (scoring version 5) over [case id, category, expected, "ctx:v1", context
+ * word], where the context word says how it is probed (`probeContextWord`,
+ * src/tuning/probe-context.ts); `contextWord` null keeps the shorter payload
+ * (the other categories, which are not probed). So a case whose request
+ * context changes in ANY way (an earlier exchange deleted, its request aged
+ * out, another tool list) is another case: it is never compared against the
+ * old reference, and the next capture gives it a reference of its own. The
+ * input (a real message) is never part of it: the id already fixes the
+ * message. The id is: two cases with the same tools never share a value.
+ * Without the key, a reader of the public file can neither confirm a guessed
+ * message nor try every tool set.
  */
 export function keyedDefinitionDigest(
   key: LocalDefinitionKey,
   tc: Pick<TestCase, "case_id" | "category" | "expected">,
+  contextWord: string | null,
 ): string {
-  return key.digest(JSON.stringify([tc.case_id, tc.category, tc.expected]));
+  const payload: unknown[] = [tc.case_id, tc.category, tc.expected];
+  if (contextWord !== null) payload.push("ctx:v1", contextWord);
+  return key.digest(JSON.stringify(payload));
 }
 
 /**
@@ -1027,10 +1184,19 @@ export function localKeyId(key: LocalDefinitionKey): string {
   return key.digest("eval-gate definition key id");
 }
 
-/** Definitions of the active cases of a run, keyed by {@link definitionKey}. */
-export function caseDefinitions(
-  cases: Array<Pick<TestCase, "case_id" | "category" | "input" | "expected" | "sourceGroup">>,
+/**
+ * Definitions of the active cases of a run, keyed by {@link definitionKey}.
+ * `contextWordOf` (the script passes the context word of the probe context
+ * the runner uses) is called for each mined / flywheel tool_selection case
+ * only; its word goes into that case's keyed definition digest. Seed cases
+ * and the other categories keep their payload.
+ */
+export function caseDefinitions<
+  T extends Pick<TestCase, "case_id" | "category" | "input" | "expected" | "sourceGroup">,
+>(
+  cases: T[],
   key: LocalDefinitionKey,
+  contextWordOf: (tc: T) => string,
 ): Map<string, CaseDefinition> {
   return new Map(
     cases.map((tc) => {
@@ -1038,7 +1204,15 @@ export function caseDefinitions(
       const d: CaseDefinition =
         source === "seed"
           ? { id: caseIdDigest(tc.case_id), def: seedDefinitionDigest(tc), source }
-          : { id: keyedCaseIdDigest(key, tc.case_id), def: keyedDefinitionDigest(key, tc), source };
+          : {
+              id: keyedCaseIdDigest(key, tc.case_id),
+              def: keyedDefinitionDigest(
+                key,
+                tc,
+                tc.category === "tool_selection" ? contextWordOf(tc) : null,
+              ),
+              source,
+            };
       return [definitionKey(tc.category, tc.case_id), d];
     }),
   );
@@ -1205,7 +1379,7 @@ function definitionOf(
 /** shared = referenced with today's definition; changed = referenced with another; new = none. */
 function referenceStatus(
   references: CaseReferences,
-  c: CaseScore,
+  c: Pick<CaseScore, "category" | "caseId">,
   defs: ReadonlyMap<string, CaseDefinition>,
 ): { status: ReferenceStatus; def: CaseDefinition; ref?: CaseReference } {
   const def = definitionOf(defs, c);
@@ -1240,6 +1414,8 @@ export interface SharedComparison {
   weightChanged: number;
   /** References with no row today (retired, deleted, excluded): kept, not compared. */
   gone: number;
+  /** The tool_selection part of {@link gone}: references whose case has no scored row in this run (erased, aged out, retired, excluded). */
+  goneToolSelection: number;
   /** The references of the shared rows, today's weights, the scorer's formula. */
   incumbent: { compositeScore: number; subscores: EvalSubscores };
   /** The run's scores of the same rows, same weights, same formula. */
@@ -1287,6 +1463,7 @@ export function compareShared(
     newToolSelection: { hits: 0, bySource: { seed: 0, mined: 0, flywheel: 0 } },
     weightChanged: 0,
     gone: 0,
+    goneToolSelection: 0,
     flips: [] as ReferenceFlip[],
     improved: 0,
     notReproduced: { total: 0, bySource: { seed: 0, mined: 0, flywheel: 0 }, hitNow: 0 },
@@ -1341,7 +1518,10 @@ export function compareShared(
   for (const category of REFERENCE_CATEGORIES) {
     const today = seen.get(category) ?? new Set<string>();
     for (const digest of Object.keys(references[category] ?? {})) {
-      if (!today.has(digest)) out.gone++;
+      if (!today.has(digest)) {
+        out.gone++;
+        if (category === "tool_selection") out.goneToolSelection++;
+      }
     }
   }
   const partOrder = (c: ScoredCategory) =>
@@ -1365,7 +1545,10 @@ export function compareShared(
  * the shared tool_selection rows (scored plus not reproduced) must be at
  * least {@link MIN_PROBED_SHARE} of today's probed ones; and the scored
  * tool_selection weight must be at least {@link MIN_SCORED_TOOL_WEIGHT}.
- * Null = may judge; else the reason(s) to exit 2.
+ * Null = may judge; else the reason(s) to exit 2, then the cause: how many
+ * baseline tool_selection references were not usable because their
+ * definition changed or their case is absent from the run, and the capture
+ * remedy. The floors are the same whatever the cause.
  */
 export function sharedFloorRefusal(cmp: SharedComparison): string | null {
   const problems: string[] = [];
@@ -1398,7 +1581,15 @@ export function sharedFloorRefusal(cmp: SharedComparison): string | null {
       `too few reproducible tool_selection references (scored tool_selection weight ${shown}, need >= ${MIN_SCORED_TOOL_WEIGHT.toFixed(1)}; ${cmp.notReproduced.total} not reproduced, not scored)${cmp.notReproduced.total > 0 ? `; ${SECOND_HIT_REMEDY}; then run the compare again` : ""}`,
     );
   }
-  return reasons.length > 0 ? reasons.join("; ") : null;
+  if (reasons.length === 0) return null;
+  // The cause, so a refusal is not read as a regression or as drift.
+  reasons.push(floorCauseLine(cmp.changed.tool_selection, cmp.goneToolSelection));
+  return reasons.join("; ");
+}
+
+/** The last clause of every {@link sharedFloorRefusal}: why references were not usable, and the remedy. */
+function floorCauseLine(changed: number, absent: number): string {
+  return `not usable of the baseline's tool_selection references: ${changed} because their definition changed, ${absent} because their case is absent from this run (erased, aged out, retired or excluded); neither is a regression or drift; a capture run adds references for the changed and new cases: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`;
 }
 
 /** Most flip rows printed; the per-case file has them all. */
@@ -1463,18 +1654,28 @@ export function sharedComparisonLines(
  * changed), the reference score (null when none), whether the row is a
  * flip, and `notReproduced: true` on a shared tool_selection row whose
  * reference is 0 (not scored, {@link compareShared}). Excluded rows and a
- * baseline without references: rows unchanged.
+ * baseline without references: rows unchanged. References captured under
+ * another scoring version (`scoringVersion` ≠ {@link SCORING_VERSION}; a run
+ * that skips the pre-spend refusal reads them: an experiment, a reset) are
+ * never compared: every scored row gets status `"stale"`, no score, no flip
+ * ({@link percaseStaleLine} says so).
  */
 export function percaseReferenceRows(
   rows: CaseScore[],
   references: CaseReferences | undefined,
+  scoringVersion: number | undefined,
   defs: ReadonlyMap<string, CaseDefinition>,
 ): Array<
   CaseScore & {
-    reference?: { status: ReferenceStatus; score: number | null; flip: boolean; notReproduced?: true };
+    reference?: { status: ReferenceStatus | "stale"; score: number | null; flip: boolean; notReproduced?: true };
   }
 > {
   if (!references) return rows;
+  if (scoringVersion !== SCORING_VERSION) {
+    return rows.map((c) =>
+      c.excluded ? c : { ...c, reference: { status: "stale" as const, score: null, flip: false } },
+    );
+  }
   return rows.map((c) => {
     if (c.excluded) return c;
     const { status, ref } = referenceStatus(references, c, defs);
@@ -1490,6 +1691,19 @@ export function percaseReferenceRows(
       },
     };
   });
+}
+
+/**
+ * The line printed beside the per-case file when its rows carry no reference
+ * because the stored references are of another scoring version
+ * ({@link percaseReferenceRows}); null when they were used or there are none.
+ */
+export function percaseStaleLine(
+  references: CaseReferences | undefined,
+  scoringVersion: number | undefined,
+): string | null {
+  if (!references || scoringVersion === SCORING_VERSION) return null;
+  return `[eval-gate] per-case results: the stored references are of another scoring version (scoringVersion ${scoringVersion ?? "not recorded"}, current ${SCORING_VERSION}) and were not used; every scored row's reference status is "stale" (no reference score, no flip).`;
 }
 
 // ------------------------------------------- tool_selection hit streaks

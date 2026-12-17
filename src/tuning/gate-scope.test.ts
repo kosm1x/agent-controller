@@ -153,7 +153,7 @@ describe("wireEvalGateProjectScopeGroups", () => {
     for (const input of [
       // anchored: the same line also feeds preSpendRefusal (eval-gate.ts ~346)
       "  const decision = gateDecision({\n    updateBaseline: doCapture,\n",
-      "    captureRefusal: baselineCaptureRefusal(probedIds.length, nToolSel, errored),\n",
+      "    captureRefusal: baselineCaptureRefusal(probedIds.length, nToolSel, errored, leftOut.total),\n",
       "    erroredRefusal: erroredProbeRefusal(errored),\n",
       "    promptRefusal: scopePromptRefusal(res.perCase, nScopeCases),\n",
       "    driftError,\n",
@@ -257,7 +257,7 @@ describe("wireEvalGateProjectScopeGroups", () => {
     expect(src).toContain("  fsyncSync,\n  closeSync,\n  linkSync,\n");
     expect(src.match(/linkSync\(/g)).toBeNull();
     // the definitions take the key, and so does its public id (G1); no other use of it
-    expect(src).toContain("const defs = localKey ? caseDefinitions(allCases, localKey) : undefined;");
+    expect(src).toContain("const defs = localKey ? caseDefinitions(allCases, localKey, (tc) => probeContextWord(probeContext.forCase(tc))) : undefined;");
     expect(src).toContain("  const keyId = localKeyId(localKey);\n");
     // ...and the streak record's key id, read before the spend
     expect(src).toContain("parseStreakRecord(streakText, localKeyId(localKey), SCORING_VERSION)");
@@ -297,7 +297,7 @@ describe("wireEvalGateProjectScopeGroups", () => {
     expect(src.match(/captureWithoutRunRefusal\(/g)).toHaveLength(1);
     // the later check it makes unreachable is gone; a plain DRY run still exits 3
     expect(src).not.toContain("--update-baseline requires --run");
-    expect(src).toContain("multi-round cost not yet measured, expect more). exit 3.`,\n    );\n    process.exit(3);\n");
+    expect(src).toContain("the cost with context is not measured yet). exit 3.`,\n    );\n    process.exit(3);\n");
     // the reserved per-case path, right where the per-case path is checked
     const reserved = src.indexOf(
       "  const reserved = percaseOutReservedRefusal(percaseFile, REPO_ROOT);\n  if (reserved) badFlag(`--percase-out refused: ${reserved}`);\n  const refusal = percaseOutRefusal(percaseFile, percaseDeps);\n",

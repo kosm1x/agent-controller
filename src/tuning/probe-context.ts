@@ -14,6 +14,7 @@
  * holds text of a case.
  */
 
+import { createHash } from "node:crypto";
 import type { CaseSourceGroup, SandboxConfig } from "./types.js";
 import { parseExchanges, type Turn } from "./jev-scope-chain.js";
 
@@ -96,6 +97,8 @@ export type ProbeContext =
       system: ProbeSystem;
       history: Turn[];
       tools: string[];
+      /** The request's stored tool names, deduplicated, before the registry filter that gives `tools`. */
+      requestTools: string[];
       sourceTaskId: string;
       gaps: ProbeContextGap[];
       counts: ProbeContextCounts;
@@ -359,6 +362,7 @@ export function buildProbeContext(
     system,
     history,
     tools,
+    requestTools: unique,
     sourceTaskId: taskId,
     gaps,
     counts: {
@@ -399,13 +403,58 @@ export function makeProbeContext(
   };
 }
 
+/**
+ * How a case is probed, as one word for its keyed definition digest
+ * (src/tuning/gate.ts `keyedDefinitionDigest`): `"request:"` + sha256 hex of
+ * the request's STORED tool list (`requestTools`, before the registry filter)
+ * and history turns (role and text, in order) for a case with request
+ * context; `"erased"` for one left out; `"message"` for any other. Neither the
+ * system text nor the registry is part of it: both are the current code's,
+ * the thing a compare measures, so a registry change stays visible to it. The
+ * value only ever goes into that digest's payload; it is never stored,
+ * printed or returned to a caller that prints.
+ */
+export function probeContextWord(ctx: ProbeContext): string {
+  if (!ctx.ok) return ctx.leaveOut ? "erased" : "message";
+  return (
+    "request:" +
+    createHash("sha256")
+      .update(JSON.stringify([ctx.requestTools, ctx.history.map((t) => [t.role, t.content])]))
+      .digest("hex")
+  );
+}
+
+/**
+ * The same probe context with `forCase` computed once per case id for the
+ * life of the object: one process reads one snapshot, so the definitions and
+ * the three passes of a paid run (DRY, the free pre-spend pass, the paid run)
+ * all see the same answer for a case. `systemFor` passes through.
+ */
+export function memoProbeContext(
+  pc: NonNullable<SandboxConfig["probeContext"]>,
+): NonNullable<SandboxConfig["probeContext"]> {
+  const answers = new Map<string, ProbeContext>();
+  return {
+    forCase: (tc) => {
+      let answer = answers.get(tc.case_id);
+      if (answer === undefined) {
+        answer = pc.forCase(tc);
+        answers.set(tc.case_id, answer);
+      }
+      return answer;
+    },
+    systemFor: (toolNames, message) => pc.systemFor(toolNames, message),
+  };
+}
+
 /** Log prefix of the knowledge-base builders when called from here. */
 const KB_LOG_TAG = "probe-context";
 
 /**
  * The real deps, over the process's open database (the paid check's snapshot)
- * and tool registry. `placeholder` is the erase command's `PLACEHOLDER`
- * (scripts/forget.ts), passed by the caller. The registry is the probing
+ * and tool registry. `placeholder` is the erase command's `PLACEHOLDER`,
+ * defined in src/lib/erase-marker.ts (scripts/forget.ts writes it and
+ * re-exports it), passed by the caller. The registry is the probing
  * process's own: a process that registered no tools gets `no_tools` for
  * every case.
  */

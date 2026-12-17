@@ -58,11 +58,12 @@ import { getJarvisKbRoot } from "../src/db/kb-root.js";
 import { drainKbWrites } from "../src/db/kb-write-drain.js";
 import { requireOperatorContext } from "../src/lib/operator-gate.js";
 import { isMainModule as isEntryModule } from "../src/lib/is-main-module.js";
+import { PLACEHOLDER } from "../src/lib/erase-marker.js";
 
 const TAG = "[forget]";
 const CODE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-/** What each match becomes in a rewritten column. It holds no letter, so no term can match it. */
-export const PLACEHOLDER = "[…]";
+/** What each match becomes in a rewritten column (src/lib/erase-marker.ts). */
+export { PLACEHOLDER };
 const MIN_TERM = 3;
 /** The most ids or paths printed for one store. */
 const LIST_CAP = 20;
