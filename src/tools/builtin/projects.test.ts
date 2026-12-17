@@ -1141,6 +1141,13 @@ CREDENTIAL STORAGE:
       "Project slug or ID. Use project_list first, when it is among your tools, if you don't know the slug.",
     );
   });
+  it("project_get: the result text for an unknown slug", async () => {
+    const out = await projectGetTool.execute({ slug: "zz-missing" });
+    expect(JSON.parse(out)).toEqual({
+      error:
+        'Project "zz-missing" not found. Call project_list, when it is among your tools, to see available projects.',
+    });
+  });
 });
 
 // A secret this call saved below the cleaner's minimum length is named in one

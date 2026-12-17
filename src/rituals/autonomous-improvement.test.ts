@@ -333,7 +333,7 @@ describe("createImprovementTask — async detection", () => {
 
     const result = await createImprovementTask();
     expect(result?.description).toContain(
-      "\n- ONLY modify files in: src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/. Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.\n- Files on the protected list are changed only by the operator.\n",
+      "\n- Keep changes to files in: src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/. Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.\n- Files on the protected list are changed only by the operator.\n",
     );
   });
 });

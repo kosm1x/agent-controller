@@ -49,11 +49,11 @@ Use exa_search with category "news" and start_published_date set to yesterday's 
 2. "LLM tool calling function calling improvements" (include_text: true)
 
 ### B. Project-relevant signals
-Use web_search for each active project area:
+Use web_search for these three project areas:
 3. CRM: "AI CRM WhatsApp business automation 2026"
 4. Media/advertising: "programmatic advertising Mexico media sales trends"
 5. Voice AI: "voice AI phone agents real-time conversation"
-Adapt queries based on what you find in user_fact_list.
+Adapt their wording to what you find in user_fact_list.
 
 ### C. Competitive intelligence
 Use exa_search with category "company":
@@ -93,7 +93,7 @@ Format the email body in Spanish:
 
 IMPORTANT:
 - Do NOT fabricate signals. Every signal must come from an actual search result.
-- If a search returns no useful results, skip it. Quality over quantity.
+- If a search returns no useful results, leave it out of the digest. Quality over quantity.
 - Prefer actionable intelligence over general news.
 - Do NOT write to the journal.`,
     agentType: "fast",

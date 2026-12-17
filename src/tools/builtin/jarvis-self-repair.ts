@@ -134,7 +134,7 @@ WORKFLOW:
 5. jarvis_test_run → verify the fix
 6. jarvis_dev action="pr" → open pull request
 
-SCOPE LIMIT: You can only modify files in: ${ALLOWED_PATHS.join(", ")}. ${SELF_IMPROVEMENT_PROTECTED_CLAUSE}
+SCOPE: Keep repairs to files in: ${ALLOWED_PATHS.join(", ")}. ${SELF_IMPROVEMENT_PROTECTED_CLAUSE}
 Files on the protected list are changed only by the operator.`,
       parameters: {
         type: "object",

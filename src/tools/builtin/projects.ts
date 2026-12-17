@@ -498,7 +498,7 @@ DO NOT USE WHEN:
     const project = getProject(slug);
     if (!project) {
       return JSON.stringify({
-        error: `Project "${slug}" not found. Call project_list to see available projects.`,
+        error: `Project "${slug}" not found. Call project_list, when it is among your tools, to see available projects.`,
       });
     }
 

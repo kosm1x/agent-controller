@@ -51,9 +51,14 @@ describe("createEvolutionLogEntry — append-only / no-overwrite invariants (202
     expect(sub.description).toMatch(/a single `>` redirect/);
   });
 
+  it("states no size for the log", () => {
+    expect(sub.description).not.toMatch(/\d+\s*[kKM]B\b/);
+  });
+
   it("carries the anti-git-recovery guard (no forensics, no restore, no commit)", () => {
     expect(sub.description).toMatch(/Do NOT run git recovery or commits/i);
-    expect(sub.description).toMatch(/git diff HEAD/);
+    expect(sub.description).toMatch(/not tracked by git/i);
+    expect(sub.description).not.toMatch(/committed weekly|commits it|is committed/i);
     expect(sub.description).toMatch(/is NOT data loss/);
     expect(sub.description).toMatch(/git add.*git commit/);
   });

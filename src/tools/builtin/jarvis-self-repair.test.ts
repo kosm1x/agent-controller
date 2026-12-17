@@ -573,7 +573,7 @@ IMPORTANT: jarvis_dev action="pr" already gates on tests. This tool is for check
 describe("jarvis_diagnose — description", () => {
   it("ends with the path list, the protected-file clause and the operator sentence", () => {
     expect(jarvisDiagnoseTool.definition.function.description).toContain(
-      "\nSCOPE LIMIT: You can only modify files in: src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/. Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.\nFiles on the protected list are changed only by the operator.",
+      "\nSCOPE: Keep repairs to files in: src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/. Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.\nFiles on the protected list are changed only by the operator.",
     );
     expect(
       String(jarvisDiagnoseTool.definition.function.description).endsWith(

@@ -89,6 +89,19 @@ describe("createSignalIntelligence — Step 2 runs every listed search", () => {
     expect(searches.filter((s) => s.tool === "exa_search")).toHaveLength(4);
     expect(searches.filter((s) => s.tool === "web_search")).toHaveLength(3);
   });
+
+  it("the web searches are tied to three fixed areas, not to the project list", () => {
+    const d = prompt();
+    expect(d).toMatch(/web_search for (?:these )?(?:three|3)\b[^.\n]*areas/i);
+    expect(d).not.toMatch(/for each active project area/);
+  });
+
+  it("an empty search is left out of the digest, never skipped", () => {
+    const d = prompt();
+    expect(d).toMatch(/no useful results, (?:leave it out|do not (?:include|put) it)/i);
+    expect(d).not.toMatch(/skip it/);
+    expect(d).not.toMatch(/skip (?:the|that) search/i);
+  });
 });
 
 describe("createSignalIntelligence — operator mail setting absent", () => {

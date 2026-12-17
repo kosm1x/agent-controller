@@ -173,7 +173,7 @@ ${candidateText}
 
 ## SAFETY RULES
 
-- ONLY modify files in: ${ALLOWED_PATHS.join(", ")}. ${SELF_IMPROVEMENT_PROTECTED_CLAUSE}
+- Keep changes to files in: ${ALLOWED_PATHS.join(", ")}. ${SELF_IMPROVEMENT_PROTECTED_CLAUSE}
 - Files on the protected list are changed only by the operator.
 - Make the SMALLEST change that fixes the issue
 - If you can't fix it in 3 attempts, report what you tried and stop

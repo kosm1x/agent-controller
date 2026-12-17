@@ -526,7 +526,9 @@ export function createTaskExecutor(
     if (gate.action === "refuse") {
       log.info(
         { tool: name, taskId: context.taskId },
-        "tool refused — no conversation to confirm in",
+        gate.reason === "undeclared_tool"
+          ? "tool refused — not declared by the run's schedule"
+          : "tool refused — no conversation to confirm in",
       );
       return JSON.stringify({ error: gate.error });
     }

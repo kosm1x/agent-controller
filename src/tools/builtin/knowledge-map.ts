@@ -167,7 +167,7 @@ BEHAVIOR:
 
 RETURNS: The complete knowledge map with all nodes. Use knowledge_map_expand when it is among your tools to drill deeper into specific nodes.
 
-NOT FOR: Answering specific factual questions (use web_search). This builds domain understanding, not point lookups.`,
+NOT FOR: Answering specific factual questions (use web_search when it is among your tools). This builds domain understanding, not point lookups.`,
       parameters: {
         type: "object",
         properties: {

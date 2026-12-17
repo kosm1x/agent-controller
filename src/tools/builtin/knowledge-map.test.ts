@@ -337,3 +337,11 @@ DO NOT USE WHEN:
 REQUIRES: An existing knowledge map. Use knowledge_map when it is among your tools to generate one.`);
   });
 });
+
+describe("knowledge_map — description text", () => {
+  it("the not-for line names web_search only as a tool that may be offered", () => {
+    expect(knowledgeMapTool.definition.function.description).toContain(
+      "\nNOT FOR: Answering specific factual questions (use web_search when it is among your tools). This builds domain understanding, not point lookups.",
+    );
+  });
+});
