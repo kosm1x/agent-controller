@@ -14,12 +14,20 @@
  * holds text of a case.
  */
 
-import type { CaseSourceGroup } from "./types.js";
+import type { CaseSourceGroup, SandboxConfig } from "./types.js";
 import { parseExchanges, type Turn } from "./jev-scope-chain.js";
 
-/** Why a case gets no context (it is then not probed). */
+/** Why a case gets no request context. */
 export type ProbeContextReason =
   "no_source" | "source_gone" | "erased" | "ambiguous" | "no_tools";
+
+/**
+ * True for a reason that leaves the case out of the probe (only `erased`);
+ * a case with any other reason is probed from its own message.
+ */
+export function leavesCaseOut(reason: ProbeContextReason): boolean {
+  return reason === "erased";
+}
 
 /** What `resolveCaseSource` can answer besides a task id. */
 export type CaseSourceReason = Extract<
@@ -92,7 +100,12 @@ export type ProbeContext =
       gaps: ProbeContextGap[];
       counts: ProbeContextCounts;
     }
-  | { ok: false; reason: ProbeContextReason };
+  | {
+      ok: false;
+      reason: ProbeContextReason;
+      /** A case with `leaveOut` is not probed at all; any other case without request context is probed from its message. */
+      leaveOut: boolean;
+    };
 
 /** The statements this module runs: `prepare(sql).get / .all`, SELECTs only. */
 export interface ProbeDb {
@@ -207,6 +220,36 @@ function nameList(value: unknown): string[] | null {
   return names.length > 0 ? names : null;
 }
 
+/**
+ * The CURRENT code's system prompt for a tool list and a message, layered as
+ * the fast runner does: persona stable half plus the status suffix, then the
+ * knowledge-base block(s); a read-only tool set gets the single block in the
+ * stable text, any other set the split blocks with the persona's variable
+ * half and the variable knowledge-base block as `variable` pieces.
+ */
+export function buildProbeSystem(
+  tools: string[],
+  message: string,
+  deps: Pick<
+    ProbeContextDeps,
+    "buildPersona" | "statusSuffix" | "isReadOnlyTool" | "kbSingle" | "kbSplit"
+  >,
+): ProbeSystem {
+  const persona = deps.buildPersona(tools);
+  const stableParts = [persona.stable + deps.statusSuffix];
+  const variable: string[] = [];
+  if (tools.every((t) => deps.isReadOnlyTool(t))) {
+    const kb = deps.kbSingle(tools, message);
+    if (kb) stableParts.push(kb);
+  } else {
+    const kb = deps.kbSplit(tools, message);
+    if (kb.stable) stableParts.push(kb.stable);
+    if (persona.variable) variable.push(persona.variable);
+    if (kb.variable) variable.push(kb.variable);
+  }
+  return { stable: stableParts.join("\n\n"), variable };
+}
+
 /** Builds the probe context of one case; see the module comment. */
 export function buildProbeContext(
   input: ProbeCaseInput,
@@ -215,6 +258,7 @@ export function buildProbeContext(
   const fail = (reason: ProbeContextReason): ProbeContext => ({
     ok: false,
     reason,
+    leaveOut: leavesCaseOut(reason),
   });
   const erased = (text: string | null | undefined): boolean =>
     typeof text === "string" && text.includes(deps.placeholder);
@@ -305,19 +349,7 @@ export function buildProbeContext(
     });
   }
 
-  const persona = deps.buildPersona(tools);
-  const stableParts = [persona.stable + deps.statusSuffix];
-  const variable: string[] = [];
-  if (tools.every((t) => deps.isReadOnlyTool(t))) {
-    const kb = deps.kbSingle(tools, message);
-    if (kb) stableParts.push(kb);
-  } else {
-    const kb = deps.kbSplit(tools, message);
-    if (kb.stable) stableParts.push(kb.stable);
-    if (persona.variable) variable.push(persona.variable);
-    if (kb.variable) variable.push(kb.variable);
-  }
-  const system: ProbeSystem = { stable: stableParts.join("\n\n"), variable };
+  const system = buildProbeSystem(tools, message, deps);
 
   const gaps: ProbeContextGap[] = [...PROBE_CONTEXT_GAPS];
   if (threadKey && isMailThread(threadKey)) gaps.push("org_persona");
@@ -334,10 +366,36 @@ export function buildProbeContext(
       historyTurns: history.length,
       systemChars:
         system.stable.length +
-        variable.reduce((sum, piece) => sum + piece.length, 0),
+        system.variable.reduce((sum, piece) => sum + piece.length, 0),
       toolsOffered: tools.length,
       toolsNotRegistered: unique.length - tools.length,
     },
+  };
+}
+
+/**
+ * The eval runner's `SandboxConfig.probeContext` over these deps: `forCase`
+ * builds a loaded case's context, `systemFor` the system text of a case
+ * probed from its own message.
+ */
+export function makeProbeContext(
+  deps: ProbeContextDeps,
+): NonNullable<SandboxConfig["probeContext"]> {
+  return {
+    forCase: (tc) =>
+      buildProbeContext(
+        {
+          caseId: tc.case_id,
+          sourceGroup: tc.sourceGroup,
+          message: tc.input.message,
+          minedFrom: tc.minedFrom,
+          sourceTaskId: tc.sourceTaskId,
+        },
+        deps,
+      ),
+    // Trimmed, as `buildProbeContext` builds a request's system text.
+    systemFor: (toolNames, message) =>
+      buildProbeSystem(toolNames, message.trim(), deps),
   };
 }
 

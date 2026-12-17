@@ -47,27 +47,38 @@ import { toolRegistry } from "../tools/registry.js";
 /**
  * Build tool definitions with optional description overrides.
  * Does NOT modify the global toolRegistry — creates a new definitions array.
+ * `minimalDeferred`: a tool flagged `deferred` is sent as its name, the first
+ * line of its (overridden) description and an empty parameter schema.
  */
 function buildSandboxDefinitions(
   toolNames: string[],
   overrides?: Map<string, string>,
+  minimalDeferred = false,
 ): ToolDefinition[] {
   const defs = toolRegistry.getDefinitions(toolNames);
 
-  if (!overrides || overrides.size === 0) return defs;
+  if ((!overrides || overrides.size === 0) && !minimalDeferred) return defs;
 
   return defs.map((def) => {
-    const override = overrides.get(def.function.name);
-    if (!override) return def;
+    const override = overrides?.get(def.function.name);
+    const withOverride: ToolDefinition = override
+      ? { ...def, function: { ...def.function, description: override } }
+      : def;
+    if (!minimalDeferred || !isDeferred(def.function.name)) return withOverride;
 
     return {
-      ...def,
+      type: "function",
       function: {
-        ...def.function,
-        description: override,
+        name: def.function.name,
+        description: withOverride.function.description.split("\n")[0],
+        parameters: { type: "object", properties: {} },
       },
     };
   });
+}
+
+function isDeferred(name: string): boolean {
+  return toolRegistry.get(name)?.deferred === true;
 }
 
 // ---------------------------------------------------------------------------
@@ -83,6 +94,10 @@ function buildSandboxDefinitions(
  * expected tools were all unreachable is returned `excluded` WITHOUT a call.
  * `details.unreachable` is split into `notRegistered` (absent from this
  * process's registry) and `scopedOut` (registered, cut by message scoping).
+ * With `sandbox.probeContext` set, see that field: a mined or rated case whose
+ * source was erased is returned `excluded` with `details.notReproducible`
+ * WITHOUT a call; `details.contextFrom` says whether a probed case carried its
+ * request's context or only its message.
  */
 async function evalToolSelection(
   tc: TestCase,
@@ -91,30 +106,78 @@ async function evalToolSelection(
 ): Promise<CaseScore> {
   const message = tc.input.message;
 
-  // Build scoped tools (use override patterns if provided, else defaults)
-  // Baseline = the PRISTINE code patterns (same reference the overnight loop
-  // seeds from), never the live activation-mutated array — qa-audit R2 W-N3.
-  const patterns = sandbox.scopePatternOverrides ?? [...CODE_SCOPE_PATTERNS];
-  const recentMessages = (tc.input.conversationHistory ?? [])
-    .filter((t) => t.role === "user")
-    .map((t) => t.content);
+  // With `probeContext` set, a mined or rated case is probed with its source
+  // request's context (tools, system text, history) instead of scoping; one
+  // whose context cannot be rebuilt is probed from its message like a seed.
+  const probe = sandbox.probeContext;
+  const fromSource =
+    probe !== undefined &&
+    (tc.sourceGroup === "mined" || tc.sourceGroup === "flywheel");
+  const answer = fromSource ? probe.forCase(tc) : undefined;
+  if (answer && !answer.ok && answer.leaveOut) {
+    return {
+      caseId: tc.case_id,
+      category: "tool_selection",
+      score: 0,
+      weight: tc.weight,
+      excluded: true,
+      details: {
+        notReproducible: answer.reason,
+        tokensUsed: 0,
+        sourceGroup: tc.sourceGroup,
+        context: "v1",
+        notRegistered: [],
+        scopedOut: [],
+        offered: [],
+      },
+    };
+  }
+  const ctx = answer?.ok ? answer : undefined;
+  // An empty list would make the registry offer every tool.
+  if (ctx && ctx.tools.length === 0) {
+    throw new Error("probe context without tools");
+  }
+  // Where the probe's context came from (only with `probeContext` set).
+  const contextFrom: Record<string, unknown> = !probe
+    ? {}
+    : ctx
+      ? { context: "v1", contextFrom: "request" }
+      : {
+          context: "v1",
+          contextFrom: "message",
+          ...(answer && !answer.ok ? { noRequestContext: answer.reason } : {}),
+        };
 
-  // For eval, assume all optional features are available
-  const scopedToolNames = scopeToolsForMessage(
-    message,
-    recentMessages,
-    patterns,
-    {
-      hasGoogle: true,
-      hasWordpress: true,
-      hasMemory: false,
-      hasCrm: true,
-    },
-  );
+  let toolNames: string[];
+  if (ctx?.ok) {
+    toolNames = ctx.tools;
+  } else {
+    // Build scoped tools (use override patterns if provided, else defaults)
+    // Baseline = the PRISTINE code patterns (same reference the overnight loop
+    // seeds from), never the live activation-mutated array — qa-audit R2 W-N3.
+    const patterns = sandbox.scopePatternOverrides ?? [...CODE_SCOPE_PATTERNS];
+    const recentMessages = (tc.input.conversationHistory ?? [])
+      .filter((t) => t.role === "user")
+      .map((t) => t.content);
+
+    // For eval, assume all optional features are available
+    toolNames = scopeToolsForMessage(
+      message,
+      recentMessages,
+      patterns,
+      {
+        hasGoogle: true,
+        hasWordpress: true,
+        hasMemory: false,
+        hasCrm: true,
+      },
+    );
+  }
 
   const definitions = buildSandboxDefinitions(
-    scopedToolNames,
+    toolNames,
     sandbox.toolDescriptionOverrides,
+    probe !== undefined,
   );
   const offeredNames = definitions.map((d) => d.function.name);
   const offered = new Set(offeredNames);
@@ -137,21 +200,55 @@ async function evalToolSelection(
       score: 0,
       weight: tc.weight,
       excluded: true,
-      details: { ...splitUnreachable(pre.details), tokensUsed: 0 },
+      details: {
+        ...splitUnreachable(pre.details),
+        tokensUsed: 0,
+        ...contextFrom,
+      },
     };
   }
 
   // Build messages for LLM
   const messages: ChatMessage[] = [];
-  if (sandbox.probeSystemPrompt) {
-    messages.push({
-      role: "system",
-      content: sandbox.probeSystemPrompt(offeredNames),
-    });
-  }
-  if (tc.input.conversationHistory) {
-    for (const turn of tc.input.conversationHistory) {
+  let probeDetails: Record<string, unknown> = {};
+  if (probe) {
+    // Stable text as one system message, each variable piece as its own
+    // uncached one (the SDK path puts those at the head of the user prompt).
+    const system = ctx?.ok
+      ? ctx.system
+      : probe.systemFor(offeredNames, message);
+    messages.push({ role: "system", content: system.stable });
+    for (const piece of system.variable) {
+      messages.push({ role: "system", content: piece, cacheable: false });
+    }
+    const turns = ctx?.ok ? ctx.history : (tc.input.conversationHistory ?? []);
+    for (const turn of turns) {
       messages.push({ role: turn.role, content: turn.content });
+    }
+    // Numbers only: never text, never a task id.
+    probeDetails = {
+      ...contextFrom,
+      historyTurns: turns.length,
+      systemChars:
+        system.stable.length +
+        system.variable.reduce((sum, piece) => sum + piece.length, 0),
+      toolsOffered: definitions.length,
+      toolsDeferred: offeredNames.filter(isDeferred).length,
+      ...(ctx?.ok
+        ? { toolsNotRegistered: ctx.counts.toolsNotRegistered }
+        : {}),
+    };
+  } else {
+    if (sandbox.probeSystemPrompt) {
+      messages.push({
+        role: "system",
+        content: sandbox.probeSystemPrompt(offeredNames),
+      });
+    }
+    if (tc.input.conversationHistory) {
+      for (const turn of tc.input.conversationHistory) {
+        messages.push({ role: turn.role, content: turn.content });
+      }
     }
   }
   messages.push({ role: "user", content: message });
@@ -199,6 +296,7 @@ async function evalToolSelection(
           : Math.min(Math.max(callRounds[hitIdx], 1), rounds),
       calledByRound,
       sourceGroup: tc.sourceGroup ?? "seed",
+      ...probeDetails,
     },
   };
 }

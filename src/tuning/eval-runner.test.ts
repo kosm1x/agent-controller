@@ -13,10 +13,12 @@ import {
   defaultInferFunction,
   type InferFunction,
 } from "./eval-runner.js";
-import { initDatabase, closeDatabase } from "../db/index.js";
+import { initDatabase, closeDatabase, getDatabase } from "../db/index.js";
 import { ensureTuningTables, insertTestCase } from "./schema.js";
 import { toolRegistry } from "../tools/registry.js";
-import type { TestCase, CaseScore } from "./types.js";
+import type { TestCase, CaseScore, SandboxConfig } from "./types.js";
+import type { ProbeContext } from "./probe-context.js";
+import type { ChatMessage, ToolDefinition } from "../inference/adapter.js";
 
 // Only `infer` is replaced (defaultInferFunction's link to the adapter);
 // every other adapter export stays real.
@@ -832,5 +834,475 @@ describe("scope_prompt: scope cases replayed through the LLM classifier (queue 3
     const rows = r.perCase.filter((c) => c.category === "scope_prompt");
     expect(rows).toHaveLength(1);
     expect(JSON.stringify(rows)).not.toContain("qx7");
+  });
+});
+
+describe("probe with the source request's context (sandbox.probeContext)", () => {
+  const MSG = "Busca cuánto cuesta un vuelo";
+  const EMPTY_SCHEMA = { type: "object", properties: {} };
+
+  beforeAll(() => {
+    for (const [name, description] of [
+      ["zz_deferred_a", "zz deferred a first line\nzz deferred a zzcanarydefer"],
+      ["zz_deferred_b", "zz deferred b own line"],
+      // a core-scope name, so message scoping offers a deferred tool
+      ["skill_describe", "zz core deferred first\nzz core deferred second"],
+    ]) {
+      toolRegistry.register({
+        name,
+        deferred: true,
+        definition: {
+          type: "function",
+          function: {
+            name,
+            description,
+            parameters: {
+              type: "object",
+              properties: { q: { type: "string", description: "zz q" } },
+            },
+          },
+        },
+        execute: async () => "",
+      } as never);
+    }
+  });
+
+  function insertMined(
+    caseId: string,
+    source: "mined" | "flywheel",
+    tools: string[],
+    input: Record<string, unknown> = { message: MSG },
+  ): void {
+    getDatabase()
+      .prepare(
+        `INSERT INTO mined_test_cases
+           (case_id, category, input, expected, weight, source, active, mined_from, source_task_id)
+         VALUES (?, 'tool_selection', ?, ?, 1.0, ?, 1, ?, ?)`,
+      )
+      .run(
+        caseId,
+        JSON.stringify(input),
+        JSON.stringify({ tools }),
+        source,
+        "zz-origin",
+        "task-zz-canary",
+      );
+  }
+
+  const okCtx = (tools: string[]): ProbeContext => ({
+    ok: true,
+    system: {
+      stable: "CTX-STABLE zzcanarysys",
+      variable: ["CTX-VAR-1 zzcanaryvar", "CTX-VAR-2"],
+    },
+    history: [
+      { role: "user", content: "zz earlier zzcanaryhist" },
+      { role: "assistant", content: "zz earlier reply" },
+    ],
+    tools,
+    sourceTaskId: "task-zz-canary",
+    gaps: [],
+    counts: { historyTurns: 2, systemChars: 0, toolsOffered: tools.length, toolsNotRegistered: 1 },
+  });
+
+  function standIn(ctxFor: (tc: TestCase) => ProbeContext) {
+    const calls = {
+      forCase: [] as string[],
+      systemFor: [] as Array<[string[], string]>,
+    };
+    const probeContext: NonNullable<SandboxConfig["probeContext"]> = {
+      forCase: (tc) => {
+        calls.forCase.push(tc.case_id);
+        return ctxFor(tc);
+      },
+      systemFor: (names, message) => {
+        calls.systemFor.push([[...names], message]);
+        return { stable: "SEED-STABLE zzcanaryseed", variable: ["SEED-VAR zzcanaryseedvar"] };
+      },
+    };
+    return { probeContext, calls };
+  }
+
+  function recorder(called: string[]) {
+    const sent: Array<{ messages: ChatMessage[]; tools: ToolDefinition[] }> = [];
+    const fn = vi.fn<InferFunction>(async (messages, tools) => {
+      sent.push({ messages, tools });
+      return { toolsCalled: called, tokensUsed: 3 };
+    });
+    return { sent, fn };
+  }
+
+  const CTX_MESSAGES = [
+    { role: "system", content: "CTX-STABLE zzcanarysys" },
+    { role: "system", content: "CTX-VAR-1 zzcanaryvar", cacheable: false },
+    { role: "system", content: "CTX-VAR-2", cacheable: false },
+    { role: "user", content: "zz earlier zzcanaryhist" },
+    { role: "assistant", content: "zz earlier reply" },
+    { role: "user", content: MSG },
+  ];
+
+  it("mined, context ok: source system text, history in order, then the case message; the source's tools; no scoping", async () => {
+    insertMined("ts-mined-zz", "mined", ["wp_publish"], {
+      message: MSG,
+      conversationHistory: [{ role: "user", content: "zz own history" }],
+    });
+    const { probeContext, calls } = standIn(() => okCtx(["wp_publish", "web_search"]));
+    const { sent, fn } = recorder(["wp_publish"]);
+    const probeSystemPrompt = vi.fn(() => "zz bare system");
+    let scopingReads = 0;
+    const sandbox: SandboxConfig = {
+      probeContext,
+      probeSystemPrompt,
+      get scopePatternOverrides() {
+        scopingReads++;
+        return undefined;
+      },
+    };
+
+    const r = await runEvaluation(sandbox, { category: "tool_selection" }, fn);
+
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(sent[0].messages).toEqual(CTX_MESSAGES);
+    expect(sent[0].tools.map((t) => t.function.name)).toEqual(["wp_publish", "web_search"]);
+    expect(scopingReads).toBe(0);
+    expect(probeSystemPrompt).not.toHaveBeenCalled();
+    expect(calls).toEqual({ forCase: ["ts-mined-zz"], systemFor: [] });
+    expect(r.perCase[0].score).toBe(1);
+    expect(r.perCase[0].details).toMatchObject({
+      sourceGroup: "mined",
+      context: "v1",
+      contextFrom: "request",
+      historyTurns: 2,
+      systemChars: "CTX-STABLE zzcanarysys".length + "CTX-VAR-1 zzcanaryvar".length + "CTX-VAR-2".length,
+      toolsOffered: 2,
+      toolsDeferred: 0,
+      toolsNotRegistered: 1,
+    });
+  });
+
+  it("rated, context ok: probed the same way", async () => {
+    insertMined("flywheel-auto-task-zz-canary", "flywheel", ["web_search"]);
+    const { probeContext, calls } = standIn(() => okCtx(["web_search"]));
+    const { sent, fn } = recorder(["web_search"]);
+
+    const r = await runEvaluation({ probeContext }, { category: "tool_selection" }, fn);
+
+    expect(sent[0].messages).toEqual(CTX_MESSAGES);
+    expect(sent[0].tools.map((t) => t.function.name)).toEqual(["web_search"]);
+    expect(calls.forCase).toEqual(["flywheel-auto-task-zz-canary"]);
+    expect(r.perCase[0].details).toMatchObject({
+      sourceGroup: "flywheel",
+      context: "v1",
+      contextFrom: "request",
+      toolsOffered: 1,
+      toolsNotRegistered: 1,
+    });
+  });
+
+  for (const [group, caseId, reason] of [
+    ["mined", "ts-mined-nosource-zz", "source_gone"],
+    ["flywheel", "flywheel-zz-ambiguous", "ambiguous"],
+  ] as const) {
+    it(`${group}, no request context (${reason}): probed from its message like a seed`, async () => {
+      insertMined(caseId, group, ["web_search"], {
+        message: MSG,
+        conversationHistory: [
+          { role: "user", content: "zz own earlier" },
+          { role: "assistant", content: "zz own reply" },
+        ],
+      });
+      const { probeContext, calls } = standIn(() => ({ ok: false, reason, leaveOut: false }));
+      const { sent, fn } = recorder(["web_search"]);
+      let scopingReads = 0;
+      const sandbox: SandboxConfig = {
+        probeContext,
+        get scopePatternOverrides() {
+          scopingReads++;
+          return undefined;
+        },
+      };
+
+      const r = await runEvaluation(sandbox, { category: "tool_selection" }, fn);
+
+      expect(fn).toHaveBeenCalledTimes(1);
+      expect(scopingReads).toBeGreaterThan(0);
+      const offered = sent[0].tools.map((t) => t.function.name);
+      expect([...offered].sort()).toEqual(["skill_describe", "user_fact_set", "web_search"]);
+      expect(calls).toEqual({ forCase: [caseId], systemFor: [[offered, MSG]] });
+      expect(sent[0].messages).toEqual([
+        { role: "system", content: "SEED-STABLE zzcanaryseed" },
+        { role: "system", content: "SEED-VAR zzcanaryseedvar", cacheable: false },
+        { role: "user", content: "zz own earlier" },
+        { role: "assistant", content: "zz own reply" },
+        { role: "user", content: MSG },
+      ]);
+      expect(r.perCase[0].score).toBe(1);
+      const d = r.perCase[0].details;
+      expect(d).toMatchObject({
+        sourceGroup: group,
+        context: "v1",
+        contextFrom: "message",
+        noRequestContext: reason,
+        historyTurns: 2,
+        toolsOffered: 3,
+        toolsDeferred: 1,
+      });
+      expect(d).not.toHaveProperty("notReproducible");
+      expect(d).not.toHaveProperty("toolsNotRegistered");
+    });
+  }
+
+  it("a request context with no tools is recorded as an errored case, no call", async () => {
+    insertMined("ts-mined-notools-zz", "mined", ["web_search"]);
+    const { probeContext } = standIn(() => okCtx([]));
+    const { fn } = recorder(["web_search"]);
+
+    const r = await runEvaluation({ probeContext }, { category: "tool_selection" }, fn);
+
+    expect(fn).not.toHaveBeenCalled();
+    expect(r.perCase).toHaveLength(1);
+    expect(r.perCase[0]).toMatchObject({ caseId: "ts-mined-notools-zz", score: 0 });
+    expect(r.perCase[0].details.error).toContain("probe context without tools");
+  });
+
+  it("not reproducible: excluded with the reason, no inference call", async () => {
+    insertMined("ts-mined-gone", "mined", ["web_search"]);
+    const { probeContext } = standIn(() => ({ ok: false, reason: "erased", leaveOut: true }));
+    const { fn } = recorder(["web_search"]);
+
+    const r = await runEvaluation({ probeContext }, { category: "tool_selection" }, fn);
+
+    expect(fn).not.toHaveBeenCalled();
+    expect(r.perCase).toEqual([]);
+    expect(r.totalTokens).toBe(0);
+    expect(r.reachability.casesExcluded).toBe(1);
+    expect(r.reachability.excludedCases[0]).toEqual({
+      caseId: "ts-mined-gone",
+      category: "tool_selection",
+      score: 0,
+      weight: 1,
+      excluded: true,
+      details: {
+        notReproducible: "erased",
+        tokensUsed: 0,
+        sourceGroup: "mined",
+        context: "v1",
+        notRegistered: [],
+        scopedOut: [],
+        offered: [],
+      },
+    });
+  });
+
+  it("an expected tool absent from the source's tools: excluded by the offered rule, no call", async () => {
+    insertMined("ts-mined-absent", "mined", ["wp_publish"]);
+    const { probeContext } = standIn(() => okCtx(["web_search"]));
+    const { fn } = recorder([]);
+
+    const r = await runEvaluation({ probeContext }, { category: "tool_selection" }, fn);
+
+    expect(fn).not.toHaveBeenCalled();
+    const ex = r.reachability.excludedCases[0];
+    expect(ex.excluded).toBe(true);
+    expect(ex.details).toMatchObject({ scopedOut: ["wp_publish"], tokensUsed: 0, context: "v1" });
+    expect(ex.details.notReproducible).toBeUndefined();
+  });
+
+  it("the offered rule is judged on the definitions sent: an unregistered tool in the source's list offers nothing", async () => {
+    insertMined("ts-mined-unreg", "mined", ["zz_never_registered"]);
+    const { probeContext } = standIn(() => okCtx(["web_search", "zz_never_registered"]));
+    const { fn } = recorder([]);
+
+    const r = await runEvaluation({ probeContext }, { category: "tool_selection" }, fn);
+
+    expect(fn).not.toHaveBeenCalled();
+    expect(r.perCase).toEqual([]);
+    const ex = r.reachability.excludedCases[0];
+    expect(ex.excluded).toBe(true);
+    expect(ex.details).toMatchObject({
+      notRegistered: ["zz_never_registered"],
+      scopedOut: [],
+      tokensUsed: 0,
+      contextFrom: "request",
+    });
+  });
+
+  it("a mixed case is probed with its registered expected tool only", async () => {
+    insertMined("ts-mined-mixed", "mined", ["web_search", "zz_never_registered"]);
+    const { probeContext } = standIn(() => okCtx(["web_search", "zz_never_registered"]));
+    const { sent, fn } = recorder(["web_search"]);
+
+    const r = await runEvaluation({ probeContext }, { category: "tool_selection" }, fn);
+
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(sent[0].tools.map((t) => t.function.name)).toEqual(["web_search"]);
+    expect(r.perCase[0].score).toBe(1);
+    expect(r.perCase[0].details).toMatchObject({
+      offered: ["web_search"],
+      notRegistered: ["zz_never_registered"],
+      scopedOut: [],
+      toolsOffered: 1,
+    });
+  });
+
+  it("seed: scoping as before, systemFor gets the offered names, own history kept", async () => {
+    insertTestCase(
+      makeToolSelectionCase({
+        input: {
+          message: MSG,
+          conversationHistory: [
+            { role: "user", content: "zz seed earlier" },
+            { role: "assistant", content: "zz seed reply" },
+          ],
+        },
+      }),
+    );
+    const { probeContext, calls } = standIn(() => okCtx(["web_search"]));
+    const { sent, fn } = recorder(["web_search"]);
+    const probeSystemPrompt = vi.fn(() => "zz bare system");
+
+    const r = await runEvaluation(
+      { probeContext, probeSystemPrompt },
+      { category: "tool_selection" },
+      fn,
+    );
+
+    const offered = sent[0].tools.map((t) => t.function.name);
+    expect(offered).toContain("web_search");
+    expect(offered).not.toContain("wp_publish");
+    expect(calls).toEqual({ forCase: [], systemFor: [[offered, MSG]] });
+    expect(probeSystemPrompt).not.toHaveBeenCalled();
+    expect(sent[0].messages).toEqual([
+      { role: "system", content: "SEED-STABLE zzcanaryseed" },
+      { role: "system", content: "SEED-VAR zzcanaryseedvar", cacheable: false },
+      { role: "user", content: "zz seed earlier" },
+      { role: "assistant", content: "zz seed reply" },
+      { role: "user", content: MSG },
+    ]);
+    expect(r.perCase[0].details).toMatchObject({
+      sourceGroup: "seed",
+      context: "v1",
+      contextFrom: "message",
+      historyTurns: 2,
+    });
+    expect(r.perCase[0].details).not.toHaveProperty("toolsNotRegistered");
+    expect(r.perCase[0].details).not.toHaveProperty("noRequestContext");
+  });
+
+  it("a deferred tool arrives minimal (first line of the override when there is one), a non-deferred one whole", async () => {
+    insertMined("ts-mined-defer", "mined", ["web_search"]);
+    const { probeContext } = standIn(() =>
+      okCtx(["web_search", "zz_deferred_a", "zz_deferred_b"]),
+    );
+    const { sent, fn } = recorder(["web_search"]);
+
+    const r = await runEvaluation(
+      {
+        probeContext,
+        toolDescriptionOverrides: new Map([
+          ["zz_deferred_b", "zz override b first\nzz override b zzcanaryover"],
+        ]),
+      },
+      { category: "tool_selection" },
+      fn,
+    );
+
+    expect(sent[0].tools).toEqual([
+      toolRegistry.get("web_search")!.definition,
+      {
+        type: "function",
+        function: { name: "zz_deferred_a", description: "zz deferred a first line", parameters: EMPTY_SCHEMA },
+      },
+      {
+        type: "function",
+        function: { name: "zz_deferred_b", description: "zz override b first", parameters: EMPTY_SCHEMA },
+      },
+    ]);
+    expect(r.perCase[0].details).toMatchObject({ toolsOffered: 3, toolsDeferred: 2 });
+  });
+
+  it("details hold numbers only: no system, history, description text or task id in any CaseScore", async () => {
+    insertMined("ts-mined-canary", "mined", ["web_search"]);
+    insertMined("ts-mined-canary-gone", "mined", ["web_search"]);
+    insertMined("ts-mined-canary-erased", "mined", ["web_search"]);
+    insertTestCase(makeToolSelectionCase({ case_id: "ts-seed-canary" }));
+    const { probeContext } = standIn((tc) =>
+      tc.case_id === "ts-mined-canary-gone"
+        ? { ok: false, reason: "source_gone", leaveOut: false }
+        : tc.case_id === "ts-mined-canary-erased"
+          ? { ok: false, reason: "erased", leaveOut: true }
+          : okCtx(["web_search", "zz_deferred_a", "zz_deferred_b"]),
+    );
+    const { sent, fn } = recorder(["web_search"]);
+
+    const r = await runEvaluation(
+      {
+        probeContext,
+        toolDescriptionOverrides: new Map([
+          ["zz_deferred_b", "zz override b first\nzz override b zzcanaryover"],
+        ]),
+      },
+      { category: "tool_selection" },
+      fn,
+    );
+
+    expect(r.perCase.map((c) => c.caseId).sort()).toEqual([
+      "ts-mined-canary",
+      "ts-mined-canary-gone",
+      "ts-seed-canary",
+    ]);
+    expect(r.reachability.excludedCases.map((c) => c.caseId)).toEqual(["ts-mined-canary-erased"]);
+    const out = JSON.stringify([...r.perCase, ...r.reachability.excludedCases]);
+    const tokens = [
+      "zzcanarysys",
+      "zzcanaryvar",
+      "zzcanaryhist",
+      "zzcanaryseed",
+      "zzcanaryseedvar",
+      "task-zz-canary",
+      "CTX-VAR-2",
+      "zz earlier reply",
+    ];
+    for (const tok of tokens) expect(out).not.toContain(tok);
+    // the tokens were really in play: the probes carried them
+    const sentText = JSON.stringify(sent.map((s) => s.messages));
+    for (const tok of tokens.filter((t) => t !== "task-zz-canary")) {
+      expect(sentText).toContain(tok);
+    }
+    // descriptions: the probe got the deferred ones minimal, the registry holds the rest
+    expect(toolRegistry.get("zz_deferred_a")!.definition.function.description).toContain("zzcanarydefer");
+    expect(out).not.toContain("zzcanarydefer");
+    expect(out).not.toContain("zzcanaryover");
+    for (const c of r.perCase) {
+      for (const k of ["historyTurns", "systemChars", "toolsOffered", "toolsDeferred"]) {
+        expect(typeof c.details[k]).toBe("number");
+      }
+    }
+  });
+
+  it("field unset: a mined case gets the bare probe, byte for byte as before", async () => {
+    insertMined("ts-mined-bare", "mined", ["web_search"], {
+      message: MSG,
+      conversationHistory: [{ role: "user", content: "zz own history" }],
+    });
+    const { sent, fn } = recorder(["web_search"]);
+
+    const r = await runEvaluation({}, { category: "tool_selection" }, fn);
+
+    expect(sent[0].messages).toEqual([
+      { role: "user", content: "zz own history" },
+      { role: "user", content: MSG },
+    ]);
+    const names = sent[0].tools.map((t) => t.function.name);
+    expect([...names].sort()).toEqual(["skill_describe", "user_fact_set", "web_search"]);
+    // the deferred tool in scope goes out whole, as the registry holds it
+    expect(toolRegistry.get("skill_describe")!.deferred).toBe(true);
+    for (const def of sent[0].tools) {
+      expect(def).toBe(toolRegistry.get(def.function.name)!.definition);
+    }
+    const d = r.perCase[0].details;
+    for (const k of ["context", "contextFrom", "noRequestContext", "historyTurns", "systemChars", "toolsOffered", "toolsDeferred", "toolsNotRegistered"]) {
+      expect(d).not.toHaveProperty(k);
+    }
   });
 });

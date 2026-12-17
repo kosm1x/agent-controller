@@ -72,6 +72,21 @@ function parseTestCaseRow(r: TestCaseRow): TestCase {
   };
 }
 
+/** A `mined_test_cases` row: the case columns plus its origin. */
+type MinedTestCaseRow = TestCaseRow & {
+  mined_from: string | null;
+  source_task_id: string | null;
+};
+
+function parseMinedTestCaseRow(r: MinedTestCaseRow): TestCase {
+  return {
+    ...parseTestCaseRow(r),
+    sourceGroup: r.source === "flywheel" ? "flywheel" : "mined",
+    minedFrom: r.mined_from ?? null,
+    sourceTaskId: r.source_task_id ?? null,
+  };
+}
+
 export function getActiveTestCases(category?: TestCaseCategory): TestCase[] {
   const db = getDatabase();
   const where = category
@@ -85,11 +100,11 @@ export function getActiveTestCases(category?: TestCaseCategory): TestCase[] {
     .all(...params) as TestCaseRow[];
 
   // Mined cases from scope telemetry pipeline
-  let minedRows: TestCaseRow[] = [];
+  let minedRows: MinedTestCaseRow[] = [];
   try {
     minedRows = db
       .prepare(`SELECT * FROM mined_test_cases ${where} ORDER BY case_id`)
-      .all(...params) as TestCaseRow[];
+      .all(...params) as MinedTestCaseRow[];
   } catch {
     // mined_test_cases comes from ensureTuningTables (run by initDatabase); a failed
     // read is swallowed and only the manual cases are returned.
@@ -100,11 +115,7 @@ export function getActiveTestCases(category?: TestCaseCategory): TestCase[] {
       ...parseTestCaseRow(r),
       sourceGroup: "seed" as const,
     })),
-    ...minedRows.map((r) => ({
-      ...parseTestCaseRow(r),
-      sourceGroup:
-        r.source === "flywheel" ? ("flywheel" as const) : ("mined" as const),
-    })),
+    ...minedRows.map(parseMinedTestCaseRow),
   ];
 }
 

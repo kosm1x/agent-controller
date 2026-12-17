@@ -98,6 +98,43 @@ describe("getActiveTestCases", () => {
     expect(cases[3].input).toEqual({ message: "minado mined-1" });
     expect(cases[3].expected).toEqual({ agent_type: "heavy" });
   });
+
+  it("carries the origin of a mined-table row (NULL as null) and none on a seed row", () => {
+    seedCase("seed-a");
+    const ins = getDatabase().prepare(
+      `INSERT INTO mined_test_cases
+         (case_id, category, input, expected, source, active, mined_from, source_task_id)
+       VALUES (?, 'classification', ?, '{"agent_type":"heavy"}', ?, 1, ?, ?)`,
+    );
+    ins.run("mined-zz-1", JSON.stringify({ message: "minado zz 1" }), "mined", "telemetry:zz", "task-zz-1");
+    ins.run(
+      "flywheel-auto-task-zz-2",
+      JSON.stringify({ message: "minado zz 2" }),
+      "flywheel",
+      "flywheel:excelente:task-zz-2",
+      "task-zz-2",
+    );
+    seedMined("mined-zz-null", "mined", 1);
+
+    const byId = Object.fromEntries(
+      getActiveTestCases("classification").map((c) => [c.case_id, c]),
+    );
+    expect(byId["mined-zz-1"]).toMatchObject({
+      sourceGroup: "mined",
+      minedFrom: "telemetry:zz",
+      sourceTaskId: "task-zz-1",
+    });
+    expect(byId["flywheel-auto-task-zz-2"]).toMatchObject({
+      sourceGroup: "flywheel",
+      minedFrom: "flywheel:excelente:task-zz-2",
+      sourceTaskId: "task-zz-2",
+    });
+    expect(byId["mined-zz-null"].minedFrom).toBeNull();
+    expect(byId["mined-zz-null"].sourceTaskId).toBeNull();
+    expect(byId["seed-a"].sourceGroup).toBe("seed");
+    expect("minedFrom" in byId["seed-a"]).toBe(false);
+    expect("sourceTaskId" in byId["seed-a"]).toBe(false);
+  });
 });
 
 describe("experiment rows", () => {

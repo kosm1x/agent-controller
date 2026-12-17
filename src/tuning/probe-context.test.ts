@@ -5,12 +5,16 @@ import {
   OLDER_REPLY_CHARS,
   PROBE_CONTEXT_GAPS,
   buildProbeContext,
+  buildProbeSystem,
   channelTagOf,
+  leavesCaseOut,
+  makeProbeContext,
   resolveCaseSource,
   type ProbeCaseInput,
   type ProbeContextDeps,
   type ProbeDb,
 } from "./probe-context.js";
+import type { TestCase } from "./types.js";
 
 const PH = "[zz-erased]";
 const CUT = "2026-01-10 12:00:00";
@@ -332,7 +336,7 @@ describe("buildProbeContext", () => {
     addTask("task-zz-1", { tools: ["zz_gone_1"], threadId: THREAD });
     addTelemetry("task-zz-1", MSG, ["zz_gone_2"]);
     const { deps, calls } = makeDeps();
-    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "no_tools" });
+    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "no_tools", leaveOut: false });
     expect(calls.persona).toEqual([]);
   });
 
@@ -422,14 +426,14 @@ describe("buildProbeContext", () => {
     addTask("task-zz-1", { tools: ["zz_tool_a"], threadId: THREAD, ritualId: PH });
     addTelemetry("task-zz-1", MSG);
     const { deps } = makeDeps();
-    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "erased" });
+    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "erased", leaveOut: true });
   });
 
   it("answers erased when the task title holds the placeholder", () => {
     addTask("task-zz-1", { tools: ["zz_tool_a"], threadId: THREAD }, { title: `Chat: ${PH}` });
     addTelemetry("task-zz-1", MSG);
     const { deps } = makeDeps();
-    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "erased" });
+    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "erased", leaveOut: true });
   });
 
   it("reads the title's placeholder as text when the case message holds it too", () => {
@@ -459,20 +463,20 @@ describe("buildProbeContext", () => {
     addTask("task-zz-1", { tools: ["zz_tool_a"], threadId: THREAD });
     addTelemetry("task-zz-1", "please gather the zz widget figures for another report");
     const { deps } = makeDeps();
-    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "source_gone" });
+    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "source_gone", leaveOut: false });
   });
 
   it("answers source_gone when the source task row is missing", () => {
     addTelemetry("task-zz-1", MSG, ["zz_tool_a"]);
     const { deps } = makeDeps();
-    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "source_gone" });
+    expect(buildProbeContext(mined(), deps)).toEqual({ ok: false, reason: "source_gone", leaveOut: false });
   });
 
   it("passes on a source resolution failure", () => {
     const { deps } = makeDeps();
     expect(
       buildProbeContext({ caseId: "seed-zz", sourceGroup: "seed", message: MSG }, deps),
-    ).toEqual({ ok: false, reason: "no_source" });
+    ).toEqual({ ok: false, reason: "no_source", leaveOut: false });
   });
 
   it("reads a mail thread by its whole key and names the mail gap", () => {
@@ -637,6 +641,106 @@ describe("buildProbeContext", () => {
     expect(thrown).toBeInstanceOf(Error);
     for (const tok of [tokHist, tokMsg, tokDesc, tokVar]) {
       expect(String((thrown as Error).message)).not.toContain(tok);
+    }
+  });
+});
+
+describe("buildProbeSystem", () => {
+  it("gives the system text buildProbeContext returns for the same tools and message", () => {
+    addTask("task-zz-1", { tools: ["zz_tool_a", "zz_read"], threadId: THREAD });
+    addTelemetry("task-zz-1", MSG);
+    const { deps } = makeDeps();
+    const ctx = buildProbeContext(mined(), deps);
+    expect(ctx.ok).toBe(true);
+    if (!ctx.ok) return;
+    expect(buildProbeSystem(["zz_tool_a", "zz_read"], MSG, deps)).toEqual(ctx.system);
+    expect(buildProbeSystem(["zz_read"], MSG, deps)).toEqual({
+      stable: ["PERSONA-STABLE zz read description +SUFFIX", "KB-SINGLE"].join("\n\n"),
+      variable: [],
+    });
+  });
+});
+
+describe("makeProbeContext", () => {
+  const loaded = (over: Partial<TestCase>): TestCase => ({
+    case_id: "mined-positive-zz1",
+    category: "tool_selection",
+    input: { message: MSG },
+    expected: { tools: ["zz_tool_a"] },
+    weight: 1,
+    source: "mined",
+    active: true,
+    ...over,
+  });
+
+  it("maps a loaded case's id, group, message and origin into the module's input", () => {
+    addTask("task-zz-1", { tools: ["zz_tool_a"], threadId: THREAD });
+    addTelemetry("task-zz-1", MSG);
+    const { deps } = makeDeps();
+    const pc = makeProbeContext(deps);
+    // the stored source task of a mined row
+    const minedCtx = pc.forCase(
+      loaded({ sourceGroup: "mined", minedFrom: "zz-origin", sourceTaskId: "task-zz-1" }),
+    );
+    expect(minedCtx).toEqual(buildProbeContext(mined(), deps));
+    expect(minedCtx.ok && minedCtx.sourceTaskId).toBe("task-zz-1");
+    // the origin of a hand-made rated row
+    const handCtx = pc.forCase(
+      loaded({
+        case_id: "flywheel-zz-pin",
+        sourceGroup: "flywheel",
+        minedFrom: "flywheel:task:task-zz-1",
+        sourceTaskId: null,
+      }),
+    );
+    expect(handCtx.ok && handCtx.sourceTaskId).toBe("task-zz-1");
+    // the case id of an automatic rated row
+    const autoCtx = pc.forCase(
+      loaded({ case_id: "flywheel-auto-task-zz-1", sourceGroup: "flywheel", minedFrom: null }),
+    );
+    expect(autoCtx.ok && autoCtx.sourceTaskId).toBe("task-zz-1");
+    // the message: another text is not the source request
+    expect(
+      pc.forCase(
+        loaded({
+          input: { message: "zz another request" },
+          sourceGroup: "mined",
+          sourceTaskId: "task-zz-1",
+        }),
+      ),
+    ).toEqual({ ok: false, reason: "source_gone", leaveOut: false });
+    // a seed case has no source
+    expect(pc.forCase(loaded({ case_id: "seed-zz" }))).toEqual({
+      ok: false,
+      reason: "no_source",
+      leaveOut: false,
+    });
+  });
+
+  it("systemFor is the system builder over the same deps", () => {
+    const { deps, calls } = makeDeps();
+    const pc = makeProbeContext(deps);
+    expect(pc.systemFor(["zz_tool_a"], MSG)).toEqual(
+      buildProbeSystem(["zz_tool_a"], MSG, deps),
+    );
+    expect(calls.kbSplit[0]).toEqual([["zz_tool_a"], MSG]);
+  });
+
+  it("systemFor builds from the trimmed message, as a request's system text is", () => {
+    const { deps, calls } = makeDeps();
+    const pc = makeProbeContext(deps);
+    expect(pc.systemFor(["zz_tool_a"], `  ${MSG}\n`)).toEqual(
+      buildProbeSystem(["zz_tool_a"], MSG, deps),
+    );
+    expect(calls.kbSplit[0]).toEqual([["zz_tool_a"], MSG]);
+  });
+});
+
+describe("leavesCaseOut", () => {
+  it("only an erased source leaves a case out", () => {
+    expect(leavesCaseOut("erased")).toBe(true);
+    for (const reason of ["no_source", "source_gone", "ambiguous", "no_tools"] as const) {
+      expect(leavesCaseOut(reason)).toBe(false);
     }
   });
 });

@@ -6,6 +6,8 @@
  * keeps improvements, and discards regressions.
  */
 
+import type { ProbeContext, ProbeSystem } from "./probe-context.js";
+
 // ---------------------------------------------------------------------------
 // Test cases
 // ---------------------------------------------------------------------------
@@ -52,6 +54,10 @@ export interface TestCase {
    * source. Set by getActiveTestCases; absent = seed.
    */
   sourceGroup?: CaseSourceGroup;
+  /** `mined_test_cases.mined_from`; set for mined-table rows only (seed: absent). */
+  minedFrom?: string | null;
+  /** `mined_test_cases.source_task_id`; set for mined-table rows only (seed: absent). */
+  sourceTaskId?: string | null;
 }
 
 export type CaseSourceGroup = "seed" | "mined" | "flywheel";
@@ -157,6 +163,20 @@ export interface SandboxConfig {
    * loop, baseline.ts, the gate's DRY and pre-spend passes).
    */
   scopePromptClassifier?: ScopePromptClassifier;
+  /**
+   * Probe mined and rated tool-selection cases with the context of the
+   * request they came from, and seed cases with the same system text. Unset =
+   * the bare probe. When set, `probeSystemPrompt` is ignored, and a deferred
+   * tool is offered as its name, the first line of its description and an
+   * empty parameter schema. `makeProbeContext` (probe-context.ts) builds it.
+   * A mined or rated case whose request context cannot be rebuilt is probed
+   * from its own message like a seed case. Only a case whose source was
+   * erased (its answer carries `leaveOut`) is left out, without a call.
+   */
+  probeContext?: {
+    forCase(tc: TestCase): ProbeContext;
+    systemFor(toolNames: string[], message: string): ProbeSystem;
+  };
 }
 
 /**
