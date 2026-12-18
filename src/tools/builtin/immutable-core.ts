@@ -82,6 +82,7 @@ export const IMMUTABLE_FILES: string[] = [
   "src/tools/rule-of-two.ts", // per-tool risk rows (Rule of Two)
   "src/lib/operator-gate.ts", // operator-only command gate
   "src/lib/v8-4/gate-check.ts", // runs the completion-gate checks
+  "src/lib/v8-4/numbers.ts", // the completion gate's number check
   "src/runners/container.ts", // nanoclaw container spawn + mounts
   "scripts/deploy.sh", // operator deploy
   "scripts/lib/deploy-checks.sh", // deploy decisions sourced by deploy.sh
@@ -95,6 +96,8 @@ export const IMMUTABLE_FILES: string[] = [
   "scripts/backup-state-bundle.sh", // daily state bundle (scheduler)
   "mc-ctl", // operator admin CLI
   "vitest.config.ts", // decides which tests run (the test gate itself)
+  "src/tuning/gate.ts", // model-swap check verdict rules
+  "scripts/eval-gate.ts", // model-swap check entry point
   // Tool execution gates and the tool registry core.
   "src/tools/task-executor.ts",
   "src/tools/types.ts",
@@ -125,6 +128,7 @@ export const IMMUTABLE_FILES: string[] = [
   "package-lock.json",
   ".npmrc",
   "tsconfig.json",
+  "tsconfig.test.json", // compiler settings of the test typecheck
   "vitest.setup-env.ts",
 ];
 

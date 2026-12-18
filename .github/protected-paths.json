@@ -43,6 +43,7 @@
     "src/tools/rule-of-two.ts",
     "src/lib/operator-gate.ts",
     "src/lib/v8-4/gate-check.ts",
+    "src/lib/v8-4/numbers.ts",
     "src/runners/container.ts",
     "scripts/deploy.sh",
     "scripts/lib/deploy-checks.sh",
@@ -55,6 +56,8 @@
     "scripts/backup-state-bundle.sh",
     "mc-ctl",
     "vitest.config.ts",
+    "src/tuning/gate.ts",
+    "scripts/eval-gate.ts",
     "src/tools/task-executor.ts",
     "src/tools/types.ts",
     "src/tools/registry.ts",
@@ -77,6 +80,7 @@
     "package-lock.json",
     ".npmrc",
     "tsconfig.json",
+    "tsconfig.test.json",
     "vitest.setup-env.ts"
   ],
   "prefixes": [

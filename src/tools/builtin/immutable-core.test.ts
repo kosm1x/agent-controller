@@ -120,6 +120,21 @@ describe("isImmutableCorePath", () => {
         });
       }
     }
+
+    it("blocks the model-swap check, the completion gate's number check and the test typecheck settings under every checkout root", () => {
+      for (const root of [MC, WT, CT]) {
+        for (const file of [
+          "src/tuning/gate.ts",
+          "scripts/eval-gate.ts",
+          "src/lib/v8-4/numbers.ts",
+          "tsconfig.test.json",
+        ]) {
+          const result = isImmutableCorePath(`${root}${file}`);
+          expect(result.immutable, `${root}${file}`).toBe(true);
+          expect(result.reason, `${root}${file}`).toContain(file);
+        }
+      }
+    });
   });
 
   describe("checkout roots", () => {
