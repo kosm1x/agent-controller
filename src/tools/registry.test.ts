@@ -3,6 +3,7 @@
  */
 
 import { describe, it, expect, vi } from "vitest";
+import client from "prom-client";
 import { ToolRegistry } from "./registry.js";
 import { resolveSecretRefs, scrubJsonText, scrubSecrets } from "../lib/secret-refs.js";
 import { getToolAnnotations } from "./types.js";
@@ -1757,6 +1758,55 @@ describe("write-class outcome (queue 2026-10-08 late item 10)", () => {
       replaced: true,
       name: "Error",
       message: "write refused for [hidden]",
+    });
+  });
+});
+
+describe("tool execution outcome counter", () => {
+  /** mc_tool_executions_total by outcome, read from the default registry. */
+  function counts(): Record<string, number> {
+    const metric = client.register.getSingleMetric("mc_tool_executions_total") as unknown as {
+      hashMap: Record<string, { value: number; labels: { outcome: string } }>;
+    };
+    const out: Record<string, number> = { ok: 0, error: 0, thrown: 0 };
+    for (const e of Object.values(metric.hashMap)) out[e.labels.outcome] = e.value;
+    return out;
+  }
+  async function delta(name: string, execute: Tool["execute"]): Promise<Record<string, number>> {
+    const reg = new ToolRegistry();
+    const t = makeTool(name);
+    t.execute = execute;
+    reg.register(t);
+    const before = counts();
+    await reg.execute(name, {});
+    const after = counts();
+    return Object.fromEntries(Object.keys(after).map((k) => [k, after[k] - before[k]]));
+  }
+
+  it("a text result counts ok, and so does a non-string result", async () => {
+    expect(await delta("zz_text", async () => "all fine")).toEqual({ ok: 1, error: 0, thrown: 0 });
+    expect(await delta("zz_object", async () => ({ rows: 2 }) as unknown as string)).toEqual({ ok: 1, error: 0, thrown: 0 });
+  });
+
+  it("a returned error counts error: an {error} JSON result and an Error: text", async () => {
+    expect(await delta("zz_json_error", async () => '{"error":"nope"}')).toEqual({ ok: 0, error: 1, thrown: 0 });
+    expect(await delta("zz_text_error", async () => "Error: nope")).toEqual({ ok: 0, error: 1, thrown: 0 });
+  });
+
+  it("a thrown error counts thrown, and the call still rejects", async () => {
+    const reg = new ToolRegistry();
+    const t = makeTool("zz_throws");
+    t.execute = async () => {
+      throw new Error("zz failure");
+    };
+    reg.register(t);
+    const before = counts();
+    await expect(reg.execute("zz_throws", {})).rejects.toThrow("zz failure");
+    const after = counts();
+    expect({ ok: after.ok - before.ok, error: after.error - before.error, thrown: after.thrown - before.thrown }).toEqual({
+      ok: 0,
+      error: 0,
+      thrown: 1,
     });
   });
 });

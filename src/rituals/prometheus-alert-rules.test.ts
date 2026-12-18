@@ -192,6 +192,24 @@ describe("monitoring/alerts.yml", () => {
     });
   });
 
+  it("MCToolCallsFailing and MCOutboundSendFailing read only counters the service defines", () => {
+    const source = readFileSync(
+      new URL("../observability/outcome-counters.ts", import.meta.url),
+      "utf8",
+    );
+    const read = new Set<string>();
+    for (const name of ["MCToolCallsFailing", "MCOutboundSendFailing"]) {
+      const rule = RULES.find((r) => r.alert === name);
+      expect(rule?.group, name).toBe("mission-control");
+      for (const m of rule!.expr.match(/\bmc_[a-z0-9_]+/g) ?? []) read.add(m);
+    }
+    expect([...read].sort()).toEqual([
+      "mc_outbound_sends_total",
+      "mc_tool_executions_total",
+    ]);
+    for (const m of read) expect(source, m).toContain(`"${m}"`);
+  });
+
   // The monitoring server refuses a rules file with a duplicate key or broken
   // indentation, which silences every rule in it, not just the damaged one.
   it("inside every rule, each key sits at its level's indent and no key repeats at the same level", () => {

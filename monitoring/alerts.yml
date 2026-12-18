@@ -276,6 +276,36 @@ groups:
           summary: 'MC provider {{ $labels.provider }} succeeding on {{ $value | humanizePercentage }} of calls (last 10 min)'
           description: 'success rate {{ $value | printf "%.2f" }} over at least 5 calls in the 10-min window, sustained 10m. Check the provider and the inference fallback path.'
 
+      # More than half of the tool calls in the last 30 minutes returned an
+      # error or threw, over at least 10 calls. The thresholds are a first
+      # proposal: revisit them once the counter has some days of data.
+      - alert: MCToolCallsFailing
+        expr: |
+          (sum(increase(mc_tool_executions_total{outcome!="ok"}[30m])) / sum(increase(mc_tool_executions_total[30m]))) > 0.5
+          and sum(increase(mc_tool_executions_total[30m])) >= 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'MC tool calls failing: {{ $value | humanizePercentage }} of calls in the last 30 min'
+          description: 'More than half of the tool calls in the last 30 minutes returned an error or threw, over at least 10 calls, sustained 15m. Look first at the service log for the failing tools, then at the credentials or services those tools depend on.'
+
+      # A channel kind had at least 3 failed direct sends in the last hour and
+      # no direct send went out: scheduled and proactive messages are probably
+      # not being delivered on it. Streamed chat replies are not counted, all
+      # mail boxes share one series, and queued sends (held for a reconnect)
+      # count as neither failed nor sent.
+      - alert: MCOutboundSendFailing
+        expr: |
+          sum by (channel) (increase(mc_outbound_sends_total{outcome="failed"}[1h])) >= 3
+          unless on(channel) sum by (channel) (increase(mc_outbound_sends_total{outcome="sent"}[1h])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'MC outbound sends failing on {{ $labels.channel }}'
+          description: 'At least 3 direct sends on {{ $labels.channel }} failed in the last hour and no direct send went out, sustained 5m. Scheduled and proactive messages on that channel are probably not being delivered; streamed chat replies are not counted here, and all mail boxes share one series. Look first at the channel connection in the service health status, then at the service log for the send errors.'
+
   # Monitoring-of-monitoring: the exporters every vps-system + postgres rule
   # depends on. If node-exporter dies, CPU/mem/disk rules go dark with no alert;
   # this makes that visible (2026-07-05 sweep).

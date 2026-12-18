@@ -23,6 +23,7 @@ import {
 } from "../lib/v8-4/numbers.js";
 import { registerMailboxResult } from "../lib/v8-4/mailbox-passwords.js";
 import { toolMetrics } from "../observability/tool-metrics.js";
+import { recordToolExecution } from "../observability/outcome-counters.js";
 import {
   resolveRenderedPlaceholders,
   resolveSecretRefs,
@@ -624,6 +625,11 @@ export class ToolRegistry {
         log.warn({ tool: name }, "tool result names a read-only file system");
       }
       toolMetrics.record(name, Date.now() - start, true);
+      // A non-string result (the contract allows only text, scrubResult lets
+      // one through) is not an error here.
+      recordToolExecution(
+        typeof result === "string" && isErrorResult(result) ? "error" : "ok",
+      );
       // Mailbox passwords (mailbox-passwords.ts): on the result the model
       // receives, independent of the evidence rules below — a run that wrote
       // a file must not lose a real login result. Never throws.
@@ -681,6 +687,7 @@ export class ToolRegistry {
       return result;
     } catch (err) {
       toolMetrics.record(name, Date.now() - start, false);
+      recordToolExecution("thrown");
       const scrubbed = scrubThrown(err);
       // A THROWN write is a failed write too: recorded from the scrubbed
       // value (an Error's message, or `thrownText` for any other value).

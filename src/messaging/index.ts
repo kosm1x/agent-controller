@@ -6,10 +6,32 @@
  */
 
 import type { MessageRouter } from "./router.js";
+import type { ChannelAdapter } from "./types.js";
 import { withTimeout } from "../lib/with-timeout.js";
 import { errMsg } from "../lib/err-msg.js";
+import { recordOutboundSend } from "../observability/outcome-counters.js";
 
 let router: MessageRouter | null = null;
+
+/**
+ * Replaces the adapter's own `send` with one that counts each outcome — the
+ * queueing adapter's "queued" return as queued, any other return as sent, a
+ * rejection as failed — and hands back the same value or the same error.
+ */
+export function countSends(adapter: ChannelAdapter): void {
+  const send = adapter.send.bind(adapter);
+  adapter.send = (msg) =>
+    send(msg).then(
+      (id) => {
+        recordOutboundSend(adapter.name, id === "queued" ? "queued" : "sent");
+        return id;
+      },
+      (err: unknown) => {
+        recordOutboundSend(adapter.name, "failed");
+        throw err;
+      },
+    );
+}
 
 /** Per-channel init window. A channel's start() must not exceed this. */
 const CHANNEL_START_TIMEOUT_MS = 20_000;
@@ -39,6 +61,7 @@ export async function initMessaging(
         CHANNEL_START_TIMEOUT_MS,
         "WhatsApp start()",
       );
+      countSends(wa);
       router.registerChannel(wa);
       console.log("[messaging] WhatsApp channel active");
     } catch (err) {
@@ -63,6 +86,7 @@ export async function initMessaging(
         CHANNEL_START_TIMEOUT_MS,
         "Telegram start()",
       );
+      countSends(tg);
       router.registerChannel(tg);
       console.log("[messaging] Telegram channel active");
     } catch (err) {
@@ -92,6 +116,7 @@ export async function initMessaging(
           // adapter must already hold the router's onMessage handler —
           // otherwise unseen owner mail present at boot is marked \Seen and
           // silently dropped.
+          countSends(email);
           router.registerChannel(email);
           await withTimeout(
             email.start(),

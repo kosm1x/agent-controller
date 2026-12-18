@@ -22,6 +22,7 @@ import {
   recordTelegramPollFailure,
   recordTelegramPollSuccess,
 } from "./prometheus.js";
+import { recordOutboundSend, recordToolExecution } from "./outcome-counters.js";
 
 // W3-R2 audit fix (round-2 2026-05-07): protect the prom-client registry
 // from cross-test leakage. If a parallel test file imports prometheus.ts
@@ -458,5 +459,84 @@ describe("recordTelegramInboundLag", () => {
       "mc_telegram_poll_last_success_timestamp_seconds 1700000000",
     );
     expect(out).toContain('mc_telegram_poll_failures_total{kind="timeout"} 1');
+  });
+});
+
+/** Every series of a counter as "label=value,…" → value, read synchronously. */
+function seriesOf(name: string): Record<string, number> {
+  const metric = client.register.getSingleMetric(name) as unknown as {
+    hashMap: Record<string, { value: number; labels: Record<string, string> }>;
+  };
+  const out: Record<string, number> = {};
+  for (const e of Object.values(metric.hashMap)) {
+    const key = Object.keys(e.labels)
+      .sort()
+      .map((k) => `${k}=${e.labels[k]}`)
+      .join(",");
+    out[key] = e.value;
+  }
+  return out;
+}
+
+describe("recordToolExecution (mc_tool_executions_total)", () => {
+  // Read while the file is collected, before any case runs or resets a metric.
+  const atLoad = seriesOf("mc_tool_executions_total");
+
+  it("every outcome series exists at 0 before any event", () => {
+    expect(atLoad).toEqual({ "outcome=ok": 0, "outcome=error": 0, "outcome=thrown": 0 });
+  });
+
+  it("each outcome increments its own series only", () => {
+    for (const outcome of ["ok", "error", "thrown"] as const) {
+      const before = seriesOf("mc_tool_executions_total");
+      recordToolExecution(outcome);
+      const after = seriesOf("mc_tool_executions_total");
+      for (const other of ["ok", "error", "thrown"]) {
+        expect(after[`outcome=${other}`] ?? 0, `${outcome} → ${other}`).toBe(
+          (before[`outcome=${other}`] ?? 0) + (other === outcome ? 1 : 0),
+        );
+      }
+    }
+  });
+});
+
+describe("recordOutboundSend (mc_outbound_sends_total)", () => {
+  const atLoad = seriesOf("mc_outbound_sends_total");
+  const key = (channel: string, outcome: string) => `channel=${channel},outcome=${outcome}`;
+  const value = (channel: string, outcome: string) =>
+    seriesOf("mc_outbound_sends_total")[key(channel, outcome)] ?? 0;
+
+  it("every channel × outcome series exists at 0 before any event", () => {
+    const expected: Record<string, number> = {};
+    for (const c of ["whatsapp", "telegram", "email", "unknown"])
+      for (const o of ["sent", "queued", "failed"]) expected[key(c, o)] = 0;
+    expect(atLoad).toEqual(expected);
+  });
+
+  it("each outcome increments its own series only", () => {
+    for (const outcome of ["sent", "queued", "failed"] as const) {
+      const before = seriesOf("mc_outbound_sends_total");
+      recordOutboundSend("telegram", outcome);
+      const after = seriesOf("mc_outbound_sends_total");
+      for (const k of Object.keys(after)) {
+        expect(after[k], `${outcome} → ${k}`).toBe(
+          (before[k] ?? 0) + (k === key("telegram", outcome) ? 1 : 0),
+        );
+      }
+    }
+  });
+
+  it("email:<id> folds to email", () => {
+    const before = value("email", "sent");
+    recordOutboundSend("email:box-zz-1", "sent");
+    expect(value("email", "sent")).toBe(before + 1);
+    expect(Object.keys(seriesOf("mc_outbound_sends_total")).some((k) => k.includes("box-zz-1"))).toBe(false);
+  });
+
+  it("an unknown channel name folds to unknown", () => {
+    const before = value("unknown", "failed");
+    recordOutboundSend("pigeon-zz", "failed");
+    expect(value("unknown", "failed")).toBe(before + 1);
+    expect(Object.keys(seriesOf("mc_outbound_sends_total")).some((k) => k.includes("pigeon-zz"))).toBe(false);
   });
 });

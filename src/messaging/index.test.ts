@@ -18,7 +18,14 @@ vi.mock("./channels/email.js", () => {
   throw new Error("channel adapter must not load in this test");
 });
 
-import { getRouter, initMessaging, shutdownMessaging } from "./index.js";
+import client from "prom-client";
+import type { ChannelAdapter, OutgoingMessage } from "./types.js";
+import {
+  countSends,
+  getRouter,
+  initMessaging,
+  shutdownMessaging,
+} from "./index.js";
 
 const FLAGS = ["WHATSAPP_ENABLED", "TELEGRAM_ENABLED", "EMAIL_ENABLED"];
 
@@ -81,5 +88,105 @@ describe("initMessaging", () => {
     expect(r.startEventListeners).not.toHaveBeenCalled();
     expect(r.rearmPendingApprovals).not.toHaveBeenCalled();
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("countSends", () => {
+  const MSG: OutgoingMessage = { channel: "telegram", to: "chat-zz-1", text: "zz text" };
+
+  /** mc_outbound_sends_total for one channel kind, by outcome. */
+  function counts(channel: string): Record<string, number> {
+    const metric = client.register.getSingleMetric("mc_outbound_sends_total") as unknown as {
+      hashMap: Record<string, { value: number; labels: { channel: string; outcome: string } }>;
+    };
+    const out: Record<string, number> = { sent: 0, queued: 0, failed: 0 };
+    for (const e of Object.values(metric.hashMap))
+      if (e.labels.channel === channel) out[e.labels.outcome] = e.value;
+    return out;
+  }
+
+  function adapter(name: ChannelAdapter["name"], send: ChannelAdapter["send"]) {
+    const onMessage = vi.fn();
+    const a = {
+      name,
+      start: vi.fn(async () => {}),
+      send,
+      onMessage,
+      stop: vi.fn(async () => {}),
+      isConnected: () => true,
+    } satisfies ChannelAdapter;
+    return a;
+  }
+
+  async function delta(channel: string, run: () => Promise<unknown>) {
+    const before = counts(channel);
+    await run();
+    const after = counts(channel);
+    return {
+      sent: after.sent - before.sent,
+      queued: after.queued - before.queued,
+      failed: after.failed - before.failed,
+    };
+  }
+
+  it("wraps in place: same object, other members untouched, the same value handed back, counted sent", async () => {
+    const a = adapter("telegram", vi.fn(async () => "msg-zz-1"));
+    const { start, onMessage, stop, isConnected } = a;
+    const original = a.send;
+    countSends(a);
+    expect(a.send).not.toBe(original);
+    expect({ start: a.start, onMessage: a.onMessage, stop: a.stop, isConnected: a.isConnected }).toEqual({
+      start,
+      onMessage,
+      stop,
+      isConnected,
+    });
+    let got: string | undefined;
+    expect(await delta("telegram", async () => (got = await a.send(MSG)))).toEqual({ sent: 1, queued: 0, failed: 0 });
+    expect(got).toBe("msg-zz-1");
+    expect(original).toHaveBeenCalledWith(MSG);
+  });
+
+  it("the queued marker is handed back and counted queued", async () => {
+    const a = adapter("whatsapp", async () => "queued");
+    countSends(a);
+    let got: string | undefined;
+    expect(await delta("whatsapp", async () => (got = await a.send({ ...MSG, channel: "whatsapp" })))).toEqual({
+      sent: 0,
+      queued: 1,
+      failed: 0,
+    });
+    expect(got).toBe("queued");
+  });
+
+  it("a rejection is counted failed and the same error object is rethrown; a mailbox counts under email", async () => {
+    const boom = new Error("zz send failure");
+    const a = adapter("email:box-zz-1", async () => {
+      throw boom;
+    });
+    countSends(a);
+    let caught: unknown;
+    expect(
+      await delta("email", async () => {
+        try {
+          await a.send({ ...MSG, channel: "email:box-zz-1" });
+        } catch (err) {
+          caught = err;
+        }
+      }),
+    ).toEqual({ sent: 0, queued: 0, failed: 1 });
+    expect(caught).toBe(boom);
+  });
+
+  it("the adapter's own send still runs with the adapter as this", async () => {
+    const seen: unknown[] = [];
+    const a = adapter("telegram", async () => "x");
+    a.send = async function (this: unknown) {
+      seen.push(this);
+      return "msg-zz-2";
+    };
+    countSends(a);
+    await a.send(MSG);
+    expect(seen).toEqual([a]);
   });
 });
