@@ -22,14 +22,15 @@ import { extractKeywords } from "./keywords.js";
 /**
  * Patterns that signal a high-stakes data prompt — i.e. one where the model
  * MUST hit the live DENUE analyzer / DB rather than fabricate from training
- * data + web search. Exported so fast-runner.ts can re-check the same signal
- * and inject a guard system message at prompt-build time.
+ * data + web search. A match tiers the prompt up to "capable" (the
+ * model-tier choice in this file); the fast runner's
+ * guard system message keys on its own DENUE-mention check, not on this list.
  *
  * Keep this list small and additive only — each pattern broadens the scope
- * of "must hit the API" prompts and costs prompt tokens for the guard.
+ * of "must hit the API" prompts sent to the capable tier.
  */
 export const HIGH_STAKES_DATA_PATTERNS_EXPORTED: readonly RegExp[] = [
-  /\bdenue\b/i, // any DENUE Analyzer mention activates routing guard
+  /\bdenue\b/i, // any DENUE Analyzer mention tiers the prompt up to capable
   /\bsite[- ]selection\b/i,
   /\bgreenfield\b/i,
   /\bscoring\b/i,
@@ -1023,10 +1024,11 @@ export function classify(input: ClassificationInput): ClassificationResult {
   // 2026-05-06 task b59dbab6: a 52-word ranking question routed to flash and
   // produced 1,500 words of fabricated farmacia rankings (zero DB queries).
   // These prompts get tiered up to "capable" regardless of word count.
-  // Keep the array small — each entry costs prompt tokens at runtime.
-  // Exported for fast-runner.ts to inject a guard system message that forces
-  // analyzer endpoint usage before web_search (regression task 9ec29034:
-  // capable tier alone wasn't enough — better prose, same fabrication).
+  // Keep the array small — each entry sends more prompts to the capable tier.
+  // The fast runner's guard system message that forces analyzer endpoint usage
+  // before web_search keys on its own DENUE-mention check, not on this list
+  // (regression task 9ec29034: capable tier alone wasn't enough — better
+  // prose, same fabrication).
   const HIGH_STAKES_DATA_PATTERNS = HIGH_STAKES_DATA_PATTERNS_EXPORTED;
   const hasArchSignal = ARCHITECTURE_PATTERNS.some((p) => p.test(text));
   const hasHighStakesData = HIGH_STAKES_DATA_PATTERNS.some((p) => p.test(text));

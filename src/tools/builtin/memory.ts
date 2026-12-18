@@ -44,8 +44,8 @@ const storeCountByTask = new Map<string, number>();
 let _currentTaskId: string | null = null;
 
 /**
- * Set the current task context for governance tracking.
- * Call with taskId before tool execution, null after completion.
+ * Set the task id the per-task store limit counts against; null clears the counts.
+ * No caller in the service sets one, so the limit applies only where a caller does.
  */
 export function setMemoryTaskContext(taskId: string | null): void {
   _currentTaskId = taskId;
@@ -193,7 +193,7 @@ TIPS:
   },
 
   async execute(args: Record<string, unknown>): Promise<string> {
-    // Governance: enforce per-task store limit
+    // Governance: per-task store limit, applied only while a task id is set
     if (_currentTaskId) {
       const count = storeCountByTask.get(_currentTaskId) ?? 0;
       if (count >= MAX_STORES_PER_TASK) {

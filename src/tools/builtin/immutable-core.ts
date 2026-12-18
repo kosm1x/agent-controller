@@ -86,7 +86,7 @@ export const IMMUTABLE_FILES: string[] = [
   "scripts/deploy.sh", // operator deploy
   "scripts/lib/deploy-checks.sh", // deploy decisions sourced by deploy.sh
   "scripts/lib/code-paths.sh", // dirty-tree path list sourced by the deploy
-  // Files the deploy executes: editing one changes what an operator deploy runs.
+  // Files run or read by the deploy, mc-ctl, the scheduler or the test gate: editing one changes what those run.
   "scripts/lib/operator-gate.sh", // operator-only gate sourced by deploy.sh and mc-ctl
   "scripts/build-info.sh", // build provenance record
   "scripts/build-mc-image.sh", // sandbox image rebuild

@@ -132,7 +132,7 @@
  *    compare exits 2 before the verdict when the shared cases are too few:
  *    any scored part without a shared case, shared tool_selection cases
  *    under 50 % of today's probed ones, or a scored shared tool_selection
- *    weight under MIN_SCORED_TOOL_WEIGHT (src/tuning/gate.ts, 30.0); each
+ *    weight under MIN_SCORED_TOOL_WEIGHT (src/tuning/gate.ts); each
  *    such refusal also counts the references lost to a changed definition
  *    or an absent case, and names the capture run. It also lists the flips (a shared
  *    case scored below its reference: flywheel first, at most 20 printed, all

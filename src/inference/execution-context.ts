@@ -16,7 +16,8 @@ const MAX_MEMORY_STORES_PER_TASK = 5;
 
 /**
  * Queue 4l (ruling a, 2026-10-18): at most this many gated calls share one
- * confirmation card; a later one is refused and ends the turn (queue 3r).
+ * confirmation card; a later one is refused, which ends the turn on the SDK
+ * path (queue 3r) while the turn goes on in the tool-loop executor.
  */
 export const CONFIRMATION_LIST_MAX = 8;
 

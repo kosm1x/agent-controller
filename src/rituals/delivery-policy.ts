@@ -31,7 +31,7 @@
  *       sync ~330 + close ~130); the optional layer is 3 slots × ≤250w = ≤750w,
  *       so a maxed day is ~1,200w and WORD_CAP=1400 only binds when the Morning
  *       Sync alone runs ≳650w — PUSH_CAP is the operative gate (audit C1
- *       2026-08-27; operator to re-size WORD_CAP or accept).
+ *       2026-08-27; WORD_CAP accepted as it stands on 2026-12-05).
  *
  * Every decision is recorded in `ritual_deliveries` (delivered 0/1 + reason
  * + words + MX day) so the metrics script can count silences and deferrals.
