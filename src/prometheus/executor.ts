@@ -281,6 +281,9 @@ export async function selfAssess(
     `## Goal Output\n${windowOutputForAssess(resultText)}` +
     renderToolCallAudit(toolCallAudit);
 
+  // Set once the paid reply is in, so a reply that does not parse still
+  // reports its usage from the catch below.
+  let usage: TokenUsage = { promptTokens: 0, completionTokens: 0 };
   try {
     const selfAssessMessages: ChatMessage[] = [
       { role: "system", content: SELF_ASSESS_SYSTEM },
@@ -291,7 +294,7 @@ export async function selfAssess(
           queryClaudeSdkAsInfer(selfAssessMessages, { model, costLedger: false }),
         )
       : await infer({ messages: selfAssessMessages, temperature: 0.1 });
-    const usage: TokenUsage = {
+    usage = {
       promptTokens: response.usage.prompt_tokens,
       completionTokens: response.usage.completion_tokens,
       ...(response.usage.cache_read_tokens !== undefined && {
@@ -326,7 +329,7 @@ export async function selfAssess(
         unmetCriteria: [],
         reasoning: "Assessment failed — assuming met",
       },
-      usage: { promptTokens: 0, completionTokens: 0 },
+      usage,
     };
   }
 }
@@ -471,6 +474,24 @@ export async function executeGoal(
 ): Promise<GoalResult> {
   const start = Date.now();
 
+  // The goal's spend across all attempts: each paid reply is added once, when
+  // it returns, and every return below carries the sum, so a throw or a retry
+  // after a paid reply does not drop it.
+  let totalPrompt = 0;
+  let totalCompletion = 0;
+  let totalCacheRead = 0;
+  let totalCacheCreation = 0;
+  let actualModel: string | undefined;
+  let totalCostUsd: number | undefined;
+  const spentSoFar = (): TokenUsage => ({
+    promptTokens: totalPrompt,
+    completionTokens: totalCompletion,
+    ...(totalCacheRead > 0 && { cacheReadTokens: totalCacheRead }),
+    ...(totalCacheCreation > 0 && { cacheCreationTokens: totalCacheCreation }),
+    ...(actualModel !== undefined && { actualModel }),
+    ...(totalCostUsd !== undefined && { actualCostUsd: totalCostUsd }),
+  });
+
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     // Check abort signal
     if (signal?.aborted) {
@@ -482,7 +503,7 @@ export async function executeGoal(
         toolCalls: 0,
         toolNames: [],
         toolFailures: 0,
-        tokenUsage: { promptTokens: 0, completionTokens: 0 },
+        tokenUsage: spentSoFar(),
       };
     }
 
@@ -496,7 +517,7 @@ export async function executeGoal(
         toolCalls: 0,
         toolNames: [],
         toolFailures: 0,
-        tokenUsage: { promptTokens: 0, completionTokens: 0 },
+        tokenUsage: spentSoFar(),
       };
     }
 
@@ -558,6 +579,7 @@ export async function executeGoal(
           );
 
       // Apply per-goal timeout if configured
+      // A reply still running when the timeout fires has reported no usage, so it is not counted.
       let result: Awaited<typeof inferPromise>;
       if (goalTimeoutMs && goalTimeoutMs > 0) {
         let timer: ReturnType<typeof setTimeout>;
@@ -605,21 +627,23 @@ export async function executeGoal(
       let finalContent = result.content;
       let currentMessages = result.messages;
       let selfAssessRounds = 0;
-      let totalPrompt = result.totalUsage.prompt_tokens;
-      let totalCompletion = result.totalUsage.completion_tokens;
+      totalPrompt += result.totalUsage.prompt_tokens;
+      totalCompletion += result.totalUsage.completion_tokens;
       // v8 S4 phase 2: cache breakdown accumulator. Producers nullish-coalesce
       // since the openai path returns undefined for cache fields.
-      let totalCacheRead = result.totalUsage.cache_read_tokens ?? 0;
-      let totalCacheCreation = result.totalUsage.cache_creation_tokens ?? 0;
+      totalCacheRead += result.totalUsage.cache_read_tokens ?? 0;
+      totalCacheCreation += result.totalUsage.cache_creation_tokens ?? 0;
       // 2026-05-10 cutover round-2 C1: capture SDK-reported model so cost_ledger
       // attributes Opus correctly when wrapper picks Opus, or Sonnet correctly
       // when the wrapper falls back. last-write-wins across self-assess + retry
       // rounds — sufficient because dispatcher rolls up per-task. Only the
       // claude-sdk path returns this; openai path leaves it undefined.
-      let actualModel: string | undefined = result.model;
+      if (result.model !== undefined) actualModel = result.model;
       // SDK-reported cost accumulator. Stays undefined if no SDK call ever
       // reported one (openai path) so dispatcher falls back to calculateCost.
-      let totalCostUsd: number | undefined = result.costUsd;
+      if (result.costUsd !== undefined) {
+        totalCostUsd = (totalCostUsd ?? 0) + result.costUsd;
+      }
 
       // criteriaMet tracks the loop's verdict. Stays null (= "not assessed")
       // until selfAssess yields a verdict. When the loop exhausts MAX_SELF_ASSESS
@@ -821,16 +845,7 @@ export async function executeGoal(
         toolRepairs: allRepairs,
         provenanceRecords,
         provenanceSummary,
-        tokenUsage: {
-          promptTokens: totalPrompt,
-          completionTokens: totalCompletion,
-          ...(totalCacheRead > 0 && { cacheReadTokens: totalCacheRead }),
-          ...(totalCacheCreation > 0 && {
-            cacheCreationTokens: totalCacheCreation,
-          }),
-          ...(actualModel !== undefined && { actualModel }),
-          ...(totalCostUsd !== undefined && { actualCostUsd: totalCostUsd }),
-        },
+        tokenUsage: spentSoFar(),
       };
     } catch (err) {
       const errorMsg = errMsg(err);
@@ -863,7 +878,7 @@ export async function executeGoal(
         toolCalls: 0,
         toolNames: [],
         toolFailures: 1,
-        tokenUsage: { promptTokens: 0, completionTokens: 0 },
+        tokenUsage: spentSoFar(),
       };
     }
   }
@@ -876,7 +891,7 @@ export async function executeGoal(
     toolCalls: 0,
     toolNames: [],
     toolFailures: 1,
-    tokenUsage: { promptTokens: 0, completionTokens: 0 },
+    tokenUsage: spentSoFar(),
   };
 }
 

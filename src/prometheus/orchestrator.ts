@@ -15,8 +15,10 @@ import type {
   OrchestratorResult,
   RunTrace,
   ExecutionResult,
+  TokenUsage,
 } from "./types.js";
 import { plan, replan } from "./planner.js";
+import type { PlanningSpend } from "./planner.js";
 import { executeGraph } from "./executor.js";
 import { reflect } from "./reflector.js";
 import { resolveUseOpus } from "./model-tier.js";
@@ -149,13 +151,14 @@ export async function orchestrate(
     // "Planning failed: LLM returned unparseable JSON" delivered on the
     // first bad parse wasted the whole task. Any other planning error
     // (and a second bad parse) still fails immediately.
+    // A failed attempt's paid reply is held here and booked once: with the
+    // successful attempt's usage, or on the planning failure the task throws.
+    let failedPlanSpend: TokenUsage | undefined;
     for (let planAttempt = 1; ; planAttempt++) {
       try {
-        const { graph: g, usage: planUsage } = await plan(
-          taskDescription,
-          useOpus,
-        );
+        const { graph: g, usage } = await plan(taskDescription, useOpus);
         graph = g;
+        const planUsage = sumSpend(failedPlanSpend, usage);
         totalPromptTokens += planUsage.promptTokens;
         totalCompletionTokens += planUsage.completionTokens;
         totalCacheReadTokens += planUsage.cacheReadTokens ?? 0;
@@ -166,6 +169,8 @@ export async function orchestrate(
         }
         break;
       } catch (err) {
+        const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
+        if (spent) failedPlanSpend = sumSpend(failedPlanSpend, spent);
         if (planAttempt === 1 && /unparseable JSON/i.test(errMsg(err))) {
           traceRecord(trace, "phase_error", {
             phase: Phase.PLAN,
@@ -181,7 +186,10 @@ export async function orchestrate(
           phase: Phase.PLAN,
           error: String(err),
         });
-        throw new Error(`Planning failed: ${errMsg(err)}`);
+        const failure = new Error(`Planning failed: ${errMsg(err)}`);
+        if (!failedPlanSpend) throw failure;
+        const spend: PlanningSpend = { planningUsage: failedPlanSpend };
+        throw Object.assign(failure, spend);
       }
     }
 
@@ -436,6 +444,18 @@ export async function orchestrate(
             (totalActualCostUsd ?? 0) + replanUsage.actualCostUsd;
         }
       } catch (err) {
+        // A replan reply that did not parse was still paid for: book it.
+        const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
+        if (spent) {
+          totalPromptTokens += spent.promptTokens;
+          totalCompletionTokens += spent.completionTokens;
+          totalCacheReadTokens += spent.cacheReadTokens ?? 0;
+          totalCacheCreationTokens += spent.cacheCreationTokens ?? 0;
+          if (spent.actualCostUsd !== undefined) {
+            totalActualCostUsd =
+              (totalActualCostUsd ?? 0) + spent.actualCostUsd;
+          }
+        }
         console.warn(`[orchestrator] Replan failed: ${errMsg(err)}`);
         break;
       }
@@ -684,6 +704,35 @@ function traceRecord(
   data: Record<string, unknown> = {},
 ): void {
   trace.events.push({ type, timestamp: Date.now(), ...data });
+}
+
+/**
+ * `b` added to `a` field by field (`a` absent ⇒ `b` unchanged). Cache fields
+ * and cost appear only when a side carries them; the model is `b`'s, else `a`'s.
+ */
+function sumSpend(a: TokenUsage | undefined, b: TokenUsage): TokenUsage {
+  if (!a) return b;
+  const cacheRead =
+    a.cacheReadTokens === undefined && b.cacheReadTokens === undefined
+      ? undefined
+      : (a.cacheReadTokens ?? 0) + (b.cacheReadTokens ?? 0);
+  const cacheCreation =
+    a.cacheCreationTokens === undefined && b.cacheCreationTokens === undefined
+      ? undefined
+      : (a.cacheCreationTokens ?? 0) + (b.cacheCreationTokens ?? 0);
+  const cost =
+    a.actualCostUsd === undefined && b.actualCostUsd === undefined
+      ? undefined
+      : (a.actualCostUsd ?? 0) + (b.actualCostUsd ?? 0);
+  const model = b.actualModel ?? a.actualModel;
+  return {
+    promptTokens: a.promptTokens + b.promptTokens,
+    completionTokens: a.completionTokens + b.completionTokens,
+    ...(cacheRead !== undefined && { cacheReadTokens: cacheRead }),
+    ...(cacheCreation !== undefined && { cacheCreationTokens: cacheCreation }),
+    ...(model !== undefined && { actualModel: model }),
+    ...(cost !== undefined && { actualCostUsd: cost }),
+  };
 }
 
 // ---------------------------------------------------------------------------

@@ -574,6 +574,63 @@ describe("selfAssess", () => {
     expect(assessment!.met).toBe(true); // Assumes met on failure
   });
 
+  it("a paid reply that does not parse: assumed met, and the reply's usage is returned", async () => {
+    mockInfer.mockResolvedValueOnce({
+      content: "no verdict here zz",
+      usage: {
+        prompt_tokens: 333,
+        completion_tokens: 33,
+        total_tokens: 366,
+        cache_creation_tokens: 9,
+        cost_usd: 0.03,
+      },
+      provider: "mock",
+      latency_ms: 0,
+      model: "model-zz-assess",
+    });
+
+    const goal = makeGoal({ completionCriteria: ["some criterion"] });
+    const { assessment, usage } = await selfAssess(goal, "output");
+    expect(assessment!.met).toBe(true);
+    expect(usage).toEqual({
+      promptTokens: 333,
+      completionTokens: 33,
+      cacheCreationTokens: 9,
+      actualModel: "model-zz-assess",
+      actualCostUsd: 0.03,
+    });
+  });
+
+  it("the call itself throws: zero usage", async () => {
+    mockInfer.mockRejectedValueOnce(new Error("LLM unavailable"));
+    const goal = makeGoal({ completionCriteria: ["some criterion"] });
+    const { usage } = await selfAssess(goal, "output");
+    expect(usage).toEqual({ promptTokens: 0, completionTokens: 0 });
+  });
+
+  it("an unparseable assessment reply's usage reaches the goal's totals", async () => {
+    mockInferWithTools.mockResolvedValueOnce({
+      content: "Goal output zz",
+      messages: [{ role: "assistant", content: "Goal output zz" }],
+      toolRepairs: [],
+      exitReason: "natural",
+      roundsCompleted: 1,
+      contextPressure: 0,
+      totalUsage: { prompt_tokens: 1000, completion_tokens: 100 },
+    });
+    mockInfer.mockResolvedValueOnce({
+      content: "no verdict here zz",
+      usage: { prompt_tokens: 333, completion_tokens: 33, total_tokens: 366 },
+      provider: "mock",
+      latency_ms: 0,
+    });
+
+    const result = await executeGoal(makeGoal(), "");
+    expect(result.ok).toBe(true);
+    expect(result.tokenUsage.promptTokens).toBe(1333);
+    expect(result.tokenUsage.completionTokens).toBe(133);
+  });
+
   it("should parse CoT-prefixed JSON responses (autoreason)", async () => {
     // With chain-of-thought judges, the model emits reasoning prose first,
     // then the JSON verdict. The parser must tolerate the leading prose.
@@ -848,6 +905,143 @@ describe("executeGoal self-assessment integration", () => {
     expect(result.ok).toBe(true);
     // No criteria → nothing to assess → criteriaMet stays undefined.
     expect(result.criteriaMet).toBeUndefined();
+  });
+});
+
+describe("executeGoal books every paid reply of the goal once, across attempts", () => {
+  function paidRun(prompt: number, completion: number) {
+    return {
+      content: "Output zz",
+      messages: [{ role: "assistant" as const, content: "Output zz" }],
+      toolRepairs: [],
+      exitReason: "natural" as const,
+      roundsCompleted: 1,
+      contextPressure: 0,
+      totalUsage: { prompt_tokens: prompt, completion_tokens: completion },
+    };
+  }
+  function verdict(met: boolean, prompt: number, completion: number) {
+    return {
+      content: JSON.stringify({
+        met,
+        unmetCriteria: met ? [] : ["criterion 1"],
+        reasoning: "zz",
+      }),
+      usage: {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: prompt + completion,
+      },
+      provider: "mock",
+      latency_ms: 0,
+    };
+  }
+
+  it("main reply and self-assessment paid, then the retry leg throws: the failure carries both", async () => {
+    mockInferWithTools
+      .mockResolvedValueOnce(paidRun(1000, 100))
+      .mockRejectedValueOnce(new Error("zz retry leg down"))
+      .mockRejectedValueOnce(new Error("zz down"))
+      .mockRejectedValueOnce(new Error("zz down"));
+    mockInfer.mockResolvedValueOnce(verdict(false, 333, 33));
+
+    const result = await withFakeTime(2_000 + 4_000, () =>
+      executeGoal(makeGoal(), ""),
+    );
+    expect(mockInferWithTools).toHaveBeenCalledTimes(4);
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe("zz down");
+    expect(result.tokenUsage).toEqual({
+      promptTokens: 1333,
+      completionTokens: 133,
+    });
+  });
+
+  it("a paid first attempt that throws, then a good second attempt: the sum of both, once", async () => {
+    function fullRun(
+      prompt: number,
+      completion: number,
+      cacheRead: number,
+      cacheCreation: number,
+      costUsd: number,
+      model: string,
+    ) {
+      const run = paidRun(prompt, completion);
+      return {
+        ...run,
+        totalUsage: {
+          ...run.totalUsage,
+          cache_read_tokens: cacheRead,
+          cache_creation_tokens: cacheCreation,
+        },
+        costUsd,
+        model,
+      };
+    }
+    function fullVerdict(
+      met: boolean,
+      prompt: number,
+      completion: number,
+      cacheRead: number,
+      cacheCreation: number,
+      costUsd: number,
+      model: string,
+    ) {
+      const v = verdict(met, prompt, completion);
+      return {
+        ...v,
+        usage: {
+          ...v.usage,
+          cache_read_tokens: cacheRead,
+          cache_creation_tokens: cacheCreation,
+          cost_usd: costUsd,
+        },
+        model,
+      };
+    }
+    mockInferWithTools
+      .mockResolvedValueOnce(fullRun(1000, 100, 10, 1, 0.5, "model-zz-main1"))
+      .mockRejectedValueOnce(new Error("zz transient"))
+      .mockResolvedValueOnce(
+        fullRun(50000, 5000, 400, 4, 0.125, "model-zz-main2"),
+      );
+    mockInfer
+      .mockResolvedValueOnce(
+        fullVerdict(false, 333, 33, 20, 2, 0.25, "model-zz-assess1"),
+      )
+      .mockResolvedValueOnce(
+        fullVerdict(true, 7, 1, 8000, 80, 0.0625, "model-zz-assess2"),
+      );
+
+    const result = await withFakeTime(2_000, () => executeGoal(makeGoal(), ""));
+    expect(mockInferWithTools).toHaveBeenCalledTimes(3);
+    expect(result.ok).toBe(true);
+    expect(result.tokenUsage).toEqual({
+      promptTokens: 51340,
+      completionTokens: 5134,
+      cacheReadTokens: 8430,
+      cacheCreationTokens: 87,
+      actualModel: "model-zz-assess2",
+      actualCostUsd: 0.9375,
+    });
+  });
+
+  it("the goal timeout fires after earlier paid replies returned: their usage is returned", async () => {
+    mockInferWithTools
+      .mockResolvedValueOnce(paidRun(4000, 400))
+      .mockRejectedValueOnce(new Error("zz transient"))
+      .mockReturnValueOnce(new Promise(() => {}));
+    mockInfer.mockResolvedValueOnce(verdict(false, 44, 4));
+
+    const result = await withFakeTime(2_000 + 200, () =>
+      executeGoal(makeGoal(), "", undefined, undefined, 100),
+    );
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe("Goal g-1 timed out after 100ms");
+    expect(result.tokenUsage).toEqual({
+      promptTokens: 4044,
+      completionTokens: 404,
+    });
   });
 });
 

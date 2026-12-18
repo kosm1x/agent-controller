@@ -1161,3 +1161,194 @@ describe("orchestrate", () => {
     expect(traceTypes).toContain("snapshot_saved");
   });
 });
+
+describe("orchestrate books a paid planning reply that did not parse, once", () => {
+  // As the planner throws it: the parse error with the reply's usage attached.
+  async function paidParseError(planningUsage: Record<string, unknown>) {
+    const { LLMJsonParseError } = await import("./types.js");
+    return Object.assign(
+      new LLMJsonParseError({ stage: "no-object", rawSample: "garbage zz" }),
+      { planningUsage },
+    );
+  }
+  const first = {
+    promptTokens: 101,
+    completionTokens: 11,
+    cacheReadTokens: 3,
+    actualModel: "model-zz-1",
+    actualCostUsd: 0.01,
+  };
+  const second = {
+    promptTokens: 2020,
+    completionTokens: 220,
+    cacheCreationTokens: 5,
+    actualModel: "model-zz-2",
+    actualCostUsd: 0.2,
+  };
+  const zero = { promptTokens: 0, completionTokens: 0 };
+
+  it("bad parse, then a good plan: the totals hold both attempts' usage", async () => {
+    mockPlan.mockRejectedValueOnce(await paidParseError(first));
+    mockPlan.mockResolvedValueOnce({ graph: makeGraph(), usage: second });
+    mockExecuteGraph.mockResolvedValueOnce(makeExecResult());
+    mockReflect.mockResolvedValueOnce({ result: makeReflection(), usage: zero });
+
+    const result = await orchestrate("task-zz-1", "Test task");
+
+    expect(mockPlan).toHaveBeenCalledTimes(2);
+    expect(result.tokenUsage.promptTokens).toBe(2121);
+    expect(result.tokenUsage.completionTokens).toBe(231);
+    expect(result.tokenUsage.cacheReadTokens).toBe(3);
+    expect(result.tokenUsage.cacheCreationTokens).toBe(5);
+    expect(result.tokenUsage.actualCostUsd).toBeCloseTo(0.21, 10);
+  });
+
+  it("two bad parses: the task fails and the thrown error carries both attempts' usage", async () => {
+    mockPlan.mockRejectedValueOnce(await paidParseError(first));
+    mockPlan.mockRejectedValueOnce(await paidParseError(second));
+
+    let caught: (Error & { planningUsage?: Record<string, unknown> }) | null =
+      null;
+    try {
+      await orchestrate("task-zz-2", "Test task");
+    } catch (err) {
+      caught = err as Error & { planningUsage?: Record<string, unknown> };
+    }
+    expect(mockPlan).toHaveBeenCalledTimes(2);
+    expect(caught?.message).toBe(
+      "Planning failed: LLM returned unparseable JSON",
+    );
+    const { actualCostUsd, ...rest } = caught?.planningUsage ?? {};
+    expect(rest).toEqual({
+      promptTokens: 2121,
+      completionTokens: 231,
+      cacheReadTokens: 3,
+      cacheCreationTokens: 5,
+      actualModel: "model-zz-2",
+    });
+    expect(actualCostUsd).toBeCloseTo(0.21, 10);
+  });
+
+  it("two bad parses, each with all five usage fields: every field is the sum of both", async () => {
+    mockPlan.mockRejectedValueOnce(
+      await paidParseError({
+        promptTokens: 1001,
+        completionTokens: 101,
+        cacheReadTokens: 11,
+        cacheCreationTokens: 7,
+        actualModel: "model-zz-a",
+        actualCostUsd: 0.125,
+      }),
+    );
+    mockPlan.mockRejectedValueOnce(
+      await paidParseError({
+        promptTokens: 30003,
+        completionTokens: 3003,
+        cacheReadTokens: 300,
+        cacheCreationTokens: 90,
+        actualModel: "model-zz-b",
+        actualCostUsd: 0.5,
+      }),
+    );
+
+    let caught: (Error & { planningUsage?: Record<string, unknown> }) | null =
+      null;
+    try {
+      await orchestrate("task-zz-5", "Test task");
+    } catch (err) {
+      caught = err as Error & { planningUsage?: Record<string, unknown> };
+    }
+    expect(caught?.planningUsage).toEqual({
+      promptTokens: 31004,
+      completionTokens: 3104,
+      cacheReadTokens: 311,
+      cacheCreationTokens: 97,
+      actualModel: "model-zz-b",
+      actualCostUsd: 0.625,
+    });
+  });
+
+  it("a first attempt that fails after a paid reply without a retry error: the failure carries that reply's spend", async () => {
+    const spend = {
+      promptTokens: 606,
+      completionTokens: 66,
+      cacheReadTokens: 6,
+      cacheCreationTokens: 2,
+      actualModel: "model-zz-c",
+      actualCostUsd: 0.25,
+    };
+    mockPlan.mockRejectedValueOnce(
+      Object.assign(new Error("LLM plan response missing 'goals' array"), {
+        planningUsage: spend,
+      }),
+    );
+
+    let caught: (Error & { planningUsage?: Record<string, unknown> }) | null =
+      null;
+    try {
+      await orchestrate("task-zz-6", "Test task");
+    } catch (err) {
+      caught = err as Error & { planningUsage?: Record<string, unknown> };
+    }
+    expect(mockPlan).toHaveBeenCalledTimes(1);
+    expect(caught?.message).toBe(
+      "Planning failed: LLM plan response missing 'goals' array",
+    );
+    expect(caught?.planningUsage).toEqual(spend);
+  });
+
+  it("a planning error with no paid reply throws without a usage field", async () => {
+    mockPlan.mockRejectedValueOnce(new Error("LLM unreachable"));
+    let caught: unknown = null;
+    try {
+      await orchestrate("task-zz-3", "Test task");
+    } catch (err) {
+      caught = err;
+    }
+    expect((caught as Error).message).toBe("Planning failed: LLM unreachable");
+    expect("planningUsage" in (caught as object)).toBe(false);
+  });
+
+  it("a replan whose reply did not parse: its usage reaches the totals once", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal 1", status: GoalStatus.COMPLETED });
+    graph.addGoal({ id: "g-2", description: "Goal 2", status: GoalStatus.FAILED });
+    mockPlan.mockResolvedValueOnce({
+      graph,
+      usage: { promptTokens: 7, completionTokens: 3 },
+    });
+    const exec = makeExecResult();
+    exec.goalResults["g-2"] = {
+      goalId: "g-2",
+      ok: false,
+      error: "Goal g-2 timed out after 120000ms",
+      durationMs: 1,
+      toolCalls: 0,
+      toolNames: [],
+      toolFailures: 0,
+      tokenUsage: zero,
+    };
+    exec.summary = { ...exec.summary, completed: 1, failed: 1 };
+    exec.tokenUsage = { promptTokens: 1000, completionTokens: 100 };
+    mockExecuteGraph.mockResolvedValueOnce(exec);
+    mockReplan.mockRejectedValueOnce(
+      await paidParseError({
+        promptTokens: 40000,
+        completionTokens: 4400,
+        actualCostUsd: 0.4,
+      }),
+    );
+    mockReflect.mockResolvedValueOnce({
+      result: makeReflection(),
+      usage: { promptTokens: 20, completionTokens: 2 },
+    });
+
+    const result = await orchestrate("task-zz-4", "Replan task");
+
+    expect(mockReplan).toHaveBeenCalledTimes(1);
+    expect(mockExecuteGraph).toHaveBeenCalledTimes(1);
+    expect(result.tokenUsage.promptTokens).toBe(41027);
+    expect(result.tokenUsage.completionTokens).toBe(4505);
+    expect(result.tokenUsage.actualCostUsd).toBeCloseTo(0.4, 10);
+  });
+});

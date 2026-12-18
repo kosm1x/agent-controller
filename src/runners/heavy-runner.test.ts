@@ -398,6 +398,44 @@ describe("heavyRunner", () => {
     expect(result.durationMs).toBeGreaterThanOrEqual(0);
   });
 
+  it("a planning failure that carries the planner's spend reports it as the run's tokenUsage", async () => {
+    const spend = {
+      promptTokens: 2121,
+      completionTokens: 231,
+      cacheReadTokens: 3,
+      actualModel: "model-zz-2",
+      actualCostUsd: 0.21,
+    };
+    mockOrchestrate.mockRejectedValueOnce(
+      Object.assign(new Error("Planning failed: LLM returned unparseable JSON"), {
+        planningUsage: spend,
+      }),
+    );
+
+    const result = await heavyRunner.execute({
+      taskId: "task-zz-plan",
+      runId: "run-zz-plan",
+      title: "Plan fails",
+      description: "Two bad parses",
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("Planning failed: LLM returned unparseable JSON");
+    expect(result.tokenUsage).toEqual(spend);
+  });
+
+  it("a thrown error without a spend reports no tokenUsage", async () => {
+    mockOrchestrate.mockRejectedValueOnce(new Error("Orchestration crashed"));
+    const result = await heavyRunner.execute({
+      taskId: "task-zz-crash",
+      runId: "run-zz-crash",
+      title: "Crash",
+      description: "Will crash",
+    });
+    expect(result.success).toBe(false);
+    expect("tokenUsage" in result).toBe(false);
+  });
+
   describe("failure paths return the tools the run already called (2026-09-29)", () => {
     // The dispatcher runs every runner inside a run-tool context; the
     // registry records each call there. Simulated with recordRunTool.

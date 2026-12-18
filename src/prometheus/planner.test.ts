@@ -805,3 +805,68 @@ describe("plan/replan usage.actualModel (swarm parent ledger row names the model
     expect("actualModel" in usage).toBe(false);
   });
 });
+
+describe("a paid planning reply that does not parse carries its usage on the thrown error", () => {
+  const paidReply = (content: string) => ({
+    content,
+    tool_calls: undefined,
+    usage: {
+      prompt_tokens: 311,
+      completion_tokens: 47,
+      total_tokens: 358,
+      cache_read_tokens: 13,
+      cache_creation_tokens: 7,
+      cost_usd: 0.0123,
+    },
+    provider: "test",
+    latency_ms: 1,
+    model: "model-zz-plan",
+  });
+  const expected = {
+    promptTokens: 311,
+    completionTokens: 47,
+    cacheReadTokens: 13,
+    cacheCreationTokens: 7,
+    actualModel: "model-zz-plan",
+    actualCostUsd: 0.0123,
+  };
+  const caught = async (p: Promise<unknown>) => {
+    try {
+      await p;
+    } catch (err) {
+      return err as Error & { planningUsage?: unknown };
+    }
+    throw new Error("expected a rejection");
+  };
+
+  it("plan: unparseable reply → the parse error, unchanged message, with the reply's usage", async () => {
+    mockInfer.mockResolvedValueOnce(paidReply("not json at all"));
+    const err = await caught(plan("Task zz"));
+    expect(err.message).toBe("LLM returned unparseable JSON");
+    expect(err.name).toBe("LLMJsonParseError");
+    expect(err.planningUsage).toEqual(expected);
+  });
+
+  it("plan: a reply without a goals array also carries its usage", async () => {
+    mockInfer.mockResolvedValueOnce(paidReply('{"not_goals": []}'));
+    const err = await caught(plan("Task zz"));
+    expect(err.message).toContain("goals");
+    expect(err.planningUsage).toEqual(expected);
+  });
+
+  it("replan: unparseable reply → the reply's usage rides on the error", async () => {
+    mockInfer.mockResolvedValueOnce(paidReply(JSON.stringify({ goals: [] })));
+    const { graph } = await plan("Task zz");
+    mockInfer.mockResolvedValueOnce(paidReply("still not json"));
+    const err = await caught(replan("Task zz", graph, "Goal blocked"));
+    expect(err.message).toBe("LLM returned unparseable JSON");
+    expect(err.planningUsage).toEqual(expected);
+  });
+
+  it("an error thrown before any reply (the call itself) carries no usage", async () => {
+    mockInfer.mockRejectedValueOnce(new Error("provider down"));
+    const err = await caught(plan("Task zz"));
+    expect(err.message).toBe("provider down");
+    expect(err.planningUsage).toBeUndefined();
+  });
+});

@@ -6,7 +6,7 @@
  */
 
 import { infer } from "../inference/adapter.js";
-import type { ChatMessage } from "../inference/adapter.js";
+import type { ChatMessage, InferenceResponse } from "../inference/adapter.js";
 import {
   queryClaudeSdkAsInfer,
   queryClaudeSdkTiered,
@@ -246,25 +246,7 @@ export async function plan(
         queryClaudeSdkAsInfer(messages, { model, costLedger: false }),
       )
     : await infer({ messages, temperature: 0.4 });
-  const content = response.content ?? "";
-  return {
-    graph: parseGoalGraph(content),
-    usage: {
-      promptTokens: response.usage.prompt_tokens,
-      completionTokens: response.usage.completion_tokens,
-      ...(response.usage.cache_read_tokens !== undefined && {
-        cacheReadTokens: response.usage.cache_read_tokens,
-      }),
-      ...(response.usage.cache_creation_tokens !== undefined && {
-        cacheCreationTokens: response.usage.cache_creation_tokens,
-      }),
-      // Surface the SDK-reported model so the parent's ledger row names the model that ran.
-      ...(response.model !== undefined && { actualModel: response.model }),
-      ...(response.usage.cost_usd !== undefined && {
-        actualCostUsd: response.usage.cost_usd,
-      }),
-    },
-  };
+  return planFromReply(response);
 }
 
 /**
@@ -298,24 +280,49 @@ export async function replan(
         queryClaudeSdkAsInfer(messages, { model, costLedger: false }),
       )
     : await infer({ messages, temperature: 0.4 });
-  return {
-    graph: parseGoalGraph(response.content ?? ""),
-    usage: {
-      promptTokens: response.usage.prompt_tokens,
-      completionTokens: response.usage.completion_tokens,
-      ...(response.usage.cache_read_tokens !== undefined && {
-        cacheReadTokens: response.usage.cache_read_tokens,
-      }),
-      ...(response.usage.cache_creation_tokens !== undefined && {
-        cacheCreationTokens: response.usage.cache_creation_tokens,
-      }),
-      // Surface the SDK-reported model so the parent's ledger row names the model that ran.
-      ...(response.model !== undefined && { actualModel: response.model }),
-      ...(response.usage.cost_usd !== undefined && {
-        actualCostUsd: response.usage.cost_usd,
-      }),
-    },
+  return planFromReply(response);
+}
+
+/**
+ * The spend a planning error carries when it was thrown after a paid reply:
+ * `plan`/`replan` attach the reply's usage when the reply does not parse, and
+ * the orchestrator attaches the sum of its attempts to its own planning
+ * failure. A caller that catches the error books this spend, since the calls
+ * run with the cost ledger off.
+ */
+export interface PlanningSpend {
+  planningUsage: TokenUsage;
+}
+
+/**
+ * The graph and usage of a paid planning reply. A reply that does not parse
+ * rethrows the parse error with the reply's usage attached (`PlanningSpend`).
+ */
+function planFromReply(response: InferenceResponse): {
+  graph: GoalGraph;
+  usage: TokenUsage;
+} {
+  const usage: TokenUsage = {
+    promptTokens: response.usage.prompt_tokens,
+    completionTokens: response.usage.completion_tokens,
+    ...(response.usage.cache_read_tokens !== undefined && {
+      cacheReadTokens: response.usage.cache_read_tokens,
+    }),
+    ...(response.usage.cache_creation_tokens !== undefined && {
+      cacheCreationTokens: response.usage.cache_creation_tokens,
+    }),
+    // Surface the SDK-reported model so the parent's ledger row names the model that ran.
+    ...(response.model !== undefined && { actualModel: response.model }),
+    ...(response.usage.cost_usd !== undefined && {
+      actualCostUsd: response.usage.cost_usd,
+    }),
   };
+  try {
+    return { graph: parseGoalGraph(response.content ?? ""), usage };
+  } catch (err) {
+    const spend: PlanningSpend = { planningUsage: usage };
+    throw Object.assign(err as Error, spend);
+  }
 }
 
 // ---------------------------------------------------------------------------

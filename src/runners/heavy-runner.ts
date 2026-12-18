@@ -8,6 +8,7 @@
 import { registerRunner } from "../dispatch/dispatcher.js";
 import type { Runner, RunnerInput, RunnerOutput } from "./types.js";
 import { orchestrate } from "../prometheus/orchestrator.js";
+import type { PlanningSpend } from "../prometheus/planner.js";
 import { collectFinalAnswer } from "../prometheus/final-answer.js";
 import { CACHE_BREAK_MARKER } from "../messaging/cache-marker.js";
 import { getConfig } from "../config.js";
@@ -177,11 +178,14 @@ async function executeInProcess(input: RunnerInput): Promise<RunnerOutput> {
       trace: result.trace,
     };
   } catch (err) {
+    // A planning failure carries the spend of its paid planner replies.
+    const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
     return {
       success: false,
       error: errMsg(err),
       // orchestrate() threw: its executionResults are gone; the run context is not.
       toolCalls: calledSoFar(),
+      ...(spent && { tokenUsage: spent }),
       terminationReason: "error",
       durationMs: Date.now() - start,
     };

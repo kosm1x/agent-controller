@@ -1919,6 +1919,49 @@ describe("a swarm run judged unsuccessful carries an error text", () => {
   }, 15_000);
 });
 
+describe("a swarm whose plan reply did not parse still reports that reply's usage", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+    mockPlan.mockReset();
+  });
+  const input = {
+    taskId: "task-zz-swarm",
+    runId: "run-zz-swarm",
+    title: "fan-out",
+    description: "process items A and B independently",
+  };
+
+  it("planning throws with the reply's usage attached → the failure carries it as tokenUsage", async () => {
+    const spend = {
+      promptTokens: 515,
+      completionTokens: 51,
+      cacheReadTokens: 5,
+      actualModel: "model-zz-swarm",
+      actualCostUsd: 0.05,
+    };
+    mockPlan.mockRejectedValueOnce(
+      Object.assign(new Error("LLM returned unparseable JSON"), {
+        planningUsage: spend,
+      }),
+    );
+
+    const result = await swarmRunner.execute(input);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe(
+      "Swarm planning failed: LLM returned unparseable JSON",
+    );
+    expect(result.tokenUsage).toEqual(spend);
+  });
+
+  it("planning throws before any reply → no tokenUsage", async () => {
+    mockPlan.mockRejectedValueOnce(new Error("provider down"));
+    const result = await swarmRunner.execute(input);
+    expect(result.success).toBe(false);
+    expect(result).not.toHaveProperty("tokenUsage");
+  });
+});
+
 describe("queue 4s-1 (c): ungated swarm children are visible at completion", () => {
   afterEach(() => {
     vi.clearAllMocks();

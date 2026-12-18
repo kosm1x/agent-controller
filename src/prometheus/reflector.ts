@@ -119,6 +119,24 @@ function sanitizeDimensions(raw: unknown): DimensionalCritique[] | undefined {
 }
 
 /**
+ * True when a parsed reflection has a finite numeric score: the scoring below
+ * calls number methods on it. A reply without one is treated like one that
+ * did not parse; the other fields are read tolerantly where they are used.
+ */
+function hasNumericScore(raw: unknown): raw is ReflectionAssessment {
+  if (!raw || typeof raw !== "object") return false;
+  const score = (raw as Record<string, unknown>).score;
+  return typeof score === "number" && Number.isFinite(score);
+}
+
+/** The string items of a reply's learnings; anything else counts as none. */
+function stringLearnings(raw: unknown): string[] {
+  return Array.isArray(raw)
+    ? raw.filter((l): l is string => typeof l === "string")
+    : [];
+}
+
+/**
  * Pick the lowest-scoring dimension from a critique array. Used by the
  * planner to target replans; ties broken by DIMENSION_NAMES order so the
  * choice is deterministic.
@@ -169,16 +187,8 @@ export async function reflect(
           queryClaudeSdkAsInfer(messages, { model, costLedger: false }),
         )
       : await infer({ messages, temperature: 0.3 });
-    const content = response.content ?? "";
-    assessment = parseLLMJson<ReflectionAssessment>(content);
-    // Sanitize the optional dimensions array — drop malformed entries,
-    // clamp scores, normalize. Keeps the rest of the assessment usable
-    // even when only the dimensions block is malformed.
-    assessment.dimensions = sanitizeDimensions(
-      (assessment as { dimensions?: unknown }).dimensions,
-    );
-    llmAvailable = true;
-    rawLlmScore = assessment.score;
+    // The reply is paid for before it is parsed: its usage is set first so a
+    // reply that does not parse still reports it (the heuristic path below).
     usage = {
       promptTokens: response.usage.prompt_tokens,
       completionTokens: response.usage.completion_tokens,
@@ -194,6 +204,22 @@ export async function reflect(
         actualCostUsd: response.usage.cost_usd,
       }),
     };
+    const content = response.content ?? "";
+    const parsed = parseLLMJson<unknown>(content);
+    // A score that is not a number would throw further down, after this try,
+    // and lose the paid reply's usage: take the heuristic path instead.
+    if (!hasNumericScore(parsed)) {
+      throw new Error("reflection reply has no numeric score");
+    }
+    assessment = parsed;
+    // Sanitize the optional dimensions array — drop malformed entries,
+    // clamp scores, normalize. Keeps the rest of the assessment usable
+    // even when only the dimensions block is malformed.
+    assessment.dimensions = sanitizeDimensions(
+      (assessment as { dimensions?: unknown }).dimensions,
+    );
+    llmAvailable = true;
+    rawLlmScore = assessment.score;
   } catch (err) {
     if (err instanceof LLMJsonParseError) {
       // Generic message + structured diagnostic detail. Diagnostic stays in
@@ -348,7 +374,7 @@ export async function reflect(
     );
   }
 
-  const learnings = assessment.learnings ?? [];
+  const learnings = stringLearnings(assessment.learnings);
 
   // Persist learnings via memory service
   if (taskId && learnings.length > 0) {
@@ -374,7 +400,7 @@ export async function reflect(
       success: assessment.success,
       score: assessment.score,
       learnings,
-      summary: assessment.summary ?? "",
+      summary: typeof assessment.summary === "string" ? assessment.summary : "",
       anchoringScore,
       convergenceData: loopingGoals.length > 0 ? convergenceData : undefined,
       traceEfficiency,

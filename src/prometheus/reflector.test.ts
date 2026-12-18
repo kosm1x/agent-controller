@@ -715,3 +715,188 @@ describe("reflect usage.actualModel (swarm parent ledger row names the model tha
     expect("actualModel" in usage).toBe(false);
   });
 });
+
+describe("a paid reflection reply that does not parse still reports its usage", () => {
+  it("unparseable reply → heuristic result, and the reply's usage is returned", async () => {
+    mockInfer.mockResolvedValueOnce({
+      content: "no json here zz",
+      tool_calls: undefined,
+      usage: {
+        prompt_tokens: 777,
+        completion_tokens: 77,
+        total_tokens: 854,
+        cache_read_tokens: 17,
+        cost_usd: 0.07,
+      },
+      provider: "test",
+      latency_ms: 1,
+      model: "model-zz-reflect",
+    });
+    const graph = makeGraph(8, 2);
+    const { result, usage } = await reflect("t", graph, makeExecResult(graph));
+    expect(result.learnings).toContain(
+      "Reflection LLM unavailable; scored via heuristic",
+    );
+    expect(usage).toEqual({
+      promptTokens: 777,
+      completionTokens: 77,
+      cacheReadTokens: 17,
+      actualModel: "model-zz-reflect",
+      actualCostUsd: 0.07,
+    });
+  });
+
+  function paidReflection(body: Record<string, unknown>) {
+    return {
+      content: JSON.stringify(body),
+      tool_calls: undefined,
+      usage: {
+        prompt_tokens: 888,
+        completion_tokens: 88,
+        total_tokens: 976,
+        cache_creation_tokens: 8,
+        cost_usd: 0.08,
+      },
+      provider: "test",
+      latency_ms: 1,
+      model: "model-zz-shape",
+    };
+  }
+  const shapeUsage = {
+    promptTokens: 888,
+    completionTokens: 88,
+    cacheCreationTokens: 8,
+    actualModel: "model-zz-shape",
+    actualCostUsd: 0.08,
+  };
+
+  it("a string score whose divergence reaches the score override → heuristic result and the reply's usage", async () => {
+    mockInfer.mockResolvedValueOnce(
+      paidReflection({
+        success: true,
+        score: "0.9",
+        learnings: [],
+        summary: "zz",
+      }),
+    );
+    // 2/10 completed: heuristic 0.2, so a 0.9 score diverges past 0.3.
+    const graph = makeGraph(2, 8);
+    const { result, usage } = await reflect("t", graph, makeExecResult(graph));
+    expect(result.score).toBeCloseTo(0.2, 10);
+    expect(result.learnings).toEqual([
+      "Reflection LLM unavailable; scored via heuristic",
+    ]);
+    expect(usage).toEqual(shapeUsage);
+  });
+
+  it("a learnings field that is not iterable counts as none: the model's score and the reply's usage", async () => {
+    mockInfer.mockResolvedValueOnce(
+      paidReflection({
+        success: true,
+        score: 0.85,
+        learnings: { length: 1 },
+        summary: "zz model",
+      }),
+    );
+    const graph = makeGraph(8, 2);
+    const { result, usage } = await reflect(
+      "t",
+      graph,
+      makeExecResult(graph),
+      "task-zz-refl",
+    );
+    expect(result.score).toBe(0.85);
+    expect(result.summary).toBe("zz model");
+    expect(result.learnings).toEqual([]);
+    expect(usage).toEqual(shapeUsage);
+  });
+
+  it("learnings null with a valid score: the model's score is kept, with no learnings", async () => {
+    mockInfer.mockResolvedValueOnce(
+      paidReflection({
+        success: true,
+        score: 0.85,
+        learnings: null,
+        summary: "zz model",
+      }),
+    );
+    // Heuristic 0.8: a kept model score reads 0.85.
+    const graph = makeGraph(8, 2);
+    const { result } = await reflect(
+      "t",
+      graph,
+      makeExecResult(graph),
+      "task-zz-null",
+    );
+    expect(result.score).toBe(0.85);
+    expect(result.summary).toBe("zz model");
+    expect(result.learnings).toEqual([]);
+  });
+
+  it("learnings with a string and an object: the score is kept and only the string is a learning", async () => {
+    mockInfer.mockResolvedValueOnce(
+      paidReflection({
+        success: true,
+        score: 0.85,
+        learnings: ["zz lesson", { note: "zz" }],
+        summary: "zz model",
+      }),
+    );
+    const graph = makeGraph(8, 2);
+    const { result } = await reflect("t", graph, makeExecResult(graph));
+    expect(result.score).toBe(0.85);
+    expect(result.learnings).toEqual(["zz lesson"]);
+  });
+
+  it("a null summary counts as empty and the score is kept", async () => {
+    mockInfer.mockResolvedValueOnce(
+      paidReflection({
+        success: true,
+        score: 0.85,
+        learnings: [],
+        summary: null,
+      }),
+    );
+    const graph = makeGraph(8, 2);
+    const { result } = await reflect("t", graph, makeExecResult(graph));
+    expect(result.score).toBe(0.85);
+    expect(result.summary).toBe("");
+  });
+
+  it("integer scores 1 and 0 through the model path are kept", async () => {
+    mockInfer.mockResolvedValueOnce(
+      paidReflection({
+        success: true,
+        score: 1,
+        learnings: [],
+        summary: "zz one",
+      }),
+    );
+    // Heuristic 0.9: within 0.3 of 1.
+    const high = makeGraph(9, 1);
+    const one = await reflect("t", high, makeExecResult(high));
+    expect(one.result.score).toBe(1);
+    expect(one.result.summary).toBe("zz one");
+
+    mockInfer.mockResolvedValueOnce(
+      paidReflection({
+        success: false,
+        score: 0,
+        learnings: [],
+        summary: "zz zero",
+      }),
+    );
+    // Heuristic 0.2: within 0.3 of 0.
+    const low = makeGraph(2, 8);
+    const zero = await reflect("t", low, makeExecResult(low));
+    expect(zero.result.score).toBe(0);
+    expect(zero.result.summary).toBe("zz zero");
+  });
+
+  it("the call itself throws → zero usage, heuristic result", async () => {
+    mockInfer.mockRejectedValueOnce(new Error("provider down"));
+    const graph = makeGraph(8, 2);
+    const { usage } = await reflect("t", graph, makeExecResult(graph));
+    expect(usage).toEqual({ promptTokens: 0, completionTokens: 0 });
+  });
+});

@@ -16,6 +16,7 @@ import {
 import type { TaskRow } from "../dispatch/dispatcher.js";
 import { getEventBus } from "../lib/event-bus.js";
 import { plan } from "../prometheus/planner.js";
+import type { PlanningSpend } from "../prometheus/planner.js";
 import { reflect } from "../prometheus/reflector.js";
 import { resolveUseOpus } from "../prometheus/model-tier.js";
 import { GoalGraph } from "../prometheus/goal-graph.js";
@@ -693,6 +694,20 @@ function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   };
 }
 
+/**
+ * The output of a swarm whose planning threw. A plan reply that did not parse
+ * was still paid for: its usage rides on the error and is booked here.
+ */
+function planningFailure(err: unknown, start: number): RunnerOutput {
+  const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
+  return {
+    success: false,
+    error: `Swarm planning failed: ${errMsg(err)}`,
+    durationMs: Date.now() - start,
+    ...(spent && { tokenUsage: spent }),
+  };
+}
+
 export const swarmRunner: Runner = {
   type: "swarm",
 
@@ -739,11 +754,7 @@ export const swarmRunner: Runner = {
       // the runner books their spend via tokenUsage, like heavy does.
       parentUsage = planResult.usage;
     } catch (err) {
-      return {
-        success: false,
-        error: `Swarm planning failed: ${errMsg(err)}`,
-        durationMs: Date.now() - start,
-      };
+      return planningFailure(err, start);
     }
 
     // Empty graph — nothing to do
