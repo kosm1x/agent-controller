@@ -8,7 +8,7 @@
  * interpreter at a failing stub.
  */
 import { describe, it, expect } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -924,6 +924,121 @@ deploy_post_restart_check; echo "rc=$?"`);
         invariant();
       });
     }
+  });
+
+  describe("one deploy or --rollback at a time", () => {
+    const FILE = () => env.DEPLOY_SINGLE_RUN_FILE as string;
+    const HELD = (f: string) =>
+      `REFUSED — another deploy or switch back is running (${f}); nothing was changed. Wait for it to end and read its result before running this command again.`;
+    /** Every path under `dir` with its content hash, sorted. */
+    const tree = (dir: string, at = ""): string[] =>
+      readdirSync(join(dir, at), { withFileTypes: true })
+        .flatMap((e) => {
+          const p = join(at, e.name);
+          return e.isDirectory() ? [`${p}/`, ...tree(dir, p)] : [`${p} ${sha(readFileSync(join(dir, p)))}`];
+        })
+        .sort();
+    const builds = () => [tree(DIST()), tree(join(repo, "dist-kept"))];
+    /** flock's answer for the file now, without waiting: 0 = free (taken and let go at once), 3 = held. */
+    const probe = () => spawnSync("flock", ["-n", "-E", "3", FILE(), "true"], { env }).status;
+    /** Runs `fn` while another process holds the lock; the holder ends when its standard input is closed. */
+    const whileHeld = async <T>(fn: () => T): Promise<T> => {
+      const holder = spawn("flock", [FILE(), "cat"], { env, stdio: ["pipe", "ignore", "ignore"] });
+      let failed: Error | undefined;
+      const ended = new Promise<void>((r) => {
+        holder.on("close", () => r());
+        holder.on("error", (e) => {
+          failed = e;
+          r();
+        });
+      });
+      try {
+        const until = Date.now() + 5000;
+        while (probe() !== 3) {
+          if (failed) throw new Error(`the lock holder (flock) could not be started: ${failed.message}`);
+          if (Date.now() > until) throw new Error("the holder did not take the lock");
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return fn();
+      } finally {
+        if (!failed) holder.stdin.end();
+        await ended;
+      }
+    };
+    /** deploy_restart that first records flock's answer for the lock file, asked from another process mid-run. */
+    const PROBES = `deploy_restart() { flock -n -E 3 "$DEPLOY_SINGLE_RUN_FILE" true; echo $? > "$STUB/lock-during"; "$SYSTEMCTL" daemon-reload && "$SYSTEMCTL" restart "$DEPLOY_SERVICE"; }\n`;
+    const during = () => readFileSync(join(stub, "lock-during"), "utf8").trim();
+    /** Refused at the single-run check: one REFUSED provenance line, no stub called, both builds unchanged. */
+    const nothingDone = (r: { status: number | null; out: string }, before: string[][], line: string) => {
+      expect(r.status, r.out).toBe(1);
+      expect(r.out).toContain(line);
+      expect(r.out).toContain("provenance: commit=");
+      expect(syslog()).toHaveLength(1);
+      expect(syslog()[0]).toMatch(/verdict=REFUSED step=single-run$/);
+      expect(calls().filter((c) => !c.startsWith("flock "))).toEqual([]);
+      expect(builds()).toEqual(before);
+    };
+
+    it("a deploy is refused while another run holds the lock, and does nothing", async () => {
+      twoDeploys();
+      const before = builds();
+      const r = await whileHeld(() => run("cccc333"));
+      nothingDone(r, before, HELD(FILE()));
+      expect(probe()).toBe(0);
+    });
+
+    it("a --rollback is refused while another run holds the lock, and does nothing", async () => {
+      twoDeploys();
+      const before = builds();
+      const r = await whileHeld(() => rollback());
+      nothingDone(r, before, HELD(FILE()));
+      expect(which(DIST())).toBe(B);
+    });
+
+    it("with the lock free a deploy passes, and a second one right after it passes too", () => {
+      twoDeploys();
+      let r = run("cccc333");
+      expect(r.status, r.out).toBe(0);
+      r = run("dddd444");
+      expect(r.status, r.out).toBe(0);
+      expect(which(DIST())).toBe("dddd444");
+      expect(which(KEPT())).toBe("cccc333");
+      expect(existsSync(FILE())).toBe(true);
+      expect(probe()).toBe(0);
+    });
+
+    it("a running deploy and a running --rollback hold the lock until they end", () => {
+      twoDeploys();
+      let r = runWith(PROBES, "cccc333");
+      expect(r.status, r.out).toBe(0);
+      expect(during()).toBe("3");
+      expect(probe()).toBe(0);
+      rmSync(join(stub, "lock-during"));
+      r = rollbackWith(PROBES);
+      expect(r.status, r.out).toBe(0);
+      expect(which(DIST())).toBe(B);
+      expect(during()).toBe("3");
+      expect(probe()).toBe(0);
+    });
+
+    it("a lock file that cannot be opened refuses (fail closed) and does nothing", () => {
+      twoDeploys();
+      const before = builds();
+      env.DEPLOY_SINGLE_RUN_FILE = join(repo, "..", "no-such-folder", "single-run.lock");
+      nothingDone(run("cccc333"), before, `REFUSED — the single-run check could not be made: ${FILE()} could not be opened; nothing was changed.`);
+      expect(existsSync(join(repo, "..", "no-such-folder"))).toBe(false);
+    });
+
+    it("a flock that fails otherwise refuses (fail closed) and does nothing", () => {
+      twoDeploys();
+      const before = builds();
+      write(join(stub, "bin/flock-fails"), '#!/bin/bash\necho "flock $*" >> "$STUB/calls"\nexit 1\n', 0o755);
+      env.FLOCK = join(stub, "bin/flock-fails");
+      const r = rollback();
+      nothingDone(r, before, `REFUSED — the single-run check could not be made: ${env.FLOCK} on ${FILE()} exited 1; nothing was changed.`);
+      expect(calls()).toHaveLength(1);
+      expect(calls()[0]).toMatch(/^flock -n -E 3 \d+$/);
+    });
   });
 
   it("the kept folder is ignored by git and outside every path the build, the tests and the dirty check read", () => {

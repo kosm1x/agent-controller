@@ -135,8 +135,18 @@ deploy_run_snapshot_helper() {
 }
 `;
 
+// Far above the slowest real run (a few seconds): a run that waits on something (a blocking lock, a
+// stdin read) is ended here and fails its case, instead of hanging the whole file, which the test
+// timeout cannot interrupt during a synchronous call. The only place a test's process is ended.
+const DRIVE_LIMIT_MS = 60_000;
+
 export function drive(body: string, args: string[] = []): { status: number | null; out: string } {
-  const r = spawnSync("bash", ["-c", PRELUDE + body, "driver", ...args], { cwd: repo, env, encoding: "utf8" });
+  const r = spawnSync("bash", ["-c", PRELUDE + body, "driver", ...args], { cwd: repo, env, encoding: "utf8", timeout: DRIVE_LIMIT_MS });
+  if (r.error) {
+    const why =
+      (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? `did not finish within ${DRIVE_LIMIT_MS / 1000} s and was ended` : "could not be run";
+    throw new Error(`the bash run ${why} (${r.error.message}); its output:\n${r.stdout ?? ""}${r.stderr ?? ""}`);
+  }
   return { status: r.status, out: r.stdout + r.stderr };
 }
 
@@ -215,6 +225,9 @@ beforeEach(() => {
     GIT: "git",
     NODE: process.execPath,
     PROC_ROOT: join(root, "proc"),
+    // The real flock program, on a file inside this case's folder only.
+    FLOCK: "flock",
+    DEPLOY_SINGLE_RUN_FILE: join(root, "single-run.lock"),
     DEPLOY_POLL_SECS: "0.02",
     // Every wait polls at least once, so 0 is a single poll; the cases that
     // need a longer wait set it themselves.

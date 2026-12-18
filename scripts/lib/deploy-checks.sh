@@ -27,8 +27,11 @@ require_operator_context || return 2 2>/dev/null || exit 2
 # - Every attempt leaves one provenance line (tag mc-deploy) in the system log,
 #   so a refused, blocked or failed deploy stays answerable afterwards.
 # - The build in dist/ before a deploy is kept (one copy, dist-kept/kept) when
-#   the deploy that made it ended OK or WARNING; --rollback exchanges dist/ and
-#   the kept copy in one system call, after every one of its refusals.
+#   its record says the deploy that made it ended OK or WARNING, and at the
+#   first deploy with this layout, which keeps the live build without a record.
+#   A build made by hand over dist/ keeps the record an older deploy left there,
+#   so it is kept too, under that record's lockfile. --rollback exchanges
+#   dist/ and the kept copy in one system call, after every one of its refusals.
 # - Journal lines can carry message text: only counts are printed, never lines.
 # - Liveness is read from /proc; nothing here sends a signal.
 #
@@ -40,8 +43,10 @@ _DEPLOY_LIB_DIR="$(dirname "${BASH_SOURCE[0]}")"
 source "$_DEPLOY_LIB_DIR/code-paths.sh"
 
 : "${SYSTEMCTL:=systemctl}" "${JOURNALCTL:=journalctl}" "${CURL:=curl}"
-: "${SQLITE3:=sqlite3}" "${LOGGER:=logger}" "${GIT:=git}" "${NODE:=node}" "${PYTHON3:=python3}"
+: "${SQLITE3:=sqlite3}" "${LOGGER:=logger}" "${GIT:=git}" "${NODE:=node}" "${PYTHON3:=python3}" "${FLOCK:=flock}"
 : "${PROC_ROOT:=/proc}"
+# deploy_single_run's file: a root-only memory folder, emptied at boot, outside dist/ and dist-kept/.
+: "${DEPLOY_SINGLE_RUN_FILE:=/run/mission-control-deploy.lock}"
 : "${DEPLOY_SERVICE:=mission-control}"
 : "${DEPLOY_DB:=data/mc.db}"
 # scripts/backup-db.sh writes <repo>/backups/mc-<local date>.db.
@@ -143,6 +148,31 @@ deploy_check_dirty() {
   if [[ "$n" -gt 10 ]]; then _deploy_say "    … and $((n - 10)) more"; fi
   if [[ "${DEPLOY_ALLOW_DIRTY:-no}" == "yes" ]]; then return 0; fi
   _deploy_say "Commit them first, or pass --allow-dirty to deploy the working tree as it is."
+  return 1
+}
+
+# ---------------------------------------------------------------- single run
+
+# One deploy or --rollback at a time: two runs would move and delete the same
+# folders of dist-kept/. The file is opened on a descriptor of this shell and
+# locked without waiting; the kernel releases the lock when this process ends
+# (no trap, no cleanup, nothing to go stale). Any outcome but a lock refuses.
+# The commands started here inherit the descriptor; none outlives the deploy,
+# as neither this file nor its scripts background anything (systemd starts the service).
+deploy_single_run() {
+  local f="$DEPLOY_SINGLE_RUN_FILE" fd rc
+  if ! { exec {fd}>>"$f"; } 2>/dev/null; then
+    _deploy_say "REFUSED — the single-run check could not be made: $f could not be opened; nothing was changed."
+    return 1
+  fi
+  "$FLOCK" -n -E 3 "$fd"
+  rc=$?
+  [[ "$rc" -eq 0 ]] && return 0
+  if [[ "$rc" -eq 3 ]]; then
+    _deploy_say "REFUSED — another deploy or switch back is running ($f); nothing was changed. Wait for it to end and read its result before running this command again."
+  else
+    _deploy_say "REFUSED — the single-run check could not be made: $FLOCK on $f exited $rc; nothing was changed."
+  fi
   return 1
 }
 
@@ -421,7 +451,8 @@ deploy_image_gate() {
 # service, the compiler, the test runner nor build-info.sh reads or writes:
 #   dist-kept/kept/         the kept build, a whole build folder like dist/
 #   dist-kept/.incoming.N/  the keep step's copy before its exchange, then the
-#                           kept build it replaced: always safe to delete
+#                           kept build it replaced: safe to delete, as only one
+#                           deploy or --rollback runs at a time (deploy_single_run)
 #   dist-kept/first-keep-done  empty; written once the keep step has completed
 #                           its decision (never removed): until then a deploy is
 #                           the first with this code and keeps dist/ without a record
@@ -937,6 +968,7 @@ deploy_run() {
   DEPLOY_COMMIT=$("$GIT" rev-parse --short HEAD 2>/dev/null) || DEPLOY_COMMIT="unknown"
   DEPLOY_DIRTY=""; DEPLOY_OLD_PID=""; DEPLOY_NEW_PID=""
   deploy_parse_args "$@" || { _deploy_end REFUSED args 2; return; }
+  deploy_single_run || { _deploy_end REFUSED single-run 1; return; }
   if [[ "$DEPLOY_ROLLBACK" == "yes" ]]; then deploy_rollback; return; fi
   deploy_check_dirty || { _deploy_end REFUSED dirty-tree 1; return; }
   deploy_check_host_deps || { _deploy_end REFUSED host-deps 1; return; }

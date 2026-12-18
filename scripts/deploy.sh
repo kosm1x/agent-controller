@@ -19,11 +19,11 @@ cd /root/claude/mission-control
 source scripts/lib/operator-gate.sh
 require_operator_context
 
-# The real commands and window lengths, set here so a stray environment value
+# The real commands, window lengths and single-run file, set here so a stray environment value
 # cannot swap a command or shorten a check. The tests source the lib directly
 # with stubs; MC_DEPLOY_TIMEOUT_SECS and MC_SKIP_MIGRATION_GATE stay the only knobs.
-SYSTEMCTL=systemctl JOURNALCTL=journalctl CURL=curl SQLITE3=sqlite3 LOGGER=logger GIT=git NODE=node PYTHON3=python3
-PROC_ROOT=/proc DEPLOY_SERVICE=mission-control DEPLOY_DB=data/mc.db DEPLOY_BACKUP_DIR=backups
+SYSTEMCTL=systemctl JOURNALCTL=journalctl CURL=curl SQLITE3=sqlite3 LOGGER=logger GIT=git NODE=node PYTHON3=python3 FLOCK=flock
+PROC_ROOT=/proc DEPLOY_SERVICE=mission-control DEPLOY_DB=data/mc.db DEPLOY_BACKUP_DIR=backups DEPLOY_SINGLE_RUN_FILE=/run/mission-control-deploy.lock
 DEPLOY_HEALTH_URL=http://127.0.0.1:8080/health DEPLOY_STABLE_SECS=15 DEPLOY_HEALTH_WAIT_SECS=60 DEPLOY_POLL_SECS=2
 
 # shellcheck source=scripts/lib/deploy-checks.sh
