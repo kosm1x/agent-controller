@@ -61,8 +61,8 @@ type Counts = Record<Count, number>;
  * When a commit lowers a json number, it lowers the matching ceiling to the same value in the same commit.
  */
 const CEILING: Counts = {
-  functionsOver100: 211,
-  functionsOver200: 44,
+  functionsOver100: 209,
+  functionsOver200: 40,
   functionsOver500: 4,
   consoleCalls: 898,
   envReadsOutsideConfig: 202,

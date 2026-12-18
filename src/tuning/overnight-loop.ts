@@ -40,7 +40,7 @@ import { toolRegistry } from "../tools/registry.js";
 import { serializeSandbox } from "./variant-store.js";
 import { getDatabase } from "../db/index.js";
 import { EXPERIMENT_TIMEOUT_MS } from "../config/constants.js";
-import { runGates, loadGateConfigFromEnv } from "./gates.js";
+import { runGates, loadGateConfigFromEnv, type GateResult } from "./gates.js";
 import { classifyFailureSource } from "./failure-classifier.js";
 import { computeConfidenceProxy } from "./confidence.js";
 import { errMsg } from "../lib/err-msg.js";
@@ -319,14 +319,8 @@ export function validateMutation(
 // Main loop
 // ---------------------------------------------------------------------------
 
-export async function runOvernightTuning(
-  config: Partial<TuningConfig> = {},
-): Promise<TuneRun> {
-  const cfg = { ...DEFAULT_CONFIG, ...config };
-  const startMs = Date.now();
-  const runId = `tune-${Date.now()}`;
-  const cost = new CostTracker(cfg.maxCostUsd);
-
+/** Log the run's start and insert its run record in the running state. */
+function startRunRecord(runId: string, cfg: TuningConfig): TuneRun {
   console.log(`\n[tuning] Starting overnight run ${runId}`);
   console.log(
     `[tuning] Config: ${cfg.maxExperiments} max experiments, $${cfg.maxCostUsd} budget, ${cfg.surfaces.join("+")}`,
@@ -346,8 +340,16 @@ export async function runOvernightTuning(
     completed_at: null,
   };
   insertRun(run);
+  return run;
+}
 
-  // --- Step 1: Baseline evaluation ---
+/** Run the baseline evaluation and store it as the run's baseline and best score. */
+async function runBaseline(
+  runId: string,
+  run: TuneRun,
+  cfg: TuningConfig,
+  cost: CostTracker,
+): Promise<EvalResult> {
   console.log("[tuning] Running baseline evaluation...");
   const baseline = await runEvaluation({}, undefined, cfg.evalInferFn);
   cost.recordEvaluation(baseline.totalTokens, baseline.estimatedCostUsd);
@@ -361,6 +363,358 @@ export async function runOvernightTuning(
   });
 
   console.log(`[tuning] Baseline: ${baseline.compositeScore.toFixed(1)} / 100`);
+  return baseline;
+}
+
+/** Ask the meta-agent for the next mutation, with recent history as context. */
+async function proposeNextMutation(
+  bestScore: number,
+  baseline: EvalResult,
+  cfg: TuningConfig,
+  cost: CostTracker,
+): Promise<{ mutation: Mutation | null }> {
+  // Get recent experiment history for context
+  const history = getRecentExperiments(20);
+
+  // Ask meta-agent for a mutation
+  const ctx: MetaAgentContext = {
+    compositeScore: bestScore,
+    worstCases: baseline.perCase.filter((c) => c.score < 1.0),
+    experimentHistory: history,
+    surfaces: cfg.surfaces,
+  };
+
+  const { mutation, tokensUsed: metaTokens } = await proposeMutation(
+    ctx,
+    cfg.metaInferFn,
+  );
+  cost.recordMetaAgent(metaTokens);
+  return { mutation };
+}
+
+/** The values every experiment record of one loop iteration shares. */
+interface ExperimentRef {
+  runId: string;
+  i: number;
+  mutation: Mutation;
+  originalValue: string;
+}
+
+/** Log and record an experiment the mutation gates rejected. */
+function recordGateRejection(
+  exp: ExperimentRef,
+  bestScore: number,
+  gateResult: GateResult,
+): void {
+  const { runId, i, mutation, originalValue } = exp;
+  console.log(
+    `[tuning] ✗ GATE-${gateResult.failedGate?.toUpperCase()}: ${gateResult.reason}`,
+  );
+  const expId = `${runId}-exp-${i}`;
+  insertExperiment({
+    experiment_id: expId,
+    run_id: runId,
+    surface: mutation.surface,
+    target: mutation.target,
+    mutation_type: "rejected",
+    hypothesis: mutation.hypothesis,
+    original_value: originalValue,
+    mutated_value: mutation.mutated_value,
+    baseline_score: bestScore,
+    mutated_score: bestScore,
+    status: "rejected",
+    failure_source: classifyFailureSource({
+      status: "rejected",
+      mutation,
+    }),
+  });
+}
+
+/** Run the free scope and classification checks and merge them into the baseline. */
+async function runStagedEval(
+  sandbox: SandboxConfig,
+  baseline: EvalResult,
+  cfg: TuningConfig,
+): Promise<{ cheapCases: CaseScore[]; cheapMerged: EvalResult }> {
+  const cheapScope = await runEvaluation(
+    sandbox,
+    { category: "scope_accuracy" },
+    cfg.evalInferFn,
+  );
+  const cheapClass = await runEvaluation(
+    sandbox,
+    { category: "classification" },
+    cfg.evalInferFn,
+  );
+  const cheapCases = [...cheapScope.perCase, ...cheapClass.perCase];
+  const cheapMerged = mergeResults(baseline, {
+    ...cheapScope,
+    perCase: cheapCases,
+  });
+  return { cheapCases, cheapMerged };
+}
+
+/** Log and record an experiment the staged gate stopped before the full evaluation. */
+function recordStagedRejection(
+  exp: ExperimentRef,
+  bestScore: number,
+  cheapMerged: EvalResult,
+  cheapCases: CaseScore[],
+): void {
+  const { runId, i, mutation, originalValue } = exp;
+  console.log(
+    `[tuning] ✗ STAGED GATE: cheap eval ${cheapMerged.compositeScore.toFixed(1)} < ${(bestScore - 1.0).toFixed(1)} — skipping expensive eval`,
+  );
+  const expId = `${runId}-exp-${i}`;
+  const stagedConfidence = computeConfidenceProxy(cheapCases);
+  insertExperiment({
+    experiment_id: expId,
+    run_id: runId,
+    surface: mutation.surface,
+    target: mutation.target,
+    mutation_type: mutation.mutation_type,
+    original_value: originalValue,
+    mutated_value: mutation.mutated_value,
+    hypothesis: mutation.hypothesis,
+    baseline_score: bestScore,
+    mutated_score: cheapMerged.compositeScore,
+    status: "regressed",
+    failure_source: classifyFailureSource({
+      status: "regressed",
+      mutation,
+      perCase: cheapCases,
+    }),
+    confidence_avg: stagedConfidence,
+  });
+}
+
+/** Re-evaluate the affected cases under the sandbox, failing after the per-experiment timeout. */
+async function runTargetedEval(
+  sandbox: SandboxConfig,
+  affectedCaseIds: string[],
+  cfg: TuningConfig,
+): Promise<EvalResult> {
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  const targeted = await Promise.race([
+    runEvaluation(sandbox, { caseIds: affectedCaseIds }, cfg.evalInferFn),
+    new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `Experiment timeout (${EXPERIMENT_TIMEOUT_MS / 60_000}min)`,
+            ),
+          ),
+        EXPERIMENT_TIMEOUT_MS,
+      );
+    }),
+  ]);
+  // Clear timer on success (prevent dangling timers)
+  if (timeoutHandle) clearTimeout(timeoutHandle);
+  return targeted;
+}
+
+/** Log and record an experiment whose targeted evaluation failed or timed out. */
+function recordEvaluationError(
+  exp: ExperimentRef,
+  bestScore: number,
+  err: unknown,
+): void {
+  const { runId, i, mutation, originalValue } = exp;
+  console.error(`[tuning] Evaluation error: ${err}`);
+  const expId = `${runId}-exp-${i}`;
+  insertExperiment({
+    experiment_id: expId,
+    run_id: runId,
+    surface: mutation.surface,
+    target: mutation.target,
+    mutation_type: mutation.mutation_type,
+    original_value: originalValue,
+    mutated_value: mutation.mutated_value,
+    hypothesis: mutation.hypothesis,
+    baseline_score: bestScore,
+    mutated_score: null,
+    status: "error",
+    failure_source: classifyFailureSource({
+      status: "error",
+      mutation,
+      errorMessage: errMsg(err),
+    }),
+  });
+}
+
+/** Score the targeted result against the best so far, decide keep/discard and record the experiment. */
+function judgeAndRecordExperiment(
+  exp: ExperimentRef,
+  cfg: TuningConfig,
+  baseline: EvalResult,
+  bestResult: EvalResult,
+  bestScore: number,
+  targeted: EvalResult,
+) {
+  const { runId, i, mutation, originalValue } = exp;
+  // Merge targeted results into baseline to get full composite
+  const merged = mergeResults(baseline, targeted);
+  const newScore = merged.compositeScore;
+  const delta = newScore - bestScore;
+
+  // Regression detection (Dash pattern): block mutation if any previously-passing
+  // case now fails, even if composite improved. A mutation that improves 3 cases
+  // but breaks 1 is still unacceptable — the broken case will cause user-visible issues.
+  const regressions = detectPerCaseRegressions(bestResult, merged);
+
+  // Record experiment
+  const expId = `${runId}-exp-${i}`;
+  const hasRegressions = regressions.length > 0;
+  const passed = delta >= cfg.minDeltaToKeep && !hasRegressions;
+  const status = hasRegressions
+    ? "regressed"
+    : passed
+      ? "passed"
+      : "regressed";
+
+  const confidence = computeConfidenceProxy(targeted.perCase);
+  insertExperiment({
+    experiment_id: expId,
+    run_id: runId,
+    surface: mutation.surface,
+    target: mutation.target,
+    mutation_type: mutation.mutation_type,
+    original_value: originalValue,
+    mutated_value: mutation.mutated_value,
+    hypothesis: mutation.hypothesis,
+    baseline_score: bestScore,
+    mutated_score: newScore,
+    status,
+    failure_source:
+      status === "passed"
+        ? null
+        : classifyFailureSource({
+            status,
+            mutation,
+            perCase: targeted.perCase,
+          }),
+    confidence_avg: confidence,
+  });
+  return { merged, newScore, delta, regressions, hasRegressions, passed };
+}
+
+/** The run's final totals, shared by the steps after the experiment loop. */
+interface RunTotals {
+  runId: string;
+  bestScore: number;
+  experimentsRun: number;
+  experimentsWon: number;
+  cost: CostTracker;
+}
+
+/** Archive the best sandbox as a variant and update the run record in one transaction. */
+function persistWinningVariant(
+  totals: RunTotals,
+  bestSandbox: SandboxConfig,
+): void {
+  const { runId, bestScore, experimentsRun, experimentsWon, cost } = totals;
+  const variantId = `var-${runId}`;
+  const db = getDatabase();
+  db.transaction(() => {
+    insertVariant({
+      variant_id: variantId,
+      parent_id: null,
+      run_id: runId,
+      generation: 0,
+      config_json: serializeSandbox(bestSandbox),
+      composite_score: bestScore,
+      subscores_json: null,
+      valid: true,
+      activated_at: null,
+      created_at: new Date().toISOString(),
+      code_fingerprint: scopeFingerprint(
+        overriddenGroups(bestSandbox.scopePatternOverrides),
+      ),
+    });
+    updateRun(runId, {
+      best_score: bestScore,
+      experiments_run: experimentsRun,
+      experiments_won: experimentsWon,
+      total_cost_usd: cost.getTotalCost(),
+    });
+  })();
+  console.log(
+    `[tuning] Persisted variant ${variantId} (score ${bestScore.toFixed(1)})`,
+  );
+}
+
+/** Generate the run's report and store it with the final totals on the run record. */
+function storeRunReport(run: TuneRun, totals: RunTotals): string {
+  const { runId, bestScore, experimentsRun, experimentsWon, cost } = totals;
+  const experiments = getExperimentsByRun(runId);
+  const report = generateReport(
+    {
+      ...run,
+      best_score: bestScore,
+      experiments_run: experimentsRun,
+      experiments_won: experimentsWon,
+      total_cost_usd: cost.getTotalCost(),
+    },
+    experiments,
+  );
+
+  updateRun(runId, {
+    status: run.status,
+    best_score: bestScore,
+    experiments_run: experimentsRun,
+    experiments_won: experimentsWon,
+    total_cost_usd: cost.getTotalCost(),
+    report,
+    completed_at: new Date().toISOString(),
+  });
+  return report;
+}
+
+/** Log the run summary and build the finished run returned to the caller. */
+function summarizeRun(
+  run: TuneRun,
+  baseline: EvalResult,
+  report: string,
+  totals: RunTotals,
+): TuneRun {
+  const { runId, bestScore, experimentsRun, experimentsWon, cost } = totals;
+  console.log(
+    `\n[tuning] Run complete: ${baseline.compositeScore.toFixed(1)} → ${bestScore.toFixed(1)}`,
+  );
+  console.log(
+    `[tuning] ${experimentsRun} experiments, ${experimentsWon} wins, $${cost.getTotalCost().toFixed(2)} spent`,
+  );
+  console.log(
+    `[tuning] Report stored in tune_runs.report for run_id: ${runId}`,
+  );
+
+  return {
+    run_id: runId,
+    status: run.status,
+    baseline_score: baseline.compositeScore,
+    best_score: bestScore,
+    experiments_run: experimentsRun,
+    experiments_won: experimentsWon,
+    total_cost_usd: cost.getTotalCost(),
+    report,
+    started_at: run.started_at,
+    completed_at: new Date().toISOString(),
+  };
+}
+
+export async function runOvernightTuning(
+  config: Partial<TuningConfig> = {},
+): Promise<TuneRun> {
+  const cfg = { ...DEFAULT_CONFIG, ...config };
+  const startMs = Date.now();
+  const runId = `tune-${Date.now()}`;
+  const cost = new CostTracker(cfg.maxCostUsd);
+
+  const run = startRunRecord(runId, cfg);
+
+  // --- Step 1: Baseline evaluation ---
+  const baseline = await runBaseline(runId, run, cfg, cost);
 
   // --- Step 2: Experiment loop ---
   let bestScore = baseline.compositeScore;
@@ -392,22 +746,12 @@ export async function runOvernightTuning(
 
     console.log(`\n[tuning] === Experiment ${i + 1}/${cfg.maxExperiments} ===`);
 
-    // Get recent experiment history for context
-    const history = getRecentExperiments(20);
-
-    // Ask meta-agent for a mutation
-    const ctx: MetaAgentContext = {
-      compositeScore: bestScore,
-      worstCases: baseline.perCase.filter((c) => c.score < 1.0),
-      experimentHistory: history,
-      surfaces: cfg.surfaces,
-    };
-
-    const { mutation, tokensUsed: metaTokens } = await proposeMutation(
-      ctx,
-      cfg.metaInferFn,
+    const { mutation } = await proposeNextMutation(
+      bestScore,
+      baseline,
+      cfg,
+      cost,
     );
-    cost.recordMetaAgent(metaTokens);
 
     if (!mutation) {
       console.warn(
@@ -423,6 +767,7 @@ export async function runOvernightTuning(
 
     // Get current value for recording
     const originalValue = getCurrentValue(mutation);
+    const exp: ExperimentRef = { runId, i, mutation, originalValue };
 
     // Identify affected cases for targeted re-eval
     const affectedCaseIds = identifyAffectedCases(mutation, baseline.perCase);
@@ -435,27 +780,7 @@ export async function runOvernightTuning(
       loadGateConfigFromEnv(),
     );
     if (!gateResult.passed) {
-      console.log(
-        `[tuning] ✗ GATE-${gateResult.failedGate?.toUpperCase()}: ${gateResult.reason}`,
-      );
-      const expId = `${runId}-exp-${i}`;
-      insertExperiment({
-        experiment_id: expId,
-        run_id: runId,
-        surface: mutation.surface,
-        target: mutation.target,
-        mutation_type: "rejected",
-        hypothesis: mutation.hypothesis,
-        original_value: originalValue,
-        mutated_value: mutation.mutated_value,
-        baseline_score: bestScore,
-        mutated_score: bestScore,
-        status: "rejected",
-        failure_source: classifyFailureSource({
-          status: "rejected",
-          mutation,
-        }),
-      });
+      recordGateRejection(exp, bestScore, gateResult);
       experimentsRun++;
       consecutiveRegressions++;
       continue;
@@ -470,46 +795,13 @@ export async function runOvernightTuning(
     // Staged eval gate: run free scope+classification checks first
     if (cfg.stagedGate) {
       try {
-        const cheapScope = await runEvaluation(
+        const { cheapCases, cheapMerged } = await runStagedEval(
           sandbox,
-          { category: "scope_accuracy" },
-          cfg.evalInferFn,
+          baseline,
+          cfg,
         );
-        const cheapClass = await runEvaluation(
-          sandbox,
-          { category: "classification" },
-          cfg.evalInferFn,
-        );
-        const cheapCases = [...cheapScope.perCase, ...cheapClass.perCase];
-        const cheapMerged = mergeResults(baseline, {
-          ...cheapScope,
-          perCase: cheapCases,
-        });
         if (cheapMerged.compositeScore < bestScore - 1.0) {
-          console.log(
-            `[tuning] ✗ STAGED GATE: cheap eval ${cheapMerged.compositeScore.toFixed(1)} < ${(bestScore - 1.0).toFixed(1)} — skipping expensive eval`,
-          );
-          const expId = `${runId}-exp-${i}`;
-          const stagedConfidence = computeConfidenceProxy(cheapCases);
-          insertExperiment({
-            experiment_id: expId,
-            run_id: runId,
-            surface: mutation.surface,
-            target: mutation.target,
-            mutation_type: mutation.mutation_type,
-            original_value: originalValue,
-            mutated_value: mutation.mutated_value,
-            hypothesis: mutation.hypothesis,
-            baseline_score: bestScore,
-            mutated_score: cheapMerged.compositeScore,
-            status: "regressed",
-            failure_source: classifyFailureSource({
-              status: "regressed",
-              mutation,
-              perCase: cheapCases,
-            }),
-            confidence_avg: stagedConfidence,
-          });
+          recordStagedRejection(exp, bestScore, cheapMerged, cheapCases);
           experimentsRun++;
           consecutiveRegressions++;
           continue;
@@ -522,44 +814,9 @@ export async function runOvernightTuning(
     // Run targeted evaluation with per-experiment timeout
     let targeted: EvalResult;
     try {
-      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-      targeted = await Promise.race([
-        runEvaluation(sandbox, { caseIds: affectedCaseIds }, cfg.evalInferFn),
-        new Promise<never>((_, reject) => {
-          timeoutHandle = setTimeout(
-            () =>
-              reject(
-                new Error(
-                  `Experiment timeout (${EXPERIMENT_TIMEOUT_MS / 60_000}min)`,
-                ),
-              ),
-            EXPERIMENT_TIMEOUT_MS,
-          );
-        }),
-      ]);
-      // Clear timer on success (prevent dangling timers)
-      if (timeoutHandle) clearTimeout(timeoutHandle);
+      targeted = await runTargetedEval(sandbox, affectedCaseIds, cfg);
     } catch (err) {
-      console.error(`[tuning] Evaluation error: ${err}`);
-      const expId = `${runId}-exp-${i}`;
-      insertExperiment({
-        experiment_id: expId,
-        run_id: runId,
-        surface: mutation.surface,
-        target: mutation.target,
-        mutation_type: mutation.mutation_type,
-        original_value: originalValue,
-        mutated_value: mutation.mutated_value,
-        hypothesis: mutation.hypothesis,
-        baseline_score: bestScore,
-        mutated_score: null,
-        status: "error",
-        failure_source: classifyFailureSource({
-          status: "error",
-          mutation,
-          errorMessage: errMsg(err),
-        }),
-      });
+      recordEvaluationError(exp, bestScore, err);
       experimentsRun++;
       consecutiveRegressions++;
       continue;
@@ -567,49 +824,15 @@ export async function runOvernightTuning(
 
     cost.recordEvaluation(targeted.totalTokens, targeted.estimatedCostUsd);
 
-    // Merge targeted results into baseline to get full composite
-    const merged = mergeResults(baseline, targeted);
-    const newScore = merged.compositeScore;
-    const delta = newScore - bestScore;
-
-    // Regression detection (Dash pattern): block mutation if any previously-passing
-    // case now fails, even if composite improved. A mutation that improves 3 cases
-    // but breaks 1 is still unacceptable — the broken case will cause user-visible issues.
-    const regressions = detectPerCaseRegressions(bestResult, merged);
-
-    // Record experiment
-    const expId = `${runId}-exp-${i}`;
-    const hasRegressions = regressions.length > 0;
-    const passed = delta >= cfg.minDeltaToKeep && !hasRegressions;
-    const status = hasRegressions
-      ? "regressed"
-      : passed
-        ? "passed"
-        : "regressed";
-
-    const confidence = computeConfidenceProxy(targeted.perCase);
-    insertExperiment({
-      experiment_id: expId,
-      run_id: runId,
-      surface: mutation.surface,
-      target: mutation.target,
-      mutation_type: mutation.mutation_type,
-      original_value: originalValue,
-      mutated_value: mutation.mutated_value,
-      hypothesis: mutation.hypothesis,
-      baseline_score: bestScore,
-      mutated_score: newScore,
-      status,
-      failure_source:
-        status === "passed"
-          ? null
-          : classifyFailureSource({
-              status,
-              mutation,
-              perCase: targeted.perCase,
-            }),
-      confidence_avg: confidence,
-    });
+    const { merged, newScore, delta, regressions, hasRegressions, passed } =
+      judgeAndRecordExperiment(
+        exp,
+        cfg,
+        baseline,
+        bestResult,
+        bestScore,
+        targeted,
+      );
 
     experimentsRun++;
 
@@ -643,83 +866,23 @@ export async function runOvernightTuning(
     });
   }
 
+  const totals: RunTotals = {
+    runId,
+    bestScore,
+    experimentsRun,
+    experimentsWon,
+    cost,
+  };
+
   // --- Step 2b: Persist winning variant to archive (transaction-safe) ---
   if (experimentsWon > 0) {
-    const variantId = `var-${runId}`;
-    const db = getDatabase();
-    db.transaction(() => {
-      insertVariant({
-        variant_id: variantId,
-        parent_id: null,
-        run_id: runId,
-        generation: 0,
-        config_json: serializeSandbox(bestSandbox),
-        composite_score: bestScore,
-        subscores_json: null,
-        valid: true,
-        activated_at: null,
-        created_at: new Date().toISOString(),
-        code_fingerprint: scopeFingerprint(
-          overriddenGroups(bestSandbox.scopePatternOverrides),
-        ),
-      });
-      updateRun(runId, {
-        best_score: bestScore,
-        experiments_run: experimentsRun,
-        experiments_won: experimentsWon,
-        total_cost_usd: cost.getTotalCost(),
-      });
-    })();
-    console.log(
-      `[tuning] Persisted variant ${variantId} (score ${bestScore.toFixed(1)})`,
-    );
+    persistWinningVariant(totals, bestSandbox);
   }
 
   // --- Step 3: Generate report ---
   if (run.status === "running") run.status = "completed";
 
-  const experiments = getExperimentsByRun(runId);
-  const report = generateReport(
-    {
-      ...run,
-      best_score: bestScore,
-      experiments_run: experimentsRun,
-      experiments_won: experimentsWon,
-      total_cost_usd: cost.getTotalCost(),
-    },
-    experiments,
-  );
+  const report = storeRunReport(run, totals);
 
-  updateRun(runId, {
-    status: run.status,
-    best_score: bestScore,
-    experiments_run: experimentsRun,
-    experiments_won: experimentsWon,
-    total_cost_usd: cost.getTotalCost(),
-    report,
-    completed_at: new Date().toISOString(),
-  });
-
-  console.log(
-    `\n[tuning] Run complete: ${baseline.compositeScore.toFixed(1)} → ${bestScore.toFixed(1)}`,
-  );
-  console.log(
-    `[tuning] ${experimentsRun} experiments, ${experimentsWon} wins, $${cost.getTotalCost().toFixed(2)} spent`,
-  );
-  console.log(
-    `[tuning] Report stored in tune_runs.report for run_id: ${runId}`,
-  );
-
-  return {
-    run_id: runId,
-    status: run.status,
-    baseline_score: baseline.compositeScore,
-    best_score: bestScore,
-    experiments_run: experimentsRun,
-    experiments_won: experimentsWon,
-    total_cost_usd: cost.getTotalCost(),
-    report,
-    started_at: run.started_at,
-    completed_at: new Date().toISOString(),
-  };
+  return summarizeRun(run, baseline, report, totals);
 }

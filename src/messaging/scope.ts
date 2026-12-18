@@ -1244,6 +1244,211 @@ export interface ScopeOptions {
   hasCrm: boolean;
 }
 
+/** Adds the Google, SEO and NorthStar groups a classifier verdict missed. */
+function addClassifierDomainGroups(
+  activeGroups: Set<string>,
+  currentMessage: string,
+  recentUserMessages: string[],
+): void {
+  // URL-based scope injection — semantic classifier misses these because it
+  // sees "URL" → "browser" instead of recognizing Google Workspace domains.
+  // Covers ALL Google Workspace URL patterns: Docs, Sheets, Slides, Drive, Gmail, Calendar.
+  if (
+    /docs\.google\.com\/(document|spreadsheets|presentation)|drive\.google\.com|mail\.google\.com|calendar\.google\.com/i.test(
+      currentMessage,
+    )
+  ) {
+    activeGroups.add("google");
+  }
+  // Context-aware Google injection: classifier may miss Google intent when the
+  // message is about content ("limpiar", "integrar") not tools. If prior
+  // conversation mentions Google Workspace, inherit the google scope group.
+  if (
+    !activeGroups.has("google") &&
+    recentUserMessages.some((m) =>
+      /gdocs?|gsheets?|google\s*(doc|sheet|drive|calendar)|spreadsheet|document[oa]?\s+de\s+google/i.test(
+        m,
+      ),
+    )
+  ) {
+    activeGroups.add("google");
+  }
+  // Email-send injection (semantic path): a send verb + recipient ADDRESS
+  // carries gmail_send intent even with no email noun. The classifier routed
+  // "Envía esto a user3@example.com. Confirma el envío" to `intel`, so
+  // gmail_send was out of scope → the model confabulated a "don't ask block"
+  // and punted (2026-06-17). Shared EMAIL_SEND_RE with the DEFAULT_SCOPE_PATTERNS
+  // rule (regex-fallback path) so both paths self-heal identically.
+  if (!activeGroups.has("google") && EMAIL_SEND_RE.test(currentMessage)) {
+    activeGroups.add("google");
+  }
+  // v7.3: SEO keyword injection. Classifier may tag as browser/research when
+  // the message mentions "audit", "meta tags", "schema" without recognizing
+  // the SEO domain. Force-add seo group when strong SEO signals present.
+  if (
+    !activeGroups.has("seo") &&
+    /\b(seo|posicionamiento|meta\s*(?:tag|descri)|title\s+tag|schema\s*markup|schema\.org|json[-\s]?ld|serp|pagespeed|core\s+web\s+vitals|lighthouse|ai\s+overview|generative\s+engine|content\s+brief|e-?e-?a-?t|keyword\s+research|rich\s+results?)\b/i.test(
+      currentMessage,
+    )
+  ) {
+    activeGroups.add("seo");
+  }
+  // NorthStar noun injection — classifier may emit `destructive` alone for
+  // "limpia las tareas viejas" (reads "limpia" as cleanup, misses the
+  // NorthStar noun). Without `northstar_read`, the destructive + NorthStar
+  // co-occurrence rule below won't fire and jarvis_file_delete stays
+  // offscope. Mirror the SEO/Google injection pattern to close this gap.
+  if (
+    !activeGroups.has("northstar_read") &&
+    !activeGroups.has("northstar_write") &&
+    !activeGroups.has("northstar_journal") &&
+    /\b(tareas?|tasks?|metas?|goals?|objetivos?|objectives?|visi[oó]n|vision|pendientes?|northstar|north\s*star)\b/i.test(
+      currentMessage,
+    )
+  ) {
+    activeGroups.add("northstar_read");
+  }
+}
+
+/** Adds the coding group a classifier verdict missed on SQL/DENUE/build signals. */
+function addClassifierCodingGroup(
+  activeGroups: Set<string>,
+  currentMessage: string,
+  recentUserMessages: string[],
+): void {
+  // Coding/SQL/DENUE safety net — semantic classifier silently under-classifies
+  // explicit data-query imperatives. 2026-05-06 incident: "verifica y corre un
+  // query en SQL para confirmar la distribución de las tiendas" returned `[]`
+  // from the LLM despite the prompt having a `coding` SQL example, and prior
+  // turn was empty so inheritance didn't recover it. Jarvis spent 90s thrashing
+  // browser/web_read with no way to pass auth headers. Mirror the
+  // google/seo/northstar injection pattern: re-scan the current message for
+  // strong coding signals and force-add the group, even when classifier
+  // returned a non-empty (but wrong) set or returned empty without recoverable
+  // priorScope. Pattern stays narrow — only DB/SQL/DENUE/explicit-tool nouns
+  // and "corre/ejecuta el query" verb phrases — to avoid false-positives on
+  // generic chatter.
+  {
+    // Concrete DB/tool nouns. Excludes the bare word `scoring` because SEO
+    // and ML conversations also use it ("GEO scoring", "agent self-scoring");
+    // run-verb + scoring co-occurrence is handled by the noun-phrase
+    // alternation below, not as a top-level token.
+    // The `jarvis_file_*` arm is anchored without `\b` because `_` is a word
+    // char in JS regex — `\bfile_write\b` cannot match inside the literal
+    // `jarvis_file_write`. 2026-05-07 incident: operator typed
+    // "Usa tus tools de escritura jarvis_file_write" verbatim and the
+    // safety net missed because of this boundary trap. Substring match is
+    // safe here because these are unambiguous tool identifiers.
+    const codingNounRe =
+      /\b(?:sql|psql|querie?s?|database|supabase|postgres|denue|shell_exec|file_write|file_edit|file_delete|docker\s+exec)\b|jarvis_file_(?:read|write|update|delete|move|search|list)/i;
+    const codingVerbRe =
+      /\b(?:ejecuta|corre|c[oó]rre|run|launch|lanza)\w*\s+(?:\S+\s+){0,3}(?:query|queries|consulta|consultas|script|scripts|sql|c[oó]digo|comando|migration|migrations?|stored\s+proc(?:edure)?|scoring)/i;
+    // Journal/editorial authoring → coding. "Journal" (the Williams Radar
+    // Journal) collides with the northstar_journal (diary) group, so the
+    // classifier routes journal commentary to northstar_journal+google and
+    // never coding — leaving Jarvis with KB-write but no real-FS file_write
+    // (2026-06-06, task 5905: he had to be told "activa shell_exec" to force
+    // it). Force-add coding when an authoring verb precedes a journal-specific
+    // noun. Uses the shared JOURNAL_AUTHORING_RE (one source of truth with the
+    // DEFAULT_SCOPE_PATTERNS rule — bare "journal" excluded to avoid granting
+    // coding to personal/gratitude journals, qa-C1).
+    const codingHit = (s: string) =>
+      codingNounRe.test(s) ||
+      codingVerbRe.test(s) ||
+      BUILD_AUTHORING_RE.test(s) ||
+      JOURNAL_AUTHORING_RE.test(s) ||
+      PREVIEW_SITE_RE.test(s);
+    // Topic carryover: a follow-up like "Cómo están distribuidas?" has no
+    // domain signal of its own, but the prior turn was a DENUE query — the
+    // operator is drilling down on the same topic. Scan prior user messages
+    // so this conversational follow-up keeps coding scope. The slice(-4)
+    // window in recentUserMessages already bounds accumulation risk.
+    if (
+      !activeGroups.has("coding") &&
+      (codingHit(currentMessage) ||
+        recentUserMessages.some((m) => codingHit(m)))
+    ) {
+      activeGroups.add("coding");
+    }
+  }
+}
+
+/** Adds the KB-write group a classifier verdict missed on personal-learning phrasing. */
+function addClassifierJarvisWriteGroup(
+  activeGroups: Set<string>,
+  currentMessage: string,
+): void {
+  // jarvis_write safety net — semantic classifier silently misses explicit
+  // KB-write intent on personal-learning vocabulary (operator's natural
+  // phrasing in Spanish: "guarda mi progreso de Algebra", "escribe mi
+  // lección"). 2026-05-07 algebra-progress incident: classifier returned
+  // empty/wrong group, regex fallback only ran on recentUserMessages (not
+  // currentMessage), so jarvis_write never activated and JARVIS_WRITE_TOOLS
+  // stayed offscope. Mirrors the google/seo/coding injection pattern. The
+  // narrow `mi|tu` possessive guards routine status chatter ("actualiza el
+  // progreso del proyecto") from accidentally pulling write tools.
+  if (
+    !activeGroups.has("jarvis_write") &&
+    !activeGroups.has("coding") &&
+    !activeGroups.has("northstar_journal") &&
+    /\b(?:guarda|gu[aá]rda(?:me|lo|la)|anota|registra|agrega|actualiza|crea|escribe|ap[úu]nta|documenta)\w*(?:\s+(?:y|e)\s+(?:guarda|anota|registra|agrega|actualiza|crea|escribe|ap[úu]nta|documenta)\w*)?\s+(?:mis?|tus?)\s+(?:lecci[oó]n(?:es)?|progreso|aprendizaje|avance)/i.test(
+      currentMessage,
+    )
+  ) {
+    activeGroups.add("jarvis_write");
+  }
+}
+
+/** Regex fallback: adds the groups the current message matches, and the prior turns' when it may inherit. */
+function addRegexFallbackGroups(
+  activeGroups: Set<string>,
+  currentMessage: string,
+  recentUserMessages: string[],
+  patterns: ScopePattern[],
+): void {
+  // 1. Check if the CURRENT message triggers any scope groups on its own.
+  const currentGroups = new Set<string>();
+  for (const { pattern, group } of patterns) {
+    if (pattern.test(currentMessage)) {
+      currentGroups.add(group);
+    }
+  }
+  for (const group of currentGroups) {
+    activeGroups.add(group);
+  }
+
+  // 2. Determine if we should inherit scope from prior messages.
+  // Three conditions allow inheritance:
+  //   a) Current message has its own scope signals (merge with prior)
+  //   b) Short message (< 80 chars) — likely a follow-up, not a topic change
+  //   c) Referential/imperative phrase — explicitly refers to prior context
+  const REFERENTIAL_PATTERN =
+    /\b(ejecuta|procede|hazlo|int[eé]ntalo|int[eé]gra(?:lo|la)?|actual[ií]za(?:lo|la)?|agr[eé]ga(?:lo|la)?|s[uú]be(?:lo|la)?|contin[uú]a|adelante|dale|verifica\s*y\s*ejecuta|vuelve?\s*a\s*intentar|reint[eé]ntalo|s[ií]guele|el\s+primer[oa]\s+que|eso\s+que\s+(?:te|me|le)|lo\s+(?:que|de|del)\s+(?:te|me|le)\s+(?:ped|dij|mand|envi|compart)|ese\s+(?:que|mismo)\s+(?:te|me|le)|tu\s+(?:ya\s+)?(?:lo|la)\s+(?:tienes|hiciste)|t[uú]\s+(?:ya\s+)?(?:lo|la)\s+(?:tienes|hiciste))\b/i;
+
+  const trimmed = currentMessage.trim();
+  const isShort = trimmed.length < 80;
+  const hasReferentialPhrase = REFERENTIAL_PATTERN.test(currentMessage);
+  const hasOwnScope = currentGroups.size > 0;
+  // Short conversational messages (greetings, thanks, acknowledgments) should
+  // NOT inherit — they're topic closers, not follow-ups. Only inherit if the
+  // short message contains an actionable word or referential phrase.
+  const isConversational = isShort && CONVERSATIONAL_PATTERN.test(trimmed);
+  const isShortFollowUp = isShort && !isConversational;
+  const shouldInherit =
+    recentUserMessages.length > 0 &&
+    (hasOwnScope || isShortFollowUp || hasReferentialPhrase);
+
+  if (shouldInherit) {
+    const priorText = recentUserMessages.join(" ");
+    for (const { pattern, group } of patterns) {
+      if (pattern.test(priorText)) {
+        activeGroups.add(group);
+      }
+    }
+  }
+  // else: no scope signals and not a short follow-up → core tools only
+}
+
 /**
  * Determine which tools to include based on message content.
  *
@@ -1276,138 +1481,9 @@ export function scopeToolsForMessage(
   // Empty set = classifier said "no groups needed" (greetings). Null/undefined = fallback.
   if (preClassifiedGroups !== undefined && preClassifiedGroups !== null) {
     activeGroups = preClassifiedGroups;
-    // URL-based scope injection — semantic classifier misses these because it
-    // sees "URL" → "browser" instead of recognizing Google Workspace domains.
-    // Covers ALL Google Workspace URL patterns: Docs, Sheets, Slides, Drive, Gmail, Calendar.
-    if (
-      /docs\.google\.com\/(document|spreadsheets|presentation)|drive\.google\.com|mail\.google\.com|calendar\.google\.com/i.test(
-        currentMessage,
-      )
-    ) {
-      activeGroups.add("google");
-    }
-    // Context-aware Google injection: classifier may miss Google intent when the
-    // message is about content ("limpiar", "integrar") not tools. If prior
-    // conversation mentions Google Workspace, inherit the google scope group.
-    if (
-      !activeGroups.has("google") &&
-      recentUserMessages.some((m) =>
-        /gdocs?|gsheets?|google\s*(doc|sheet|drive|calendar)|spreadsheet|document[oa]?\s+de\s+google/i.test(
-          m,
-        ),
-      )
-    ) {
-      activeGroups.add("google");
-    }
-    // Email-send injection (semantic path): a send verb + recipient ADDRESS
-    // carries gmail_send intent even with no email noun. The classifier routed
-    // "Envía esto a user3@example.com. Confirma el envío" to `intel`, so
-    // gmail_send was out of scope → the model confabulated a "don't ask block"
-    // and punted (2026-06-17). Shared EMAIL_SEND_RE with the DEFAULT_SCOPE_PATTERNS
-    // rule (regex-fallback path) so both paths self-heal identically.
-    if (!activeGroups.has("google") && EMAIL_SEND_RE.test(currentMessage)) {
-      activeGroups.add("google");
-    }
-    // v7.3: SEO keyword injection. Classifier may tag as browser/research when
-    // the message mentions "audit", "meta tags", "schema" without recognizing
-    // the SEO domain. Force-add seo group when strong SEO signals present.
-    if (
-      !activeGroups.has("seo") &&
-      /\b(seo|posicionamiento|meta\s*(?:tag|descri)|title\s+tag|schema\s*markup|schema\.org|json[-\s]?ld|serp|pagespeed|core\s+web\s+vitals|lighthouse|ai\s+overview|generative\s+engine|content\s+brief|e-?e-?a-?t|keyword\s+research|rich\s+results?)\b/i.test(
-        currentMessage,
-      )
-    ) {
-      activeGroups.add("seo");
-    }
-    // NorthStar noun injection — classifier may emit `destructive` alone for
-    // "limpia las tareas viejas" (reads "limpia" as cleanup, misses the
-    // NorthStar noun). Without `northstar_read`, the destructive + NorthStar
-    // co-occurrence rule below won't fire and jarvis_file_delete stays
-    // offscope. Mirror the SEO/Google injection pattern to close this gap.
-    if (
-      !activeGroups.has("northstar_read") &&
-      !activeGroups.has("northstar_write") &&
-      !activeGroups.has("northstar_journal") &&
-      /\b(tareas?|tasks?|metas?|goals?|objetivos?|objectives?|visi[oó]n|vision|pendientes?|northstar|north\s*star)\b/i.test(
-        currentMessage,
-      )
-    ) {
-      activeGroups.add("northstar_read");
-    }
-    // Coding/SQL/DENUE safety net — semantic classifier silently under-classifies
-    // explicit data-query imperatives. 2026-05-06 incident: "verifica y corre un
-    // query en SQL para confirmar la distribución de las tiendas" returned `[]`
-    // from the LLM despite the prompt having a `coding` SQL example, and prior
-    // turn was empty so inheritance didn't recover it. Jarvis spent 90s thrashing
-    // browser/web_read with no way to pass auth headers. Mirror the
-    // google/seo/northstar injection pattern: re-scan the current message for
-    // strong coding signals and force-add the group, even when classifier
-    // returned a non-empty (but wrong) set or returned empty without recoverable
-    // priorScope. Pattern stays narrow — only DB/SQL/DENUE/explicit-tool nouns
-    // and "corre/ejecuta el query" verb phrases — to avoid false-positives on
-    // generic chatter.
-    {
-      // Concrete DB/tool nouns. Excludes the bare word `scoring` because SEO
-      // and ML conversations also use it ("GEO scoring", "agent self-scoring");
-      // run-verb + scoring co-occurrence is handled by the noun-phrase
-      // alternation below, not as a top-level token.
-      // The `jarvis_file_*` arm is anchored without `\b` because `_` is a word
-      // char in JS regex — `\bfile_write\b` cannot match inside the literal
-      // `jarvis_file_write`. 2026-05-07 incident: operator typed
-      // "Usa tus tools de escritura jarvis_file_write" verbatim and the
-      // safety net missed because of this boundary trap. Substring match is
-      // safe here because these are unambiguous tool identifiers.
-      const codingNounRe =
-        /\b(?:sql|psql|querie?s?|database|supabase|postgres|denue|shell_exec|file_write|file_edit|file_delete|docker\s+exec)\b|jarvis_file_(?:read|write|update|delete|move|search|list)/i;
-      const codingVerbRe =
-        /\b(?:ejecuta|corre|c[oó]rre|run|launch|lanza)\w*\s+(?:\S+\s+){0,3}(?:query|queries|consulta|consultas|script|scripts|sql|c[oó]digo|comando|migration|migrations?|stored\s+proc(?:edure)?|scoring)/i;
-      // Journal/editorial authoring → coding. "Journal" (the Williams Radar
-      // Journal) collides with the northstar_journal (diary) group, so the
-      // classifier routes journal commentary to northstar_journal+google and
-      // never coding — leaving Jarvis with KB-write but no real-FS file_write
-      // (2026-06-06, task 5905: he had to be told "activa shell_exec" to force
-      // it). Force-add coding when an authoring verb precedes a journal-specific
-      // noun. Uses the shared JOURNAL_AUTHORING_RE (one source of truth with the
-      // DEFAULT_SCOPE_PATTERNS rule — bare "journal" excluded to avoid granting
-      // coding to personal/gratitude journals, qa-C1).
-      const codingHit = (s: string) =>
-        codingNounRe.test(s) ||
-        codingVerbRe.test(s) ||
-        BUILD_AUTHORING_RE.test(s) ||
-        JOURNAL_AUTHORING_RE.test(s) ||
-        PREVIEW_SITE_RE.test(s);
-      // Topic carryover: a follow-up like "Cómo están distribuidas?" has no
-      // domain signal of its own, but the prior turn was a DENUE query — the
-      // operator is drilling down on the same topic. Scan prior user messages
-      // so this conversational follow-up keeps coding scope. The slice(-4)
-      // window in recentUserMessages already bounds accumulation risk.
-      if (
-        !activeGroups.has("coding") &&
-        (codingHit(currentMessage) ||
-          recentUserMessages.some((m) => codingHit(m)))
-      ) {
-        activeGroups.add("coding");
-      }
-    }
-    // jarvis_write safety net — semantic classifier silently misses explicit
-    // KB-write intent on personal-learning vocabulary (operator's natural
-    // phrasing in Spanish: "guarda mi progreso de Algebra", "escribe mi
-    // lección"). 2026-05-07 algebra-progress incident: classifier returned
-    // empty/wrong group, regex fallback only ran on recentUserMessages (not
-    // currentMessage), so jarvis_write never activated and JARVIS_WRITE_TOOLS
-    // stayed offscope. Mirrors the google/seo/coding injection pattern. The
-    // narrow `mi|tu` possessive guards routine status chatter ("actualiza el
-    // progreso del proyecto") from accidentally pulling write tools.
-    if (
-      !activeGroups.has("jarvis_write") &&
-      !activeGroups.has("coding") &&
-      !activeGroups.has("northstar_journal") &&
-      /\b(?:guarda|gu[aá]rda(?:me|lo|la)|anota|registra|agrega|actualiza|crea|escribe|ap[úu]nta|documenta)\w*(?:\s+(?:y|e)\s+(?:guarda|anota|registra|agrega|actualiza|crea|escribe|ap[úu]nta|documenta)\w*)?\s+(?:mis?|tus?)\s+(?:lecci[oó]n(?:es)?|progreso|aprendizaje|avance)/i.test(
-        currentMessage,
-      )
-    ) {
-      activeGroups.add("jarvis_write");
-    }
+    addClassifierDomainGroups(activeGroups, currentMessage, recentUserMessages);
+    addClassifierCodingGroup(activeGroups, currentMessage, recentUserMessages);
+    addClassifierJarvisWriteGroup(activeGroups, currentMessage);
     // General scope inheritance safety net: always scan prior user messages
     // with the full pattern set and merge any matches into the classifier's
     // output. The classifier regularly under-classifies in two modes:
@@ -1431,48 +1507,7 @@ export function scopeToolsForMessage(
     }
   } else {
     activeGroups = new Set<string>();
-
-    // 1. Check if the CURRENT message triggers any scope groups on its own.
-    const currentGroups = new Set<string>();
-    for (const { pattern, group } of patterns) {
-      if (pattern.test(currentMessage)) {
-        currentGroups.add(group);
-      }
-    }
-    for (const group of currentGroups) {
-      activeGroups.add(group);
-    }
-
-    // 2. Determine if we should inherit scope from prior messages.
-    // Three conditions allow inheritance:
-    //   a) Current message has its own scope signals (merge with prior)
-    //   b) Short message (< 80 chars) — likely a follow-up, not a topic change
-    //   c) Referential/imperative phrase — explicitly refers to prior context
-    const REFERENTIAL_PATTERN =
-      /\b(ejecuta|procede|hazlo|int[eé]ntalo|int[eé]gra(?:lo|la)?|actual[ií]za(?:lo|la)?|agr[eé]ga(?:lo|la)?|s[uú]be(?:lo|la)?|contin[uú]a|adelante|dale|verifica\s*y\s*ejecuta|vuelve?\s*a\s*intentar|reint[eé]ntalo|s[ií]guele|el\s+primer[oa]\s+que|eso\s+que\s+(?:te|me|le)|lo\s+(?:que|de|del)\s+(?:te|me|le)\s+(?:ped|dij|mand|envi|compart)|ese\s+(?:que|mismo)\s+(?:te|me|le)|tu\s+(?:ya\s+)?(?:lo|la)\s+(?:tienes|hiciste)|t[uú]\s+(?:ya\s+)?(?:lo|la)\s+(?:tienes|hiciste))\b/i;
-
-    const trimmed = currentMessage.trim();
-    const isShort = trimmed.length < 80;
-    const hasReferentialPhrase = REFERENTIAL_PATTERN.test(currentMessage);
-    const hasOwnScope = currentGroups.size > 0;
-    // Short conversational messages (greetings, thanks, acknowledgments) should
-    // NOT inherit — they're topic closers, not follow-ups. Only inherit if the
-    // short message contains an actionable word or referential phrase.
-    const isConversational = isShort && CONVERSATIONAL_PATTERN.test(trimmed);
-    const isShortFollowUp = isShort && !isConversational;
-    const shouldInherit =
-      recentUserMessages.length > 0 &&
-      (hasOwnScope || isShortFollowUp || hasReferentialPhrase);
-
-    if (shouldInherit) {
-      const priorText = recentUserMessages.join(" ");
-      for (const { pattern, group } of patterns) {
-        if (pattern.test(priorText)) {
-          activeGroups.add(group);
-        }
-      }
-    }
-    // else: no scope signals and not a short follow-up → core tools only
+    addRegexFallbackGroups(activeGroups, currentMessage, recentUserMessages, patterns);
   }
 
   // Destructive intent in a NorthStar context → NorthStar write intent.
@@ -1494,6 +1529,26 @@ export function scopeToolsForMessage(
   // Assemble scoped tool list — start with minimal core
   const tools = [...CORE_TOOLS, ...MISC_TOOLS];
 
+  addAllGroupsForMeta(activeGroups);
+
+  // JARVIS_WRITE_TOOLS — 2026-05-07 promoted to MISC_TOOLS (always-on) per
+  // operator directive. Gating block removed; the `jarvis_write` regex group
+  // still fires for telemetry/inheritance purposes but no longer changes
+  // the tool surface. See JARVIS_WRITE_TOOLS comment for full history.
+  pushAgentGroupTools(tools, activeGroups, currentMessage);
+  pushWorkspaceGroupTools(tools, activeGroups, options);
+  pushDomainGroupTools(tools, activeGroups);
+  tools.push(...projectGroupTools(activeGroups));
+  if (options.hasMemory) {
+    tools.push("memory_store", "memory_reflect");
+  }
+
+  // Deduplicate: multiple scope groups can push the same tool
+  return [...new Set(tools)];
+}
+
+/** Meta (capability/diagnostic question): activates every group so the full tool list is visible. */
+function addAllGroupsForMeta(activeGroups: Set<string>): void {
   // Meta: user asked about capabilities/diagnostics → load ALL groups
   // so the LLM sees every tool and can give an accurate inventory.
   if (activeGroups.has("meta")) {
@@ -1518,11 +1573,14 @@ export function scopeToolsForMessage(
     activeGroups.add("ads");
     activeGroups.add("projects");
   }
+}
 
-  // JARVIS_WRITE_TOOLS — 2026-05-07 promoted to MISC_TOOLS (always-on) per
-  // operator directive. Gating block removed; the `jarvis_write` regex group
-  // still fires for telemetry/inheritance purposes but no longer changes
-  // the tool surface. See JARVIS_WRITE_TOOLS comment for full history.
+/** Appends the specialty, research, intel, video, social and schedule tools; a named X account adds social. */
+function pushAgentGroupTools(
+  tools: string[],
+  activeGroups: Set<string>,
+  currentMessage: string,
+): void {
   if (activeGroups.has("specialty")) {
     tools.push(...SPECIALTY_TOOLS);
     // Niche tools activated by specialty context
@@ -1559,6 +1617,14 @@ export function scopeToolsForMessage(
   if (activeGroups.has("schedule")) {
     tools.push(...SCHEDULE_TOOLS);
   }
+}
+
+/** Appends the google, browser, coding, crm and wordpress tools (google, crm and wordpress only when configured). */
+function pushWorkspaceGroupTools(
+  tools: string[],
+  activeGroups: Set<string>,
+  options: ScopeOptions,
+): void {
   if (activeGroups.has("google") && options.hasGoogle) {
     tools.push(...GOOGLE_TOOLS);
     // A Drive download's most common payload is a document, but a bare Drive
@@ -1588,6 +1654,10 @@ export function scopeToolsForMessage(
     tools.push(...WORDPRESS_TOOLS);
     tools.push("humanize_text"); // Writing quality for blog posts
   }
+}
+
+/** Appends the tools of the domain groups (utility, SEO, ads, finance and trading, graph, xpoz, diagram, chart, teaching, skills). */
+function pushDomainGroupTools(tools: string[], activeGroups: Set<string>): void {
   if (activeGroups.has("utility")) {
     tools.push(...UTILITY_TOOLS);
   }
@@ -1639,13 +1709,6 @@ export function scopeToolsForMessage(
   if (activeGroups.has("skills")) {
     tools.push(...SKILL_DISPATCH_TOOLS);
   }
-  tools.push(...projectGroupTools(activeGroups));
-  if (options.hasMemory) {
-    tools.push("memory_store", "memory_reflect");
-  }
-
-  // Deduplicate: multiple scope groups can push the same tool
-  return [...new Set(tools)];
 }
 
 /**

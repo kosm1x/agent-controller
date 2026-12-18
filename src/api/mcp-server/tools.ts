@@ -104,6 +104,18 @@ function clientErr(toolName: string, reason: string): ToolResult {
 // ---------------------------------------------------------------------------
 
 export function registerJarvisTools(server: McpServer, deps: McpDeps): void {
+  registerStatusTool(server, deps);
+  registerTaskListTool(server, deps);
+  registerTaskDetailTool(server, deps);
+  registerMemoryQueryTool(server, deps);
+  registerScheduleListTool(server, deps);
+  registerRecentEventsTool(server, deps);
+  registerReflectorGapStatsTool(server, deps);
+  registerFeedbackSearchTool(server);
+}
+
+/** Registers jarvis_status: service health and metrics snapshot. */
+function registerStatusTool(server: McpServer, deps: McpDeps): void {
   // -------------------------------------------------------------------------
   // 1. jarvis_status
   // -------------------------------------------------------------------------
@@ -153,7 +165,10 @@ export function registerJarvisTools(server: McpServer, deps: McpDeps): void {
       }
     },
   );
+}
 
+/** Registers jarvis_task_list: recent tasks with status/since/limit filters. */
+function registerTaskListTool(server: McpServer, deps: McpDeps): void {
   // -------------------------------------------------------------------------
   // 2. jarvis_task_list
   // -------------------------------------------------------------------------
@@ -246,7 +261,10 @@ export function registerJarvisTools(server: McpServer, deps: McpDeps): void {
       }
     },
   );
+}
 
+/** Registers jarvis_task_detail: one redacted task record plus its subtasks. */
+function registerTaskDetailTool(server: McpServer, deps: McpDeps): void {
   // -------------------------------------------------------------------------
   // 3. jarvis_task_detail
   // -------------------------------------------------------------------------
@@ -297,7 +315,10 @@ export function registerJarvisTools(server: McpServer, deps: McpDeps): void {
       }
     },
   );
+}
 
+/** Registers jarvis_memory_query: recall over one memory bank. */
+function registerMemoryQueryTool(server: McpServer, deps: McpDeps): void {
   // -------------------------------------------------------------------------
   // 4. jarvis_memory_query
   // -------------------------------------------------------------------------
@@ -342,7 +363,10 @@ export function registerJarvisTools(server: McpServer, deps: McpDeps): void {
       }
     },
   );
+}
 
+/** Registers jarvis_schedule_list: scheduled tasks, active-only by default. */
+function registerScheduleListTool(server: McpServer, deps: McpDeps): void {
   // -------------------------------------------------------------------------
   // 5. jarvis_schedule_list
   // -------------------------------------------------------------------------
@@ -377,7 +401,10 @@ export function registerJarvisTools(server: McpServer, deps: McpDeps): void {
       }
     },
   );
+}
 
+/** Registers jarvis_recent_events: events inside an hours window, optionally filtered. */
+function registerRecentEventsTool(server: McpServer, deps: McpDeps): void {
   // -------------------------------------------------------------------------
   // 6. jarvis_recent_events
   // -------------------------------------------------------------------------
@@ -452,7 +479,10 @@ export function registerJarvisTools(server: McpServer, deps: McpDeps): void {
       }
     },
   );
+}
 
+/** Registers jarvis_reflector_gap_stats: aggregate gap telemetry over a days window. */
+function registerReflectorGapStatsTool(server: McpServer, deps: McpDeps): void {
   // -------------------------------------------------------------------------
   // 7. jarvis_reflector_gap_stats
   // -------------------------------------------------------------------------
@@ -526,7 +556,10 @@ export function registerJarvisTools(server: McpServer, deps: McpDeps): void {
       }
     },
   );
+}
 
+/** Registers jarvis_feedback_search: substring search over feedback files. */
+function registerFeedbackSearchTool(server: McpServer): void {
   // -------------------------------------------------------------------------
   // 8. jarvis_feedback_search
   // -------------------------------------------------------------------------

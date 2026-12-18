@@ -21,6 +21,7 @@ import type Database from "better-sqlite3";
 import { getDatabase } from "../../db/index.js";
 import type {
   AutonomyLevel,
+  CapabilityAutonomyRow,
   DecisionEventKind,
   GateConfig,
   ODDPredicate,
@@ -180,23 +181,18 @@ function clampLevel(n: number): AutonomyLevel {
   return Math.max(0, Math.min(5, n)) as AutonomyLevel;
 }
 
-/**
- * Run one decision through the Phase 2 pipeline. Writes a `decisions` row plus
- * its `decision_events` history and returns the traversal outcome.
- *
- * @throws if the capability is unseeded, disabled (effective level 0), or has a
- *   malformed `gate_config.max_level`.
- */
-export async function runDecisionPipeline(
-  trigger: DecisionTrigger,
-  options: RunPipelineOptions = {},
-): Promise<PipelineResult> {
-  const db = options.db ?? getDatabase();
-  const nowIso = options.nowIso ?? new Date().toISOString();
-  const now = new Date(nowIso);
-  const execute =
-    options.execute ?? ((): { ok: boolean; output?: string } => ({ ok: true }));
+type Demotion = { from: AutonomyLevel; to: AutonomyLevel; reason: string };
 
+/** Resolve the capability row and parse its gate config and ODD predicate. */
+function resolveCapability(
+  trigger: DecisionTrigger,
+  db: Database.Database,
+): {
+  cap: CapabilityAutonomyRow;
+  gateConfig: GateConfig;
+  predicate: ODDPredicate;
+  baseLevel: AutonomyLevel;
+} {
   // 1. Resolve the capability (deterministic lookup).
   const cap = getCapabilityRow(trigger.capability, db);
   if (!cap) {
@@ -221,25 +217,16 @@ export async function runDecisionPipeline(
       `V8.3 pipeline: malformed gate_config.max_level for '${cap.capability}'`,
     );
   }
+  return { cap, gateConfig, predicate, baseLevel };
+}
 
-  // 2. Structural max_level cap, then ODD evaluation + single-decision
-  //    out-of-ODD demote. L1-L2 never evaluate the ODD — they always
-  //    sync-confirm (spec §6), so `inODD` stays null for them.
-  let effectiveLevel = clampLevel(Math.min(baseLevel, gateConfig.max_level));
-
-  // L0 = disabled (spec §6: "capability disabled for Jarvis"). A disabled
-  // capability must never propose or execute — refuse before writing anything.
-  if (effectiveLevel === 0) {
-    throw new Error(
-      `V8.3 pipeline: capability '${cap.capability}' is disabled (effective level 0)`,
-    );
-  }
-  const demotions: Array<{
-    from: AutonomyLevel;
-    to: AutonomyLevel;
-    reason: string;
-  }> = [];
-
+/** Apply the Rule of Two cap; returns the effective level after it. */
+function applyRuleOfTwo(
+  trigger: DecisionTrigger,
+  options: RunPipelineOptions,
+  effectiveLevel: AutonomyLevel,
+  demotions: Demotion[],
+): AutonomyLevel {
   // 2a. Rule of Two (V8.5 Phase 5.2, operator ruling 2026-08-15: trifecta ⇒
   //     hard cap at L1). Tool-backed decisions only (`context.tool`); non-tool
   //     seams (task_edit) have no tool composition to evaluate.
@@ -280,17 +267,18 @@ export async function runDecisionPipeline(
       demotions.push({ from, to: 1, reason });
     }
   }
+  return effectiveLevel;
+}
 
-  let inODD: boolean | null = null;
-  if (effectiveLevel >= 3) {
-    inODD = evaluateODD(predicate, trigger.context, now);
-    if (!inODD) {
-      const from = effectiveLevel;
-      effectiveLevel = clampLevel(effectiveLevel - 1);
-      demotions.push({ from, to: effectiveLevel, reason: "out_of_odd" });
-    }
-  }
-
+/** Capture the pre-state of a declared SQL mutation and build its reversal op. */
+function captureMutationReversal(
+  trigger: DecisionTrigger,
+  db: Database.Database,
+  nowIso: string,
+  cap: CapabilityAutonomyRow,
+  effectiveLevel: AutonomyLevel,
+  gateConfig: GateConfig,
+): { reversalOp: ReversalOp | null; capturedPreState: unknown } {
   // 2b. Phase 3 reversibility. When the trigger declares a SQL mutation, capture
   //     the real pre-state now (before execute) and derive the inverse. Then
   //     enforce §7: an autonomous (L≥3) action MUST be mechanically reversible,
@@ -324,7 +312,17 @@ export async function runDecisionPipeline(
       compensatingProposal: trigger.sqlMutation.compensatingProposal,
     });
   }
+  return { reversalOp, capturedPreState };
+}
 
+/** Build the delete_inverse template of a declared creation; returns the op. */
+function declareCreationReversal(
+  trigger: DecisionTrigger,
+  cap: CapabilityAutonomyRow,
+  effectiveLevel: AutonomyLevel,
+  gateConfig: GateConfig,
+  reversalOp: ReversalOp | null,
+): ReversalOp | null {
   // 2c. delete_inverse creation declaration (2026-08-08). Mutually exclusive with
   //     sqlMutation (a decision is either a mutation of existing rows or a
   //     creation — declaring both is a wiring bug). Seam-(a) analog: only a
@@ -353,7 +351,15 @@ export async function runDecisionPipeline(
       reversibleRequired: gateConfig.reversible_required,
     });
   }
+  return reversalOp;
+}
 
+/** Demote an autonomous decision without a proven, replayable inverse to L2. */
+function demoteUnlessReversible(
+  effectiveLevel: AutonomyLevel,
+  reversalOp: ReversalOp | null,
+  demotions: Demotion[],
+): AutonomyLevel {
   // Seam (b): §7 structural invariant — an autonomous (L≥3) action MUST carry a
   // proven, replayable inverse. ANY other case demotes to confirm (L2). This
   // fires GENERALLY, not just inside the `sqlMutation` branch: an L≥3 trigger
@@ -380,7 +386,17 @@ export async function runDecisionPipeline(
     effectiveLevel = 2;
     demotions.push({ from, to: 2, reason: "not_reversible" });
   }
+  return effectiveLevel;
+}
 
+/** Demote an autonomous decision without a valid linked judgment to L2. */
+function demoteUnlessLinked(
+  trigger: DecisionTrigger,
+  nowIso: string,
+  db: Database.Database,
+  effectiveLevel: AutonomyLevel,
+  demotions: Demotion[],
+): AutonomyLevel {
   // §12/§14 consent linkage (Phase 6): a decision still autonomous (L≥3) after the
   // reversibility gate MUST be backed by a linked V8.2 judgment that is green/yellow,
   // CRITIC-approved, and surfaced in a PRIOR delivered brief. Otherwise demote to
@@ -394,33 +410,17 @@ export async function runDecisionPipeline(
       demotions.push({ from, to: 2, reason: linkage.reason });
     }
   }
-  const demoted = demotions.length > 0;
+  return effectiveLevel;
+}
 
-  // 3. Classify the gate route. `ux_confirm_flag` is an operator preference that
-  //    forces the confirm path even when the level would be autonomous.
-  const route: DecisionRoute =
-    effectiveLevel <= 2 || cap.ux_confirm_flag !== 0 ? "confirm" : "autonomous";
+type Emit = (kind: DecisionEventKind, payload?: unknown) => void;
 
-  // 4. Write the decision (state) at status='pending' + emit `proposed`. The
-  //    captured pre-state and (if any) reversal op are persisted at insert.
-  const decisionId = insertDecision(
-    {
-      capability: cap.capability,
-      judgmentId: trigger.judgmentId ?? null,
-      autonomyLevel: effectiveLevel,
-      status: "pending",
-      capabilityToken: trigger.capabilityToken ?? {
-        capability: cap.capability,
-      },
-      payload: trigger.payload,
-      preState: capturedPreState,
-      reversalOp,
-      threadId: trigger.threadId,
-      proposedAt: nowIso,
-    },
-    db,
-  );
-
+/** Create the event emitter of one decision and the list of kinds it emitted. */
+function createEmitter(
+  decisionId: number,
+  nowIso: string,
+  db: Database.Database,
+): { events: DecisionEventKind[]; emit: Emit } {
   const events: DecisionEventKind[] = [];
   let seq = 1;
   const emit = (kind: DecisionEventKind, payload?: unknown): void => {
@@ -436,7 +436,18 @@ export async function runDecisionPipeline(
     );
     events.push(kind);
   };
+  return { events, emit };
+}
 
+/** Emit `proposed`, then one `autonomy_demoted` per recorded demotion. */
+function emitProposed(
+  emit: Emit,
+  trigger: DecisionTrigger,
+  route: DecisionRoute,
+  baseLevel: AutonomyLevel,
+  effectiveLevel: AutonomyLevel,
+  demotions: Demotion[],
+): void {
   emit("proposed", {
     route,
     baseLevel,
@@ -454,52 +465,29 @@ export async function runDecisionPipeline(
   for (const demotion of demotions) {
     emit("autonomy_demoted", demotion);
   }
+}
 
-  // 4b. §8 prompt-injection defense. Scan any external content this action
-  //     consumes with the DETERMINISTIC heuristic (R2 #6 — no LLM). A hit HALTS
-  //     the decision as `interrupted` BEFORE any confirm/execute. This is a
-  //     TRIPWIRE in front of the real boundaries (the confirm gate / the ODD +
-  //     reversibility gate), NOT itself a guarantee — the heuristic is best-effort.
-  //     The interrupted row stays in the ledger (feeds the §8 metric).
-  //     DEFERRED (§8 "escalate to stricter mode FOR THE SESSION"): this halts the
-  //     individual decision only; session-level escalation state is not yet built.
-  if (trigger.externalContent && trigger.externalContent.length > 0) {
-    const flagged = scanExternalContent(trigger.externalContent);
-    if (flagged.length > 0) {
-      emit("interrupted", {
-        reason: "prompt_injection_suspected",
-        sources: flagged.map((f) => f.source),
-        matches: [...new Set(flagged.flatMap((f) => f.matches))],
-      });
-      updateDecisionStatus(decisionId, "interrupted", nowIso, db);
-      return {
-        decisionId,
-        capability: cap.capability,
-        baseLevel,
-        effectiveLevel,
-        route,
-        inODD,
-        demoted,
-        status: "interrupted",
-        reversal: reversalOp?.kind ?? null,
-        restored: null,
-        events,
-      };
-    }
-  }
+/** The decision a settlement writes to: its id, clock, database and emitter. */
+interface DecisionLedger {
+  decisionId: number;
+  nowIso: string;
+  db: Database.Database;
+  emit: Emit;
+}
 
-  // 5. Confirm path: production hands off to the existing router confirm flow
-  //    (parked op → operator reply). Phase 2 mocks that as an auto-approve so
-  //    the traversal completes synchronously.
-  if (route === "confirm") {
-    emit("approved", { mock: true });
-  }
-
-  // 6. Execute. On success → committed + `executed`. On failure WITH a replayable
-  //    inverse (§7): auto-revert from the captured pre-state, verify, and mark the
-  //    decision reverted. On failure with NO replayable inverse, the row stays
-  //    pending for the caller to reconcile (Phase-2 behaviour).
-  const result = await execute(trigger);
+/** Settle a decision after execute: commit, auto-revert, or leave it pending. */
+function settleExecution(
+  result: { ok: boolean; output?: string },
+  trigger: DecisionTrigger,
+  reversalOp: ReversalOp | null,
+  capturedPreState: unknown,
+  ledger: DecisionLedger,
+): {
+  status: "pending" | "committed" | "reverted";
+  restored: boolean | null;
+  reversalOp: ReversalOp | null;
+} {
+  const { decisionId, nowIso, db, emit } = ledger;
   let status: "pending" | "committed" | "reverted" = "pending";
   let restored: boolean | null = null;
   if (result.ok) {
@@ -546,6 +534,175 @@ export async function runDecisionPipeline(
     // dedicated revert-failed event kind needs a decision_events CHECK migration —
     // deferred to activation; this mirrors revertDecision's not-restored path.)
   }
+  return { status, restored, reversalOp };
+}
+
+/**
+ * Run one decision through the Phase 2 pipeline. Writes a `decisions` row plus
+ * its `decision_events` history and returns the traversal outcome.
+ *
+ * @throws if the capability is unseeded, disabled (effective level 0), or has a
+ *   malformed `gate_config.max_level`.
+ */
+export async function runDecisionPipeline(
+  trigger: DecisionTrigger,
+  options: RunPipelineOptions = {},
+): Promise<PipelineResult> {
+  const db = options.db ?? getDatabase();
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const now = new Date(nowIso);
+  const execute =
+    options.execute ?? ((): { ok: boolean; output?: string } => ({ ok: true }));
+
+  const { cap, gateConfig, predicate, baseLevel } = resolveCapability(
+    trigger,
+    db,
+  );
+
+  // 2. Structural max_level cap, then ODD evaluation + single-decision
+  //    out-of-ODD demote. L1-L2 never evaluate the ODD — they always
+  //    sync-confirm (spec §6), so `inODD` stays null for them.
+  let effectiveLevel = clampLevel(Math.min(baseLevel, gateConfig.max_level));
+
+  // L0 = disabled (spec §6: "capability disabled for Jarvis"). A disabled
+  // capability must never propose or execute — refuse before writing anything.
+  if (effectiveLevel === 0) {
+    throw new Error(
+      `V8.3 pipeline: capability '${cap.capability}' is disabled (effective level 0)`,
+    );
+  }
+  const demotions: Array<{
+    from: AutonomyLevel;
+    to: AutonomyLevel;
+    reason: string;
+  }> = [];
+
+  effectiveLevel = applyRuleOfTwo(trigger, options, effectiveLevel, demotions);
+
+  let inODD: boolean | null = null;
+  if (effectiveLevel >= 3) {
+    inODD = evaluateODD(predicate, trigger.context, now);
+    if (!inODD) {
+      const from = effectiveLevel;
+      effectiveLevel = clampLevel(effectiveLevel - 1);
+      demotions.push({ from, to: effectiveLevel, reason: "out_of_odd" });
+    }
+  }
+
+  let { reversalOp, capturedPreState } = captureMutationReversal(
+    trigger,
+    db,
+    nowIso,
+    cap,
+    effectiveLevel,
+    gateConfig,
+  );
+  reversalOp = declareCreationReversal(
+    trigger,
+    cap,
+    effectiveLevel,
+    gateConfig,
+    reversalOp,
+  );
+
+  effectiveLevel = demoteUnlessReversible(
+    effectiveLevel,
+    reversalOp,
+    demotions,
+  );
+  effectiveLevel = demoteUnlessLinked(
+    trigger,
+    nowIso,
+    db,
+    effectiveLevel,
+    demotions,
+  );
+  const demoted = demotions.length > 0;
+
+  // 3. Classify the gate route. `ux_confirm_flag` is an operator preference that
+  //    forces the confirm path even when the level would be autonomous.
+  const route: DecisionRoute =
+    effectiveLevel <= 2 || cap.ux_confirm_flag !== 0 ? "confirm" : "autonomous";
+
+  // 4. Write the decision (state) at status='pending' + emit `proposed`. The
+  //    captured pre-state and (if any) reversal op are persisted at insert.
+  const decisionId = insertDecision(
+    {
+      capability: cap.capability,
+      judgmentId: trigger.judgmentId ?? null,
+      autonomyLevel: effectiveLevel,
+      status: "pending",
+      capabilityToken: trigger.capabilityToken ?? {
+        capability: cap.capability,
+      },
+      payload: trigger.payload,
+      preState: capturedPreState,
+      reversalOp,
+      threadId: trigger.threadId,
+      proposedAt: nowIso,
+    },
+    db,
+  );
+
+  const { events, emit } = createEmitter(decisionId, nowIso, db);
+
+  emitProposed(emit, trigger, route, baseLevel, effectiveLevel, demotions);
+
+  // 4b. §8 prompt-injection defense. Scan any external content this action
+  //     consumes with the DETERMINISTIC heuristic (R2 #6 — no LLM). A hit HALTS
+  //     the decision as `interrupted` BEFORE any confirm/execute. This is a
+  //     TRIPWIRE in front of the real boundaries (the confirm gate / the ODD +
+  //     reversibility gate), NOT itself a guarantee — the heuristic is best-effort.
+  //     The interrupted row stays in the ledger (feeds the §8 metric).
+  //     DEFERRED (§8 "escalate to stricter mode FOR THE SESSION"): this halts the
+  //     individual decision only; session-level escalation state is not yet built.
+  if (trigger.externalContent && trigger.externalContent.length > 0) {
+    const flagged = scanExternalContent(trigger.externalContent);
+    if (flagged.length > 0) {
+      emit("interrupted", {
+        reason: "prompt_injection_suspected",
+        sources: flagged.map((f) => f.source),
+        matches: [...new Set(flagged.flatMap((f) => f.matches))],
+      });
+      updateDecisionStatus(decisionId, "interrupted", nowIso, db);
+      return {
+        decisionId,
+        capability: cap.capability,
+        baseLevel,
+        effectiveLevel,
+        route,
+        inODD,
+        demoted,
+        status: "interrupted",
+        reversal: reversalOp?.kind ?? null,
+        restored: null,
+        events,
+      };
+    }
+  }
+
+  // 5. Confirm path: production hands off to the existing router confirm flow
+  //    (parked op → operator reply). Phase 2 mocks that as an auto-approve so
+  //    the traversal completes synchronously.
+  if (route === "confirm") {
+    emit("approved", { mock: true });
+  }
+
+  // 6. Execute. On success → committed + `executed`. On failure WITH a replayable
+  //    inverse (§7): auto-revert from the captured pre-state, verify, and mark the
+  //    decision reverted. On failure with NO replayable inverse, the row stays
+  //    pending for the caller to reconcile (Phase-2 behaviour).
+  const result = await execute(trigger);
+  const ledger = { decisionId, nowIso, db, emit };
+  const settled = settleExecution(
+    result,
+    trigger,
+    reversalOp,
+    capturedPreState,
+    ledger,
+  );
+  const { status, restored } = settled;
+  reversalOp = settled.reversalOp;
 
   return {
     decisionId,
