@@ -168,24 +168,11 @@ const WRITE_CLAIM_PATTERNS = [
   /accione?s?\s+realizada?s?/i,
 ];
 
-/**
- * Detect hallucinated tool execution — LLM narrates actions without calling tools.
- *
- * Three detection layers:
- * 1. Full hallucination: success marker + write claim + zero tools
- * 2. Partial hallucination: claims write success but no write tool was called
- * 3. Narration patterns (processing steps, FTP claims, etc.)
- *
- * Returns true if the response looks like it's simulating execution.
- */
-export function detectsHallucinatedExecution(
+/** Layer 0: true when a write tool failed and the reply still shows a success marker. */
+function detectFailedWriteSuccess(
   text: string,
-  toolsCalled: string[],
-  userMessage?: string,
-  failedWriteTools?: string[],
-): boolean {
-  const claimsWrite = WRITE_CLAIM_PATTERNS.some((p) => p.test(text));
-
+  failedWriteTools: string[] | undefined,
+): true | undefined {
   // --- Layer 0: Failed write tools ---
   // If a write tool was attempted and FAILED (returned error), and the response
   // claims success (✅), it's always a hallucination. The LLM tried, failed,
@@ -201,7 +188,14 @@ export function detectsHallucinatedExecution(
       return true;
     }
   }
+}
 
+/** Layer 1: true when no tool ran and the reply claims a write, a concrete result or a read. */
+function detectZeroToolsClaim(
+  text: string,
+  toolsCalled: string[],
+  claimsWrite: boolean,
+): true | undefined {
   // --- Layer 1: Full hallucination (zero tools + write claim) ---
   // If no tools called at all and response claims a write action, it's hallucinated.
   if (toolsCalled.length === 0) {
@@ -241,7 +235,13 @@ export function detectsHallucinatedExecution(
       return true;
     }
   }
+}
 
+/** Layer 2 set-up: the first-person write patterns, whether a write tool ran, and the kind of user request. */
+function buildWriteClaimContext(
+  toolsCalled: string[],
+  userMessage: string | undefined,
+) {
   // --- Layer 2: Partial hallucination (generic — all write tools) ---
   // LLM called SOME tools (e.g. gsheets_read, wp_list_posts) but narrated write
   // actions (gsheets_write, wp_publish, gmail_send) without calling them.
@@ -285,7 +285,23 @@ export function detectsHallucinatedExecution(
         userMessage,
       )
     : false;
+  return {
+    FIRST_PERSON_WRITE_RE,
+    FIRST_PERSON_WRITE_EN_RE,
+    calledAnyWriteTool,
+    isVerificationRequest,
+    isReadRequest,
+  };
+}
 
+/** Layer 2: true when tools ran, none of them a write tool, and the reply claims a first-person write. */
+function detectFirstPersonWriteClaim(
+  text: string,
+  toolsCalled: string[],
+  writeClaimContext: ReturnType<typeof buildWriteClaimContext>,
+): true | undefined {
+  const { FIRST_PERSON_WRITE_RE, FIRST_PERSON_WRITE_EN_RE, calledAnyWriteTool } =
+    writeClaimContext;
   // First-person carve-out: even on verify/read requests, a first-person past-
   // tense write claim with no write tool called is a hallucination.
   const hasFirstPersonWriteClaim =
@@ -298,7 +314,21 @@ export function detectsHallucinatedExecution(
     );
     return true;
   }
+}
 
+/** Layer 2: true when tools ran, none of them a write tool, the request is not a check or a read, and the reply claims an action. */
+function detectPartialWriteClaim(
+  text: string,
+  toolsCalled: string[],
+  writeClaimContext: ReturnType<typeof buildWriteClaimContext>,
+): true | undefined {
+  const {
+    FIRST_PERSON_WRITE_RE,
+    FIRST_PERSON_WRITE_EN_RE,
+    calledAnyWriteTool,
+    isVerificationRequest,
+    isReadRequest,
+  } = writeClaimContext;
   if (
     !calledAnyWriteTool &&
     toolsCalled.length > 0 &&
@@ -359,7 +389,10 @@ export function detectsHallucinatedExecution(
       return true;
     }
   }
+}
 
+/** Layer 3: true when the reply narrates process steps no tool produces. */
+function detectImpossibleNarration(text: string): true | undefined {
   // --- Layer 3: Impossible narration (always fire) ---
   // Narrating fake process steps (FTP connections, handshakes, ellipsis progress)
   // is always hallucinated — no tool produces these outputs.
@@ -371,7 +404,13 @@ export function detectsHallucinatedExecution(
     /(?:FTP\s+connection|SSH\s+connection|SFTP\s+connection).*(?:successful|established|OK)/i,
   ];
   if (impossibleNarration.some((p) => p.test(text))) return true;
+}
 
+/** Layer 4: true when the reply claims a git action and no git tool ran. */
+function detectGitClaimMismatch(
+  text: string,
+  toolsCalled: string[],
+): true | undefined {
   // --- Layer 4: Domain-specific claim mismatch ---
   // Claims about git/PR/branch/push/commit are only valid if git tools were called.
   // Jarvis can write a file to KB (jarvis_file_write) and claim "PR CREADO" —
@@ -403,7 +442,35 @@ export function detectsHallucinatedExecution(
       return true;
     }
   }
+}
 
+/** Layer 4b: whether a numeric time amount stands near a proposal/directive/cooldown keyword. */
+function findNearbyNumericTime(text: string) {
+  // Unit token matching minutes / hours / days, spelled-out or short form,
+  // Spanish or English: `h`, `hr`, `hrs`, `hour`, `hours`, `hora`, `horas`,
+  // `m`, `min`, `mins`, `minuto`, `minutos`, `d`, `day`, `days`, `día`, `días`.
+  const NUM = String.raw`\d+(?:[.,]\d+)?`; // allow comma or dot decimal separator
+  const UNIT = String.raw`(?:h(?:ours?|rs?|oras?)?|m(?:in(?:ut(?:es?|os?))?)?|d(?:ays?|[ií]as?)?)`;
+  const NUM_UNIT = new RegExp(`\\b${NUM}\\s*${UNIT}\\b`, "i");
+  const PROP_KEYS = /\b(?:propuesta|directiv|cooldown)/i; // keyword anchor for co-occurrence checks
+  // Helper: does the text contain both a numeric-time claim and a
+  // propuesta/directiva/cooldown keyword within ~80 chars of each other?
+  const hasNearbyNumericTime = (() => {
+    const numMatch = NUM_UNIT.exec(text);
+    if (!numMatch) return false;
+    const propMatch = PROP_KEYS.exec(text);
+    if (!propMatch) return false;
+    const distance = Math.abs((numMatch.index ?? 0) - (propMatch.index ?? 0));
+    return distance <= 120;
+  })();
+  return { hasNearbyNumericTime };
+}
+
+/** Layer 4b: true when the reply narrates directive-cooldown state and the directive tool did not run. */
+function detectDirectiveCooldownClaim(
+  text: string,
+  toolsCalled: string[],
+): true | undefined {
   // --- Layer 4b: Directive-cooldown claim mismatch ---
   // SG4 enforces a 48h cooldown on jarvis_propose_directive. The LLM "knows"
   // the safeguard exists and will sometimes narrate specific cooldown timing
@@ -415,23 +482,7 @@ export function detectsHallucinatedExecution(
     "jarvis_propose_directive",
   );
   if (!calledProposeDirective) {
-    // Unit token matching minutes / hours / days, spelled-out or short form,
-    // Spanish or English: `h`, `hr`, `hrs`, `hour`, `hours`, `hora`, `horas`,
-    // `m`, `min`, `mins`, `minuto`, `minutos`, `d`, `day`, `days`, `día`, `días`.
-    const NUM = String.raw`\d+(?:[.,]\d+)?`; // allow comma or dot decimal separator
-    const UNIT = String.raw`(?:h(?:ours?|rs?|oras?)?|m(?:in(?:ut(?:es?|os?))?)?|d(?:ays?|[ií]as?)?)`;
-    const NUM_UNIT = new RegExp(`\\b${NUM}\\s*${UNIT}\\b`, "i");
-    const PROP_KEYS = /\b(?:propuesta|directiv|cooldown)/i; // keyword anchor for co-occurrence checks
-    // Helper: does the text contain both a numeric-time claim and a
-    // propuesta/directiva/cooldown keyword within ~80 chars of each other?
-    const hasNearbyNumericTime = (() => {
-      const numMatch = NUM_UNIT.exec(text);
-      if (!numMatch) return false;
-      const propMatch = PROP_KEYS.exec(text);
-      if (!propMatch) return false;
-      const distance = Math.abs((numMatch.index ?? 0) - (propMatch.index ?? 0));
-      return distance <= 120;
-    })();
+    const { hasNearbyNumericTime } = findNearbyNumericTime(text);
 
     const claimsDirectiveCooldown =
       // Explicit cooldown-state phrases (these are always hallucinations
@@ -471,7 +522,13 @@ export function detectsHallucinatedExecution(
       return true;
     }
   }
+}
 
+/** Layer 3b: true when no write tool ran and the reply claims a just-completed action. */
+function detectCompletionClaim(
+  text: string,
+  calledAnyWriteTool: boolean,
+): true | undefined {
   // --- Layer 3b: Completion claims (only fire when NO write tools called) ---
   // "acabo de actualizar", "he verificado", "just updated" are legitimate when
   // the LLM actually called write tools. Only flag when tools weren't called.
@@ -485,6 +542,60 @@ export function detectsHallucinatedExecution(
     ];
     if (completionClaims.some((p) => p.test(text))) return true;
   }
+}
+
+/**
+ * Detect hallucinated tool execution — LLM narrates actions without calling tools.
+ *
+ * Three detection layers:
+ * 1. Full hallucination: success marker + write claim + zero tools
+ * 2. Partial hallucination: claims write success but no write tool was called
+ * 3. Narration patterns (processing steps, FTP claims, etc.)
+ *
+ * Returns true if the response looks like it's simulating execution.
+ */
+export function detectsHallucinatedExecution(
+  text: string,
+  toolsCalled: string[],
+  userMessage?: string,
+  failedWriteTools?: string[],
+): boolean {
+  const claimsWrite = WRITE_CLAIM_PATTERNS.some((p) => p.test(text));
+
+  const failedWriteVerdict = detectFailedWriteSuccess(text, failedWriteTools);
+  if (failedWriteVerdict !== undefined) return failedWriteVerdict;
+
+  const zeroToolsVerdict = detectZeroToolsClaim(text, toolsCalled, claimsWrite);
+  if (zeroToolsVerdict !== undefined) return zeroToolsVerdict;
+
+  const writeClaimContext = buildWriteClaimContext(toolsCalled, userMessage);
+  const { calledAnyWriteTool } = writeClaimContext;
+
+  const firstPersonVerdict = detectFirstPersonWriteClaim(
+    text,
+    toolsCalled,
+    writeClaimContext,
+  );
+  if (firstPersonVerdict !== undefined) return firstPersonVerdict;
+
+  const partialVerdict = detectPartialWriteClaim(
+    text,
+    toolsCalled,
+    writeClaimContext,
+  );
+  if (partialVerdict !== undefined) return partialVerdict;
+
+  const narrationVerdict = detectImpossibleNarration(text);
+  if (narrationVerdict !== undefined) return narrationVerdict;
+
+  const gitClaimVerdict = detectGitClaimMismatch(text, toolsCalled);
+  if (gitClaimVerdict !== undefined) return gitClaimVerdict;
+
+  const cooldownVerdict = detectDirectiveCooldownClaim(text, toolsCalled);
+  if (cooldownVerdict !== undefined) return cooldownVerdict;
+
+  const completionVerdict = detectCompletionClaim(text, calledAnyWriteTool);
+  if (completionVerdict !== undefined) return completionVerdict;
 
   return false;
 }

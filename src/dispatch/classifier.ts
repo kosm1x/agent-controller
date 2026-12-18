@@ -784,7 +784,10 @@ export function isExplicitSwarmRequest(text: string): boolean {
   );
 }
 
-export function classify(input: ClassificationInput): ClassificationResult {
+/** The result for a valid explicit agent type, else undefined. */
+function explicitOverrideRoute(
+  input: ClassificationInput,
+): ClassificationResult | undefined {
   // Explicit override always wins
   if (input.agentType && input.agentType !== "auto") {
     if (VALID_AGENT_TYPES.has(input.agentType as AgentType)) {
@@ -797,33 +800,17 @@ export function classify(input: ClassificationInput): ClassificationResult {
       };
     }
   }
+  return undefined;
+}
 
-  const tags = new Set((input.tags ?? []).map((t) => t.toLowerCase()));
-  const isMessaging = tags.has("messaging");
-  // Detection text: messaging uses the clean, FULL user message — `detectionText`
-  // (the untruncated inbound) when the router supplies it, else the `title`. The
-  // title is truncated to 60 chars for display and a mid-word cut can forge a
-  // coding signal ("precio"→"pr"), so detecting on it misroutes chats to the
-  // nanoclaw sandbox (2026-07-06). Description is deliberately NOT used for
-  // messaging (inflated by persona + memories → false positives). Non-messaging
-  // uses title+description as before.
-  const messagingText = input.detectionText ?? input.title;
-  const detectText = isMessaging
-    ? messagingText
-    : `${input.title} ${input.description}`;
-  // Kill switch scoped to messaging: MESSAGING_HEAVY_ESCALATION=false reverts
-  // messaging to fast-for-all. Non-messaging routing is always active (rituals
-  // set agentType explicitly and never reach here).
-  const advancedRouting = process.env.MESSAGING_HEAVY_ESCALATION !== "false";
-
-  // INVARIANT: every coding task runs in the nanoclaw sandbox (containerized
-  // Prometheus PER + repo mount + coding tools). Takes precedence over the
-  // messaging/score routing below so coding can never land on an in-process
-  // runner. Messaging is gated by the kill switch.
-  // A task that asks for tools the sandbox does not register (Google
-  // Workspace, KB, mail, web…) cannot run there whatever its text says —
-  // host runner, same as the foreign-repo/project guards.
-  const needsHost = hostOnlyTools(input.tools).length > 0;
+/** The sandbox result for a coding task the sandbox can run, else undefined. */
+function codingSandboxRoute(
+  input: ClassificationInput,
+  isMessaging: boolean,
+  advancedRouting: boolean,
+  detectText: string,
+  needsHost: boolean,
+): ClassificationResult | undefined {
   if (
     (!isMessaging || advancedRouting) &&
     isCodingTask(detectText) &&
@@ -841,71 +828,74 @@ export function classify(input: ClassificationInput): ClassificationResult {
       modelTier: "capable",
     };
   }
-  // A coding task whose subject is code from an EXTERNAL website
-  // (`referencesExternalWebTarget`) can't be served by the mission-control-only
-  // sandbox — it falls through to the HOST runners below (web/file tools).
-  // (Misroute 2026-06-26.)
-  // Coding task that targets a sibling repo (not mission-control) — by literal
-  // path (`targetsForeignRepo`) OR by registered project name
-  // (`referencesForeignProject`): the nanoclaw sandbox can't reach it, so fall
-  // through to the HOST runners below (score-based → fast/heavy/swarm) where the
-  // repo and git_*/shell_exec actually exist.
+  return undefined;
+}
 
-  if (isMessaging) {
-    // Detect fan-out / heavy-reasoning / tier on the full message (`messagingText`),
-    // not the truncated title — a fan-out quantifier or heavy-reasoning cue can sit
-    // past char 60, and the title cut can also forge signals (see detectText above).
-    const isFanOut = isFanOutTask(messagingText);
-    // A per-item fan-out ("un archivo para cada prospecto") parallelizes cleanly:
-    // swarm decomposes the goal graph and runs the independent items concurrently,
-    // avoiding fast's silent-partial-on-budget-exhaustion (validated end-to-end
-    // 2026-06-20). Killable independently via MESSAGING_SWARM_ESCALATION=false —
-    // then a fan-out still escalates to heavy below (better than fast for N items).
-    const swarmEnabled = process.env.MESSAGING_SWARM_ESCALATION !== "false";
-    const asksSwarm = isExplicitSwarmRequest(messagingText);
-    if (advancedRouting && (isFanOut || asksSwarm) && swarmEnabled) {
-      return {
-        agentType: "swarm",
-        score: 9,
-        reason: isFanOut
-          ? "messaging fan-out → swarm (parallel per-item)"
-          : "messaging: explicit swarm request",
-        explicit: false,
-        modelTier: "capable",
-      };
-    }
-    // Non-coding chat: a genuinely challenging request — or a fan-out when swarm is
-    // disabled — gets heavy's PER loop; everything else stays on fast (MCP tools,
-    // no container).
-    const heavyReasoning = needsHeavyReasoning(messagingText);
-    if (advancedRouting && (heavyReasoning || isFanOut || asksSwarm)) {
-      return {
-        agentType: "heavy",
-        score: 6,
-        reason: isFanOut
-          ? "messaging fan-out → heavy (swarm disabled)"
-          : asksSwarm && !heavyReasoning
-            ? "messaging: explicit swarm request → heavy (swarm disabled)"
-            : "messaging task: challenging reasoning → heavy",
-        explicit: false,
-        modelTier: "capable",
-      };
-    }
-    // Scoreable demotion: a strategy relay/readback that would have been heavy
-    // before 2026-09-05 carries its own reason so the saving is measurable in `tasks`.
-    const relayDemoted =
-      advancedRouting && isStrategyRelayOrReadback(messagingText);
+/** The runner for a messaging task that is not routed to the sandbox. */
+function messagingRoute(
+  input: ClassificationInput,
+  messagingText: string,
+  advancedRouting: boolean,
+): ClassificationResult {
+  // Detect fan-out / heavy-reasoning / tier on the full message (`messagingText`),
+  // not the truncated title — a fan-out quantifier or heavy-reasoning cue can sit
+  // past char 60, and the title cut can also forge signals (see detectText in classify).
+  const isFanOut = isFanOutTask(messagingText);
+  // A per-item fan-out ("un archivo para cada prospecto") parallelizes cleanly:
+  // swarm decomposes the goal graph and runs the independent items concurrently,
+  // avoiding fast's silent-partial-on-budget-exhaustion (validated end-to-end
+  // 2026-06-20). Killable independently via MESSAGING_SWARM_ESCALATION=false —
+  // then a fan-out still escalates to heavy below (better than fast for N items).
+  const swarmEnabled = process.env.MESSAGING_SWARM_ESCALATION !== "false";
+  const asksSwarm = isExplicitSwarmRequest(messagingText);
+  if (advancedRouting && (isFanOut || asksSwarm) && swarmEnabled) {
     return {
-      agentType: "fast",
-      score: 0,
-      reason: relayDemoted
-        ? "messaging task → fast (strategy relay/readback)"
-        : "messaging task → fast",
+      agentType: "swarm",
+      score: 9,
+      reason: isFanOut
+        ? "messaging fan-out → swarm (parallel per-item)"
+        : "messaging: explicit swarm request",
       explicit: false,
-      modelTier: computeMessagingTier(messagingText, input.description),
+      modelTier: "capable",
     };
   }
+  // Non-coding chat: a genuinely challenging request — or a fan-out when swarm is
+  // disabled — gets heavy's PER loop; everything else stays on fast (MCP tools,
+  // no container).
+  const heavyReasoning = needsHeavyReasoning(messagingText);
+  if (advancedRouting && (heavyReasoning || isFanOut || asksSwarm)) {
+    return {
+      agentType: "heavy",
+      score: 6,
+      reason: isFanOut
+        ? "messaging fan-out → heavy (swarm disabled)"
+        : asksSwarm && !heavyReasoning
+          ? "messaging: explicit swarm request → heavy (swarm disabled)"
+          : "messaging task: challenging reasoning → heavy",
+      explicit: false,
+      modelTier: "capable",
+    };
+  }
+  // Scoreable demotion: a strategy relay/readback that would have been heavy
+  // before 2026-09-05 carries its own reason so the saving is measurable in `tasks`.
+  const relayDemoted =
+    advancedRouting && isStrategyRelayOrReadback(messagingText);
+  return {
+    agentType: "fast",
+    score: 0,
+    reason: relayDemoted
+      ? "messaging task → fast (strategy relay/readback)"
+      : "messaging task → fast",
+    explicit: false,
+    modelTier: computeMessagingTier(messagingText, input.description),
+  };
+}
 
+/** The heuristic score of a non-messaging task and its reasons, in order. */
+function scoreTask(
+  input: ClassificationInput,
+  tags: Set<string>,
+): { score: number; reasons: string[]; text: string; wordCount: number } {
   let score = 0;
   const reasons: string[] = [];
   const text = `${input.title} ${input.description}`;
@@ -969,7 +959,92 @@ export function classify(input: ClassificationInput): ClassificationResult {
     score += outcomeAdj.score;
     reasons.push(...outcomeAdj.reasons);
   }
+  return { score, reasons, text, wordCount };
+}
 
+export function classify(input: ClassificationInput): ClassificationResult {
+  const override = explicitOverrideRoute(input);
+  if (override) return override;
+
+  const tags = new Set((input.tags ?? []).map((t) => t.toLowerCase()));
+  const isMessaging = tags.has("messaging");
+  // Detection text: messaging uses the clean, FULL user message — `detectionText`
+  // (the untruncated inbound) when the router supplies it, else the `title`. The
+  // title is truncated to 60 chars for display and a mid-word cut can forge a
+  // coding signal ("precio"→"pr"), so detecting on it misroutes chats to the
+  // nanoclaw sandbox (2026-07-06). Description is deliberately NOT used for
+  // messaging (inflated by persona + memories → false positives). Non-messaging
+  // uses title+description as before.
+  const messagingText = input.detectionText ?? input.title;
+  const detectText = isMessaging
+    ? messagingText
+    : `${input.title} ${input.description}`;
+  // Kill switch scoped to messaging: MESSAGING_HEAVY_ESCALATION=false reverts
+  // messaging to fast-for-all. Non-messaging routing is always active (rituals
+  // set agentType explicitly and never reach here).
+  const advancedRouting = process.env.MESSAGING_HEAVY_ESCALATION !== "false";
+
+  // INVARIANT: every coding task runs in the nanoclaw sandbox (containerized
+  // Prometheus PER + repo mount + coding tools). Takes precedence over the
+  // messaging/score routing below so coding can never land on an in-process
+  // runner. Messaging is gated by the kill switch.
+  // A task that asks for tools the sandbox does not register (Google
+  // Workspace, KB, mail, web…) cannot run there whatever its text says —
+  // host runner, same as the foreign-repo/project guards.
+  const needsHost = hostOnlyTools(input.tools).length > 0;
+  const coding = codingSandboxRoute(
+    input,
+    isMessaging,
+    advancedRouting,
+    detectText,
+    needsHost,
+  );
+  if (coding) return coding;
+  // A coding task whose subject is code from an EXTERNAL website
+  // (`referencesExternalWebTarget`) can't be served by the mission-control-only
+  // sandbox — it falls through to the HOST runners below (web/file tools).
+  // (Misroute 2026-06-26.)
+  // Coding task that targets a sibling repo (not mission-control) — by literal
+  // path (`targetsForeignRepo`) OR by registered project name
+  // (`referencesForeignProject`): the nanoclaw sandbox can't reach it, so fall
+  // through to the HOST runners below (score-based → fast/heavy/swarm) where the
+  // repo and git_*/shell_exec actually exist.
+
+  if (isMessaging) {
+    return messagingRoute(input, messagingText, advancedRouting);
+  }
+
+  const { score, reasons, text, wordCount } = scoreTask(input, tags);
+
+  const agentType = scoredAgentType(
+    input,
+    score,
+    needsHost,
+    detectText,
+    text,
+    reasons,
+  );
+
+  const modelTier = scoredModelTier(text, agentType, wordCount, score, reasons);
+
+  return {
+    agentType,
+    score,
+    reason: reasons.length > 0 ? reasons.join("; ") : "simple task (score 0)",
+    explicit: false,
+    modelTier,
+  };
+}
+
+/** The runner for a scored task; adds the challenging-reasoning reason when it bumps. */
+function scoredAgentType(
+  input: ClassificationInput,
+  score: number,
+  needsHost: boolean,
+  detectText: string,
+  text: string,
+  reasons: string[],
+): AgentType {
   // Map score to agent type
   let agentType: AgentType;
   if (score >= 9) {
@@ -1007,7 +1082,17 @@ export function classify(input: ClassificationInput): ClassificationResult {
     agentType = "heavy";
     reasons.push("challenging reasoning → heavy");
   }
+  return agentType;
+}
 
+/** The model tier for a scored task; adds the high-stakes reason when it applies. */
+function scoredModelTier(
+  text: string,
+  agentType: AgentType,
+  wordCount: number,
+  score: number,
+  reasons: string[],
+): ModelTier {
   // Determine model tier based on task complexity signals
   const ARCHITECTURE_PATTERNS = [
     /\barchitect/i,
@@ -1045,14 +1130,7 @@ export function classify(input: ClassificationInput): ClassificationResult {
   if (hasHighStakesData) {
     reasons.push("high-stakes data prompt → tier=capable");
   }
-
-  return {
-    agentType,
-    score,
-    reason: reasons.length > 0 ? reasons.join("; ") : "simple task (score 0)",
-    explicit: false,
-    modelTier,
-  };
+  return modelTier;
 }
 
 /**

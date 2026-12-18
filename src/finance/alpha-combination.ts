@@ -26,6 +26,7 @@ import {
   parseSignalKey,
   type BarRow,
   type FiringRow,
+  type ReturnMatrixResult,
 } from "./alpha-matrix.js";
 import {
   correlationMatrix,
@@ -150,6 +151,184 @@ export class F7ConfigError extends Error {
 export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
   const t0 = Date.now();
 
+  const {
+    windowM,
+    windowD,
+    horizon,
+    correlationThreshold,
+    flatVarianceEpsilon,
+    minFiringsForIc,
+  } = resolveRunConfig(opts);
+
+  const runId = opts.runId ?? randomUUID();
+  const runTimestamp = new Date().toISOString();
+
+  // ---- Resolve M periods ending at asOf ----
+  const periods = resolveTradingPeriods(opts.bars, opts.asOf, windowM);
+  if (periods.length === 0) {
+    return emptyResult({
+      runId,
+      runTimestamp,
+      mode: opts.mode,
+      regime: opts.regime,
+      t0,
+    });
+  }
+
+  // ---- Step 1: collect — build R matrix ----
+  const matrix = buildReturnMatrix({
+    firings: opts.firings,
+    bars: opts.bars,
+    periods,
+    horizon,
+  });
+  const { N, M, signalKeys, symbolOfKey, typeOfKey } = matrix;
+
+  if (N === 0) {
+    return emptyResult({
+      runId,
+      runTimestamp,
+      mode: opts.mode,
+      regime: opts.regime,
+      t0,
+    });
+  }
+
+  const excludeReason = initialExcludeReasons(matrix);
+
+  const { firingPeriods, periodIndex, keyToIndex } = indexFiringPeriods(
+    opts,
+    periods,
+    matrix,
+  );
+
+  const flaggedPeriods = flaggedPeriodSets(matrix);
+
+  const ic = applyIcFilter(
+    matrix,
+    firingPeriods,
+    flaggedPeriods,
+    minFiringsForIc,
+    excludeReason,
+  );
+
+  const { sigmaArr, X } = demeanAndMeasureSigma(
+    matrix,
+    excludeReason,
+    flatVarianceEpsilon,
+  );
+
+  const activeIdx = applyCorrelationGuard(
+    matrix,
+    excludeReason,
+    ic,
+    correlationThreshold,
+  );
+
+  const Y = normalizeBySigma(activeIdx, sigmaArr, X);
+
+  // ---- Step 5: drop most recent observation → length M-1 ----
+  // ---- Step 6: cross-sectional demean at each period → Λ ----
+  const M1 = M - 1;
+  if (M1 < 1) {
+    // Degenerate window — no periods remain after truncation
+    return buildResult({
+      runId,
+      runTimestamp,
+      mode: opts.mode,
+      regime: opts.regime,
+      signalKeys,
+      symbolOfKey,
+      typeOfKey,
+      N,
+      NEffective: 0,
+      activeIdx: [],
+      weights: new Map(),
+      epsilons: new Map(),
+      sigmas: sigmaArr,
+      eNorms: new Map(),
+      ic,
+      excludeReason,
+      isqList: [],
+      flags: matrix.flags.map((f) => ({
+        signalKey: signalKeys[f.i]!,
+        s: f.s,
+        reason: f.reason,
+      })),
+      t0,
+    });
+  }
+  const Lambda: Record<number, number[]> = {};
+  for (const i of activeIdx) Lambda[i] = Y[i]!.slice(0, M1);
+  crossSectionalDemean(Lambda, activeIdx, M1);
+
+  assertZeroSumInvariant(Lambda, activeIdx, M1);
+
+  const eNorm = forwardExpectedReturns(matrix, activeIdx, windowD, sigmaArr);
+
+  const epsilons = fitResiduals(activeIdx, Lambda, eNorm);
+
+  const weights = normalizeWeights(activeIdx, epsilons, sigmaArr);
+
+  // ---- N_effective = 1 / Σw² ----
+  let sumSq = 0;
+  for (const w of weights.values()) sumSq += w * w;
+  const NEffective = sumSq > F7_DEFAULTS.nEffectiveEpsilon ? 1 / sumSq : 0;
+
+  // ---- ISQ per active signal ----
+  const firedTodayFlag = latestPeriodFiredFlags(
+    matrix,
+    periods,
+    opts,
+    keyToIndex,
+  );
+  const typeSymbolCounts = activeTypeSymbolCounts(
+    activeIdx,
+    signalKeys,
+    opts,
+    periodIndex,
+  );
+  const isqList = activeIsqList({
+    matrix,
+    opts,
+    activeIdx,
+    epsilons,
+    sigmaArr,
+    ic,
+    firingPeriods,
+    firedTodayFlag,
+    typeSymbolCounts,
+  });
+
+  return buildResult({
+    runId,
+    runTimestamp,
+    mode: opts.mode,
+    regime: opts.regime,
+    signalKeys,
+    symbolOfKey,
+    typeOfKey,
+    N,
+    NEffective,
+    activeIdx,
+    weights,
+    epsilons,
+    sigmas: sigmaArr,
+    eNorms: eNorm,
+    ic,
+    excludeReason,
+    isqList,
+    flags: matrix.flags.map((f) => ({
+      signalKey: signalKeys[f.i]!,
+      s: f.s,
+      reason: f.reason,
+    })),
+    t0,
+  });
+}
+
+/** Refuses probability mode, then resolves the window options and checks them. */
+function resolveRunConfig(opts: RunAlphaOpts) {
   if (opts.mode === "probability") {
     throw new Error(
       "F7 probability mode: not implemented in v1. Requires F6.5.x probability-timeseries persistence layer. See 19-f7-impl-plan.md §12.",
@@ -181,41 +360,19 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
   if (horizon < 1) {
     throw new F7ConfigError(`horizon must be >= 1 (got ${horizon}).`);
   }
-
-  const runId = opts.runId ?? randomUUID();
-  const runTimestamp = new Date().toISOString();
-
-  // ---- Resolve M periods ending at asOf ----
-  const periods = resolveTradingPeriods(opts.bars, opts.asOf, windowM);
-  if (periods.length === 0) {
-    return emptyResult({
-      runId,
-      runTimestamp,
-      mode: opts.mode,
-      regime: opts.regime,
-      t0,
-    });
-  }
-
-  // ---- Step 1: collect — build R matrix ----
-  const matrix = buildReturnMatrix({
-    firings: opts.firings,
-    bars: opts.bars,
-    periods,
+  return {
+    windowM,
+    windowD,
     horizon,
-  });
-  const { R, N, M, signalKeys, symbolOfKey, typeOfKey } = matrix;
+    correlationThreshold,
+    flatVarianceEpsilon,
+    minFiringsForIc,
+  };
+}
 
-  if (N === 0) {
-    return emptyResult({
-      runId,
-      runTimestamp,
-      mode: opts.mode,
-      regime: opts.regime,
-      t0,
-    });
-  }
-
+/** Starts every signal active except those the matrix marked premature. */
+function initialExcludeReasons(matrix: ReturnMatrixResult) {
+  const { N } = matrix;
   // ---- Track active vs excluded signals ----
   const excludeReason: AlphaRunSignalResult["excludeReason"][] = new Array(
     N,
@@ -223,7 +380,16 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
   for (const i of matrix.excludePremature) {
     excludeReason[i] = "missing_data";
   }
+  return excludeReason;
+}
 
+/** Indexes periods and signal keys; collects each signal's firing periods. */
+function indexFiringPeriods(
+  opts: RunAlphaOpts,
+  periods: string[],
+  matrix: ReturnMatrixResult,
+) {
+  const { N, M, signalKeys } = matrix;
   // ---- Build firingPeriods sets per signal ----
   const firingPeriods: Set<number>[] = Array.from(
     { length: N },
@@ -242,7 +408,12 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
     const i = keyToIndex.get(key);
     if (i != null) firingPeriods[i]!.add(sIdx);
   }
+  return { firingPeriods, periodIndex, keyToIndex };
+}
 
+/** Collects, per signal, the periods the matrix builder flagged. */
+function flaggedPeriodSets(matrix: ReturnMatrixResult) {
+  const { N } = matrix;
   // Flagged periods per signal (audit W8 round 1) — so IC doesn't dilute
   // when a firing's forward close was missing or out-of-window.
   const flaggedPeriods: Set<number>[] = Array.from(
@@ -252,7 +423,18 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
   for (const f of matrix.flags) {
     flaggedPeriods[f.i]!.add(f.s);
   }
+  return flaggedPeriods;
+}
 
+/** Computes each signal's IC and excludes active signals with IC <= 0. */
+function applyIcFilter(
+  matrix: ReturnMatrixResult,
+  firingPeriods: Set<number>[],
+  flaggedPeriods: Set<number>[],
+  minFiringsForIc: number,
+  excludeReason: AlphaRunSignalResult["excludeReason"][],
+) {
+  const { R, N, M } = matrix;
   // ---- Compute IC filter ----
   const ic = computePerSignalIC({
     R,
@@ -269,7 +451,16 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
       excludeReason[i] = "ic_le_zero";
     }
   }
+  return ic;
+}
 
+/** Steps 2-3: demeans active rows, records sigma, excludes flat signals. */
+function demeanAndMeasureSigma(
+  matrix: ReturnMatrixResult,
+  excludeReason: AlphaRunSignalResult["excludeReason"][],
+  flatVarianceEpsilon: number,
+) {
+  const { R, N, M } = matrix;
   // ---- Build active index list ----
   const initialActive = activeIndices(excludeReason);
 
@@ -289,7 +480,17 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
       excludeReason[i] = "flat_variance";
     }
   }
+  return { sigmaArr, X };
+}
 
+/** Drops correlated signals, aborts if still correlated, returns the active list. */
+function applyCorrelationGuard(
+  matrix: ReturnMatrixResult,
+  excludeReason: AlphaRunSignalResult["excludeReason"][],
+  ic: (number | null)[],
+  correlationThreshold: number,
+) {
+  const { R, M, signalKeys } = matrix;
   // ---- Correlation guard iteration ----
   // Work on a mutable snapshot of still-active indices.
   let activeIdx = activeIndices(excludeReason);
@@ -332,47 +533,30 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
       throw new F7CorrelatedSignalsError(excluded);
     }
   }
+  return activeIdx;
+}
 
+/** Step 4: divides each active demeaned row by its sigma. */
+function normalizeBySigma(
+  activeIdx: number[],
+  sigmaArr: (number | null)[],
+  X: Record<number, number[]>,
+) {
   // ---- Step 4: normalize Y = X/σ ----
   const Y: Record<number, number[]> = {};
   for (const i of activeIdx) {
     const sigma = sigmaArr[i]!;
     Y[i] = X[i]!.map((v) => v / sigma);
   }
+  return Y;
+}
 
-  // ---- Step 5: drop most recent observation → length M-1 ----
-  // ---- Step 6: cross-sectional demean at each period → Λ ----
-  const M1 = M - 1;
-  if (M1 < 1) {
-    // Degenerate window — no periods remain after truncation
-    return buildResult({
-      runId,
-      runTimestamp,
-      mode: opts.mode,
-      regime: opts.regime,
-      signalKeys,
-      symbolOfKey,
-      typeOfKey,
-      N,
-      NEffective: 0,
-      activeIdx: [],
-      weights: new Map(),
-      epsilons: new Map(),
-      sigmas: sigmaArr,
-      eNorms: new Map(),
-      ic,
-      excludeReason,
-      isqList: [],
-      flags: matrix.flags.map((f) => ({
-        signalKey: signalKeys[f.i]!,
-        s: f.s,
-        reason: f.reason,
-      })),
-      t0,
-    });
-  }
-  const Lambda: Record<number, number[]> = {};
-  for (const i of activeIdx) Lambda[i] = Y[i]!.slice(0, M1);
+/** Step 6: subtracts each period's mean across active signals, in place. */
+function crossSectionalDemean(
+  Lambda: Record<number, number[]>,
+  activeIdx: number[],
+  M1: number,
+) {
   // Cross-sectional demean — at each s ∈ [0..M1), subtract mean across active signals
   for (let s = 0; s < M1; s++) {
     let sum = 0;
@@ -380,7 +564,14 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
     const mean = sum / activeIdx.length;
     for (const i of activeIdx) Lambda[i]![s] = Lambda[i]![s]! - mean;
   }
+}
 
+/** Step 7: throws when a period's cross-sectional sum is not zero. */
+function assertZeroSumInvariant(
+  Lambda: Record<number, number[]>,
+  activeIdx: number[],
+  M1: number,
+) {
   // ---- Step 7: cross-sectional zero-sum invariant check ----
   // After Step 6's cross-sectional demean, Σ_i Λ(i,s) = 0 must hold for every
   // period s across active signals. A trivial `length === M1` check would
@@ -397,7 +588,16 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
       );
     }
   }
+}
 
+/** Step 8: mean return over the last windowD periods, divided by sigma. */
+function forwardExpectedReturns(
+  matrix: ReturnMatrixResult,
+  activeIdx: number[],
+  windowD: number,
+  sigmaArr: (number | null)[],
+) {
+  const { R, M } = matrix;
   // ---- Step 8: forward expected return E(i) over last d periods ----
   const eNorm: Map<number, number> = new Map();
   for (const i of activeIdx) {
@@ -406,7 +606,15 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
     const eRaw = sampleMean(tail);
     eNorm.set(i, eRaw / sigmaArr[i]!);
   }
+  return eNorm;
+}
 
+/** Step 9: regresses eNorm on the mean of Λ and keeps the residuals ε. */
+function fitResiduals(
+  activeIdx: number[],
+  Lambda: Record<number, number[]>,
+  eNorm: Map<number, number>,
+) {
   // ---- Step 9: Fama-MacBeth scalar-β OLS → ε(i) ----
   const lambdaBar = activeIdx.map((i) => sampleMean(Lambda[i]!));
   const eNormVec = activeIdx.map((i) => eNorm.get(i)!);
@@ -415,7 +623,15 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
   for (let k = 0; k < activeIdx.length; k++) {
     epsilons.set(activeIdx[k]!, olsRes.residuals[k]!);
   }
+  return epsilons;
+}
 
+/** Steps 10-11: raw weights ε/σ, normalized so that Σ|w| = 1. */
+function normalizeWeights(
+  activeIdx: number[],
+  epsilons: Map<number, number>,
+  sigmaArr: (number | null)[],
+) {
   // ---- Step 10: w_raw(i) = ε(i) / σ(i) ----
   const wRaw: Map<number, number> = new Map();
   for (const i of activeIdx) {
@@ -433,13 +649,17 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
     const equal = activeIdx.length > 0 ? 1 / activeIdx.length : 0;
     for (const i of activeIdx) weights.set(i, equal);
   }
+  return weights;
+}
 
-  // ---- N_effective = 1 / Σw² ----
-  let sumSq = 0;
-  for (const w of weights.values()) sumSq += w * w;
-  const NEffective = sumSq > F7_DEFAULTS.nEffectiveEpsilon ? 1 / sumSq : 0;
-
-  // ---- ISQ per active signal ----
+/** ISQ timeliness input: which signals fired in the latest period. */
+function latestPeriodFiredFlags(
+  matrix: ReturnMatrixResult,
+  periods: string[],
+  opts: RunAlphaOpts,
+  keyToIndex: Map<string, number>,
+) {
+  const { N } = matrix;
   // Timeliness = fired in the LATEST period of the axis. It used to compare
   // against today's calendar day, which a weekly axis can never equal (period
   // keys are past Fridays) — the dimension would be a constant 0.5.
@@ -452,6 +672,16 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
       if (i != null) firedTodayFlag[i] = true;
     }
   }
+  return firedTodayFlag;
+}
+
+/** ISQ coverage input: distinct active symbols per signal type in the window. */
+function activeTypeSymbolCounts(
+  activeIdx: number[],
+  signalKeys: string[],
+  opts: RunAlphaOpts,
+  periodIndex: Map<string, number>,
+) {
   // Coverage dimension: per signal_type, count distinct symbols that survived
   // exclusion. Audit W4: counting ALL firings (including excluded signals) would
   // inflate coverage when a type's firings were dropped for missing_data.
@@ -470,6 +700,33 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
     }
     for (const [t, syms] of typeSymbols) typeSymbolCounts.set(t, syms.size);
   }
+  return typeSymbolCounts;
+}
+
+/** ISQ for every signal, kept only for the active ones (excluded → null). */
+function activeIsqList(args: {
+  matrix: ReturnMatrixResult;
+  opts: RunAlphaOpts;
+  activeIdx: number[];
+  epsilons: Map<number, number>;
+  sigmaArr: (number | null)[];
+  ic: (number | null)[];
+  firingPeriods: Set<number>[];
+  firedTodayFlag: boolean[];
+  typeSymbolCounts: Map<string, number>;
+}) {
+  const {
+    matrix,
+    opts,
+    activeIdx,
+    epsilons,
+    sigmaArr,
+    ic,
+    firingPeriods,
+    firedTodayFlag,
+    typeSymbolCounts,
+  } = args;
+  const { R, N, M, typeOfKey } = matrix;
   const epsFull: number[] = new Array(N).fill(0);
   const sigFull: number[] = new Array(N).fill(0);
   for (const i of activeIdx) {
@@ -492,32 +749,7 @@ export function runAlphaCombination(opts: RunAlphaOpts): AlphaRunResult {
   // Excluded signals get ISQ = null
   const isqList: (IsqDimensions | null)[] = new Array(N).fill(null);
   for (const i of activeIdx) isqList[i] = allIsq[i]!;
-
-  return buildResult({
-    runId,
-    runTimestamp,
-    mode: opts.mode,
-    regime: opts.regime,
-    signalKeys,
-    symbolOfKey,
-    typeOfKey,
-    N,
-    NEffective,
-    activeIdx,
-    weights,
-    epsilons,
-    sigmas: sigmaArr,
-    eNorms: eNorm,
-    ic,
-    excludeReason,
-    isqList,
-    flags: matrix.flags.map((f) => ({
-      signalKey: signalKeys[f.i]!,
-      s: f.s,
-      reason: f.reason,
-    })),
-    t0,
-  });
+  return isqList;
 }
 
 // ---------------------------------------------------------------------------

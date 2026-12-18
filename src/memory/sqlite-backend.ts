@@ -259,6 +259,432 @@ export function applyOutcomeBiasWithIds<I>(
   };
 }
 
+/** The query's rare terms for the recall floor: null when the floor is off or the lookup failed. */
+function recallRareTerms(floorMode: RecallFloorMode, query: string, options: RecallOptions): string[][] | null {
+  // A failed lookup skips the floor (rare = null): shadow then returns what
+  // off returns, and on behaves as off for this recall.
+  let rare: string[][] | null = null;
+  if (floorMode !== "off") {
+    try {
+      rare = rareQueryTerms(query, options.bank);
+    } catch {
+      traceRecallFloorError(floorMode, options);
+    }
+  }
+  return rare;
+}
+
+/** The tombstones a recall filters by: null when they are off or failed to load. */
+function recallTombstones(tombMode: TombstoneMode, options: RecallOptions): readonly Tombstone[] | null {
+  let tombs: readonly Tombstone[] | null = null;
+  if (tombMode !== "off") {
+    try {
+      tombs = loadTombstones();
+    } catch {
+      traceTombstonesError(tombMode, options);
+    }
+  }
+  return tombs;
+}
+
+/** The tag filter clause of a recall's statements and its parameters (empty when no tag is asked for). */
+function recallTagFilter(options: RecallOptions): { tagClause: string; tagParams: string[] } {
+  // Build tag filter clause
+  let tagClause = "";
+  const tagParams: string[] = [];
+  if (options.tags && options.tags.length > 0) {
+    const placeholders = options.tags.map(() => "?").join(",");
+    tagClause = `AND EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value IN (${placeholders}))`;
+    tagParams.push(...options.tags);
+  }
+  return { tagClause, tagParams };
+}
+
+/** A recall's row readers: the tags-column parser and the decay-weighted score at `now`. */
+function recallScorers(now: number) {
+  // Helper: parse tags JSON column safely (defaults to [])
+  const parseTags = (raw: string | null | undefined): string[] => {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((t) => typeof t === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  };
+
+  // Helper: compute decay-weighted final score
+  const applyDecay = (
+    row: {
+      id: number;
+      content: string;
+      created_at: string;
+      trust_tier: number;
+      tags?: string | null;
+    },
+    rawScore: number,
+  ): {
+    content: string;
+    createdAt: string;
+    trustTier: TrustTier;
+    tags: string[];
+    _score: number;
+    _id: number;
+  } => {
+    const ageDays =
+      (now - new Date(row.created_at + "Z").getTime()) / 86_400_000;
+    const tier = (
+      [1, 2, 3, 4].includes(row.trust_tier) ? row.trust_tier : 3
+    ) as TrustTier;
+    const decayWeight = computeDecayWeight(tier, Math.max(0, ageDays));
+    return {
+      content: row.content,
+      createdAt: row.created_at,
+      trustTier: tier,
+      tags: parseTags(row.tags),
+      _score: rawScore + decayWeight,
+      _id: row.id,
+    };
+  };
+  return { parseTags, applyDecay };
+}
+
+/** A row a retrieval layer found, with that layer's raw score. */
+type ScoredRow = {
+  id: number;
+  content: string;
+  created_at: string;
+  trust_tier: number;
+  tags?: string | null;
+  score: number;
+};
+
+/** The values of one recall that the hybrid-recall stages read, built once per recall. */
+type RecallStageCtx = {
+  db: ReturnType<typeof getDatabase>;
+  query: string;
+  options: RecallOptions;
+  limit: number;
+  fetchLimit: number;
+  floorMode: RecallFloorMode;
+  tombMode: TombstoneMode;
+  rare: string[][] | null;
+  tagClause: string;
+  tagParams: string[];
+  unsilenced: <T extends { content: string; created_at: string }>(rows: T[]) => T[];
+  traced: <T>(out: T[]) => T[];
+  parseTags: (raw: string | null | undefined) => string[];
+  applyDecay: ReturnType<typeof recallScorers>["applyDecay"];
+};
+
+/** Layer 1: the query's FTS5 rows by BM25 rank, capped at fetchLimit; empty when the FTS query fails. */
+function recallFtsLayer(ctx: RecallStageCtx): ScoredRow[] {
+  const { db, query, options, fetchLimit, tagClause, tagParams } = ctx;
+  const ftsResults: ScoredRow[] = [];
+  try {
+    const ftsQuery = extractKeywords(query).join(" OR ");
+    if (ftsQuery) {
+      const ftsRows = db
+        .prepare(
+          `SELECT c.id, c.content, c.created_at, c.trust_tier, c.tags, f.rank AS score
+               FROM conversations_fts f
+               JOIN conversations c ON c.id = f.rowid
+               WHERE conversations_fts MATCH ?
+                 AND c.bank = ? ${tagClause}
+               ORDER BY f.rank
+               LIMIT ?`,
+        )
+        .all(
+          ftsQuery,
+          options.bank,
+          ...tagParams,
+          fetchLimit,
+        ) as ScoredRow[];
+      ftsResults.push(...ftsRows);
+    }
+  } catch {
+    // conversations_fts comes from schema.sql; a failed FTS query is swallowed
+    // and recall goes on with the embedding and LIKE layers.
+  }
+  return ftsResults;
+}
+
+/** Layer 2: rows whose stored embedding is near the query's, most similar first, capped at fetchLimit; empty on failure. */
+async function recallEmbeddingLayer(ctx: RecallStageCtx): Promise<ScoredRow[]> {
+  const { db, query, options, fetchLimit, tagClause, tagParams } = ctx;
+  const embeddingResults: ScoredRow[] = [];
+  try {
+    const queryVec = await embed(query);
+    if (queryVec) {
+      // Load recent embeddings from DB (last 500 in bank)
+      const rows = db
+        .prepare(
+          `SELECT c.id, c.content, c.created_at, c.trust_tier, c.tags, e.embedding
+               FROM conversation_embeddings e
+               JOIN conversations c ON c.id = e.conversation_id
+               WHERE c.bank = ? ${tagClause}
+               ORDER BY c.created_at DESC
+               LIMIT 500`,
+        )
+        .all(options.bank, ...tagParams) as Array<{
+        id: number;
+        content: string;
+        created_at: string;
+        trust_tier: number;
+        tags: string | null;
+        embedding: Buffer;
+      }>;
+
+      for (const row of rows) {
+        const vec = getCachedVector(row.id, row.embedding);
+        const sim = cosineSimilarity(queryVec, vec);
+        if (sim > 0.3) {
+          // Only include above threshold
+          embeddingResults.push({
+            id: row.id,
+            content: row.content,
+            created_at: row.created_at,
+            trust_tier: row.trust_tier,
+            tags: row.tags,
+            score: sim,
+          });
+        }
+      }
+      embeddingResults.sort((a, b) => b.score - a.score);
+      embeddingResults.splice(fetchLimit); // cap
+    }
+  } catch {
+    // Embedding search failed — continue with FTS5 only
+  }
+  return embeddingResults;
+}
+
+/** What recallHybrid returns: the items and the conversations.id of each, index-aligned. */
+type RecallHybridResult = { items: MemoryItem[]; ids: number[] };
+
+/** Layer 3, first try: the rows holding a query keyword (LIKE), scored and cut; undefined when none matches. */
+function recallLikeMatch(ctx: RecallStageCtx): RecallHybridResult | undefined {
+  const { db, query, options, limit, fetchLimit, floorMode, rare, tagClause, tagParams, unsilenced, traced, applyDecay } =
+    ctx;
+  const keywords = extractKeywords(query);
+  if (keywords.length > 0) {
+    const likeConditions = keywords
+      .map(() => "content LIKE ?")
+      .join(" OR ");
+    const likeParams = keywords.map((k) => `%${k}%`);
+    const matchSql = `
+            SELECT id, content, created_at, trust_tier, tags,
+              (${keywords.map(() => "CASE WHEN content LIKE ? THEN 1 ELSE 0 END").join(" + ")}) AS score
+            FROM conversations
+            WHERE bank = ? ${tagClause.replace("c.tags", "tags")}
+              AND (${likeConditions})
+            ORDER BY score DESC, created_at DESC
+            LIMIT ?
+          `;
+    const matchParams = [
+      ...likeParams,
+      options.bank,
+      ...tagParams,
+      ...likeParams,
+      fetchLimit,
+    ];
+    const matched = db
+      .prepare(matchSql)
+      .all(...matchParams) as ScoredRow[];
+    if (matched.length > 0) {
+      const live = unsilenced(matched);
+      if (rare) {
+        const kept = live.filter((r) => hasRareTerm(r.content, rare));
+        const wouldDrop = live.length - kept.length;
+        if (floorMode === "on") {
+          const scored = kept.map((r) => applyDecay(r, r.score));
+          scored.sort((a, b) => b._score - a._score);
+          const top = scored.slice(0, limit);
+          const out = top.map(({ _score: _, _id: _i, ...item }) => item);
+          traceRecallFloor(floorMode, options, out.length, wouldDrop, rare.length);
+          return { items: traced(out), ids: top.map((r) => r._id) };
+        }
+        traceRecallFloor(floorMode, options, Math.min(limit, live.length), wouldDrop, rare.length);
+      }
+      const scored = live.map((r) => applyDecay(r, r.score));
+      scored.sort((a, b) => b._score - a._score);
+      const top = scored.slice(0, limit);
+      return {
+        items: traced(top.map(({ _score: _, _id: _i, ...item }) => item)),
+        ids: top.map((r) => r._id),
+      };
+    }
+  }
+  return undefined;
+}
+
+/** Layer 3, last resort: no keyword matched, so the newest rows of the bank (none when the recall floor is on). */
+function recallNewestRows(ctx: RecallStageCtx): RecallHybridResult {
+  const { db, options, limit, floorMode, rare, tagClause, tagParams, unsilenced, traced, parseTags } = ctx;
+  // The floor drops the newest-rows fallback: nothing matched, so nothing is relevant.
+  if (floorMode === "on" && rare) {
+    traceRecallFloor(floorMode, options, 0, 0, rare.length);
+    return { items: traced([]), ids: [] };
+  }
+
+  // No matches at all — return recent
+  const sql = `
+          SELECT id, content, created_at, trust_tier, tags FROM conversations
+          WHERE bank = ? ${tagClause.replace("c.tags", "tags")}
+          ORDER BY created_at DESC
+          LIMIT ?
+        `;
+  const rows = unsilenced(
+    db.prepare(sql).all(options.bank, ...tagParams, limit) as Array<{
+      id: number;
+      content: string;
+      created_at: string;
+      trust_tier: number;
+      tags: string | null;
+    }>,
+  );
+  if (rare) traceRecallFloor(floorMode, options, rows.length, rows.length, rare.length);
+  const items = traced(rows.map((r) => ({
+    content: r.content,
+    createdAt: r.created_at,
+    trustTier: ([1, 2, 3, 4].includes(r.trust_tier)
+      ? r.trust_tier
+      : 3) as TrustTier,
+    tags: parseTags(r.tags),
+  })));
+  return { items, ids: rows.map((r) => r.id) };
+}
+
+/** Merges the FTS and embedding rows: one row per content, scored by the weighted sum of each layer's normalized score. */
+function recallMergeLayers(ftsResults: ScoredRow[], embeddingResults: ScoredRow[]) {
+  const FTS_WEIGHT = 0.5;
+  const EMBED_WEIGHT = 0.5;
+
+  // Normalize scores to [0, 1]
+  const normalize = (results: ScoredRow[]): Map<string, number> => {
+    if (results.length === 0) return new Map();
+    const scores = results.map((r) => Math.abs(r.score));
+    const max = Math.max(...scores, 0.001);
+    const map = new Map<string, number>();
+    for (const r of results) {
+      map.set(r.content, Math.abs(r.score) / max);
+    }
+    return map;
+  };
+
+  const ftsScores = normalize(ftsResults);
+  const embedScores = normalize(embeddingResults);
+
+  // Merge all unique results
+  const allResults = new Map<
+    string,
+    {
+      id: number;
+      content: string;
+      created_at: string;
+      trust_tier: number;
+      mergedScore: number;
+    }
+  >();
+
+  for (const r of [...ftsResults, ...embeddingResults]) {
+    if (allResults.has(r.content)) continue;
+    const fts = ftsScores.get(r.content) ?? 0;
+    const emb = embedScores.get(r.content) ?? 0;
+    allResults.set(r.content, {
+      ...r,
+      mergedScore: FTS_WEIGHT * fts + EMBED_WEIGHT * emb,
+    });
+  }
+  return { embedScores, allResults };
+}
+
+/** The merged rows that pass the relevance threshold and the tombstones, decay-scored best first, then the recall floor. */
+function recallScoredRows(
+  ctx: RecallStageCtx,
+  allResults: ReturnType<typeof recallMergeLayers>["allResults"],
+  embedScores: Map<string, number>,
+  MIN_RELEVANCE_SCORE: number,
+) {
+  const { floorMode, rare, unsilenced, applyDecay } = ctx;
+  // Filter by minimum relevance on the MERGED score, then apply decay and
+  // sort. The floor used to be applied after decay, and the decay weight
+  // alone (≥0.16 for every row in the DB) exceeded it — the filter was
+  // dead and zero-relevance rows were injected (logic audit F17).
+  let scored = unsilenced([...allResults.values()].filter((r) => r.mergedScore >= MIN_RELEVANCE_SCORE)).map((r) =>
+    applyDecay(r, r.mergedScore),
+  );
+  scored.sort((a, b) => b._score - a._score);
+
+  // Recall floor: an FTS-only row needs a rare query keyword; a row the
+  // embedding layer found is kept (that layer is unchanged).
+  let floorDrop = 0;
+  if (rare) {
+    const keep = (r: { content: string }) => embedScores.has(r.content) || hasRareTerm(r.content, rare);
+    floorDrop = scored.filter((r) => !keep(r)).length;
+    if (floorMode === "on") scored = scored.filter(keep);
+  }
+  return { scored, floorDrop };
+}
+
+/** When every merged row was dropped, warns which step dropped them: the floor, the tombstones or the relevance threshold. */
+function warnEmptyRecall(
+  ctx: RecallStageCtx,
+  scored: readonly unknown[],
+  allResults: ReadonlyMap<string, unknown>,
+  floorDrop: number,
+  tombDrop: number,
+  MIN_RELEVANCE_SCORE: number,
+): void {
+  const { floorMode, tombMode } = ctx;
+  if (scored.length === 0 && allResults.size > 0) {
+    if (floorMode === "on" && floorDrop > 0) {
+      console.warn(`[memory] Recall floor dropped all ${floorDrop} results (no rare query keyword)`);
+    } else if (tombMode === "on" && tombDrop > 0) {
+      console.warn(`[memory] Tombstones silenced all ${tombDrop} results (old values)`);
+    } else {
+      console.warn(
+        `[memory] Relevance filter discarded all ${allResults.size} results (threshold=${MIN_RELEVANCE_SCORE})`,
+      );
+    }
+  }
+}
+
+/** Reranks the scored rows by coherence, logs the layer counts, and returns the top rows with their relevance. */
+function recallRankedTop(
+  ctx: RecallStageCtx,
+  scored: ReturnType<typeof recallScoredRows>["scored"],
+  floorDrop: number,
+  ftsResults: ScoredRow[],
+  embeddingResults: ScoredRow[],
+  allResults: ReturnType<typeof recallMergeLayers>["allResults"],
+): RecallHybridResult {
+  const { options, limit, floorMode, rare, traced } = ctx;
+  // Graph-aware coherence reranker: boost entity-linked clusters as a
+  // strict tiebreaker (capped at 15%). Fixes independent-top-K hitting
+  // mixed-topic results when several memories share project/person
+  // entities. Pattern adapted from memorypilot (conceptually, not copied).
+  const { reranked, coherence } = rerankByCoherence(scored);
+
+  log.info(
+    `[memory] Hybrid recall: FTS5=${ftsResults.length}, embed=${embeddingResults.length}, merged=${allResults.size}, coherence=${coherence.toFixed(2)}`,
+  );
+
+  // 2026-05-07 queue #7 part 2: surface _score as `relevance` on each
+  // returned item so the recall-side outcome bias (outcome-bias.ts) has
+  // a comparable score to add ±0.05–0.10 onto. Without this the bias
+  // function falls back to insertion-order sort and the boost is a no-op.
+  const top = reranked.slice(0, limit);
+  const out = top.map(({ _score, _id: _i, ...item }) => ({
+    ...item,
+    relevance: _score,
+  }));
+  if (rare) traceRecallFloor(floorMode, options, out.length, floorDrop, rare.length);
+  return { items: traced(out), ids: top.map((r) => r._id) };
+}
+
 export class SqliteMemoryBackend implements MemoryService {
   readonly backend = "sqlite" as const;
 
@@ -389,28 +815,12 @@ export class SqliteMemoryBackend implements MemoryService {
       const now = Date.now();
       const fetchLimit = limit * 3;
       const floorMode = recallFloorMode();
-      // A failed lookup skips the floor (rare = null): shadow then returns what
-      // off returns, and on behaves as off for this recall.
-      let rare: string[][] | null = null;
-      if (floorMode !== "off") {
-        try {
-          rare = rareQueryTerms(query, options.bank);
-        } catch {
-          traceRecallFloorError(floorMode, options);
-        }
-      }
+      const rare = recallRareTerms(floorMode, query, options);
       // Tombstones: loaded (cached) only under record|on and only for the
       // bank JME consolidates (TOMBSTONE_BANK); a failed load filters
       // nothing for this recall.
       const tombMode = options.bank === TOMBSTONE_BANK ? tombstoneMode() : "off";
-      let tombs: readonly Tombstone[] | null = null;
-      if (tombMode !== "off") {
-        try {
-          tombs = loadTombstones();
-        } catch {
-          traceTombstonesError(tombMode, options);
-        }
-      }
+      const tombs = recallTombstones(tombMode, options);
       let tombDrop = 0;
       const unsilenced = <T extends { content: string; created_at: string }>(rows: T[]): T[] => {
         if (!tombs || tombs.length === 0) return rows;
@@ -423,228 +833,36 @@ export class SqliteMemoryBackend implements MemoryService {
         return out;
       };
 
-      // Build tag filter clause
-      let tagClause = "";
-      const tagParams: string[] = [];
-      if (options.tags && options.tags.length > 0) {
-        const placeholders = options.tags.map(() => "?").join(",");
-        tagClause = `AND EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value IN (${placeholders}))`;
-        tagParams.push(...options.tags);
-      }
-
-      // Helper: parse tags JSON column safely (defaults to [])
-      const parseTags = (raw: string | null | undefined): string[] => {
-        if (!raw) return [];
-        try {
-          const parsed = JSON.parse(raw);
-          return Array.isArray(parsed)
-            ? parsed.filter((t) => typeof t === "string")
-            : [];
-        } catch {
-          return [];
-        }
-      };
-
-      // Helper: compute decay-weighted final score
-      const applyDecay = (
-        row: {
-          id: number;
-          content: string;
-          created_at: string;
-          trust_tier: number;
-          tags?: string | null;
-        },
-        rawScore: number,
-      ): {
-        content: string;
-        createdAt: string;
-        trustTier: TrustTier;
-        tags: string[];
-        _score: number;
-        _id: number;
-      } => {
-        const ageDays =
-          (now - new Date(row.created_at + "Z").getTime()) / 86_400_000;
-        const tier = (
-          [1, 2, 3, 4].includes(row.trust_tier) ? row.trust_tier : 3
-        ) as TrustTier;
-        const decayWeight = computeDecayWeight(tier, Math.max(0, ageDays));
-        return {
-          content: row.content,
-          createdAt: row.created_at,
-          trustTier: tier,
-          tags: parseTags(row.tags),
-          _score: rawScore + decayWeight,
-          _id: row.id,
-        };
+      const { tagClause, tagParams } = recallTagFilter(options);
+      const { parseTags, applyDecay } = recallScorers(now);
+      const ctx: RecallStageCtx = {
+        db,
+        query,
+        options,
+        limit,
+        fetchLimit,
+        floorMode,
+        tombMode,
+        rare,
+        tagClause,
+        tagParams,
+        unsilenced,
+        traced,
+        parseTags,
+        applyDecay,
       };
 
       // --- Layer 1: FTS5 full-text search (BM25 ranking) ---
-      type ScoredRow = {
-        id: number;
-        content: string;
-        created_at: string;
-        trust_tier: number;
-        tags?: string | null;
-        score: number;
-      };
-      const ftsResults: ScoredRow[] = [];
-      try {
-        const ftsQuery = extractKeywords(query).join(" OR ");
-        if (ftsQuery) {
-          const ftsRows = db
-            .prepare(
-              `SELECT c.id, c.content, c.created_at, c.trust_tier, c.tags, f.rank AS score
-               FROM conversations_fts f
-               JOIN conversations c ON c.id = f.rowid
-               WHERE conversations_fts MATCH ?
-                 AND c.bank = ? ${tagClause}
-               ORDER BY f.rank
-               LIMIT ?`,
-            )
-            .all(
-              ftsQuery,
-              options.bank,
-              ...tagParams,
-              fetchLimit,
-            ) as ScoredRow[];
-          ftsResults.push(...ftsRows);
-        }
-      } catch {
-        // conversations_fts comes from schema.sql; a failed FTS query is swallowed
-        // and recall goes on with the embedding and LIKE layers.
-      }
+      const ftsResults = recallFtsLayer(ctx);
 
       // --- Layer 2: Embedding semantic search (cosine similarity) ---
-      const embeddingResults: ScoredRow[] = [];
-      try {
-        const queryVec = await embed(query);
-        if (queryVec) {
-          // Load recent embeddings from DB (last 500 in bank)
-          const rows = db
-            .prepare(
-              `SELECT c.id, c.content, c.created_at, c.trust_tier, c.tags, e.embedding
-               FROM conversation_embeddings e
-               JOIN conversations c ON c.id = e.conversation_id
-               WHERE c.bank = ? ${tagClause}
-               ORDER BY c.created_at DESC
-               LIMIT 500`,
-            )
-            .all(options.bank, ...tagParams) as Array<{
-            id: number;
-            content: string;
-            created_at: string;
-            trust_tier: number;
-            tags: string | null;
-            embedding: Buffer;
-          }>;
-
-          for (const row of rows) {
-            const vec = getCachedVector(row.id, row.embedding);
-            const sim = cosineSimilarity(queryVec, vec);
-            if (sim > 0.3) {
-              // Only include above threshold
-              embeddingResults.push({
-                id: row.id,
-                content: row.content,
-                created_at: row.created_at,
-                trust_tier: row.trust_tier,
-                tags: row.tags,
-                score: sim,
-              });
-            }
-          }
-          embeddingResults.sort((a, b) => b.score - a.score);
-          embeddingResults.splice(fetchLimit); // cap
-        }
-      } catch {
-        // Embedding search failed — continue with FTS5 only
-      }
+      const embeddingResults = await recallEmbeddingLayer(ctx);
 
       // --- Layer 3: Fallback — LIKE keyword search (original logic) ---
       if (ftsResults.length === 0 && embeddingResults.length === 0) {
-        const keywords = extractKeywords(query);
-        if (keywords.length > 0) {
-          const likeConditions = keywords
-            .map(() => "content LIKE ?")
-            .join(" OR ");
-          const likeParams = keywords.map((k) => `%${k}%`);
-          const matchSql = `
-            SELECT id, content, created_at, trust_tier, tags,
-              (${keywords.map(() => "CASE WHEN content LIKE ? THEN 1 ELSE 0 END").join(" + ")}) AS score
-            FROM conversations
-            WHERE bank = ? ${tagClause.replace("c.tags", "tags")}
-              AND (${likeConditions})
-            ORDER BY score DESC, created_at DESC
-            LIMIT ?
-          `;
-          const matchParams = [
-            ...likeParams,
-            options.bank,
-            ...tagParams,
-            ...likeParams,
-            fetchLimit,
-          ];
-          const matched = db
-            .prepare(matchSql)
-            .all(...matchParams) as ScoredRow[];
-          if (matched.length > 0) {
-            const live = unsilenced(matched);
-            if (rare) {
-              const kept = live.filter((r) => hasRareTerm(r.content, rare));
-              const wouldDrop = live.length - kept.length;
-              if (floorMode === "on") {
-                const scored = kept.map((r) => applyDecay(r, r.score));
-                scored.sort((a, b) => b._score - a._score);
-                const top = scored.slice(0, limit);
-                const out = top.map(({ _score: _, _id: _i, ...item }) => item);
-                traceRecallFloor(floorMode, options, out.length, wouldDrop, rare.length);
-                return { items: traced(out), ids: top.map((r) => r._id) };
-              }
-              traceRecallFloor(floorMode, options, Math.min(limit, live.length), wouldDrop, rare.length);
-            }
-            const scored = live.map((r) => applyDecay(r, r.score));
-            scored.sort((a, b) => b._score - a._score);
-            const top = scored.slice(0, limit);
-            return {
-              items: traced(top.map(({ _score: _, _id: _i, ...item }) => item)),
-              ids: top.map((r) => r._id),
-            };
-          }
-        }
-
-        // The floor drops the newest-rows fallback: nothing matched, so nothing is relevant.
-        if (floorMode === "on" && rare) {
-          traceRecallFloor(floorMode, options, 0, 0, rare.length);
-          return { items: traced([]), ids: [] };
-        }
-
-        // No matches at all — return recent
-        const sql = `
-          SELECT id, content, created_at, trust_tier, tags FROM conversations
-          WHERE bank = ? ${tagClause.replace("c.tags", "tags")}
-          ORDER BY created_at DESC
-          LIMIT ?
-        `;
-        const rows = unsilenced(
-          db.prepare(sql).all(options.bank, ...tagParams, limit) as Array<{
-            id: number;
-            content: string;
-            created_at: string;
-            trust_tier: number;
-            tags: string | null;
-          }>,
-        );
-        if (rare) traceRecallFloor(floorMode, options, rows.length, rows.length, rare.length);
-        const items = traced(rows.map((r) => ({
-          content: r.content,
-          createdAt: r.created_at,
-          trustTier: ([1, 2, 3, 4].includes(r.trust_tier)
-            ? r.trust_tier
-            : 3) as TrustTier,
-          tags: parseTags(r.tags),
-        })));
-        return { items, ids: rows.map((r) => r.id) };
+        const likeResult = recallLikeMatch(ctx);
+        if (likeResult) return likeResult;
+        return recallNewestRows(ctx);
       }
 
       // --- Merge FTS5 + embedding results ---
@@ -652,97 +870,11 @@ export class SqliteMemoryBackend implements MemoryService {
       // injecting low-quality context that dilutes the prompt. Threshold tuned
       // empirically — 0.12 filters ~15% of merged results on typical queries.
       const MIN_RELEVANCE_SCORE = 0.12;
-      const FTS_WEIGHT = 0.5;
-      const EMBED_WEIGHT = 0.5;
+      const { embedScores, allResults } = recallMergeLayers(ftsResults, embeddingResults);
+      const { scored, floorDrop } = recallScoredRows(ctx, allResults, embedScores, MIN_RELEVANCE_SCORE);
 
-      // Normalize scores to [0, 1]
-      const normalize = (results: ScoredRow[]): Map<string, number> => {
-        if (results.length === 0) return new Map();
-        const scores = results.map((r) => Math.abs(r.score));
-        const max = Math.max(...scores, 0.001);
-        const map = new Map<string, number>();
-        for (const r of results) {
-          map.set(r.content, Math.abs(r.score) / max);
-        }
-        return map;
-      };
-
-      const ftsScores = normalize(ftsResults);
-      const embedScores = normalize(embeddingResults);
-
-      // Merge all unique results
-      const allResults = new Map<
-        string,
-        {
-          id: number;
-          content: string;
-          created_at: string;
-          trust_tier: number;
-          mergedScore: number;
-        }
-      >();
-
-      for (const r of [...ftsResults, ...embeddingResults]) {
-        if (allResults.has(r.content)) continue;
-        const fts = ftsScores.get(r.content) ?? 0;
-        const emb = embedScores.get(r.content) ?? 0;
-        allResults.set(r.content, {
-          ...r,
-          mergedScore: FTS_WEIGHT * fts + EMBED_WEIGHT * emb,
-        });
-      }
-
-      // Filter by minimum relevance on the MERGED score, then apply decay and
-      // sort. The floor used to be applied after decay, and the decay weight
-      // alone (≥0.16 for every row in the DB) exceeded it — the filter was
-      // dead and zero-relevance rows were injected (logic audit F17).
-      let scored = unsilenced([...allResults.values()].filter((r) => r.mergedScore >= MIN_RELEVANCE_SCORE)).map((r) =>
-        applyDecay(r, r.mergedScore),
-      );
-      scored.sort((a, b) => b._score - a._score);
-
-      // Recall floor: an FTS-only row needs a rare query keyword; a row the
-      // embedding layer found is kept (that layer is unchanged).
-      let floorDrop = 0;
-      if (rare) {
-        const keep = (r: { content: string }) => embedScores.has(r.content) || hasRareTerm(r.content, rare);
-        floorDrop = scored.filter((r) => !keep(r)).length;
-        if (floorMode === "on") scored = scored.filter(keep);
-      }
-
-      if (scored.length === 0 && allResults.size > 0) {
-        if (floorMode === "on" && floorDrop > 0) {
-          console.warn(`[memory] Recall floor dropped all ${floorDrop} results (no rare query keyword)`);
-        } else if (tombMode === "on" && tombDrop > 0) {
-          console.warn(`[memory] Tombstones silenced all ${tombDrop} results (old values)`);
-        } else {
-          console.warn(
-            `[memory] Relevance filter discarded all ${allResults.size} results (threshold=${MIN_RELEVANCE_SCORE})`,
-          );
-        }
-      }
-
-      // Graph-aware coherence reranker: boost entity-linked clusters as a
-      // strict tiebreaker (capped at 15%). Fixes independent-top-K hitting
-      // mixed-topic results when several memories share project/person
-      // entities. Pattern adapted from memorypilot (conceptually, not copied).
-      const { reranked, coherence } = rerankByCoherence(scored);
-
-      log.info(
-        `[memory] Hybrid recall: FTS5=${ftsResults.length}, embed=${embeddingResults.length}, merged=${allResults.size}, coherence=${coherence.toFixed(2)}`,
-      );
-
-      // 2026-05-07 queue #7 part 2: surface _score as `relevance` on each
-      // returned item so the recall-side outcome bias (outcome-bias.ts) has
-      // a comparable score to add ±0.05–0.10 onto. Without this the bias
-      // function falls back to insertion-order sort and the boost is a no-op.
-      const top = reranked.slice(0, limit);
-      const out = top.map(({ _score, _id: _i, ...item }) => ({
-        ...item,
-        relevance: _score,
-      }));
-      if (rare) traceRecallFloor(floorMode, options, out.length, floorDrop, rare.length);
-      return { items: traced(out), ids: top.map((r) => r._id) };
+      warnEmptyRecall(ctx, scored, allResults, floorDrop, tombDrop, MIN_RELEVANCE_SCORE);
+      return recallRankedTop(ctx, scored, floorDrop, ftsResults, embeddingResults, allResults);
     } catch {
       return { items: [], ids: [] };
     }
