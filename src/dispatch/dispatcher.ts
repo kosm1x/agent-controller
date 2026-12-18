@@ -974,7 +974,9 @@ async function dispatchWithSlot(
 
   // Atomic checkout: queued → running (CAS prevents double-dispatch)
   const claimId = `runner:${agentType}:${runId}`;
-  const checkout = checkoutTask(taskId, claimId);
+  const checkout = closeRunIfThrows(db, runId, taskId, () =>
+    checkoutTask(taskId, claimId),
+  );
   if (!checkout.success) {
     log.info({ taskId, reason: checkout.reason }, "task checkout failed");
     // Roll back the run row we just created
@@ -986,12 +988,8 @@ async function dispatchWithSlot(
   // build NOW, before anything below can throw or see a cancel, so every way
   // of ending keeps the build it started on. A failed write is counted and
   // never changes what happens to the task.
-  const { abortController, input } = beginRun(
-    taskId,
-    agentType,
-    submission,
-    db,
-    runId,
+  const { abortController, input } = closeRunIfThrows(db, runId, taskId, () =>
+    beginRun(taskId, agentType, submission, db, runId),
   );
   // The runner that ultimately ANSWERS this task. Starts as the classified type
   // but is re-stamped to "fast" if the nanoclaw→fast misroute fallback below
@@ -1716,7 +1714,7 @@ function recordRunOutcome({
     } else {
       getEventBus().emitEvent("task.failed", {
         task_id: taskId,
-        agent_id: agentType,
+        agent_id: effectiveAgentType,
         error: result.error ?? "Unknown error",
         recoverable: false,
         attempts: 1,
@@ -1785,6 +1783,46 @@ function closeThrownRun(
         },
   );
   if (cancelled) announceCancelUnlessRecorded();
+}
+
+/**
+ * Runs one step between the run-row insert and the guarded section. If the
+ * step throws, the run row (while still running) is closed as failed with the
+ * timeline row of a thrown run, and the error goes on to the caller, which
+ * marks the task failed.
+ */
+function closeRunIfThrows<T>(
+  db: ReturnType<typeof getDatabase>,
+  runId: string,
+  taskId: string,
+  step: () => T,
+): T {
+  try {
+    return step();
+  } catch (err) {
+    const errorMsg = errMsg(err);
+    try {
+      db.prepare(
+        `UPDATE runs SET status = 'failed', error = ?, completed_at = datetime('now') WHERE run_id = ? AND status = 'running'`,
+      ).run(redactCredentialsForPersist(errorMsg), runId);
+    } catch (closeErr) {
+      log.warn(
+        { taskId, runId, err: errMsg(closeErr) },
+        "run row not closed after a throw before the run",
+      );
+    }
+    emitTraceEvent({
+      taskId,
+      runId,
+      name: "task.failed",
+      attrs: {
+        termination_reason: "error",
+        error: redactCredentialsForPersist(errorMsg)!.slice(0, 300),
+        thrown: true,
+      },
+    });
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------

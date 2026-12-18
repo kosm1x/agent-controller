@@ -1157,7 +1157,7 @@ describe("dispatchTask writes the completion facts of every task that starts run
     expect(ran).toBe(false);
     expect(mockRun.mock.calls).toContainEqual(["Error: synthetic row read failure", null, taskId]);
     expect(_activeAbortCountForTests()).toBe(0);
-    expect(terminalOf(taskId)).toEqual([]);
+    expect(terminalOf(taskId)).toMatchObject([{ name: "task.failed", attrs: { thrown: true } }]);
   });
 });
 
@@ -3504,6 +3504,147 @@ describe("dispatchTask persists a long root swarm/heavy answer (queue 4f B)", ()
     const { taskId } = await run({ agentType: "swarm", finalAnswer: "", output: { text: TEXT, content: "meta" } });
     const path = `workspace/reports/${taskId.slice(0, 8)}-${SLUG}-2026-10-17.md`;
     expect(upsertFileMock).toHaveBeenCalledWith(path, TITLE, TEXT, ["report", "swarm"], "workspace");
+  });
+});
+
+// The failed bus event names the runner that answered, as the completed event,
+// the terminal timeline row and the task row do.
+describe("dispatchTask: the agent type on the failed event of a fast-rescued chat", () => {
+  it("a nanoclaw chat answered by the fast runner and then failed names the fast runner on the failed event", async () => {
+    vi.mocked(classify).mockReturnValueOnce({
+      agentType: "nanoclaw",
+      score: 5,
+      reason: "coding",
+      explicit: false,
+      modelTier: "standard",
+    } as unknown as ReturnType<typeof classify>);
+    // A no-op sandbox failure (no error) → the in-process fast fallback.
+    registerRunner({ type: "nanoclaw", execute: async () => ({ success: false }) as RunnerOutput });
+    registerRunner({
+      type: "fast",
+      execute: async () => {
+        // The run's gate refused a tool the run did not declare.
+        currentExecutionContext()?.recordUndeclaredRefusal("zz_tool");
+        return { success: true, status: "DONE", output: "x", durationMs: 0 } as RunnerOutput;
+      },
+    });
+    const { taskId } = await submitTask({ title: "rescued chat", description: "d", tags: ["messaging"] });
+    await vi.waitFor(() => {
+      if (!emitTraceMock.mock.calls.some((c) => c[0].taskId === taskId && c[0].name === "task.failed"))
+        throw new Error("run not closed yet");
+    });
+    expect(emitTraceMock).toHaveBeenCalledWith(expect.objectContaining({ taskId, name: "task.fallback" }));
+    expect(emitTraceMock).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId, name: "task.failed", attrs: expect.objectContaining({ agent_type: "fast" }) }),
+    );
+    expect(emitEventMock).toHaveBeenCalledWith(
+      "task.failed",
+      expect.objectContaining({ task_id: taskId, agent_id: "fast", error: undeclaredRunFailure(["zz_tool"]) }),
+    );
+  });
+});
+
+// A dispatch that throws after its run row is written and before the guarded
+// run: the run row is closed as failed with the timeline row of a thrown run,
+// and the caller marks the task failed.
+describe("dispatchTask: a throw between the run-row insert and the guarded run", () => {
+  let writes: Array<{ sql: string; args: unknown[] }>;
+
+  beforeEach(() => {
+    writes = [];
+    registerRunner({
+      type: "fast",
+      execute: async () => ({ success: true, status: "DONE", output: "x", durationMs: 0 }) as RunnerOutput,
+    });
+    mockPrepare.mockImplementation((sql: string) => {
+      const run = vi.fn();
+      run.mockImplementation((...args: unknown[]) => {
+        writes.push({ sql, args });
+        return sql.includes("task_completion_facts") ? factsRun(...args) : mockRun(...args);
+      });
+      return { run, get: mockGet, all: mockAll };
+    });
+  });
+
+  afterEach(() => {
+    mockGet.mockReset();
+    mockPrepare.mockImplementation((sql: string) => ({
+      run: sql.includes("task_completion_facts") ? factsRun : mockRun,
+      get: mockGet,
+      all: mockAll,
+    }));
+  });
+
+  const failedToDispatch = (taskId: string) =>
+    logMock.error.mock.calls.some(
+      (c) => c[1] === "failed to dispatch task" && (c[0] as { taskId?: string } | undefined)?.taskId === taskId,
+    );
+  const runIdOf = (taskId: string): string => {
+    const insert = writes.find(
+      (w) => w.sql.includes("INSERT INTO runs") && (w.args[0] as { taskId?: string }).taskId === taskId,
+    );
+    expect(insert).toBeDefined();
+    return (insert!.args[0] as { runId: string }).runId;
+  };
+  const runCloses = (runId: string) =>
+    writes.filter((w) => /UPDATE runs SET/.test(w.sql) && JSON.stringify(w.args).includes(runId));
+  const taskFailedWrites = (taskId: string) =>
+    writes.filter((w) => w.sql.includes("UPDATE tasks SET status = 'failed'") && w.args.includes(taskId));
+  /** Row reads made once the checkout has run throw. */
+  const failRowReadsAfterCheckout = () =>
+    mockGet.mockImplementation(() => {
+      if (vi.mocked(checkoutTask).mock.calls.length >= 1) throw new Error("synthetic row read failure");
+      return undefined;
+    });
+  const activeTasks = async () =>
+    (await client.register.getSingleMetric("mc_tasks_active")?.get())?.values[0]?.value ?? 0;
+
+  it("a throw in the run preparation closes the run row as failed and records the failed timeline row", async () => {
+    failRowReadsAfterCheckout();
+    const { taskId } = await submitTask({ title: "early throw", description: "d" });
+    await vi.waitFor(() => {
+      if (!failedToDispatch(taskId)) throw new Error("dispatch not failed yet");
+    });
+    const runId = runIdOf(taskId);
+    const closes = runCloses(runId);
+    expect(closes).toHaveLength(1);
+    expect(closes[0].sql).toContain("status = 'failed'");
+    expect(JSON.stringify(closes[0].args)).toContain("synthetic row read failure");
+    expect(emitTraceMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId,
+        runId,
+        name: "task.failed",
+        attrs: expect.objectContaining({ termination_reason: "error", thrown: true }),
+      }),
+    );
+    expect(taskFailedWrites(taskId).length).toBeGreaterThan(0);
+  });
+
+  it("a throw in the checkout closes the run row as failed", async () => {
+    vi.mocked(checkoutTask).mockImplementationOnce(() => {
+      throw new Error("synthetic checkout failure");
+    });
+    const { taskId } = await submitTask({ title: "checkout throw", description: "d" });
+    await vi.waitFor(() => {
+      if (!failedToDispatch(taskId)) throw new Error("dispatch not failed yet");
+    });
+    const runId = runIdOf(taskId);
+    const closes = runCloses(runId);
+    expect(closes).toHaveLength(1);
+    expect(closes[0].sql).toContain("status = 'failed'");
+    expect(JSON.stringify(closes[0].args)).toContain("synthetic checkout failure");
+    expect(taskFailedWrites(taskId).length).toBeGreaterThan(0);
+  });
+
+  it("a throw in the run preparation leaves the active-task count where it was", async () => {
+    const before = await activeTasks();
+    failRowReadsAfterCheckout();
+    const { taskId } = await submitTask({ title: "early throw count", description: "d" });
+    await vi.waitFor(() => {
+      if (!failedToDispatch(taskId)) throw new Error("dispatch not failed yet");
+    });
+    expect(await activeTasks()).toBe(before);
   });
 });
 
