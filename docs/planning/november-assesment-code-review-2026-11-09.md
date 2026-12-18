@@ -2,6 +2,7 @@
 
 > Opened and closed 2026-11-09 (UTC) at `main` `982aced9`, live build `ecae5e88`. Read-only: nothing in `src/`, `scripts/` or the live host was changed. This file ends at the ruling list; nothing is built until the operator rules.
 > Parent: `docs/planning/november-assesment-2026-11-09.md` (§1 Code, score 6). Queue: 4cf, 4cg.
+> Re-scored 2026-12-18 02:30 UTC (queue 4mt): the Code dimension stays at 6. Rulings 1 to 10 and 12 to 15 each have a build or ruling record below or in the queue; ruling 11 was not built by this date (see batch 9).
 
 ## Method
 
@@ -511,6 +512,8 @@ Not now: an interceptor table (tried and dropped 07-05); splitting the two infer
 Order that survived refutation: fix the violations first (batch 3), then four or five targeted lock tests with named allow-lists (raw cron, extra database handle, plain-string failure returns in tool catches, column-adds outside the migration list, container calls outside the container module), generalise only past ~8 rules. Also: two `CLAUDE.md` invariants whose wording does not match the real rule ("model ids only in adapters", "`.describe()` on every Zod field"); the description lint that omits one tool source; ledger-line prefixes typed by hand at 7 sites. Honest limit: a source-reading test is not selected by related-files runs — only the host's full-suite hook and CI see it.
 
 ### Batch 9 — Low-activity areas and unreachable code (rulings 10, 11)
+
+**Status 2026-12-18 02:30 UTC — ruling 10 is done (the areas stay; the CI exclusion was narrowed, see batch 5). Ruling 11 is NOT BUILT (queue 4mt): the re-score found that the removal never happened and that no status line had ever been written here. A count on this date shows 23 exported values that nothing references; of the four named symbols one is in use today and stays. The removal is the next Code piece, with a separate review.**
 
 Facts only (counts, no prune list): 30-day trace 96 of 196 built-in tools called; over 134 days 86 never; 0-call areas = 26,923 of 195,264 lines; their share of the classifier prompt ≈ 20 %. No ruling needed: narrow the CI exclusion (Q10).
 
