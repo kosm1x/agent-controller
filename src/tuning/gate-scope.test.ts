@@ -208,6 +208,8 @@ describe("wireEvalGateProjectScopeGroups", () => {
     // G2: the population checks key their digests through the definitions
     expect(src).toContain("const drift = populationDrift(baseline, probedIds, excludedIds, defs);");
     expect(src).toContain("const promptDrift = scopePromptDrift(baseline, scopePromptIds, defs);");
+    // the printed excluded cases leave out the erased ones through the one predicate (isLeftOut)
+    expect(src).toContain("  const excludedCases = re.excludedCases.filter((c) => !isLeftOut(c));\n");
     expect(src).not.toContain("priorBaseline(");
     // PASS adoption: the pure adoptionOnPass (gate.test.ts) decides; the script hands it
     // the real flags, a fresh reader and an APPEND from this run, after the verdict lines.
@@ -297,7 +299,7 @@ describe("wireEvalGateProjectScopeGroups", () => {
     expect(src.match(/captureWithoutRunRefusal\(/g)).toHaveLength(1);
     // the later check it makes unreachable is gone; a plain DRY run still exits 3
     expect(src).not.toContain("--update-baseline requires --run");
-    expect(src).toContain("the cost with context is not measured yet). exit 3.`,\n    );\n    process.exit(3);\n");
+    expect(src).toContain("about $6 and 25 min per run, measured on 2026-12-17). exit 3.`,\n    );\n    process.exit(3);\n");
     // the reserved per-case path, right where the per-case path is checked
     const reserved = src.indexOf(
       "  const reserved = percaseOutReservedRefusal(percaseFile, REPO_ROOT);\n  if (reserved) badFlag(`--percase-out refused: ${reserved}`);\n  const refusal = percaseOutRefusal(percaseFile, percaseDeps);\n",

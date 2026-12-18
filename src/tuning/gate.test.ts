@@ -1662,7 +1662,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     });
   /** {@link sharedFloorRefusal}'s last clause: the cause (changed / absent tool_selection references) and the capture remedy. */
   const floorCause = (changed: number, absent: number) =>
-    `not usable of the baseline's tool_selection references: ${changed} because their definition changed, ${absent} because their case is absent from this run (erased, aged out, retired or excluded); neither is a regression or drift; a capture run adds references for the changed and new cases: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`;
+    `not usable of the baseline's tool_selection references: ${changed} because their definition changed (an aged-out request changes it), ${absent} because their case is absent from this run (erased, retired, deleted or excluded); neither is a regression or drift; a capture run adds references for the changed and new cases (a tool_selection one is scored only once its case hit in two consecutive recorded runs, so this can take two capture runs): ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`;
   /** {@link sharedFloorRefusal}'s scored-weight reason, then the cause clause (`absent` = tool_selection references with no row today). */
   const weightFloorReason = (weight: string, notReproduced: number, absent = 0) =>
     `too few reproducible tool_selection references (scored tool_selection weight ${weight}, need >= 30.0; ${notReproduced} not reproduced, not scored)${notReproduced > 0 ? `; ${SECOND_HIT_REMEDY}; then run the compare again` : ""}; ${floorCause(0, absent)}`;
@@ -1776,8 +1776,10 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     const onlyT1: CaseReferences = { tool_selection: { [caseIdDigest("t1")]: refA().references!.tool_selection![caseIdDigest("t1")] } };
     const cmp = compareShared(onlyT1, runB(), defsB);
     const reason =
-      "the per-case references cover too little of today's population (tool_selection shared 1 of 5 probed (need >= 50%); scope_prompt has no shared case (2 scored today); scope_accuracy has no shared case (2 scored today); classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first); too few reproducible tool_selection references (scored tool_selection weight 1.00, need >= 30.0; 0 not reproduced, not scored); not usable of the baseline's tool_selection references: 0 because their definition changed, 0 because their case is absent from this run (erased, aged out, retired or excluded); neither is a regression or drift; a capture run adds references for the changed and new cases: npm run eval:gate -- --run --update-baseline (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first)";
+      "the per-case references cover too little of today's population (tool_selection shared 1 of 5 probed (need >= 50%); scope_prompt has no shared case (2 scored today); scope_accuracy has no shared case (2 scored today); classification has no shared case (1 scored today)); too few reproducible tool_selection references (scored tool_selection weight 1.00, need >= 30.0; 0 not reproduced, not scored); not usable of the baseline's tool_selection references: 0 because their definition changed (an aged-out request changes it), 0 because their case is absent from this run (erased, retired, deleted or excluded); neither is a regression or drift; a capture run adds references for the changed and new cases (a tool_selection one is scored only once its case hit in two consecutive recorded runs, so this can take two capture runs): npm run eval:gate -- --run --update-baseline (run it on a tree whose model-visible text (prompts, tool descriptions, model ids) equals the live build: stash the candidate change first)";
     expect(sharedFloorRefusal(cmp)).toBe(reason);
+    // the capture command is named once in the whole refusal
+    expect(sharedFloorRefusal(cmp)!.split(CAPTURE_COMMAND)).toHaveLength(2);
     expect(decide(cmp)).toEqual({ action: "refuse", reasons: [reason] });
   });
 
@@ -1786,7 +1788,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     // classification case redefined: no shared classification row
     const defsCl = caseDefinitions([...seedDefs, D("flywheel-auto-9", "tool_selection", "flywheel"), D("sc-1", "scope_accuracy"), D("sc-2", "scope_accuracy"), { ...D("cl-1", "classification"), expected: { agent_type: "heavy" } }], KEY);
     expect(sharedFloorRefusal(compareShared(refs, runB(), defsCl))).toBe(
-      `the per-case references cover too little of today's population (classification has no shared case (1 scored today)); add references for the new cases first: npm run eval:gate -- --run --update-baseline (${CAPTURE_TREE_NOTE}); ${weightFloorReason("3.00", 1, 1)}`,
+      `the per-case references cover too little of today's population (classification has no shared case (1 scored today)); ${weightFloorReason("3.00", 1, 1)}`,
     );
     // 2 of 4 probed shared = exactly half: allowed (only the scored-weight floor of this small fixture remains); 1 of 4: refused
     const two: CaseReferences = { ...refs, tool_selection: { [caseIdDigest("t1")]: refs.tool_selection![caseIdDigest("t1")], [caseIdDigest("t2")]: refs.tool_selection![caseIdDigest("t2")] } };
@@ -1824,7 +1826,7 @@ describe("per-case references (GATE2 2026-12-14)", () => {
     const freeRows = runB().filter((r) => r.category !== "scope_prompt");
     const noPromptRefs = { ...base, references: { ...base.references!, scope_prompt: undefined } };
     expect(await preSpendPopulationRefusal(noPromptRefs, free(freeRows), defsB)).toBe(
-      `the per-case references cover too little of today's population (scope_prompt has no shared case (2 scored today)); add references for the new cases first: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE}); ${weightFloorReason("3.00", 1, 1)}`,
+      `the per-case references cover too little of today's population (scope_prompt has no shared case (2 scored today)); ${weightFloorReason("3.00", 1, 1)}`,
     );
     // the stand-in rows are counted, never added to the free result
     expect(freeRows.some((r) => r.category === "scope_prompt")).toBe(false);
@@ -2122,15 +2124,19 @@ describe("per-case references (GATE2 2026-12-14)", () => {
       expect([changed.changed.tool_selection, changed.goneToolSelection, changed.scoredToolWeight]).toEqual([1, 0, 29]);
       const reason = sharedFloorRefusal(changed)!;
       expect(reason).toBe(below(1, 0));
-      expect(reason).toContain("1 because their definition changed, 0 because their case is absent from this run");
-      expect(reason.endsWith(`a capture run adds references for the changed and new cases: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`)).toBe(true);
+      expect(reason).toContain("1 because their definition changed (an aged-out request changes it), 0 because their case is absent from this run");
+      expect(reason.endsWith(`: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`)).toBe(true);
+      // a changed case's new reference is scored only after a second consecutive hit: the remedy says two capture runs
+      expect(reason).toMatch(/two consecutive recorded runs, so this can take two capture runs/);
+      // an aged-out request counts as a changed definition, never as an absent case
+      expect(reason).toMatch(/definition changed \(an aged-out request[^;]*absent from this run \((?![^)]*aged)/);
     });
 
     it("(ii) the keyed case erased (absent from the run) → refused, naming 1 absent case", () => {
       const { absent } = story(29);
       expect([absent.changed.tool_selection, absent.goneToolSelection, absent.scoredToolWeight]).toEqual([0, 1, 29]);
       expect(sharedFloorRefusal(absent)).toBe(below(0, 1));
-      expect(sharedFloorRefusal(absent)).toContain("0 because their definition changed, 1 because their case is absent from this run");
+      expect(sharedFloorRefusal(absent)).toContain("0 because their definition changed (an aged-out request changes it), 1 because their case is absent from this run");
     });
 
     it("(iii) one seed case more: neither story refuses", () => {

@@ -1414,7 +1414,7 @@ export interface SharedComparison {
   weightChanged: number;
   /** References with no row today (retired, deleted, excluded): kept, not compared. */
   gone: number;
-  /** The tool_selection part of {@link gone}: references whose case has no scored row in this run (erased, aged out, retired, excluded). */
+  /** The tool_selection part of {@link gone}: references whose case has no scored row in this run (erased, retired, deleted, excluded). */
   goneToolSelection: number;
   /** The references of the shared rows, today's weights, the scorer's formula. */
   incumbent: { compositeScore: number; subscores: EvalSubscores };
@@ -1569,7 +1569,7 @@ export function sharedFloorRefusal(cmp: SharedComparison): string | null {
   const reasons: string[] = [];
   if (problems.length > 0) {
     reasons.push(
-      `the per-case references cover too little of today's population (${problems.join("; ")}); add references for the new cases first: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`,
+      `the per-case references cover too little of today's population (${problems.join("; ")})`,
     );
   }
   // Same 1e-9 tolerance as a changed weight; a weight that is not a number is refused.
@@ -1589,7 +1589,7 @@ export function sharedFloorRefusal(cmp: SharedComparison): string | null {
 
 /** The last clause of every {@link sharedFloorRefusal}: why references were not usable, and the remedy. */
 function floorCauseLine(changed: number, absent: number): string {
-  return `not usable of the baseline's tool_selection references: ${changed} because their definition changed, ${absent} because their case is absent from this run (erased, aged out, retired or excluded); neither is a regression or drift; a capture run adds references for the changed and new cases: ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`;
+  return `not usable of the baseline's tool_selection references: ${changed} because their definition changed (an aged-out request changes it), ${absent} because their case is absent from this run (erased, retired, deleted or excluded); neither is a regression or drift; a capture run adds references for the changed and new cases (a tool_selection one is scored only once its case hit in two consecutive recorded runs, so this can take two capture runs): ${CAPTURE_COMMAND} (${CAPTURE_TREE_NOTE})`;
 }
 
 /** Most flip rows printed; the per-case file has them all. */

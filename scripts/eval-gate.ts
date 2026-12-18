@@ -65,11 +65,12 @@
  *    case; a case whose source was erased is left out (absent from the run
  *    for every population rule). How a rated or mined case is probed is part
  *    of its keyed definition, so a case whose request context changed in any
- *    way (its request aged out, an exchange deleted, another tool list) is
- *    another case: never compared against the old reference, referenced anew
- *    by the next capture. src/tuning/probe-context.ts builds the context, once
- *    per case for all passes; every run prints the counts (request / message
- *    per reason / erased, history turns, system characters, tools offered and
+ *    way (an exchange deleted, another tool list, a mined case's request aged
+ *    out; an active rated case's request is kept) is another case: never
+ *    compared against the old reference, referenced anew by the next
+ *    capture. src/tuning/probe-context.ts builds the context, once per case
+ *    for all passes; every run prints the counts (request / message per
+ *    reason / erased, history turns, system characters, tools offered and
  *    sent minimal) and once the blocks the probe never builds.
  *  - Scope prompt (scoring version 4, queue 3j): under --run every active
  *    scope_accuracy case is ALSO replayed through `classifyScopeGroups`
@@ -129,10 +130,11 @@
  *    moves the delta. Cases with no reference, or whose definition changed, are
  *    scored and reported ("new since the reference"), never judged. A
  *    compare exits 2 before the verdict when the shared cases are too few:
- *    any scored part without a shared case, or shared tool_selection cases
- *    under 50 % of today's probed ones (the refusal also counts the
- *    references lost to a changed definition or an absent case, and names
- *    the capture run). It also lists the flips (a shared
+ *    any scored part without a shared case, shared tool_selection cases
+ *    under 50 % of today's probed ones, or a scored shared tool_selection
+ *    weight under MIN_SCORED_TOOL_WEIGHT (src/tuning/gate.ts, 30.0); each
+ *    such refusal also counts the references lost to a changed definition
+ *    or an absent case, and names the capture run. It also lists the flips (a shared
  *    case scored below its reference: flywheel first, at most 20 printed, all
  *    in the per-case file); flips never fail the gate by themselves.
  *    Writing references:
@@ -217,9 +219,8 @@
  * USAGE
  *   npm run eval:gate                        # DRY: free evals only, no spend, exit 3
  *   npm run eval:gate -- --run               # REAL: up to probeRounds model turns per PROBED tool-selection case (default 3), PASS/FAIL.
- *       # ~$5.60 / ~15 min was measured with ONE round of a bare probe (no
- *       # system text, no history) at 263 cases (2026-09-19); the cost with
- *       # context (scoring version 5) is not measured yet.
+ *       # about $6 and 25 min per run, measured on 2026-12-17 (full
+ *       # population, probes with context).
  *   npm run eval:gate -- --run --update-baseline   # append references for cases that have none
  *   npm run eval:gate -- --run --reset-baseline    # rebuild every reference from this run
  *       # (alone with --run: refuses --update-baseline, the epsilon flags and experiments)
@@ -262,7 +263,8 @@
  *       group or others, a failed key create, its path not git-ignored, the
  *       streak record's path refused (a link, outside data/, not git-ignored),
  *       not a regular file or unreadable, a case the
- *       baseline probed is now excluded or too few shared cases (checked
+ *       baseline probed is now excluded (not one whose definition changed:
+ *       that one is counted and printed, never judged) or too few shared cases (checked
  *       with a free mock pass). After the run: an append whose file changed
  *       during the run (see above); any tool_selection probe
  *       errored (compare: no verdict; capture: nothing written);
@@ -926,7 +928,7 @@ async function main(): Promise<void> {
     );
     printReachability(res);
     console.log(
-      `\n[eval-gate] Harness wired OK. Pass --run for the real gate (up to ${probeRounds} model turns per probed case, each with its context; ~$5.60 / ~15 min was measured with ONE round of a bare probe at 263 cases on 2026-09-19 — the cost with context is not measured yet). exit 3.`,
+      `\n[eval-gate] Harness wired OK. Pass --run for the real gate (up to ${probeRounds} model turns per probed case, each with its context; about $6 and 25 min per run, measured on 2026-12-17). exit 3.`,
     );
     process.exit(3);
   }
@@ -977,7 +979,8 @@ async function main(): Promise<void> {
 
   if (percaseFile !== undefined && percaseOutPath) {
     // Scored cases, then excluded ones (`excluded: true`); each scored row
-    // carries its reference (status shared / new / changed, score, flip).
+    // carries its reference (status shared / new / changed, score, flip; or
+    // "stale", no score, no flip, when the references are of another scoring version).
     // Tool names and scores only — the evaluators put no message text in
     // `details`, and an evaluator error is reduced to its class name. The
     // path is re-checked now (the run took minutes) and opened without
