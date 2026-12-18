@@ -25,6 +25,7 @@ import type {
   Goal,
   ExecutionResult,
   GoalResult,
+  ReflectionResult,
   TokenUsage,
 } from "../prometheus/types.js";
 import type { Runner, RunnerInput, RunnerOutput } from "./types.js";
@@ -315,6 +316,61 @@ function attemptSubtaskRetry(
   trackers: Map<string, SubTaskTracker>,
   retryContext: SwarmRetryContext,
 ): boolean {
+  const { decision, willRespawn } = classifyFailedSubtask(goalId, failedTask);
+
+  if (!willRespawn) return false;
+
+  // Re-build the sub-task description from the original goal, applying the
+  // hallucination addendum when needed. Then submit as a NEW task with
+  // retry_count bumped so the budget cap holds.
+  const goal = retryContext.goalsById.get(goalId);
+  if (!goal) {
+    console.warn(
+      `[swarm-retry] goal=${goalId} not in goalsById — respawn aborted, falling through to FAILED`,
+    );
+    return false;
+  }
+  const baseDescription = buildSubTaskDescription(goal, graph, trackers);
+  const retryDescription = buildRetryDescription(
+    baseDescription,
+    decision.recoveryMode,
+  );
+  // Queue 4u: the retry carries the goal's plan gates, same as the first spawn.
+  const childGates = gateSpecsFromGoal(goal.id, goal.metadata);
+
+  // submitTask is async; fire-and-forget here matches the existing
+  // dispatcher pattern (the `_isRequiredToolRetry` resubmission in
+  // `dispatchWithSlot`, dispatch/dispatcher.ts).
+  // The tracker rewire happens synchronously below so the next poll sees
+  // the new state.
+  submitSubtaskRetry(
+    goalId,
+    failedTask,
+    goal,
+    retryDescription,
+    childGates,
+    goalTaskMap,
+    graph,
+    trackers,
+    retryContext,
+  );
+
+  // Reset tracker to pending. The next poll cycle will see the new
+  // task via goalTaskMap (once submitTask resolves above). In the
+  // interval the goal stays IN_PROGRESS (no graph.updateStatus call).
+  const tracker = trackers.get(goalId);
+  if (tracker) {
+    tracker.status = "pending";
+    tracker.error = undefined;
+    // Queue 4u: the retry forwards the plan gates; "gated" = at least one
+    // runnable gate, same rule as the first spawn (queue 4s-1, audit W1).
+    tracker.ungated = !childGates.some((g) => !g.abandonReason);
+  }
+  return true;
+}
+
+/** Classify a failed sub-task for retry, record the decision (counter + log line), and say whether to respawn. */
+function classifyFailedSubtask(goalId: string, failedTask: TaskRow) {
   const toolCalls = getRunToolCalls(failedTask.task_id);
   const decision = classifyRetry({
     error: failedTask.error,
@@ -353,33 +409,21 @@ function attemptSubtaskRetry(
       `flag=${envFlagOn ? "on" : "off"} ` +
       `rationale="${decision.rationale}"`,
   );
+  return { decision, willRespawn };
+}
 
-  if (!willRespawn) return false;
-
-  // Re-build the sub-task description from the original goal, applying the
-  // hallucination addendum when needed. Then submit as a NEW task with
-  // retry_count bumped so the budget cap holds.
-  const goal = retryContext.goalsById.get(goalId);
-  if (!goal) {
-    console.warn(
-      `[swarm-retry] goal=${goalId} not in goalsById — respawn aborted, falling through to FAILED`,
-    );
-    return false;
-  }
-  const baseDescription = buildSubTaskDescription(goal, graph, trackers);
-  const retryDescription = buildRetryDescription(
-    baseDescription,
-    decision.recoveryMode,
-  );
-  // Queue 4u: the retry carries the goal's plan gates, same as the first spawn.
-  const childGates = gateSpecsFromGoal(goal.id, goal.metadata);
-
-  // submitTask is async; fire-and-forget here matches the existing
-  // dispatcher pattern (the `_isRequiredToolRetry` resubmission in
-  // `dispatchWithSlot`, dispatch/dispatcher.ts).
-  // The tracker rewire happens synchronously below so the next poll sees
-  // the new state.
-  //
+/** Submit a failed goal's retry as a new child task; when it resolves, grade and track the new task, else fail the goal. */
+function submitSubtaskRetry(
+  goalId: string,
+  failedTask: TaskRow,
+  goal: Goal,
+  retryDescription: string,
+  childGates: ReturnType<typeof gateSpecsFromGoal>,
+  goalTaskMap: GoalTaskMap,
+  graph: GoalGraph,
+  trackers: Map<string, SubTaskTracker>,
+  retryContext: SwarmRetryContext,
+): void {
   // Forward `failedTask.agent_type` so the classifier honors the original
   // explicit pick (sibling fix to the reactions-manager forwarding —
   // commit `ef5b04e` follow-on). Without this, swarm sub-task retries
@@ -439,19 +483,6 @@ function attemptSubtaskRetry(
         graph.updateStatus(goalId, GoalStatus.FAILED);
       }
     });
-
-  // Reset tracker to pending. The next poll cycle will see the new
-  // task via goalTaskMap (once submitTask resolves above). In the
-  // interval the goal stays IN_PROGRESS (no graph.updateStatus call).
-  const tracker = trackers.get(goalId);
-  if (tracker) {
-    tracker.status = "pending";
-    tracker.error = undefined;
-    // Queue 4u: the retry forwards the plan gates; "gated" = at least one
-    // runnable gate, same rule as the first spawn (queue 4s-1, audit W1).
-    tracker.ungated = !childGates.some((g) => !g.abandonReason);
-  }
-  return true;
 }
 
 /**
@@ -708,6 +739,521 @@ function planningFailure(err: unknown, start: number): RunnerOutput {
   };
 }
 
+/** Count the swarm runners among a task's ancestors (the walk stops one past the limit). */
+function countSwarmDepth(input: RunnerInput): number {
+  // Walk the parent chain via getTask() to count nesting.
+  let depth = 0;
+  let parentId = input.parentTaskId;
+  while (parentId && depth < MAX_SWARM_DEPTH + 1) {
+    const parent = getTask(parentId);
+    if (!parent) break;
+    if (parent.agent_type === "swarm") depth++;
+    parentId = parent.parent_task_id ?? undefined;
+  }
+  return depth;
+}
+
+/** Run a chain plan as one heavy child and mirror its result; undefined when the demotion failed and fan-out runs instead. */
+async function demoteChainToHeavy(
+  input: RunnerInput,
+  taskDescription: string,
+  graph: GoalGraph,
+  parentUsage: TokenUsage,
+  start: number,
+): Promise<RunnerOutput | undefined> {
+  try {
+    const demoted = await submitTask({
+      title: `[Swarm→heavy] ${input.title.slice(0, 100)}`,
+      description: taskDescription,
+      agentType: "heavy",
+      parentTaskId: input.taskId,
+      spawnType: "subtask",
+      tools: input.tools,
+    });
+    const demotedStart = Date.now();
+    // Mirrors syncSubTaskStatuses' terminal handling — including
+    // completed_with_concerns (audit W1: the sync path maps it to
+    // tracker.completed; omitting it here would poll a finished child
+    // to the 30-min ceiling — the exact orphan class being fixed).
+    const TERMINAL = new Set([
+      "completed",
+      "completed_with_concerns",
+      "failed",
+      "blocked",
+      "needs_context",
+      "cancelled",
+    ]);
+    const child = await pollDemotedChild(
+      input,
+      demoted,
+      TERMINAL,
+      demotedStart,
+    );
+    return demotedChildOutcome(
+      input,
+      child,
+      demoted,
+      TERMINAL,
+      graph,
+      parentUsage,
+      start,
+    );
+  } catch (err) {
+    // Demotion submit failed — fall through to normal fan-out rather
+    // than failing the task on an optimization.
+    console.warn(
+      `[swarm] Task ${input.taskId}: chain demotion failed (${errMsg(err)}) — falling back to fan-out`,
+    );
+  }
+  return undefined;
+}
+
+/** Poll the demoted child until it is terminal or the hard ceiling passes, stamping liveness on each poll. */
+async function pollDemotedChild(
+  input: RunnerInput,
+  demoted: { taskId: string },
+  TERMINAL: Set<string>,
+  demotedStart: number,
+): Promise<TaskRow | null> {
+  let child = getTask(demoted.taskId);
+  while (
+    child &&
+    !TERMINAL.has(child.status ?? "") &&
+    Date.now() - demotedStart < SWARM_HARD_CEILING_MS
+  ) {
+    await sleep(POLL_INTERVAL_MS);
+    child = getTask(demoted.taskId);
+    // Liveness stamp for the stuck watchdog while the heavy child runs
+    // (same class as the fan-out poll loop below; qa R2 #2).
+    emitSwarmProgress(
+      input.taskId,
+      20,
+      "Chain plan — heavy sub-task running",
+    );
+  }
+  return child;
+}
+
+/** The parent's output from the demoted child's last status: its mirrored output on success, an honest failure otherwise. */
+function demotedChildOutcome(
+  input: RunnerInput,
+  child: TaskRow | null,
+  demoted: { taskId: string },
+  TERMINAL: Set<string>,
+  graph: GoalGraph,
+  parentUsage: TokenUsage,
+  start: number,
+): RunnerOutput {
+  const childStatus = child?.status ?? "unknown";
+  const childSucceeded =
+    childStatus === "completed" ||
+    childStatus === "completed_with_concerns";
+  if (childSucceeded) {
+    return mirrorDemotedChild(
+      input,
+      child,
+      demoted,
+      childStatus,
+      graph,
+      parentUsage,
+      start,
+    );
+  }
+  const stillRunning = !TERMINAL.has(childStatus);
+  return {
+    success: false,
+    error: stillRunning
+      ? `Demoted heavy sub-task ${demoted.taskId} still running at the ${SWARM_HARD_CEILING_MS / 60_000}-min ceiling — it may complete late; check that task row for the deliverable.`
+      : `Demoted heavy sub-task ${demoted.taskId} ended ${childStatus}: ${child?.error ?? "no error recorded"}`,
+    durationMs: Date.now() - start,
+    goalGraph: graph.toJSON(),
+    tokenUsage: parentUsage,
+    trace: [
+      {
+        type: "demoted-chain",
+        taskId: demoted.taskId,
+        status: childStatus,
+      },
+    ],
+  };
+}
+
+/** Mirror a succeeded demoted child's stored output, or fail honestly when it recorded none. */
+function mirrorDemotedChild(
+  input: RunnerInput,
+  child: TaskRow | null,
+  demoted: { taskId: string },
+  childStatus: string,
+  graph: GoalGraph,
+  parentUsage: TokenUsage,
+  start: number,
+): RunnerOutput {
+  // Mirror the heavy child's output verbatim — it already carries
+  // the canonical {content, finalAnswer, ...} shape the delivery
+  // path expects.
+  let mirrored: unknown = child?.output ?? "";
+  if (typeof mirrored === "string" && mirrored.startsWith("{")) {
+    try {
+      mirrored = JSON.parse(mirrored);
+    } catch {
+      /* deliver the raw string */
+    }
+  }
+  // Audit W3: a "completed" child with NO output must not become a
+  // silent empty deliverable (the never-silent floor) — report it.
+  if (mirrored === "" || mirrored === null || mirrored === undefined) {
+    return {
+      success: false,
+      error: `Demoted heavy sub-task ${demoted.taskId} completed but recorded no output — check that task row`,
+      durationMs: Date.now() - start,
+      goalGraph: graph.toJSON(),
+      tokenUsage: parentUsage,
+      trace: [
+        {
+          type: "demoted-chain",
+          taskId: demoted.taskId,
+          status: childStatus,
+        },
+      ],
+    };
+  }
+  emitSwarmProgress(input.taskId, 100, "Swarm complete (demoted)");
+  return {
+    success: true,
+    output: mirrored as RunnerOutput["output"],
+    durationMs: Date.now() - start,
+    goalGraph: graph.toJSON(),
+    tokenUsage: parentUsage,
+    trace: [
+      {
+        type: "demoted-chain",
+        taskId: demoted.taskId,
+        status: childStatus,
+      },
+    ],
+  };
+}
+
+/** Submit each ready goal as a child task; a goal whose submit throws is marked failed. */
+async function submitReadyGoals(
+  toSubmit: Goal[],
+  input: RunnerInput,
+  graph: GoalGraph,
+  trackers: Map<string, SubTaskTracker>,
+  goalTaskMap: GoalTaskMap,
+): Promise<void> {
+  for (const goal of toSubmit) {
+    graph.updateStatus(goal.id, GoalStatus.IN_PROGRESS);
+
+    try {
+      await spawnGoalSubtask(goal, input, graph, trackers, goalTaskMap);
+    } catch (err) {
+      graph.updateStatus(goal.id, GoalStatus.FAILED);
+      trackers.set(goal.id, {
+        goalId: goal.id,
+        taskId: "",
+        status: "failed",
+        error: `Failed to submit sub-task: ${errMsg(err)}`,
+      });
+    }
+  }
+}
+
+/** Submit one goal as a child task with its plan gates and grade specs, and start tracking it. */
+async function spawnGoalSubtask(
+  goal: Goal,
+  input: RunnerInput,
+  graph: GoalGraph,
+  trackers: Map<string, SubTaskTracker>,
+  goalTaskMap: GoalTaskMap,
+): Promise<void> {
+  // V8.4: runnable criteria the planner attached to this goal become
+  // the CHILD's ledger (source "plan"); the parent re-verifies it
+  // before reflecting (verification hierarchy, layer 2).
+  const childGates = gateSpecsFromGoal(goal.id, goal.metadata);
+  const childDescription = buildSubTaskDescription(
+    goal,
+    graph,
+    trackers,
+  );
+  const result = await submitTask({
+    title: `[Swarm] ${goal.description.slice(0, 100)}`,
+    description: childDescription,
+    parentTaskId: input.taskId,
+    spawnType: "subtask",
+    tools: input.tools,
+    ...(childGates.length > 0 && {
+      gates: childGates,
+      gatesSource: "plan" as const,
+    }),
+    // agentType NOT set — classifier auto-routes
+  });
+
+  // V9 W1: the goal's prose criteria are graded on the CHILD (it did
+  // the work). Registered right after submit — the child's ledger is
+  // read only at its completion. Off (default) ⇒ no-op; never throws.
+  // Swarm namespace (GR-sw.*): a child routed to heavy registers its
+  // own planner's GR-<goal>.<n> specs on the same task, and the
+  // planner numbers every plan from g-1 — ids must not collide.
+  registerGradeSpecs(
+    result.taskId,
+    proseGradeSpecsFromGoal(
+      goal.id,
+      goal.completionCriteria,
+      goal.metadata,
+      "swarm",
+    ),
+    childDescription,
+  );
+
+  goalTaskMap.set(goal.id, result.taskId);
+  trackers.set(goal.id, {
+    goalId: goal.id,
+    taskId: result.taskId,
+    status: "pending",
+    // "Gated" = at least one runnable gate; a refused spec
+    // (abandonReason) checks nothing (queue 4s-1, audit W1).
+    ungated: !childGates.some((g) => !g.abandonReason),
+  });
+
+  console.log(
+    `[swarm] Task ${input.taskId}: submitted sub-task ${result.taskId} for goal ${goal.id} (${result.agentType})`,
+  );
+}
+
+/** Emit the fan-out progress event from the completed-goal share and the active child count. */
+function emitFanOutProgress(
+  input: RunnerInput,
+  graph: GoalGraph,
+  trackers: Map<string, SubTaskTracker>,
+): void {
+  const currentSummary = graph.summary();
+  const completionPct =
+    currentSummary.total > 0
+      ? Math.round((currentSummary.completed / currentSummary.total) * 70) +
+        15
+      : 15;
+  emitSwarmProgress(
+    input.taskId,
+    Math.min(completionPct, 85),
+    `${currentSummary.completed}/${currentSummary.total} goals completed, ${countActive(trackers)} active`,
+  );
+}
+
+/** The note naming children still active after the poll loop (logged), or undefined when none is. */
+function abandonedChildrenNote(
+  input: RunnerInput,
+  trackers: Map<string, SubTaskTracker>,
+): string | undefined {
+  // Fix 2 (task 7466): if the hard ceiling expired with children still
+  // active, say so honestly — name the child task ids so a late-finishing
+  // deliverable is findable instead of silently orphaned. (With fix 1 this
+  // is reachable only via the 30-min backstop, not the 10-min soft wall.)
+  const abandonedChildren = Array.from(trackers.values()).filter(
+    (t) =>
+      t.status !== "completed" &&
+      t.status !== "failed" &&
+      t.status !== "cancelled",
+  );
+  const abandonedNote =
+    abandonedChildren.length > 0
+      ? `Swarm hard ceiling (${SWARM_HARD_CEILING_MS / 60_000} min) expired with ${abandonedChildren.length} child task(s) still running: ${abandonedChildren
+          .map((t) => t.taskId || t.goalId)
+          .join(
+            ", ",
+          )} — they may complete late; check those task rows for the deliverable.`
+      : undefined;
+  if (abandonedNote) {
+    console.warn(`[swarm] Task ${input.taskId}: ${abandonedNote}`);
+  }
+  return abandonedNote;
+}
+
+/** Re-run each completed child's ledger from the parent; in enforce mode a failed verdict fails the goal. */
+async function reverifyFinishedChildren(
+  input: RunnerInput,
+  graph: GoalGraph,
+  trackers: Map<string, SubTaskTracker>,
+): Promise<void> {
+  // The driver re-runs each finished child's ledger itself; a child's own
+  // "completed" is a claim. In enforce mode a FAILED re-verification flips
+  // the goal to FAILED before reflection scores it; in shadow it only
+  // records `gates.parent_reverified`. Children without a ledger: no-op.
+  for (const [goalId, tracker] of trackers) {
+    if (tracker.status !== "completed" || !tracker.taskId) continue;
+    try {
+      const verdict = await reverifyChildLedger(
+        input.taskId,
+        tracker.taskId,
+        tracker.output,
+      );
+      if (verdict?.verdict === "failed" && gatesMode() === "enforce") {
+        tracker.status = "failed";
+        tracker.error = `Parent re-verification: gates FAILED (${verdict.failedRows
+          .map((r) => r.gate_id)
+          .join(", ")})`;
+        graph.updateStatus(goalId, GoalStatus.FAILED);
+        console.warn(
+          `[swarm] Task ${input.taskId}: child ${tracker.taskId} demoted — ${tracker.error}`,
+        );
+      }
+    } catch (err) {
+      console.warn(
+        `[swarm] Task ${input.taskId}: child ${tracker.taskId} re-verification errored (ignored): ${errMsg(err)}`,
+      );
+    }
+  }
+}
+
+/** Reflect on the run and add the reflector's spend; a reflection that throws falls back to the completed-goal ratio. */
+async function reflectOnSwarm(
+  input: RunnerInput,
+  taskDescription: string,
+  graph: GoalGraph,
+  executionResults: ExecutionResult,
+  useOpus: boolean,
+  parentUsage: TokenUsage,
+): Promise<{ reflectionResult: ReflectionResult; parentUsage: TokenUsage }> {
+  let reflectionResult;
+  try {
+    const { result, usage } = await reflect(
+      taskDescription,
+      graph,
+      executionResults,
+      undefined,
+      useOpus,
+    );
+    reflectionResult = result;
+    parentUsage = addUsage(parentUsage, usage);
+  } catch (err) {
+    console.warn(
+      `[swarm] Task ${input.taskId}: reflection failed: ${errMsg(err)}`,
+    );
+    const heuristicScore =
+      graph.summary().total > 0
+        ? graph.summary().completed / graph.summary().total
+        : 0;
+    reflectionResult = {
+      success: heuristicScore >= 0.8,
+      score: heuristicScore,
+      learnings: ["Reflection failed; using heuristic score"],
+      summary: `Completed ${graph.summary().completed}/${graph.summary().total} goals`,
+    };
+  }
+  return { reflectionResult, parentUsage };
+}
+
+/** The runner result of a finished fan-out: structured output with the ungated footer, verdict, spend and per-child trace. */
+function buildSwarmResult(
+  input: RunnerInput,
+  graph: GoalGraph,
+  trackers: Map<string, SubTaskTracker>,
+  executionResults: ExecutionResult,
+  reflectionResult: ReflectionResult,
+  abandonedNote: string | undefined,
+  parentUsage: TokenUsage,
+  start: number,
+): RunnerOutput {
+  emitSwarmProgress(input.taskId, 100, "Swarm complete");
+
+  const summary = graph.summary();
+  const { ungatedChildren, ungatedFooter } = ungatedChildrenFooter(trackers);
+  console.log(
+    `[swarm] Task ${input.taskId}: complete — ${summary.completed}/${summary.total} goals, score=${reflectionResult.score.toFixed(2)}, ungated=${ungatedChildren.length}`,
+  );
+
+  const structuredOutput = swarmStructuredOutput(
+    reflectionResult,
+    abandonedNote,
+    ungatedChildren,
+    summary,
+    executionResults,
+  );
+
+  return {
+    success: reflectionResult.success,
+    // A run judged unsuccessful carries an error text: the abandoned-children
+    // note when there is one, else a fixed sentence.
+    ...(!reflectionResult.success && {
+      error: abandonedNote ?? "Swarm run judged unsuccessful",
+    }),
+    // Audit W2: a success verdict with abandoned children is a qualified
+    // success — surface the note structurally, not only inside content.
+    ...(abandonedNote &&
+      reflectionResult.success && {
+        status: "DONE_WITH_CONCERNS" as const,
+        concerns: [abandonedNote],
+      }),
+    // The footer goes on the field the operator sees (finalAnswer first,
+    // DELIVERABLE_FIELDS order), so it reaches the chat reply.
+    output: ungatedFooter
+      ? appendToDeliverable(structuredOutput, ungatedFooter)
+      : structuredOutput,
+    durationMs: Date.now() - start,
+    goalGraph: graph.toJSON(),
+    tokenUsage: parentUsage,
+    trace: Array.from(trackers.entries()).map(([goalId, t]) => ({
+      type: "subtask",
+      goalId,
+      taskId: t.taskId,
+      status: t.status,
+      ungated: t.ungated === true,
+    })),
+  };
+}
+
+/** The goal ids of submitted children with no runnable gate, and the footer naming them (undefined when every child is gated). */
+function ungatedChildrenFooter(trackers: Map<string, SubTaskTracker>): {
+  ungatedChildren: string[];
+  ungatedFooter: string | undefined;
+} {
+  // Queue 4s-1 (c): visibility only — children submitted without gate rows
+  // were checked by nothing, so the self-score is unverified. success,
+  // status, score and concerns are deliberately untouched.
+  const submittedChildren = Array.from(trackers.values()).filter(
+    (t) => t.taskId,
+  );
+  const ungatedChildren = submittedChildren
+    .filter((t) => t.ungated)
+    .map((t) => t.goalId);
+  const ungatedFooter =
+    ungatedChildren.length > 0
+      ? `${SWARM_FOOTER_PREFIX}${ungatedChildren.length} de ${submittedChildren.length} hijos sin compuerta (${ungatedChildren.join(", ")}); autoevaluación no verificada`
+      : undefined;
+  return { ungatedChildren, ungatedFooter };
+}
+
+/** The swarm's structured output: the reflection's summary, score and learnings, gate visibility and the joined final answer. */
+function swarmStructuredOutput(
+  reflectionResult: ReflectionResult,
+  abandonedNote: string | undefined,
+  ungatedChildren: string[],
+  summary: Record<string, number>,
+  executionResults: ExecutionResult,
+) {
+  const structuredOutput = {
+    content: abandonedNote
+      ? `${reflectionResult.summary}\n\n[${abandonedNote}]`
+      : reflectionResult.summary,
+    score: reflectionResult.score,
+    ungatedChildren,
+    // True = every child declared at least one runnable gate, not "verified".
+    selfScoreVerified: ungatedChildren.length === 0,
+    learnings: reflectionResult.learnings,
+    goalSummary: summary,
+    // Agent's actual report (joined per-goal answers) — the deliverable.
+    // Without it, chat-routed swarm tasks (isFanOutTask) deliver the
+    // reflector meta-summary (same class as the 07-11 heavy / 07-12
+    // nanoclaw incidents; swarm was the last unswept producer).
+    // Children's results are already extracted: no adoption count here
+    // (queue 3p readout 2026-10-23).
+    finalAnswer: collectFinalAnswer(executionResults, {
+      source: "swarm-root",
+    }),
+  };
+  return structuredOutput;
+}
+
 export const swarmRunner: Runner = {
   type: "swarm",
 
@@ -727,15 +1273,7 @@ export const swarmRunner: Runner = {
 
     // --- DEPTH GUARD ---
     // Prevent recursive swarm spawning beyond MAX_SWARM_DEPTH levels.
-    // Walk the parent chain via getTask() to count nesting.
-    let depth = 0;
-    let parentId = input.parentTaskId;
-    while (parentId && depth < MAX_SWARM_DEPTH + 1) {
-      const parent = getTask(parentId);
-      if (!parent) break;
-      if (parent.agent_type === "swarm") depth++;
-      parentId = parent.parent_task_id ?? undefined;
-    }
+    const depth = countSwarmDepth(input);
     if (depth >= MAX_SWARM_DEPTH) {
       return {
         success: false,
@@ -785,118 +1323,14 @@ export const swarmRunner: Runner = {
         `[swarm] Task ${input.taskId}: planned graph is a chain (width=${width}) — demoting to a single heavy sub-task`,
       );
       emitSwarmProgress(input.taskId, 20, "Chain plan — delegating to heavy");
-      try {
-        const demoted = await submitTask({
-          title: `[Swarm→heavy] ${input.title.slice(0, 100)}`,
-          description: taskDescription,
-          agentType: "heavy",
-          parentTaskId: input.taskId,
-          spawnType: "subtask",
-          tools: input.tools,
-        });
-        const demotedStart = Date.now();
-        // Mirrors syncSubTaskStatuses' terminal handling — including
-        // completed_with_concerns (audit W1: the sync path maps it to
-        // tracker.completed; omitting it here would poll a finished child
-        // to the 30-min ceiling — the exact orphan class being fixed).
-        const TERMINAL = new Set([
-          "completed",
-          "completed_with_concerns",
-          "failed",
-          "blocked",
-          "needs_context",
-          "cancelled",
-        ]);
-        let child = getTask(demoted.taskId);
-        while (
-          child &&
-          !TERMINAL.has(child.status ?? "") &&
-          Date.now() - demotedStart < SWARM_HARD_CEILING_MS
-        ) {
-          await sleep(POLL_INTERVAL_MS);
-          child = getTask(demoted.taskId);
-          // Liveness stamp for the stuck watchdog while the heavy child runs
-          // (same class as the fan-out poll loop below; qa R2 #2).
-          emitSwarmProgress(
-            input.taskId,
-            20,
-            "Chain plan — heavy sub-task running",
-          );
-        }
-        const childStatus = child?.status ?? "unknown";
-        const childSucceeded =
-          childStatus === "completed" ||
-          childStatus === "completed_with_concerns";
-        if (childSucceeded) {
-          // Mirror the heavy child's output verbatim — it already carries
-          // the canonical {content, finalAnswer, ...} shape the delivery
-          // path expects.
-          let mirrored: unknown = child?.output ?? "";
-          if (typeof mirrored === "string" && mirrored.startsWith("{")) {
-            try {
-              mirrored = JSON.parse(mirrored);
-            } catch {
-              /* deliver the raw string */
-            }
-          }
-          // Audit W3: a "completed" child with NO output must not become a
-          // silent empty deliverable (the never-silent floor) — report it.
-          if (mirrored === "" || mirrored === null || mirrored === undefined) {
-            return {
-              success: false,
-              error: `Demoted heavy sub-task ${demoted.taskId} completed but recorded no output — check that task row`,
-              durationMs: Date.now() - start,
-              goalGraph: graph.toJSON(),
-              tokenUsage: parentUsage,
-              trace: [
-                {
-                  type: "demoted-chain",
-                  taskId: demoted.taskId,
-                  status: childStatus,
-                },
-              ],
-            };
-          }
-          emitSwarmProgress(input.taskId, 100, "Swarm complete (demoted)");
-          return {
-            success: true,
-            output: mirrored as RunnerOutput["output"],
-            durationMs: Date.now() - start,
-            goalGraph: graph.toJSON(),
-            tokenUsage: parentUsage,
-            trace: [
-              {
-                type: "demoted-chain",
-                taskId: demoted.taskId,
-                status: childStatus,
-              },
-            ],
-          };
-        }
-        const stillRunning = !TERMINAL.has(childStatus);
-        return {
-          success: false,
-          error: stillRunning
-            ? `Demoted heavy sub-task ${demoted.taskId} still running at the ${SWARM_HARD_CEILING_MS / 60_000}-min ceiling — it may complete late; check that task row for the deliverable.`
-            : `Demoted heavy sub-task ${demoted.taskId} ended ${childStatus}: ${child?.error ?? "no error recorded"}`,
-          durationMs: Date.now() - start,
-          goalGraph: graph.toJSON(),
-          tokenUsage: parentUsage,
-          trace: [
-            {
-              type: "demoted-chain",
-              taskId: demoted.taskId,
-              status: childStatus,
-            },
-          ],
-        };
-      } catch (err) {
-        // Demotion submit failed — fall through to normal fan-out rather
-        // than failing the task on an optimization.
-        console.warn(
-          `[swarm] Task ${input.taskId}: chain demotion failed (${errMsg(err)}) — falling back to fan-out`,
-        );
-      }
+      const demotedOutput = await demoteChainToHeavy(
+        input,
+        taskDescription,
+        graph,
+        parentUsage,
+        start,
+      );
+      if (demotedOutput) return demotedOutput;
     }
 
     // --- PHASE 2: FAN-OUT ---
@@ -966,243 +1400,43 @@ export const swarmRunner: Runner = {
       const slotsAvailable = Math.max(0, MAX_CONCURRENT_SUBTASKS - activeCount);
       const toSubmit = ready.slice(0, slotsAvailable);
 
-      for (const goal of toSubmit) {
-        graph.updateStatus(goal.id, GoalStatus.IN_PROGRESS);
-
-        try {
-          // V8.4: runnable criteria the planner attached to this goal become
-          // the CHILD's ledger (source "plan"); the parent re-verifies it
-          // before reflecting (verification hierarchy, layer 2).
-          const childGates = gateSpecsFromGoal(goal.id, goal.metadata);
-          const childDescription = buildSubTaskDescription(
-            goal,
-            graph,
-            trackers,
-          );
-          const result = await submitTask({
-            title: `[Swarm] ${goal.description.slice(0, 100)}`,
-            description: childDescription,
-            parentTaskId: input.taskId,
-            spawnType: "subtask",
-            tools: input.tools,
-            ...(childGates.length > 0 && {
-              gates: childGates,
-              gatesSource: "plan" as const,
-            }),
-            // agentType NOT set — classifier auto-routes
-          });
-
-          // V9 W1: the goal's prose criteria are graded on the CHILD (it did
-          // the work). Registered right after submit — the child's ledger is
-          // read only at its completion. Off (default) ⇒ no-op; never throws.
-          // Swarm namespace (GR-sw.*): a child routed to heavy registers its
-          // own planner's GR-<goal>.<n> specs on the same task, and the
-          // planner numbers every plan from g-1 — ids must not collide.
-          registerGradeSpecs(
-            result.taskId,
-            proseGradeSpecsFromGoal(
-              goal.id,
-              goal.completionCriteria,
-              goal.metadata,
-              "swarm",
-            ),
-            childDescription,
-          );
-
-          goalTaskMap.set(goal.id, result.taskId);
-          trackers.set(goal.id, {
-            goalId: goal.id,
-            taskId: result.taskId,
-            status: "pending",
-            // "Gated" = at least one runnable gate; a refused spec
-            // (abandonReason) checks nothing (queue 4s-1, audit W1).
-            ungated: !childGates.some((g) => !g.abandonReason),
-          });
-
-          console.log(
-            `[swarm] Task ${input.taskId}: submitted sub-task ${result.taskId} for goal ${goal.id} (${result.agentType})`,
-          );
-        } catch (err) {
-          graph.updateStatus(goal.id, GoalStatus.FAILED);
-          trackers.set(goal.id, {
-            goalId: goal.id,
-            taskId: "",
-            status: "failed",
-            error: `Failed to submit sub-task: ${errMsg(err)}`,
-          });
-        }
-      }
+      await submitReadyGoals(toSubmit, input, graph, trackers, goalTaskMap);
 
       // Emit progress
-      const currentSummary = graph.summary();
-      const completionPct =
-        currentSummary.total > 0
-          ? Math.round((currentSummary.completed / currentSummary.total) * 70) +
-            15
-          : 15;
-      emitSwarmProgress(
-        input.taskId,
-        Math.min(completionPct, 85),
-        `${currentSummary.completed}/${currentSummary.total} goals completed, ${countActive(trackers)} active`,
-      );
+      emitFanOutProgress(input, graph, trackers);
 
       // Wait before next poll
       await sleep(POLL_INTERVAL_MS);
     }
 
-    // Fix 2 (task 7466): if the hard ceiling expired with children still
-    // active, say so honestly — name the child task ids so a late-finishing
-    // deliverable is findable instead of silently orphaned. (With fix 1 this
-    // is reachable only via the 30-min backstop, not the 10-min soft wall.)
-    const abandonedChildren = Array.from(trackers.values()).filter(
-      (t) =>
-        t.status !== "completed" &&
-        t.status !== "failed" &&
-        t.status !== "cancelled",
-    );
-    const abandonedNote =
-      abandonedChildren.length > 0
-        ? `Swarm hard ceiling (${SWARM_HARD_CEILING_MS / 60_000} min) expired with ${abandonedChildren.length} child task(s) still running: ${abandonedChildren
-            .map((t) => t.taskId || t.goalId)
-            .join(
-              ", ",
-            )} — they may complete late; check those task rows for the deliverable.`
-        : undefined;
-    if (abandonedNote) {
-      console.warn(`[swarm] Task ${input.taskId}: ${abandonedNote}`);
-    }
+    const abandonedNote = abandonedChildrenNote(input, trackers);
 
     // --- PHASE 2.5: PARENT RE-VERIFY (V8.4) ---
-    // The driver re-runs each finished child's ledger itself; a child's own
-    // "completed" is a claim. In enforce mode a FAILED re-verification flips
-    // the goal to FAILED before reflection scores it; in shadow it only
-    // records `gates.parent_reverified`. Children without a ledger: no-op.
-    for (const [goalId, tracker] of trackers) {
-      if (tracker.status !== "completed" || !tracker.taskId) continue;
-      try {
-        const verdict = await reverifyChildLedger(
-          input.taskId,
-          tracker.taskId,
-          tracker.output,
-        );
-        if (verdict?.verdict === "failed" && gatesMode() === "enforce") {
-          tracker.status = "failed";
-          tracker.error = `Parent re-verification: gates FAILED (${verdict.failedRows
-            .map((r) => r.gate_id)
-            .join(", ")})`;
-          graph.updateStatus(goalId, GoalStatus.FAILED);
-          console.warn(
-            `[swarm] Task ${input.taskId}: child ${tracker.taskId} demoted — ${tracker.error}`,
-          );
-        }
-      } catch (err) {
-        console.warn(
-          `[swarm] Task ${input.taskId}: child ${tracker.taskId} re-verification errored (ignored): ${errMsg(err)}`,
-        );
-      }
-    }
+    await reverifyFinishedChildren(input, graph, trackers);
 
     // --- PHASE 3: REFLECT ---
     const executionResults = buildExecutionResults(graph, trackers);
 
-    let reflectionResult;
-    try {
-      const { result, usage } = await reflect(
-        taskDescription,
-        graph,
-        executionResults,
-        undefined,
-        useOpus,
-      );
-      reflectionResult = result;
-      parentUsage = addUsage(parentUsage, usage);
-    } catch (err) {
-      console.warn(
-        `[swarm] Task ${input.taskId}: reflection failed: ${errMsg(err)}`,
-      );
-      const heuristicScore =
-        graph.summary().total > 0
-          ? graph.summary().completed / graph.summary().total
-          : 0;
-      reflectionResult = {
-        success: heuristicScore >= 0.8,
-        score: heuristicScore,
-        learnings: ["Reflection failed; using heuristic score"],
-        summary: `Completed ${graph.summary().completed}/${graph.summary().total} goals`,
-      };
-    }
-
-    emitSwarmProgress(input.taskId, 100, "Swarm complete");
-
-    const summary = graph.summary();
-    // Queue 4s-1 (c): visibility only — children submitted without gate rows
-    // were checked by nothing, so the self-score is unverified. success,
-    // status, score and concerns are deliberately untouched.
-    const submittedChildren = Array.from(trackers.values()).filter(
-      (t) => t.taskId,
+    const reflected = await reflectOnSwarm(
+      input,
+      taskDescription,
+      graph,
+      executionResults,
+      useOpus,
+      parentUsage,
     );
-    const ungatedChildren = submittedChildren
-      .filter((t) => t.ungated)
-      .map((t) => t.goalId);
-    const ungatedFooter =
-      ungatedChildren.length > 0
-        ? `${SWARM_FOOTER_PREFIX}${ungatedChildren.length} de ${submittedChildren.length} hijos sin compuerta (${ungatedChildren.join(", ")}); autoevaluación no verificada`
-        : undefined;
-    console.log(
-      `[swarm] Task ${input.taskId}: complete — ${summary.completed}/${summary.total} goals, score=${reflectionResult.score.toFixed(2)}, ungated=${ungatedChildren.length}`,
+    parentUsage = reflected.parentUsage;
+
+    return buildSwarmResult(
+      input,
+      graph,
+      trackers,
+      executionResults,
+      reflected.reflectionResult,
+      abandonedNote,
+      parentUsage,
+      start,
     );
-
-    const structuredOutput = {
-      content: abandonedNote
-        ? `${reflectionResult.summary}\n\n[${abandonedNote}]`
-        : reflectionResult.summary,
-      score: reflectionResult.score,
-      ungatedChildren,
-      // True = every child declared at least one runnable gate, not "verified".
-      selfScoreVerified: ungatedChildren.length === 0,
-      learnings: reflectionResult.learnings,
-      goalSummary: summary,
-      // Agent's actual report (joined per-goal answers) — the deliverable.
-      // Without it, chat-routed swarm tasks (isFanOutTask) deliver the
-      // reflector meta-summary (same class as the 07-11 heavy / 07-12
-      // nanoclaw incidents; swarm was the last unswept producer).
-      // Children's results are already extracted: no adoption count here
-      // (queue 3p readout 2026-10-23).
-      finalAnswer: collectFinalAnswer(executionResults, {
-        source: "swarm-root",
-      }),
-    };
-
-    return {
-      success: reflectionResult.success,
-      // A run judged unsuccessful carries an error text: the abandoned-children
-      // note when there is one, else a fixed sentence.
-      ...(!reflectionResult.success && {
-        error: abandonedNote ?? "Swarm run judged unsuccessful",
-      }),
-      // Audit W2: a success verdict with abandoned children is a qualified
-      // success — surface the note structurally, not only inside content.
-      ...(abandonedNote &&
-        reflectionResult.success && {
-          status: "DONE_WITH_CONCERNS" as const,
-          concerns: [abandonedNote],
-        }),
-      // The footer goes on the field the operator sees (finalAnswer first,
-      // DELIVERABLE_FIELDS order), so it reaches the chat reply.
-      output: ungatedFooter
-        ? appendToDeliverable(structuredOutput, ungatedFooter)
-        : structuredOutput,
-      durationMs: Date.now() - start,
-      goalGraph: graph.toJSON(),
-      tokenUsage: parentUsage,
-      trace: Array.from(trackers.entries()).map(([goalId, t]) => ({
-        type: "subtask",
-        goalId,
-        taskId: t.taskId,
-        status: t.status,
-        ungated: t.ungated === true,
-      })),
-    };
   },
 };
 

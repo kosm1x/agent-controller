@@ -7,7 +7,7 @@
  */
 
 import { infer, inferWithTools } from "../inference/adapter.js";
-import type { ChatMessage } from "../inference/adapter.js";
+import type { ChatMessage, ToolDefinition } from "../inference/adapter.js";
 import {
   queryClaudeSdkAsInfer,
   queryClaudeSdkAsInferWithTools,
@@ -457,6 +457,360 @@ function buildContextFromResults(results: Record<string, GoalResult>): string {
 // Single goal execution
 // ---------------------------------------------------------------------------
 
+/** The result that ends the goal before an attempt (aborted, or no iteration budget left); undefined when the attempt may run. */
+function stopBeforeAttempt(
+  goal: Goal,
+  start: number,
+  budget: IterationBudget | undefined,
+  signal: AbortSignal | undefined,
+  spentSoFar: () => TokenUsage,
+): GoalResult | undefined {
+  // Check abort signal
+  if (signal?.aborted) {
+    return {
+      goalId: goal.id,
+      ok: false,
+      error: "Aborted",
+      durationMs: Date.now() - start,
+      toolCalls: 0,
+      toolNames: [],
+      toolFailures: 0,
+      tokenUsage: spentSoFar(),
+    };
+  }
+
+  // Check budget before each attempt
+  if (budget && !budget.consume()) {
+    return {
+      goalId: goal.id,
+      ok: false,
+      error: "Iteration budget exhausted",
+      durationMs: Date.now() - start,
+      toolCalls: 0,
+      toolNames: [],
+      toolFailures: 0,
+      tokenUsage: spentSoFar(),
+    };
+  }
+  return undefined;
+}
+
+/** The goal's opening messages (cached and goal-specific system parts, the user turn) and the tool definitions it is offered. */
+async function prepareGoalMessages(
+  goal: Goal,
+  context: string,
+  toolNames: string[] | undefined,
+  trace: { taskId: string; runId?: string } | undefined,
+): Promise<{ messages: ChatMessage[]; definitions: ToolDefinition[] }> {
+  const prompt = await buildGoalPrompt(
+    goal,
+    context,
+    toolNames ?? [],
+    trace?.taskId,
+    toolNames?.length === 0,
+  );
+  // The self-assessment retry re-sends these messages, so it keeps the
+  // same split.
+  const messages: ChatMessage[] = [
+    { role: "system", content: prompt.stable },
+    { role: "system", content: prompt.variable, cacheable: false },
+    { role: "user", content: `Execute this goal: ${goal.description}` },
+  ];
+
+  // A declared EMPTY list is no tools (the run's declared set); no list is
+  // every registered tool.
+  const definitions =
+    toolNames?.length === 0 ? [] : toolRegistry.getDefinitions(toolNames);
+  return { messages, definitions };
+}
+
+/** The tool-loop settings a goal's first run and its reflection retry share. */
+type GoalLoopOptions = {
+  signal: AbortSignal | undefined;
+  TOKEN_BUDGET_HEAVY: number;
+  compressionContext: string;
+  useOpus: boolean;
+  trace: { taskId: string; runId?: string } | undefined;
+};
+
+/** Start the goal's tool loop on the provider in use (SDK legs, or the gated OpenAI-compat loop); returns the pending reply. */
+function startGoalInference(
+  messages: ChatMessage[],
+  definitions: ToolDefinition[],
+  loopOptions: GoalLoopOptions,
+) {
+  const { signal, TOKEN_BUDGET_HEAVY, compressionContext, useOpus, trace } =
+    loopOptions;
+  const inferPromise = useSdkPath()
+    ? queryClaudeSdkTiered(useOpus, (model) =>
+        queryClaudeSdkAsInferWithTools(
+          messages,
+          definitions,
+          (name, args) => toolRegistry.execute(name, args),
+          {
+            maxRounds: MAX_ROUNDS_PER_GOAL,
+            signal,
+            tokenBudget: TOKEN_BUDGET_HEAVY,
+            compressionContext,
+            model,
+            // Executor aggregates SDK cost into the orchestrator's
+            // tokenUsage → dispatcher recordCost — seam opt-out. (3.3)
+            costLedger: false,
+            ...(trace ? { trace } : {}),
+          },
+        ),
+      )
+    : inferWithTools(
+        messages,
+        definitions,
+        gatedExecute,
+        {
+          maxRounds: MAX_ROUNDS_PER_GOAL,
+          signal,
+          tokenBudget: TOKEN_BUDGET_HEAVY,
+          compressionContext,
+        },
+      );
+  return inferPromise;
+}
+
+/** Await the goal's pending reply, rejected by the per-goal timeout when one is set. */
+async function awaitWithGoalTimeout<T>(
+  goal: Goal,
+  goalTimeoutMs: number | undefined,
+  inferPromise: Promise<T>,
+): Promise<Awaited<T>> {
+  // Apply per-goal timeout if configured
+  // A reply still running when the timeout fires has reported no usage, so it is not counted.
+  let result: Awaited<typeof inferPromise>;
+  if (goalTimeoutMs && goalTimeoutMs > 0) {
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(`Goal ${goal.id} timed out after ${goalTimeoutMs}ms`),
+          ),
+        goalTimeoutMs,
+      );
+    });
+    try {
+      result = await Promise.race([inferPromise, timeout]);
+    } finally {
+      clearTimeout(timer!);
+    }
+  } else {
+    result = await inferPromise;
+  }
+  return result;
+}
+
+/** The tool call names of a tool-loop reply, and the name + args audit selfAssess reads. */
+function collectToolCalls(result: { messages: ChatMessage[] }): {
+  tcNames: string[];
+  tcAudit: ToolCallAudit[];
+} {
+  // Extract tool call names and count from the conversation.
+  // tcAudit also keeps args so selfAssess can verify criteria that
+  // reference tool calls (e.g. "memory_store called with bank='...'").
+  const tcNames: string[] = [];
+  const tcAudit: ToolCallAudit[] = [];
+  for (const m of result.messages) {
+    if (m.role === "assistant" && m.tool_calls) {
+      for (const tc of m.tool_calls) {
+        tcNames.push(tc.function.name);
+        tcAudit.push({
+          name: tc.function.name,
+          args: tc.function.arguments ?? "",
+        });
+      }
+    }
+  }
+  return { tcNames, tcAudit };
+}
+
+/** Re-run the goal's tool loop with the unmet criteria fed back as a user message; returns the retry's reply. */
+async function runReflectionRetry(
+  assessment: SelfAssessment,
+  toolNames: string[] | undefined,
+  currentMessages: ChatMessage[],
+  definitions: ToolDefinition[],
+  loopOptions: GoalLoopOptions,
+) {
+  const { signal, TOKEN_BUDGET_HEAVY, compressionContext, useOpus, trace } =
+    loopOptions;
+  // Inject reflection as a user message and re-run with tools
+  const reflectionMsg: ChatMessage = {
+    role: "user",
+    content:
+      `Your output did not satisfy these completion criteria:\n` +
+      assessment.unmetCriteria
+        .map((c: string, i: number) => `${i + 1}. ${c}`)
+        .join("\n") +
+      `\n\nAssessment: ${assessment.reasoning}\n\n` +
+      (toolNames?.length === 0
+        ? `Reflect on what went wrong and try again. `
+        : `Reflect on what went wrong and try again. Use tools if needed. `) +
+      `If a criterion can only be met by modifying something the goal does not ask you to change, do not modify it; report the gap as this goal's result.`,
+  };
+
+  const retryResult = useSdkPath()
+    ? await queryClaudeSdkTiered(useOpus, (model) =>
+        queryClaudeSdkAsInferWithTools(
+          [...currentMessages, reflectionMsg],
+          definitions,
+          (name, args) => toolRegistry.execute(name, args),
+          {
+            maxRounds: MAX_ROUNDS_PER_GOAL,
+            signal,
+            tokenBudget: TOKEN_BUDGET_HEAVY,
+            compressionContext,
+            model,
+            // Retry leg — same orchestrator aggregate. (3.3)
+            costLedger: false,
+            ...(trace ? { trace } : {}),
+          },
+        ),
+      )
+    : await inferWithTools(
+        [...currentMessages, reflectionMsg],
+        definitions,
+        gatedExecute,
+        {
+          maxRounds: MAX_ROUNDS_PER_GOAL,
+          signal,
+          tokenBudget: TOKEN_BUDGET_HEAVY,
+          compressionContext,
+        },
+      );
+  return retryResult;
+}
+
+/** Add a retry reply's tool calls to the goal's call names and, behind a round marker, to the selfAssess audit. */
+function appendRetryToolCalls(
+  retryResult: { messages: ChatMessage[] },
+  selfAssessRounds: number,
+  tcNames: string[],
+  tcAudit: ToolCallAudit[],
+): void {
+  // Collect additional tool calls from retry — both for the count
+  // surfaced to the reflector and for the audit fed to the next
+  // selfAssess round so a tool call made on retry can satisfy a
+  // criterion the first round missed. Audit marker delimits round
+  // boundaries so the judge can attribute calls if needed (W3 fold).
+  const retryHadAnyCall = retryResult.messages.some(
+    (m) => m.role === "assistant" && m.tool_calls?.length,
+  );
+  if (retryHadAnyCall) {
+    tcAudit.push({
+      name: `--- retry round ${selfAssessRounds} ---`,
+      args: "",
+    });
+  }
+  for (const m of retryResult.messages) {
+    if (m.role === "assistant" && m.tool_calls) {
+      for (const tc of m.tool_calls) {
+        tcNames.push(tc.function.name);
+        tcAudit.push({
+          name: tc.function.name,
+          args: tc.function.arguments ?? "",
+        });
+      }
+    }
+  }
+}
+
+/** Log how the self-assessment rounds ended (criteria met, or best-effort) when any retry round ran. */
+function logSelfAssessOutcome(
+  goal: Goal,
+  selfAssessRounds: number,
+  criteriaMet: boolean | null,
+): void {
+  // Truthful log: "completed" only when selfAssess actually returned met.
+  // The pre-fix message fired whenever selfAssessRounds > 0 regardless of
+  // outcome — which is how the 2026-05-25 skill-evolution runs read as
+  // "completed after 2 rounds" when both rounds had reported criteria-not-met.
+  if (selfAssessRounds > 0) {
+    if (criteriaMet === true) {
+      log.info(
+        `[executor] Goal ${goal.id} completed after ${selfAssessRounds} self-assessment round(s)`,
+      );
+    } else {
+      log.info(
+        `[executor] Goal ${goal.id} best-effort after ${selfAssessRounds} self-assessment round(s) — criteria still unmet`,
+      );
+    }
+  }
+}
+
+/**
+ * The goal's research provenance: its sources classified, and a condensed
+ * summary of multi-query searches. `condensed` carries that paid call's
+ * usage back for the caller to add to the goal's totals.
+ */
+async function extractGoalProvenance(
+  goal: Goal,
+  currentMessages: ChatMessage[],
+  finalContent: string,
+): Promise<{
+  provenanceRecords: GoalResult["provenanceRecords"];
+  provenanceSummary: string | undefined;
+  condensed: Awaited<ReturnType<typeof condenseSearchResults>> | undefined;
+}> {
+  let provenanceRecords: GoalResult["provenanceRecords"];
+  let provenanceSummary: string | undefined;
+  let condensed: Awaited<ReturnType<typeof condenseSearchResults>> | undefined;
+  try {
+    const extraction = extractProvenance(currentMessages);
+    if (extraction.records.length > 0) {
+      const classified = classifySources(extraction, finalContent);
+      provenanceRecords = classified.map((r) => ({
+        tool_name: r.tool_name,
+        url: r.url,
+        query: r.query,
+        status: r.status,
+        snippet: r.snippet,
+      }));
+
+      condensed = await condenseSearchResults(
+        extraction,
+        currentMessages,
+      );
+      if (condensed) {
+        provenanceSummary = condensed.summary;
+      }
+    }
+  } catch (err) {
+    console.warn(
+      `[executor] Provenance extraction failed for ${goal.id}: ${errMsg(err)}`,
+    );
+  }
+  return { provenanceRecords, provenanceSummary, condensed };
+}
+
+/** Wait out the back-off before the goal's next attempt: the breaker's cool-down when it is open, else exponential. */
+async function waitBeforeRetry(
+  goal: Goal,
+  errorMsg: string,
+  attempt: number,
+): Promise<void> {
+  // Dim-4 round-2 C-RES-4 fix: when the breaker is OPEN and this throw
+  // is from allowRequest()===false, the provider literally can't be
+  // reached for another CB_COOLDOWN_MS. Exponential backoff tops out at
+  // ~8s, so three retries inside the cooldown window just re-hit OPEN.
+  // Jitter the cooldown by 0-5s to stagger fan-out probes after recovery.
+  const isBreakerOpen = errorMsg
+    .toLowerCase()
+    .includes(BREAKER_OPEN_TOKEN);
+  const delay = isBreakerOpen
+    ? CB_COOLDOWN_MS + Math.floor(Math.random() * 5000)
+    : Math.min(2 ** (attempt + 1) * 1000, 30_000);
+  console.warn(
+    `[executor] Goal ${goal.id} retry ${attempt + 1}/${MAX_RETRIES} in ${delay}ms: ${errorMsg}`,
+  );
+  await new Promise((r) => setTimeout(r, delay));
+}
+
 /**
  * Execute a single goal using LLM + tools with retry logic.
  */
@@ -493,133 +847,44 @@ export async function executeGoal(
   });
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    // Check abort signal
-    if (signal?.aborted) {
-      return {
-        goalId: goal.id,
-        ok: false,
-        error: "Aborted",
-        durationMs: Date.now() - start,
-        toolCalls: 0,
-        toolNames: [],
-        toolFailures: 0,
-        tokenUsage: spentSoFar(),
-      };
-    }
-
-    // Check budget before each attempt
-    if (budget && !budget.consume()) {
-      return {
-        goalId: goal.id,
-        ok: false,
-        error: "Iteration budget exhausted",
-        durationMs: Date.now() - start,
-        toolCalls: 0,
-        toolNames: [],
-        toolFailures: 0,
-        tokenUsage: spentSoFar(),
-      };
-    }
+    const stopped = stopBeforeAttempt(goal, start, budget, signal, spentSoFar);
+    if (stopped) return stopped;
 
     try {
-      const prompt = await buildGoalPrompt(
+      const { messages, definitions } = await prepareGoalMessages(
         goal,
         context,
-        toolNames ?? [],
-        trace?.taskId,
-        toolNames?.length === 0,
+        toolNames,
+        trace,
       );
-      // The self-assessment retry re-sends these messages, so it keeps the
-      // same split.
-      const messages: ChatMessage[] = [
-        { role: "system", content: prompt.stable },
-        { role: "system", content: prompt.variable, cacheable: false },
-        { role: "user", content: `Execute this goal: ${goal.description}` },
-      ];
-
-      // A declared EMPTY list is no tools (the run's declared set); no list is
-      // every registered tool.
-      const definitions =
-        toolNames?.length === 0 ? [] : toolRegistry.getDefinitions(toolNames);
 
       const TOKEN_BUDGET_HEAVY = 80_000;
       const compressionContext = [
         `Current goal: ${goal.description}`,
         `Criteria: ${goal.completionCriteria.join("; ")}`,
       ].join("\n");
-      const inferPromise = useSdkPath()
-        ? queryClaudeSdkTiered(useOpus, (model) =>
-            queryClaudeSdkAsInferWithTools(
-              messages,
-              definitions,
-              (name, args) => toolRegistry.execute(name, args),
-              {
-                maxRounds: MAX_ROUNDS_PER_GOAL,
-                signal,
-                tokenBudget: TOKEN_BUDGET_HEAVY,
-                compressionContext,
-                model,
-                // Executor aggregates SDK cost into the orchestrator's
-                // tokenUsage → dispatcher recordCost — seam opt-out. (3.3)
-                costLedger: false,
-                ...(trace ? { trace } : {}),
-              },
-            ),
-          )
-        : inferWithTools(
-            messages,
-            definitions,
-            gatedExecute,
-            {
-              maxRounds: MAX_ROUNDS_PER_GOAL,
-              signal,
-              tokenBudget: TOKEN_BUDGET_HEAVY,
-              compressionContext,
-            },
-          );
-
-      // Apply per-goal timeout if configured
-      // A reply still running when the timeout fires has reported no usage, so it is not counted.
-      let result: Awaited<typeof inferPromise>;
-      if (goalTimeoutMs && goalTimeoutMs > 0) {
-        let timer: ReturnType<typeof setTimeout>;
-        const timeout = new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () =>
-              reject(
-                new Error(`Goal ${goal.id} timed out after ${goalTimeoutMs}ms`),
-              ),
-            goalTimeoutMs,
-          );
-        });
-        try {
-          result = await Promise.race([inferPromise, timeout]);
-        } finally {
-          clearTimeout(timer!);
-        }
-      } else {
-        result = await inferPromise;
-      }
+      const loopOptions: GoalLoopOptions = {
+        signal,
+        TOKEN_BUDGET_HEAVY,
+        compressionContext,
+        useOpus,
+        trace,
+      };
+      const inferPromise = startGoalInference(
+        messages,
+        definitions,
+        loopOptions,
+      );
+      const result = await awaitWithGoalTimeout(
+        goal,
+        goalTimeoutMs,
+        inferPromise,
+      );
 
       // Collect tool repairs from inference
       const allRepairs = [...result.toolRepairs];
 
-      // Extract tool call names and count from the conversation.
-      // tcAudit also keeps args so selfAssess can verify criteria that
-      // reference tool calls (e.g. "memory_store called with bank='...'").
-      const tcNames: string[] = [];
-      const tcAudit: ToolCallAudit[] = [];
-      for (const m of result.messages) {
-        if (m.role === "assistant" && m.tool_calls) {
-          for (const tc of m.tool_calls) {
-            tcNames.push(tc.function.name);
-            tcAudit.push({
-              name: tc.function.name,
-              args: tc.function.arguments ?? "",
-            });
-          }
-        }
-      }
+      const { tcNames, tcAudit } = collectToolCalls(result);
 
       // --- Self-assessment loop (ACE-inspired) ---
       // Check if the result satisfies completion criteria. If not,
@@ -691,50 +956,13 @@ export async function executeGoal(
             `criteria not met — ${assessment.unmetCriteria.join("; ")}`,
         );
 
-        // Inject reflection as a user message and re-run with tools
-        const reflectionMsg: ChatMessage = {
-          role: "user",
-          content:
-            `Your output did not satisfy these completion criteria:\n` +
-            assessment.unmetCriteria
-              .map((c: string, i: number) => `${i + 1}. ${c}`)
-              .join("\n") +
-            `\n\nAssessment: ${assessment.reasoning}\n\n` +
-            (toolNames?.length === 0
-              ? `Reflect on what went wrong and try again. `
-              : `Reflect on what went wrong and try again. Use tools if needed. `) +
-            `If a criterion can only be met by modifying something the goal does not ask you to change, do not modify it; report the gap as this goal's result.`,
-        };
-
-        const retryResult = useSdkPath()
-          ? await queryClaudeSdkTiered(useOpus, (model) =>
-              queryClaudeSdkAsInferWithTools(
-                [...currentMessages, reflectionMsg],
-                definitions,
-                (name, args) => toolRegistry.execute(name, args),
-                {
-                  maxRounds: MAX_ROUNDS_PER_GOAL,
-                  signal,
-                  tokenBudget: TOKEN_BUDGET_HEAVY,
-                  compressionContext,
-                  model,
-                  // Retry leg — same orchestrator aggregate. (3.3)
-                  costLedger: false,
-                  ...(trace ? { trace } : {}),
-                },
-              ),
-            )
-          : await inferWithTools(
-              [...currentMessages, reflectionMsg],
-              definitions,
-              gatedExecute,
-              {
-                maxRounds: MAX_ROUNDS_PER_GOAL,
-                signal,
-                tokenBudget: TOKEN_BUDGET_HEAVY,
-                compressionContext,
-              },
-            );
+        const retryResult = await runReflectionRetry(
+          assessment,
+          toolNames,
+          currentMessages,
+          definitions,
+          loopOptions,
+        );
 
         finalContent = retryResult.content;
         currentMessages = retryResult.messages;
@@ -748,84 +976,23 @@ export async function executeGoal(
         }
         allRepairs.push(...retryResult.toolRepairs);
 
-        // Collect additional tool calls from retry — both for the count
-        // surfaced to the reflector and for the audit fed to the next
-        // selfAssess round so a tool call made on retry can satisfy a
-        // criterion the first round missed. Audit marker delimits round
-        // boundaries so the judge can attribute calls if needed (W3 fold).
-        const retryHadAnyCall = retryResult.messages.some(
-          (m) => m.role === "assistant" && m.tool_calls?.length,
-        );
-        if (retryHadAnyCall) {
-          tcAudit.push({
-            name: `--- retry round ${selfAssessRounds} ---`,
-            args: "",
-          });
-        }
-        for (const m of retryResult.messages) {
-          if (m.role === "assistant" && m.tool_calls) {
-            for (const tc of m.tool_calls) {
-              tcNames.push(tc.function.name);
-              tcAudit.push({
-                name: tc.function.name,
-                args: tc.function.arguments ?? "",
-              });
-            }
-          }
-        }
+        appendRetryToolCalls(retryResult, selfAssessRounds, tcNames, tcAudit);
       }
 
-      // Truthful log: "completed" only when selfAssess actually returned met.
-      // The pre-fix message fired whenever selfAssessRounds > 0 regardless of
-      // outcome — which is how the 2026-05-25 skill-evolution runs read as
-      // "completed after 2 rounds" when both rounds had reported criteria-not-met.
-      if (selfAssessRounds > 0) {
-        if (criteriaMet === true) {
-          log.info(
-            `[executor] Goal ${goal.id} completed after ${selfAssessRounds} self-assessment round(s)`,
-          );
-        } else {
-          log.info(
-            `[executor] Goal ${goal.id} best-effort after ${selfAssessRounds} self-assessment round(s) — criteria still unmet`,
-          );
-        }
-      }
+      logSelfAssessOutcome(goal, selfAssessRounds, criteriaMet);
 
       // --- Provenance extraction (S5c) ---
-      let provenanceRecords: GoalResult["provenanceRecords"];
-      let provenanceSummary: string | undefined;
-      try {
-        const extraction = extractProvenance(currentMessages);
-        if (extraction.records.length > 0) {
-          const classified = classifySources(extraction, finalContent);
-          provenanceRecords = classified.map((r) => ({
-            tool_name: r.tool_name,
-            url: r.url,
-            query: r.query,
-            status: r.status,
-            snippet: r.snippet,
-          }));
-
-          const condensed = await condenseSearchResults(
-            extraction,
-            currentMessages,
-          );
-          if (condensed) {
-            provenanceSummary = condensed.summary;
-            totalPrompt += condensed.usage.promptTokens;
-            totalCompletion += condensed.usage.completionTokens;
-            totalCacheRead += condensed.usage.cacheReadTokens ?? 0;
-            totalCacheCreation += condensed.usage.cacheCreationTokens ?? 0;
-            if (condensed.usage.actualCostUsd !== undefined) {
-              totalCostUsd =
-                (totalCostUsd ?? 0) + condensed.usage.actualCostUsd;
-            }
-          }
+      const { provenanceRecords, provenanceSummary, condensed } =
+        await extractGoalProvenance(goal, currentMessages, finalContent);
+      if (condensed) {
+        totalPrompt += condensed.usage.promptTokens;
+        totalCompletion += condensed.usage.completionTokens;
+        totalCacheRead += condensed.usage.cacheReadTokens ?? 0;
+        totalCacheCreation += condensed.usage.cacheCreationTokens ?? 0;
+        if (condensed.usage.actualCostUsd !== undefined) {
+          totalCostUsd =
+            (totalCostUsd ?? 0) + condensed.usage.actualCostUsd;
         }
-      } catch (err) {
-        console.warn(
-          `[executor] Provenance extraction failed for ${goal.id}: ${errMsg(err)}`,
-        );
       }
 
       return {
@@ -852,21 +1019,7 @@ export async function executeGoal(
       const strategy = classifyError(errorMsg, attempt, MAX_RETRIES);
 
       if (strategy === ErrorStrategy.RETRY) {
-        // Dim-4 round-2 C-RES-4 fix: when the breaker is OPEN and this throw
-        // is from allowRequest()===false, the provider literally can't be
-        // reached for another CB_COOLDOWN_MS. Exponential backoff tops out at
-        // ~8s, so three retries inside the cooldown window just re-hit OPEN.
-        // Jitter the cooldown by 0-5s to stagger fan-out probes after recovery.
-        const isBreakerOpen = errorMsg
-          .toLowerCase()
-          .includes(BREAKER_OPEN_TOKEN);
-        const delay = isBreakerOpen
-          ? CB_COOLDOWN_MS + Math.floor(Math.random() * 5000)
-          : Math.min(2 ** (attempt + 1) * 1000, 30_000);
-        console.warn(
-          `[executor] Goal ${goal.id} retry ${attempt + 1}/${MAX_RETRIES} in ${delay}ms: ${errorMsg}`,
-        );
-        await new Promise((r) => setTimeout(r, delay));
+        await waitBeforeRetry(goal, errorMsg, attempt);
         continue;
       }
 
@@ -915,6 +1068,66 @@ function isUnfinishedResult(
   const error = result.error ?? "";
   if (error === "Iteration budget exhausted") return true;
   return signal?.aborted === true && /abort/i.test(error);
+}
+
+/** A goal's result from its settled run; a rejected run becomes a failed result with zero usage. */
+function settledGoalResult(
+  goal: Goal,
+  outcome: PromiseSettledResult<GoalResult>,
+): GoalResult {
+  const goalResult: GoalResult =
+    outcome.status === "fulfilled"
+      ? outcome.value
+      : {
+          goalId: goal.id,
+          ok: false,
+          error: String(outcome.reason),
+          durationMs: 0,
+          toolCalls: 0,
+          toolNames: [],
+          toolFailures: 1,
+          tokenUsage: { promptTokens: 0, completionTokens: 0 },
+        };
+  return goalResult;
+}
+
+/** Add a goal's provenance records, tagged with its goal id, to the graph-level list. */
+function appendGoalProvenance(
+  allProvenanceRecords: NonNullable<ExecutionResult["provenanceRecords"]>,
+  goal: Goal,
+  goalResult: GoalResult,
+): void {
+  if (goalResult.provenanceRecords) {
+    allProvenanceRecords.push(
+      ...goalResult.provenanceRecords.map((r) => ({
+        goalId: goal.id,
+        ...r,
+      })),
+    );
+  }
+}
+
+/** Set a goal's status in the graph from its result: completed, unfinished (left in progress) or failed. */
+function markGoalStatus(
+  graph: GoalGraph,
+  goal: Goal,
+  goalResult: GoalResult,
+  signal: AbortSignal | undefined,
+): void {
+  if (goalResult.ok) {
+    graph.updateStatus(goal.id, GoalStatus.COMPLETED);
+  } else if (isUnfinishedResult(goalResult, signal)) {
+    // The goal never got a verdict — the global timeout aborted it or
+    // the iteration budget ran out. Leave it IN_PROGRESS ("interrupted
+    // mid-execution": the snapshot resume path resets exactly this state
+    // to PENDING) so the orchestrator counts it as unfinished (exitReason
+    // + unfinishedGoals), not as a failure of the work (2026-09-03, task
+    // c4c6ae63: 5/6 goals done, the 6th "Aborted" by the 10-min budget,
+    // and the finished Doc went out as a failed task).
+    graph.updateStatus(goal.id, GoalStatus.IN_PROGRESS);
+  } else {
+    graph.updateStatus(goal.id, GoalStatus.FAILED);
+  }
 }
 
 export async function executeGraph(
@@ -986,19 +1199,7 @@ export async function executeGraph(
       const goal = ready[j];
       const outcome = settled[j];
 
-      const goalResult: GoalResult =
-        outcome.status === "fulfilled"
-          ? outcome.value
-          : {
-              goalId: goal.id,
-              ok: false,
-              error: String(outcome.reason),
-              durationMs: 0,
-              toolCalls: 0,
-              toolNames: [],
-              toolFailures: 1,
-              tokenUsage: { promptTokens: 0, completionTokens: 0 },
-            };
+      const goalResult = settledGoalResult(goal, outcome);
 
       results[goal.id] = goalResult;
       totalToolCalls += goalResult.toolCalls;
@@ -1022,29 +1223,9 @@ export async function executeGraph(
       }
       if (goalResult.toolRepairs)
         allToolRepairs.push(...goalResult.toolRepairs);
-      if (goalResult.provenanceRecords) {
-        allProvenanceRecords.push(
-          ...goalResult.provenanceRecords.map((r) => ({
-            goalId: goal.id,
-            ...r,
-          })),
-        );
-      }
+      appendGoalProvenance(allProvenanceRecords, goal, goalResult);
 
-      if (goalResult.ok) {
-        graph.updateStatus(goal.id, GoalStatus.COMPLETED);
-      } else if (isUnfinishedResult(goalResult, signal)) {
-        // The goal never got a verdict — the global timeout aborted it or
-        // the iteration budget ran out. Leave it IN_PROGRESS ("interrupted
-        // mid-execution": the snapshot resume path resets exactly this state
-        // to PENDING) so the orchestrator counts it as unfinished (exitReason
-        // + unfinishedGoals), not as a failure of the work (2026-09-03, task
-        // c4c6ae63: 5/6 goals done, the 6th "Aborted" by the 10-min budget,
-        // and the finished Doc went out as a failed task).
-        graph.updateStatus(goal.id, GoalStatus.IN_PROGRESS);
-      } else {
-        graph.updateStatus(goal.id, GoalStatus.FAILED);
-      }
+      markGoalStatus(graph, goal, goalResult, signal);
     }
   }
 

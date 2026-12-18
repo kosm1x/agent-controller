@@ -152,30 +152,21 @@ export function lowestDimension(
   return best;
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
 /**
- * Evaluate task execution and extract learnings.
+ * Ask the model for the reflection; when the call fails or the reply has no
+ * numeric score, the heuristic assessment. `usage` is the paid reply's usage
+ * whether or not the reply parsed.
  */
-export async function reflect(
-  taskDescription: string,
+async function requestReflection(
+  messages: ChatMessage[],
+  useOpus: boolean,
   graph: GoalGraph,
-  executionResults: ExecutionResult,
-  taskId?: string,
-  useOpus = true,
-): Promise<{ result: ReflectionResult; usage: TokenUsage }> {
-  const userContent = buildReflectPrompt(
-    taskDescription,
-    graph,
-    executionResults,
-  );
-  const messages: ChatMessage[] = [
-    { role: "system", content: REFLECT_SYSTEM },
-    { role: "user", content: userContent },
-  ];
-
+): Promise<{
+  assessment: ReflectionAssessment;
+  usage: TokenUsage;
+  llmAvailable: boolean;
+  rawLlmScore: number | null;
+}> {
   let assessment: ReflectionAssessment;
   let usage: TokenUsage = { promptTokens: 0, completionTokens: 0 };
   let llmAvailable = false;
@@ -206,7 +197,7 @@ export async function reflect(
     };
     const content = response.content ?? "";
     const parsed = parseLLMJson<unknown>(content);
-    // A score that is not a number would throw further down, after this try,
+    // A score that is not a number would throw later, in the caller `reflect`,
     // and lose the paid reply's usage: take the heuristic path instead.
     if (!hasNumericScore(parsed)) {
       throw new Error("reflection reply has no numeric score");
@@ -235,6 +226,99 @@ export async function reflect(
     }
     assessment = heuristicFallback(graph);
   }
+  return { assessment, usage, llmAvailable, rawLlmScore };
+}
+
+/** H2 trace efficiency of the run: tokens per tool call and mean goal convergence, each lowering efficiency above its threshold. */
+function computeTraceEfficiency(
+  executionResults: ExecutionResult,
+  convergenceData: ReadonlyArray<{ score: number }>,
+): {
+  tokenBurnRate: number;
+  traceEfficiency: {
+    efficiency: number;
+    tokenBurnRate: number;
+    avgConvergence: number;
+  };
+} {
+  // H2: Trace efficiency — pure arithmetic from execution metrics
+  const totalTokens =
+    executionResults.tokenUsage.promptTokens +
+    executionResults.tokenUsage.completionTokens;
+  const tokenBurnRate =
+    executionResults.totalToolCalls > 0
+      ? totalTokens / executionResults.totalToolCalls
+      : 0;
+  const avgConvergence =
+    convergenceData.length > 0
+      ? convergenceData.reduce((s, c) => s + c.score, 0) /
+        convergenceData.length
+      : 0;
+  const burnPenalty =
+    tokenBurnRate > 10_000
+      ? Math.min((tokenBurnRate - 10_000) / 50_000, 0.3)
+      : 0;
+  const convergencePenalty =
+    avgConvergence > 3.0 ? Math.min((avgConvergence - 3.0) * 0.05, 0.2) : 0;
+  const traceEfficiency = {
+    efficiency: Math.max(0, 1.0 - burnPenalty - convergencePenalty),
+    tokenBurnRate,
+    avgConvergence,
+  };
+  return { tokenBurnRate, traceEfficiency };
+}
+
+/** Keep each learning in the memory service (best-effort, not awaited) when the task is known. */
+function persistLearnings(
+  taskId: string | undefined,
+  learnings: string[],
+): void {
+  // Persist learnings via memory service
+  if (taskId && learnings.length > 0) {
+    const memory = getMemoryService();
+    for (const learning of learnings) {
+      memory
+        .retain(learning, {
+          bank: "mc-operational",
+          tags: ["reflection"],
+          taskId,
+          async: true,
+          trustTier: 2, // inferred — reflector synthesis
+          source: "reflector",
+        })
+        .catch(() => {
+          // Best-effort persistence
+        });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/**
+ * Evaluate task execution and extract learnings.
+ */
+export async function reflect(
+  taskDescription: string,
+  graph: GoalGraph,
+  executionResults: ExecutionResult,
+  taskId?: string,
+  useOpus = true,
+): Promise<{ result: ReflectionResult; usage: TokenUsage }> {
+  const userContent = buildReflectPrompt(
+    taskDescription,
+    graph,
+    executionResults,
+  );
+  const messages: ChatMessage[] = [
+    { role: "system", content: REFLECT_SYSTEM },
+    { role: "user", content: userContent },
+  ];
+
+  const { assessment, usage, llmAvailable, rawLlmScore } =
+    await requestReflection(messages, useOpus, graph);
 
   // Heuristic override: if LLM score diverges > 0.3 from goal completion ratio
   let heuristicScore = computeHeuristicScore(graph);
@@ -340,30 +424,10 @@ export async function reflect(
     );
   }
 
-  // H2: Trace efficiency — pure arithmetic from execution metrics
-  const totalTokens =
-    executionResults.tokenUsage.promptTokens +
-    executionResults.tokenUsage.completionTokens;
-  const tokenBurnRate =
-    executionResults.totalToolCalls > 0
-      ? totalTokens / executionResults.totalToolCalls
-      : 0;
-  const avgConvergence =
-    convergenceData.length > 0
-      ? convergenceData.reduce((s, c) => s + c.score, 0) /
-        convergenceData.length
-      : 0;
-  const burnPenalty =
-    tokenBurnRate > 10_000
-      ? Math.min((tokenBurnRate - 10_000) / 50_000, 0.3)
-      : 0;
-  const convergencePenalty =
-    avgConvergence > 3.0 ? Math.min((avgConvergence - 3.0) * 0.05, 0.2) : 0;
-  const traceEfficiency = {
-    efficiency: Math.max(0, 1.0 - burnPenalty - convergencePenalty),
-    tokenBurnRate,
-    avgConvergence,
-  };
+  const { tokenBurnRate, traceEfficiency } = computeTraceEfficiency(
+    executionResults,
+    convergenceData,
+  );
   if (traceEfficiency.efficiency < 0.5) {
     const tracePenalty = (0.5 - traceEfficiency.efficiency) * 0.1;
     assessment.score = Math.max(0, assessment.score - tracePenalty);
@@ -376,24 +440,7 @@ export async function reflect(
 
   const learnings = stringLearnings(assessment.learnings);
 
-  // Persist learnings via memory service
-  if (taskId && learnings.length > 0) {
-    const memory = getMemoryService();
-    for (const learning of learnings) {
-      memory
-        .retain(learning, {
-          bank: "mc-operational",
-          tags: ["reflection"],
-          taskId,
-          async: true,
-          trustTier: 2, // inferred — reflector synthesis
-          source: "reflector",
-        })
-        .catch(() => {
-          // Best-effort persistence
-        });
-    }
-  }
+  persistLearnings(taskId, learnings);
 
   return {
     result: {
