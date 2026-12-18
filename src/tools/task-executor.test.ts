@@ -17,6 +17,7 @@ import {
 } from "./task-executor.js";
 import {
   TaskExecutionContext,
+  CONFIRMATION_LIST_MAX,
   runWithExecutionContext,
   runnerExecutionContext,
 } from "../inference/execution-context.js";
@@ -363,6 +364,54 @@ describe("confirmation gate bypass for non-interactive tasks", () => {
     );
     expect(JSON.parse(out).error).toBe("CONFIRMATION_REQUIRED");
     expect(takeWriteOutcome("run-card")).toBeUndefined();
+  });
+
+  it("a gated call past the card's limit is refused as not added and not run; the card keeps exactly the limit", async () => {
+    const reg = mockRegistry();
+    (reg.getEffectiveRiskTier as ReturnType<typeof vi.fn>).mockReturnValue(
+      "high",
+    );
+    const ctx = askable("task-card-full");
+    const exec = createTaskExecutor(reg, ctx);
+    for (let i = 1; i <= CONFIRMATION_LIST_MAX; i++) {
+      const asked = JSON.parse(await exec("wp_delete", { id: i }));
+      expect(asked.error).toBe("CONFIRMATION_REQUIRED");
+    }
+    const out = await exec("wp_delete", { id: 99 });
+    const parsed = JSON.parse(out) as Record<string, unknown>;
+    expect(Object.keys(parsed)).toEqual(["error"]);
+    const text = String(parsed.error);
+    expect(text).not.toBe("CONFIRMATION_REQUIRED");
+    expect(text).toMatch(/NO se añadió y NO se ejecutó/);
+    expect(text).toMatch(/de nuevo después/);
+    expect(out).not.toMatch(/ejecutará automáticamente/);
+    const items = ctx.getPendingConfirmation()?.items ?? [];
+    expect(items).toHaveLength(CONFIRMATION_LIST_MAX);
+    expect(items.some((i) => i.args.id === 99)).toBe(false);
+    expect(reg.execute).not.toHaveBeenCalled();
+  });
+
+  it("a repeat of a call already on the card keeps the confirmation answer, before and at the card's limit, and is not added", async () => {
+    const reg = mockRegistry();
+    (reg.getEffectiveRiskTier as ReturnType<typeof vi.fn>).mockReturnValue(
+      "high",
+    );
+    const ctx = askable("task-card-dup");
+    const exec = createTaskExecutor(reg, ctx);
+    await exec("wp_delete", { id: 1 });
+    const first = JSON.parse(await exec("wp_delete", { id: 1 }));
+    expect(first.error).toBe("CONFIRMATION_REQUIRED");
+    expect(first.tool).toBe("wp_delete");
+    expect(ctx.getPendingConfirmation()?.items).toHaveLength(1);
+    for (let i = 2; i <= CONFIRMATION_LIST_MAX; i++) {
+      await exec("wp_delete", { id: i });
+    }
+    const atLimit = JSON.parse(await exec("wp_delete", { id: 3 }));
+    expect(atLimit.error).toBe("CONFIRMATION_REQUIRED");
+    expect(ctx.getPendingConfirmation()?.items).toHaveLength(
+      CONFIRMATION_LIST_MAX,
+    );
+    expect(reg.execute).not.toHaveBeenCalled();
   });
 
   it("the early placeholder refusal is recorded with the call's target keys: a later successful write on the same namespace repairs it", async () => {

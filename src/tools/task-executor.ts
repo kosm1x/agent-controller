@@ -501,6 +501,13 @@ export function memoryStoreLimitRefusal(
 }
 
 /**
+ * Tool result for a gated call that did not fit on the pending card (the
+ * card's add answered "full"): it is neither on the card nor executed.
+ */
+const CONFIRMATION_CARD_FULL_ERROR =
+  "La confirmación pendiente ya tiene el máximo de acciones: esta acción NO se añadió y NO se ejecutó, y no se ejecutará aunque el usuario confirme. No digas que se hará; pídela de nuevo después de que el usuario responda a la confirmación pendiente.";
+
+/**
  * Create a per-task executor that delegates to toolRegistry but uses the
  * task's own execution context for destructive lock checks and memory
  * rate limiting.
@@ -543,9 +550,15 @@ export function createTaskExecutor(
       // Store the pending operation so the router can execute it on
       // confirmation; a later ask in the same run joins the same card. A
       // repeat of a call already on the card and an ask past the card's
-      // limit are not added.
+      // limit are not added; the latter is refused, as it will not run.
       if (context.getPendingConfirmation()) {
-        context.addPendingConfirmation(name, args);
+        if (context.addPendingConfirmation(name, args) === "full") {
+          log.info(
+            { tool: name, taskId: context.taskId },
+            "tool refused — the pending confirmation card is full",
+          );
+          return JSON.stringify({ error: CONFIRMATION_CARD_FULL_ERROR });
+        }
       } else {
         context.setPendingConfirmation(name, args);
       }
