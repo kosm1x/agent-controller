@@ -368,26 +368,7 @@ function gateSdkToolCall(
     });
   };
   if (!ctx) {
-    // Outside any dispatched task: no run, no one to ask — as before.
-    const taskId = currentRunTaskId();
-    if (taskId === undefined) return null;
-    // Inside a run with no execution context (a wiring gap — the dispatcher
-    // enters one around every runner): whether it is interactive is unknown,
-    // so a call that would need the operator's yes does not run.
-    const gate = confirmationGate(
-      toolRegistry,
-      {
-        interactive: true,
-        isDestructiveUnlocked: () => false,
-        canAskOperator: false,
-        chatOrigin: true,
-      },
-      name,
-      args,
-    );
-    if (gate.action === "proceed") return null;
-    trace("refused_no_context", taskId);
-    return JSON.stringify({ error: NO_CONFIRM_IN_CHAT_ERROR });
+    return gateWithoutContext(name, args, trace);
   }
   const gate = confirmationGate(toolRegistry, ctx, name, args);
   // Queue 3r: once the run holds a pending confirmation the turn is over —
@@ -398,35 +379,15 @@ function gateSdkToolCall(
   // (up to CONFIRMATION_LIST_MAX) instead of ending the turn, so one yes
   // covers every gated call the response made. Unexecuted, like the first.
   if (pending && gate.action === "confirm") {
-    const refused = placeholderRefusalBeforeGate(name, args, ctx.taskId);
-    if (refused !== null) {
-      // Visible like every other gated decision; no abort (qa R1 W5).
-      ctx.recordGatedCall(name);
-      // Recorded as a failed write of the run, as on the tool-loop path (the
-      // recorder does nothing outside a run or for a non-write-class tool).
-      recordFailedWrite(name, args, refused);
-      trace("refused_placeholder", ctx.taskId);
-      return refused;
-    }
-    // A repeat of a call already on the card (same tool, same args sha) gets
-    // the same answer but is not added twice (qa R1 W1).
-    const queued = ctx.addPendingConfirmation(name, args);
-    if (queued !== "full") {
-      ctx.recordGatedCall(name);
-      trace(
-        queued === "duplicate" ? "queued_duplicate" : "queued_with_pending",
-        ctx.taskId,
-        gate.reason,
-      );
-      return JSON.stringify({
-        error: "CONFIRMATION_REQUIRED",
-        message: confirmationQueuedMessage(
-          pending.items.length,
-          queued === "duplicate",
-        ),
-        tool: name,
-      });
-    }
+    const queuedAnswer = queueOnPendingCard(
+      ctx,
+      name,
+      args,
+      pending,
+      gate,
+      trace,
+    );
+    if (queuedAnswer !== undefined) return queuedAnswer;
   }
   if (pending && gate.action !== "refuse") {
     ctx.recordGatedCall(name);
@@ -453,7 +414,7 @@ function gateSdkToolCall(
       // list it among the tools already executed (resume prompt, output,
       // telemetry — fast-runner `withoutGated`).
       ctx.recordGatedCall(name);
-      // A failed write of the run, as above.
+      // A failed write of the run, as in queueOnPendingCard.
       recordFailedWrite(name, args, refused);
       return refused;
     }
@@ -478,6 +439,85 @@ function gateSdkToolCall(
     message: CONFIRMATION_PENDING_MESSAGE,
     tool: name,
   });
+}
+
+/** The gate for a call with no execution context: null runs it, else the refusal text. */
+function gateWithoutContext(
+  name: string,
+  args: Record<string, unknown>,
+  trace: (
+    decision: string,
+    taskId: string | undefined,
+    reason?: "outside_read",
+  ) => void,
+): string | null {
+  // Outside any dispatched task: no run, no one to ask — as before.
+  const taskId = currentRunTaskId();
+  if (taskId === undefined) return null;
+  // Inside a run with no execution context (a wiring gap — the dispatcher
+  // enters one around every runner): whether it is interactive is unknown,
+  // so a call that would need the operator's yes does not run.
+  const gate = confirmationGate(
+    toolRegistry,
+    {
+      interactive: true,
+      isDestructiveUnlocked: () => false,
+      canAskOperator: false,
+      chatOrigin: true,
+    },
+    name,
+    args,
+  );
+  if (gate.action === "proceed") return null;
+  trace("refused_no_context", taskId);
+  return JSON.stringify({ error: NO_CONFIRM_IN_CHAT_ERROR });
+}
+
+/** Queues a gated call onto the run's open card; the answer text, or undefined when the card is full. */
+function queueOnPendingCard(
+  ctx: TaskExecutionContext,
+  name: string,
+  args: Record<string, unknown>,
+  pending: NonNullable<
+    ReturnType<TaskExecutionContext["getPendingConfirmation"]>
+  >,
+  gate: Extract<ReturnType<typeof confirmationGate>, { action: "confirm" }>,
+  trace: (
+    decision: string,
+    taskId: string | undefined,
+    reason?: "outside_read",
+  ) => void,
+): string | undefined {
+  const refused = placeholderRefusalBeforeGate(name, args, ctx.taskId);
+  if (refused !== null) {
+    // Visible like every other gated decision; no abort (qa R1 W5).
+    ctx.recordGatedCall(name);
+    // Recorded as a failed write of the run, as on the tool-loop path (the
+    // recorder does nothing outside a run or for a non-write-class tool).
+    recordFailedWrite(name, args, refused);
+    trace("refused_placeholder", ctx.taskId);
+    return refused;
+  }
+  // A repeat of a call already on the card (same tool, same args sha) gets
+  // the same answer but is not added twice (qa R1 W1).
+  const queued = ctx.addPendingConfirmation(name, args);
+  if (queued !== "full") {
+    ctx.recordGatedCall(name);
+    trace(
+      queued === "duplicate" ? "queued_duplicate" : "queued_with_pending",
+      ctx.taskId,
+      gate.reason,
+    );
+    return JSON.stringify({
+      error: "CONFIRMATION_REQUIRED",
+      message: confirmationQueuedMessage(
+        pending.items.length,
+        queued === "duplicate",
+      ),
+      tool: name,
+    });
+  }
+  return undefined;
 }
 
 /**
@@ -988,7 +1028,8 @@ export function scrubHookOutput(hook: HookCallback): HookCallback {
   };
 }
 
-export async function queryClaudeSdk(opts: {
+/** The options of one queryClaudeSdk call. */
+interface ClaudeSdkQueryOptions {
   prompt: string;
   systemPrompt: string;
   toolNames: string[];
@@ -1079,97 +1120,19 @@ export async function queryClaudeSdk(opts: {
    * Unset or false = the flags follow tool search as usual.
    */
   loadToolsUpFront?: boolean;
-}): Promise<ClaudeSdkResult> {
-  // Budget enforcement gate (V8.5 Phase 3.3) — dormant unless the operator
-  // arms BOTH existing flags (BUDGET_ENABLED + BUDGET_ENFORCE, default off).
-  // Runs BEFORE the circuit-breaker check so a budget refusal never touches
-  // breaker state (it is not a provider failure). Two teeth:
-  //   1. remaining ≤ 0 → refuse pre-call (zero spend, BudgetExhaustedError).
-  //   2. remaining > 0 → forward as SDK maxBudgetUsd so an in-flight agentic
-  //      loop hard-stops at the cap (error_max_budget_usd terminal) instead
-  //      of finishing an arbitrarily expensive run. This is the "breach cuts
-  //      the loop" tooth — the SDK carries it natively.
-  // The ledger read fails OPEN (warn + proceed unguarded): a broken budget
-  // query must degrade to the pre-3.3 soft-cap posture, not silence every
-  // reply channel including "help, my server is down" chat.
-  let maxBudgetUsd: number | undefined;
-  {
-    // getConfig() THROWS on missing required env (MC_API_KEY etc.) —
-    // standalone scripts/harnesses run queryClaudeSdk without the service
-    // env and must not crash on an enforcement gate that is dormant for
-    // them anyway. Config-unavailable = enforcement skipped (same fail-open
-    // posture as the ledger-read guard below).
-    let cfg: { budgetEnabled: boolean; budgetEnforce: boolean } | undefined;
-    try {
-      cfg = getConfig();
-    } catch {
-      cfg = undefined;
-    }
-    if (cfg?.budgetEnabled && cfg.budgetEnforce) {
-      let remaining: number | undefined;
-      try {
-        remaining = getRemainingBudgetUsd();
-      } catch (err) {
-        console.warn(
-          `[claude-sdk] budget enforcement check failed — failing OPEN (unguarded call): ${errMsg(err)}`,
-        );
-      }
-      if (remaining !== undefined) {
-        if (remaining <= 0) {
-          throw new BudgetExhaustedError(
-            `budget_exhausted: all spending-window headroom consumed (remaining $${remaining.toFixed(4)}) — call refused before spawn`,
-          );
-        }
-        maxBudgetUsd = remaining;
-      }
-    }
-  }
-  // Dim-4 R2 fix: claude-sdk path was unguarded since the 2026-04-22 Sonnet
-  // primary flip. The shared circuitRegistry (src/lib/circuit-breaker.ts) only protected
-  // the openai path, so N consecutive Sonnet 500s each burned the full
-  // SDK_TIMEOUT_MS before failing over.
-  //
-  // 2026-05-10 cutover audit C2: with Sonnet→Haiku and Opus→Sonnet fallback
-  // chains active, a SHARED breaker key would collapse those fallbacks —
-  // when Sonnet trips OPEN the immediate Haiku/Opus retry would be rejected
-  // on the same OPEN breaker, defeating the point of the fallback in the
-  // exact outage window it was designed for. Bucket per model so each model
-  // family has independent failure-tracking. Default ('claude-sdk') stays
-  // for callers that don't pass a model — preserves the historical breaker
-  // identity that the Dim-4 R2 fix introduced.
-  //
-  // Round-2 audit W9: prefix-match by model FAMILY rather than exact-equality
-  // against the constant. Model IDs version (HAIKU_MODEL_ID has bumped from
-  // claude-haiku-3-5-* to claude-haiku-4-5-20251001) and exact-equality would
-  // silently collapse a future-bumped Haiku ID to the default 'claude-sdk'
-  // bucket — the precise drift this audit was added to prevent.
-  // Effective model: the caller's, else the benchmark default (Sonnet-tier
-  // A/B harness only; unset in the service), else SONNET_MODEL_ID. Feeds the
-  // breaker key, cache_diag, options.model and the actualModel default so a
-  // benchmark arm is attributed to the model it actually requested.
-  const effectiveModel =
-    opts.model ?? benchmarkOverride?.defaultModel ?? SONNET_MODEL_ID;
-  const sonnetEffort = process.env.SONNET_EFFORT;
-  const envSonnetEffort =
-    effectiveModel === SONNET_MODEL_ID &&
-    (sonnetEffort === "low" ||
-      sonnetEffort === "medium" ||
-      sonnetEffort === "high" ||
-      sonnetEffort === "max")
-      ? sonnetEffort
-      : undefined;
-  let breakerKey = "claude-sdk";
-  if (effectiveModel.startsWith("claude-haiku-"))
-    breakerKey = "claude-sdk-haiku";
-  else if (effectiveModel.startsWith("claude-opus-"))
-    breakerKey = "claude-sdk-opus";
-  const breaker = circuitRegistry.get(breakerKey);
-  const probe = breaker.admit();
-  if (probe === null) {
-    throw new Error(
-      `[${breakerKey}] Circuit breaker OPEN — refusing call until cooldown elapses`,
-    );
-  }
+}
+
+export async function queryClaudeSdk(
+  opts: ClaudeSdkQueryOptions,
+): Promise<ClaudeSdkResult> {
+  const maxBudgetUsd = sdkBudgetCap();
+  const {
+    effectiveModel,
+    envSonnetEffort,
+    breakerKey,
+    breaker,
+    probe,
+  } = admitSdkBreaker(opts);
   // A throw between here and the outcome record below is a local fault, not
   // a provider failure: hand back a HALF_OPEN probe (no-op otherwise), or the
   // breaker stays HALF_OPEN with nothing in flight and refuses every caller.
@@ -1189,61 +1152,15 @@ export async function queryClaudeSdk(opts: {
     }),
   );
 
-  const allowedTools = [
-    ...opts.toolNames.map((n) => `mcp__jarvis__${n}`),
-    ...extraTools.map((t) => `mcp__jarvis__${t.name}`),
-    // V8.5 Phase 3.2: the CLI refuses tool-search mode unless the built-in
-    // ToolSearchTool is available AND allowed ("mcp_search_unavailable" in
-    // tengu_tool_search_mode_decision) — `tools: []` below removes every
-    // built-in, so it must be re-admitted explicitly when armed.
-    ...(toolSearchEnabled() ? ["ToolSearch"] : []),
-  ];
+  const allowedTools = sdkAllowedTools(opts, extraTools);
 
-  // Sanitize lone UTF-16 surrogates before sending to the API. The Claude
-  // server rejects JSON containing unpaired surrogates with a 400 error
-  // ("no low surrogate in string"). This catches any upstream slice/substring
-  // truncation that cut a non-BMP char (emoji, etc.) mid-pair. One-pass, zero
-  // copy for clean strings — only allocates when repair is needed.
-  //
-  // Outbound secret scrub (ruling 3c, audit round 4): EVERY SDK call —
-  // queryClaudeSdkAsInfer / AsInferWithTools (infer, inferWithTools), the
-  // tiered and Opus→Sonnet fallback wrappers, and every direct caller — sends
-  // its text only through this prompt + systemPrompt pair, so stored
-  // credential values are replaced by their placeholders here. Sessions are
-  // never resumed (persistSession: false), so no history reaches the model
-  // except what passes this point; in-turn tool results pass wrapTool's scrub.
-  // Throws (fail closed) only with no current index. Runs BEFORE the abort
-  // listener and the 15-minute timer are armed (audit round 5), so a throw
-  // leaves no timer or listener behind and nothing reaches the SDK.
-  let safePromptText: string;
-  let safeSystemPromptText: string;
-  try {
-    safePromptText = sanitizeSurrogates(scrubOutboundText(opts.prompt));
-    safeSystemPromptText = sanitizeSurrogates(
-      scrubOutboundText(opts.systemPrompt),
-    );
-  } catch (err) {
-    breaker.releaseProbe(probe);
-    // Not sent — a decision point on the run's timeline (combined audit SF2).
-    if (err instanceof SecretScrubUnavailableError) {
-      traceScrubUnavailable("claude_sdk");
-    }
-    throw err;
-  }
+  const { safePromptText, safeSystemPromptText } = scrubSdkPromptPair(
+    opts,
+    breaker,
+    probe,
+  );
 
-  const abortController = new AbortController();
-  // Removed at cleanup below so a long-lived caller signal does not keep one
-  // listener per finished query.
-  const onCallerAbort = () => abortController.abort();
-  if (opts.abortSignal) {
-    // A signal aborted BEFORE this point never fires the listener; for an
-    // `unlimited` query there is no timer to catch that race (qa-audit W6).
-    if (opts.abortSignal.aborted) abortController.abort();
-    else
-      opts.abortSignal.addEventListener("abort", onCallerAbort, {
-        once: true,
-      });
-  }
+  const { abortController, onCallerAbort } = linkSdkCallerAbort(opts);
 
   // Hard timeout: kill the subprocess if it hangs. SDK has no built-in timeout
   // for the full query — maxTurns only caps turns, not wall-clock time.
@@ -1266,41 +1183,12 @@ export async function queryClaudeSdk(opts: {
         abortController.abort();
       }, SDK_TIMEOUT_MS);
 
-  // cache_diag (2026-05-22): diagnostic for grouping consecutive query() calls
-  // by scope to attribute cache misses (same/different promptHash × toolsHash —
-  // see git history for the decision table). The investigation concluded with
-  // the 2026-06 Sonnet-5 revert; hashing ~34K chars twice per message is pure
-  // overhead now, so it's opt-in behind DEBUG_CACHE_DIAG for future regressions.
-  if (process.env.DEBUG_CACHE_DIAG === "true") {
-    const promptHash = createHash("sha256")
-      .update(safeSystemPromptText)
-      .digest("hex")
-      .slice(0, 12);
-    const toolsHash = createHash("sha256")
-      .update([...opts.toolNames].sort().join(","))
-      .digest("hex")
-      .slice(0, 8);
-    console.log(
-      `[claude-sdk] cache_diag systemPromptHash=${promptHash} toolsHash=${toolsHash} toolsN=${opts.toolNames.length} chars=${safeSystemPromptText.length} model=${effectiveModel}`,
-    );
-  }
+  logSdkCacheDiag(opts, safeSystemPromptText, effectiveModel);
 
-  // V8.4 ledger wall: an in-process Stop hook that blocks ending the turn
-  // while a runnable acceptance gate is FAILED. Null when dormant
-  // (TASK_GATES_STOP_HOOK unset / mode off / task has no ledger / no task id)
-  // so the options object below is byte-for-byte today's shape.
-  const rawGatesStopHook =
-    opts.trace?.taskId && opts.gatesStopHook !== false
-      ? releaseProbeOnThrow(() => makeGatesStopHook(opts.trace!.taskId))
-      : null;
-  // The block reason quotes gate evidence (command output) back to the model.
-  const gatesStopHook = rawGatesStopHook
-    ? scrubHookOutput(rawGatesStopHook)
-    : null;
-  // Without this option the SDK looks up its helper on each query, taking a
-  // synchronous diagnostic report on linux that blocks the event loop.
-  // Undefined (not linux, or none or both candidates found): the key is left out.
-  const helperPath = sdkHelperPath();
+  const { gatesStopHook, helperPath } = sdkStopHookAndHelperPath(
+    opts,
+    releaseProbeOnThrow,
+  );
 
   const options: SdkOptions = {
     model: effectiveModel,
@@ -1313,55 +1201,7 @@ export async function queryClaudeSdk(opts: {
     // dontAsk + allowedTools: auto-approve listed tools, deny unlisted.
     // bypassPermissions crashes with MCP servers (exit code 1).
     permissionMode: "dontAsk",
-    // EXPLICIT isolation (2026-07-12, V8.5 Phase 1b root cause). With
-    // settingSources UNSET, the 0.2.x CLI loaded the OPERATOR'S Claude Code
-    // config into every Jarvis call — ~/.claude/CLAUDE.md, ~/.claude/rules/*,
-    // /root/CLAUDE.md, repo CLAUDE.md, auto-memory MEMORY.md: ~23k tokens of
-    // someone else's operating rules silently coupled to Jarvis's behavior,
-    // eval scores (tool_selection 57.95 contaminated vs ~54 clean) and cache
-    // economics. Explicit [] is REQUIRED for isolation — per the installed
-    // 0.3.207 types, OMITTING settingSources still loads all sources (CLI
-    // defaults); do not trust any "lean default" to isolate. Do NOT remove:
-    // Jarvis's context comes from its own systemPrompt/KB, never from
-    // operator dotfiles. Pinned by spec in claude-sdk.test.ts.
-    // CORRECTION (2026-11-07): [] does NOT isolate the auto-memory MEMORY.md
-    // listed above — it stays on until a settings layer turns it off; that
-    // is autoMemoryEnabled: false in `settings` below.
-    settingSources: [],
-    // EXPLICIT MCP isolation (2026-07-15). settingSources: [] does NOT cover
-    // MCP config — without this flag the CLI merges the OPERATOR'S servers
-    // (/root/claude/.mcp.json playwright/supabase, claude.ai account
-    // connectors like Gmail/Drive) into every Jarvis subprocess. Execution
-    // was held by the allowedTools deny, but the schemas were visible: with
-    // tool search armed (Ph3.2) agents hunted for them — scheduled tasks
-    // attempted mcp__claude_ai_Gmail__create_draft and shipped "no tengo
-    // herramienta de Telegram" complaints inside deliverables (07-13..15).
-    // Only the jarvis server passed above may exist. Pinned by spec in
-    // claude-sdk.test.ts.
-    strictMcpConfig: true,
-    // EXPLICIT claude.ai sync opt-out (2026-10-07, SDK 0.3.285 / CLI
-    // 2.1.285). The CLI syncs the skills and (since 2.1.275) the plugins the
-    // operator enabled on claude.ai into every session signed in with that
-    // account — Jarvis's OAuth login included — and re-syncs plugins at each
-    // launch. settingSources: [] does not gate it (the opt-out is read from
-    // user settings or --settings only), so pass it in the flag-settings
-    // layer. Only `false` is honored. Pinned by spec in claude-sdk.test.ts.
-    // EXPLICIT auto-memory opt-out (2026-11-07, SDK 0.3.285). The CLI reads
-    // (and may write) ~/.claude/projects/<sanitized-cwd>/memory/MEMORY.md for
-    // cwd: process.cwd() — the OPERATOR'S Claude Code memory for this repo —
-    // and settingSources: [] does not gate it: auto-memory is on unless a
-    // settings layer sets autoMemoryEnabled: false (sdk.d.ts: "When false,
-    // Claude will not read from or write to the auto-memory directory").
-    // Proven by the continuity bench's extracted leg (Port 4): the nightly
-    // JME consolidator (Haiku) emitted a fact about another project
-    // in 16 of 26 scenarios; that project's name occurs nowhere in the corpus,
-    // the bench or jme.ts, only in that MEMORY.md. Every Jarvis SDK call ran
-    // with the same cwd and user. Pinned by spec in claude-sdk.test.ts.
-    settings: {
-      syncClaudeAiSkills: false,
-      syncClaudeAiPlugins: false,
-      autoMemoryEnabled: false,
-    },
+    ...sdkIsolationOptions(),
     maxTurns: opts.maxTurns ?? 20,
     // Effort sent: the caller's opts.effort, else the benchmark override's,
     // else SONNET_EFFORT when the effective model is SONNET_MODEL_ID; with
@@ -1392,29 +1232,7 @@ export async function queryClaudeSdk(opts: {
       pathToClaudeCodeExecutable: helperPath,
     }),
     thinking: benchmarkOverride?.thinking ?? defaultThinkingFor(effectiveModel),
-    env: {
-      ...process.env,
-      // The model process never holds the agent's GitHub token; GitHub children get it from github-authority.ts.
-      JARVIS_GH_TOKEN: undefined,
-      CLAUDE_AGENT_SDK_CLIENT_APP: "mission-control/1.0.0",
-      // V8.5 Phase 3.2: the tool-search capability lives behind a binary
-      // env flag read by the CLI subprocess — options.env REPLACES the
-      // child's environment (0.2.113+ contract), so the flag must be set
-      // here explicitly; the process.env spread above only forwards it if
-      // the operator exported it globally.
-      ...(toolSearchEnabled() && { ENABLE_TOOL_SEARCH: "true" }),
-      // v7.7.3: compact earlier than the 200k model ceiling to preserve
-      // context fidelity before the window fills. Adopted from NanoClaw
-      // v1.2.50 (2026-04-12) after they observed that compacting at the
-      // ceiling collapses too much history into summary. 165k leaves a
-      // 35k budget for the post-compact suffix instead of the ~10-15k
-      // you get at 200k. Operator override wins (env var respected).
-      // Range: SDK enforces 100k-1M bounds; auto-clamped to model default.
-      CLAUDE_CODE_AUTO_COMPACT_WINDOW:
-        process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? "165000",
-      // Auto-memory backstop (2026-11-07): settings.autoMemoryEnabled is the documented switch; this env var is checked first by the CLI (DS() in 0.3.285) and wins over any inherited value.
-      CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-    },
+    env: sdkChildEnv(),
   };
 
   let resultText = "";
@@ -1441,7 +1259,31 @@ export async function queryClaudeSdk(opts: {
   const toolCallRounds: number[] = [];
   let probeRound = 0;
   let probeMsgId: string | undefined;
-  let numTurns = 0;
+  const metrics: SdkRunMetrics = {
+    numTurns: 0,
+    usage: {
+      promptTokens: 0,
+      completionTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+    },
+    costUsd: 0,
+    // True once a terminal `result` message (success or error subtype) fires.
+    // The stream loop's `catch` (abort/timeout) leaves this false so the
+    // adapter knows costUsd=0 there is a "no-data" sentinel, not Max-plan $0.
+    costAuthoritative: false,
+    durationMs: 0,
+    // SDK `duration_api_ms`: time spent in model API calls only (no tool
+    // execution). Feeds the providerMetrics latency sample when a terminal
+    // result fired.
+    apiDurationMs: 0,
+    actualModel: effectiveModel,
+    // The dominant model's ModelUsage from the terminal result (SDK ≥0.3.285
+    // carries costBasis/thinkingTokens there). Surfaced on the Completed log
+    // line + cost_ledger.cost_basis only when the SDK reported them — never
+    // defaulted (absent ≠ "unknown").
+    dominantUsage: undefined,
+  };
   let assistantTurns = 0;
   /** Structural refusal signal (assistant stop_reason — see comment below). */
   let sawRefusal = false;
@@ -1453,36 +1295,8 @@ export async function queryClaudeSdk(opts: {
   let assistantErrorClass: string | null = null;
   /** Stamped on the result when the run ended on an API error (is_error). */
   let errorClass: string | undefined;
-  let usage = {
-    promptTokens: 0,
-    completionTokens: 0,
-    cacheReadTokens: 0,
-    cacheCreationTokens: 0,
-  };
-  let costUsd = 0;
-  // True once a terminal `result` message (success or error subtype) fires.
-  // The stream loop's `catch` (abort/timeout) leaves this false so the
-  // adapter knows costUsd=0 there is a "no-data" sentinel, not Max-plan $0.
-  let costAuthoritative = false;
-  let durationMs = 0;
-  // SDK `duration_api_ms`: time spent in model API calls only (no tool
-  // execution). Feeds the providerMetrics latency sample when a terminal
-  // result fired.
-  let apiDurationMs = 0;
-  let actualModel: string = effectiveModel;
-  // The dominant model's ModelUsage from the terminal result (SDK ≥0.3.285
-  // carries costBasis/thinkingTokens there). Surfaced on the Completed log
-  // line + cost_ledger.cost_basis only when the SDK reported them — never
-  // defaulted (absent ≠ "unknown").
-  let dominantUsage: ModelUsage | undefined;
 
-  // When images are present, switch to streaming-input mode so the user
-  // message can carry Anthropic-format image blocks alongside the text.
-  // Otherwise use the plain string path (cheaper, preserves prompt caching).
-  const sdkPrompt: string | AsyncIterable<SDKUserMessage> =
-    opts.images && opts.images.length > 0
-      ? buildVisionPromptStream(safePromptText, opts.images)
-      : safePromptText;
+  const sdkPrompt = sdkPromptInput(opts, safePromptText);
 
   // Wall-clock fallback for providerMetrics latency. The SDK-reported
   // `durationMs` is authoritative on terminal-result paths but stays 0 on the
@@ -1538,36 +1352,7 @@ export async function queryClaudeSdk(opts: {
         // Per turn, not latched: a recovered early error must not label the
         // terminal one (qa W3).
         assistantErrorClass = message.error ?? null;
-        // Accumulate per-turn usage so abort/timeout paths capture partial
-        // spend instead of writing $0/0-tokens to cost_ledger. The `result`
-        // message at end carries the SDK's authoritative cumulative total
-        // and REPLACES this value (the terminal `result` message's success and
-        // error branches) — this accumulator is only the fallback for queries
-        // that never reach a result message (the stream loop's `catch`).
-        //
-        // Each Anthropic Message's `usage` block is per-call (per-turn),
-        // not cumulative; summing across turns matches `result.usage`.
-        // Surfaced 2026-05-23 from 5 phantom-$0 rows over 14d on fast Sonnet
-        // (all aborts/timeouts) — see feedback memory same date.
-        const turnUsage = (
-          message.message as {
-            usage?: {
-              input_tokens?: number;
-              output_tokens?: number;
-              cache_creation_input_tokens?: number;
-              cache_read_input_tokens?: number;
-            };
-          }
-        )?.usage;
-        if (turnUsage) {
-          const turnInput = turnUsage.input_tokens ?? 0;
-          const turnCacheCreation = turnUsage.cache_creation_input_tokens ?? 0;
-          const turnCacheRead = turnUsage.cache_read_input_tokens ?? 0;
-          usage.promptTokens += turnInput + turnCacheCreation + turnCacheRead;
-          usage.completionTokens += turnUsage.output_tokens ?? 0;
-          usage.cacheReadTokens += turnCacheRead;
-          usage.cacheCreationTokens += turnCacheCreation;
-        }
+        const turnUsage = addSdkTurnUsage(message, metrics.usage);
         // Capture streaming assistant text and tool names. MCP tools arrive
         // with the `mcp__jarvis__` prefix — strip so downstream code sees
         // bare names that match the registry.
@@ -1605,63 +1390,15 @@ export async function queryClaudeSdk(opts: {
             }
           }
         }
-        // Phase 6: per-turn trace events for task-correlated calls. Emitted
-        // AFTER the block scan so tool.called rows carry this turn's tools
-        // (the slice of toolCallNames this turn appended); turn tokens come
-        // from turnUsage (per-call, not cumulative).
-        if (opts.trace) {
-          const turnLatencyMs = Date.now() - lastTurnEndedAt;
-          // Queue 4ah-c (ruling 2026-10-23): each row carries the KEY NAMES
-          // of its own tool_use input (toolCallsWithArgs is index-aligned
-          // with toolCallNames), never the values; queue 4ce adds the
-          // boolean evicted_spill marker for file_read on a spill file.
-          for (let i = toolCountBeforeTurn; i < toolCallNames.length; i++) {
-            const attrs = toolCalledAttrs(
-              toolCallNames[i],
-              toolCallsWithArgs[i]?.input,
-            );
-            emitTraceEvent({
-              taskId: opts.trace.taskId,
-              runId: opts.trace.runId,
-              name: "tool.called",
-              round: assistantTurns,
-              tool: toolCallNames[i],
-              ...(attrs ? { attrs } : {}),
-            });
-          }
-          emitTraceEvent({
-            taskId: opts.trace.taskId,
-            runId: opts.trace.runId,
-            name: "turn.completed",
-            round: assistantTurns,
-            tokensIn: turnUsage
-              ? (turnUsage.input_tokens ?? 0) +
-                (turnUsage.cache_creation_input_tokens ?? 0) +
-                (turnUsage.cache_read_input_tokens ?? 0)
-              : undefined,
-            tokensOut: turnUsage?.output_tokens,
-            latencyMs: turnLatencyMs,
-            // V8.1 gate (ruling 2026-10-06): per-turn cache split, from the
-            // same usage object. A field the SDK did not report is omitted,
-            // never written as 0 (0 would read as a measured cache miss).
-            ...(typeof turnUsage?.cache_read_input_tokens === "number" ||
-            typeof turnUsage?.cache_creation_input_tokens === "number"
-              ? {
-                  attrs: {
-                    ...(typeof turnUsage?.cache_read_input_tokens ===
-                      "number" && {
-                      cache_read_tokens: turnUsage.cache_read_input_tokens,
-                    }),
-                    ...(typeof turnUsage?.cache_creation_input_tokens ===
-                      "number" && {
-                      cache_creation_tokens:
-                        turnUsage.cache_creation_input_tokens,
-                    }),
-                  },
-                }
-              : {}),
-          });
-        }
+        emitSdkTurnTrace(
+          opts,
+          lastTurnEndedAt,
+          toolCountBeforeTurn,
+          toolCallNames,
+          toolCallsWithArgs,
+          assistantTurns,
+          turnUsage,
+        );
         lastTurnEndedAt = Date.now();
 
         // Progress log every 3 assistant turns so long-running queries are
@@ -1699,75 +1436,18 @@ export async function queryClaudeSdk(opts: {
             resolvedResult.length >= streamingText.length
               ? resolvedResult
               : streamingText;
-          numTurns = success.num_turns;
-          // Anthropic Messages API: "Total input tokens in a request is the
-          // summation of `input_tokens`, `cache_creation_input_tokens`, and
-          // `cache_read_input_tokens`." Recording only `input_tokens` misses
-          // the cache-hit bulk (often 90%+ with SDK prompt caching active),
-          // which made cost_ledger.prompt_tokens show ~8 avg on Sonnet path
-          // vs. a true prompt size in the tens of thousands.
-          const inputTokens = success.usage?.input_tokens ?? 0;
-          const cacheCreation = success.usage?.cache_creation_input_tokens ?? 0;
-          const cacheRead = success.usage?.cache_read_input_tokens ?? 0;
-          usage = {
-            promptTokens: inputTokens + cacheCreation + cacheRead,
-            completionTokens: success.usage?.output_tokens ?? 0,
-            cacheReadTokens: cacheRead,
-            cacheCreationTokens: cacheCreation,
-          };
-          costUsd = success.total_cost_usd ?? 0;
-          costAuthoritative = true;
-          durationMs = success.duration_ms ?? 0;
-          apiDurationMs = success.duration_api_ms ?? 0;
-          // modelUsage keys are the exact model IDs the SDK invoked. Under
-          // SDK 0.2.x (in-process) the only key was the requested model, so
-          // keys[0] was safe. The 0.3.x native binary adds its own internal
-          // aux calls (Haiku) to modelUsage and key order is NOT
-          // primary-first — from the 07-12 cutover every fast run was
-          // misattributed to Haiku in cost_ledger while zero Haiku retry
-          // legs fired. Attribute to the dominant model instead.
-          const dominant = dominantModel(success.modelUsage ?? {});
-          if (dominant) {
-            actualModel = dominant;
-            dominantUsage = success.modelUsage[dominant];
-          }
-          // `subtype: "success"` + `is_error: true` is the SDK's shape for a
-          // turn that ENDED on an API error (dead login, 401/403, overload
-          // after retries): `result` is the error text, not an answer. Until
-          // 2026-09-19 this counted as a provider success — an expired OAuth
-          // login logged `Completed … tokens=0` and its error string became
-          // the task output. Same two-way split as the error subtypes below.
-          if (success.is_error) {
-            const rawErrText = resolvedResult.trim();
-            const errText = rawErrText || "unknown";
-            const marker = `[error_api_response — ${assistantErrorClass ?? "unknown"}, status ${success.api_error_status ?? "n/a"}: ${errText}]`;
-            // Both variants below (partial and zero-output BLOCKED) carry it.
-            errorClass = assistantErrorClass ?? "unknown";
-            console.warn(`[claude-sdk] result is_error: ${marker}`);
-            // The CLI streams the same error text as a synthetic assistant
-            // message — that is not content. Strip every copy, and only a
-            // real error text (never the "unknown" placeholder).
-            const partial = (
-              rawErrText ? streamingText.split(rawErrText).join("") : streamingText
-            ).trim();
-            if (partial) {
-              resultText =
-                `${marker} Partial response below — the turn ended on an API error.\n\n${partial}\n\n` +
-                `STATUS: DONE_WITH_CONCERNS — SDK reported an API error; content above is partial and the task did not formally complete.`;
-            } else {
-              // Request-shaped classes say nothing about provider health —
-              // one bad caller must not open the shared breaker (same
-              // reasoning as the refusal override below).
-              const requestFault =
-                assistantErrorClass === "invalid_request" ||
-                assistantErrorClass === "max_output_tokens" ||
-                assistantErrorClass === "model_not_found";
-              if (!requestFault) providerOutcome = "failure";
-              resultText =
-                `${marker} No content produced.\n\n` +
-                `STATUS: BLOCKED — SDK reported an API error with zero streamed output.`;
-            }
-          }
+          sdkSuccessMetrics(success, metrics);
+          ({ errorClass, resultText, providerOutcome } = sdkSuccessApiError(
+            success,
+            resolvedResult,
+            assistantErrorClass,
+            streamingText,
+            {
+              errorClass,
+              resultText,
+              providerOutcome,
+            },
+          ));
         } else {
           // SDK reported a non-success terminal result (error_max_turns,
           // error_max_budget_usd, error_max_structured_output_retries,
@@ -1782,101 +1462,33 @@ export async function queryClaudeSdk(opts: {
           warnIfDeferredToolUnresolved(error);
           const errorMsgs = error.errors?.join("; ") ?? "unknown";
           const marker = `[${error.subtype} — ${errorMsgs}]`;
-          numTurns =
-            (error as unknown as { num_turns?: number }).num_turns ??
-            assistantTurns;
-          const errUsage = (
-            error as unknown as {
-              usage?: {
-                input_tokens?: number;
-                output_tokens?: number;
-                cache_creation_input_tokens?: number;
-                cache_read_input_tokens?: number;
-              };
-            }
-          ).usage;
-          const errInput = errUsage?.input_tokens ?? 0;
-          const errCacheCreation = errUsage?.cache_creation_input_tokens ?? 0;
-          const errCacheRead = errUsage?.cache_read_input_tokens ?? 0;
-          usage = {
-            promptTokens: errInput + errCacheCreation + errCacheRead,
-            completionTokens: errUsage?.output_tokens ?? 0,
-            cacheReadTokens: errCacheRead,
-            cacheCreationTokens: errCacheCreation,
-          };
-          costUsd =
-            (error as unknown as { total_cost_usd?: number }).total_cost_usd ??
-            0;
-          // Error subtype reached terminal `result`; cost+usage are SDK-reported
-          // (may legitimately be 0 under Max-plan auth). Marks the override
-          // path active for the dispatcher.
-          costAuthoritative = true;
-          durationMs =
-            (error as unknown as { duration_ms?: number }).duration_ms ?? 0;
-          apiDurationMs =
-            (error as unknown as { duration_api_ms?: number })
-              .duration_api_ms ?? 0;
-          // Attribution parity with the success branch (audit I1, 2026-07-13):
-          // SDKResultError also carries modelUsage — without this an
-          // error_max_turns on an Opus heavy run stayed labeled Sonnet
-          // (the `actualModel` default) in cost_ledger.
-          const errDominant = dominantModel(error.modelUsage ?? {});
-          if (errDominant) {
-            actualModel = errDominant;
-            dominantUsage = error.modelUsage[errDominant];
-          }
-          if (
-            streamingText ||
-            ((opts.selectionProbe || opts.maxTurns === 1) &&
-              toolCallNames.length > 0)
-          ) {
-            // Partial content counts as a working provider — the turn/budget
-            // limit is an SDK-internal guard, not a provider outage. Avoids
-            // tripping the breaker on legitimate long-running queries that
-            // ran out of maxTurns while the model was still responsive.
-            // Probe tool_use counts the same as text (2026-07-10): a
-            // selection probe (see queryClaudeSdkAsInfer) whose model went
-            // STRAIGHT to tool calls — the correct behavior — ends here with
-            // zero prose once its rounds run out; without this clause every
-            // good probe recorded a breaker failure and the eval run tripped
-            // the claude-sdk breaker open mid-flight. Applies to an explicit
-            // `selectionProbe` (any round count, multi-round probes) and, as
-            // before, to any single-turn run (maxTurns===1): a NON-probe
-            // multi-turn run that looped tool calls to the ceiling with zero
-            // prose is a wedge and must keep its BLOCKED text +
-            // breaker-failure classification (qa-audit W1).
-            providerOutcome = "success";
-            resultText =
-              `${marker} Partial response below — turn/budget limit hit before completion.\n\n${streamingText}\n\n` +
-              `STATUS: DONE_WITH_CONCERNS — SDK reported ${error.subtype}; content above is partial and the task did not formally complete.`;
-          } else {
-            // Zero streamed text + non-success terminal = provider-side
-            // failure (auth, quota, or outage masquerading as error_during_execution).
-            providerOutcome = "failure";
-            resultText =
-              `${marker} No content produced before the limit was hit.\n\n` +
-              `STATUS: BLOCKED — SDK reported ${error.subtype} with zero streamed output.`;
-          }
+          sdkErrorMetrics(error, assistantTurns, metrics);
+          ({ providerOutcome, resultText } = sdkErrorOutcome(
+            error,
+            marker,
+            opts,
+            streamingText,
+            toolCallNames,
+            {
+              providerOutcome,
+              resultText,
+            },
+          ));
         }
       }
     }
   } catch (err) {
-    // Abort/timeout paths throw here. Capture the partial streamed text as
-    // the result so whatever Jarvis produced before the abort isn't lost.
-    // The fast-runner's safety net promotes BLOCKED/NEEDS_CONTEXT with >100
-    // chars to DONE_WITH_CONCERNS so the partial delivery reaches the user.
-    // The gate's turn end (queue 3r) is handled below, not as a crash.
-    if (!resultText && !turnEndedByGate()) {
-      if (streamingText) {
-        // Partial content pre-abort = provider was working until we killed it.
-        providerOutcome ??= "success";
-        resultText = streamingText;
-      } else {
-        providerOutcome = "failure";
-        crashedWithoutContent = true;
-        resultText = `Error: query aborted — ${errMsg(err)}`;
-      }
-    }
+    ({ providerOutcome, crashedWithoutContent, resultText } =
+      applySdkStreamCrash(
+        err,
+        turnEndedByGate,
+        streamingText,
+        {
+          providerOutcome,
+          crashedWithoutContent,
+          resultText,
+        },
+      ));
   }
 
   clearTimeout(timeoutTimer);
@@ -1884,17 +1496,15 @@ export async function queryClaudeSdk(opts: {
   releaseLiveQuery();
   releasePendingSet();
 
-  // Queue 3r: the gate ended the turn after a pending confirmation — a
-  // working provider and a clean end. The text is the closing turn only:
-  // what the model streamed after the card opened, never the narration
-  // before the gated call (may be empty: the fast runner then shows the
-  // confirmation card).
-  if (turnEndedByGate()) {
-    providerOutcome = "success";
-    if (!resultText) {
-      resultText = streamingText.slice(pendingMark ?? 0).trimStart();
-    }
-  }
+  ({ providerOutcome, resultText } = applySdkGateTurnEnd(
+    turnEndedByGate,
+    streamingText,
+    pendingMark,
+    {
+      providerOutcome,
+      resultText,
+    },
+  ));
 
   // Timeout with zero content is always a failure signal regardless of
   // what the for-await loop classified it as — the provider couldn't
@@ -1904,6 +1514,674 @@ export async function queryClaudeSdk(opts: {
     providerOutcome = "failure";
   }
 
+  ({ providerOutcome, errorClass, resultText } = applySdkRefusalOverride(
+    {
+      sawRefusal,
+      timedOut,
+      crashedWithoutContent,
+    },
+    streamingText,
+    refusalCategory,
+    {
+      providerOutcome,
+      errorClass,
+      resultText,
+    },
+  ));
+
+  recordSdkBreakerOutcome(providerOutcome, opts, breaker, probe);
+
+  recordSdkProviderMetrics({
+    numTurns: metrics.numTurns,
+    assistantTurns,
+    breakerKey,
+    costAuthoritative: metrics.costAuthoritative,
+    apiDurationMs: metrics.apiDurationMs,
+    durationMs: metrics.durationMs,
+    queryStart,
+    lastTurnOrToolResultAt,
+    providerOutcome,
+    usage: metrics.usage,
+    actualModel: metrics.actualModel,
+  });
+
+  // If the loop ended without a "result" success message but streaming text
+  // exists (e.g. abort signaled externally), fall back to streamed text.
+  // Not after the gate's turn end: an empty closing turn stays empty.
+  if (!resultText && streamingText && !turnEndedByGate()) {
+    resultText = streamingText;
+  }
+
+  // If we timed out, annotate the partial response so the LLM/user know
+  // delivery was interrupted.
+  if (timedOut && resultText && !resultText.startsWith("[timeout]")) {
+    resultText = `[timeout after ${SDK_TIMEOUT_MS / 1000}s — partial response below]\n\n${resultText}\n\nSTATUS: DONE_WITH_CONCERNS — query hit the ${SDK_TIMEOUT_MS / 1000}s hard timeout, response is incomplete`;
+  }
+
+  logSdkCompleted({
+    usage: metrics.usage,
+    numTurns: metrics.numTurns,
+    assistantTurns,
+    toolCallNames,
+    costUsd: metrics.costUsd,
+    durationMs: metrics.durationMs,
+    dominantUsage: metrics.dominantUsage,
+    timedOut,
+    turnEndedByGate,
+  });
+
+  recordSdkSeamCost(opts, {
+    costAuthoritative: metrics.costAuthoritative,
+    usage: metrics.usage,
+    actualModel: metrics.actualModel,
+    costUsd: metrics.costUsd,
+    dominantUsage: metrics.dominantUsage,
+  });
+
+  const result: ClaudeSdkResult = {
+    text: resultText,
+    toolCalls: toolCallNames,
+    toolCallsWithArgs,
+    ...(opts.selectionProbe && { toolCallRounds }),
+    numTurns: metrics.numTurns || assistantTurns,
+    usage: metrics.usage,
+    model: metrics.actualModel,
+    costUsd: metrics.costUsd,
+    costAuthoritative: metrics.costAuthoritative,
+    durationMs: metrics.durationMs,
+    ...(errorClass !== undefined && { errorClass }),
+  };
+  benchmarkOverride?.tap?.(result);
+  return result;
+}
+
+/** The armed budget gate: throws with no headroom left, else the SDK spend cap (undefined while dormant). */
+function sdkBudgetCap() {
+  // Budget enforcement gate (V8.5 Phase 3.3) — dormant unless the operator
+  // arms BOTH existing flags (BUDGET_ENABLED + BUDGET_ENFORCE, default off).
+  // Runs BEFORE the circuit-breaker check so a budget refusal never touches
+  // breaker state (it is not a provider failure). Two teeth:
+  //   1. remaining ≤ 0 → refuse pre-call (zero spend, BudgetExhaustedError).
+  //   2. remaining > 0 → forward as SDK maxBudgetUsd so an in-flight agentic
+  //      loop hard-stops at the cap (error_max_budget_usd terminal) instead
+  //      of finishing an arbitrarily expensive run. This is the "breach cuts
+  //      the loop" tooth — the SDK carries it natively.
+  // The ledger read fails OPEN (warn + proceed unguarded): a broken budget
+  // query must degrade to the pre-3.3 soft-cap posture, not silence every
+  // reply channel including "help, my server is down" chat.
+  let maxBudgetUsd: number | undefined;
+  {
+    // getConfig() THROWS on missing required env (MC_API_KEY etc.) —
+    // standalone scripts/harnesses run queryClaudeSdk without the service
+    // env and must not crash on an enforcement gate that is dormant for
+    // them anyway. Config-unavailable = enforcement skipped (same fail-open
+    // posture as the ledger-read guard below).
+    let cfg: { budgetEnabled: boolean; budgetEnforce: boolean } | undefined;
+    try {
+      cfg = getConfig();
+    } catch {
+      cfg = undefined;
+    }
+    if (cfg?.budgetEnabled && cfg.budgetEnforce) {
+      let remaining: number | undefined;
+      try {
+        remaining = getRemainingBudgetUsd();
+      } catch (err) {
+        console.warn(
+          `[claude-sdk] budget enforcement check failed — failing OPEN (unguarded call): ${errMsg(err)}`,
+        );
+      }
+      if (remaining !== undefined) {
+        if (remaining <= 0) {
+          throw new BudgetExhaustedError(
+            `budget_exhausted: all spending-window headroom consumed (remaining $${remaining.toFixed(4)}) — call refused before spawn`,
+          );
+        }
+        maxBudgetUsd = remaining;
+      }
+    }
+  }
+  return maxBudgetUsd;
+}
+
+/** The call's effective model and Sonnet effort, and its admission on the model family's breaker (throws when OPEN). */
+function admitSdkBreaker(opts: ClaudeSdkQueryOptions): {
+  effectiveModel: string;
+  envSonnetEffort: "low" | "medium" | "high" | "max" | undefined;
+  breakerKey: string;
+  breaker: ReturnType<typeof circuitRegistry.get>;
+  probe: number;
+} {
+  // Dim-4 R2 fix: claude-sdk path was unguarded since the 2026-04-22 Sonnet
+  // primary flip. The shared circuitRegistry (src/lib/circuit-breaker.ts) only protected
+  // the openai path, so N consecutive Sonnet 500s each burned the full
+  // SDK_TIMEOUT_MS before failing over.
+  //
+  // 2026-05-10 cutover audit C2: with Sonnet→Haiku and Opus→Sonnet fallback
+  // chains active, a SHARED breaker key would collapse those fallbacks —
+  // when Sonnet trips OPEN the immediate Haiku/Opus retry would be rejected
+  // on the same OPEN breaker, defeating the point of the fallback in the
+  // exact outage window it was designed for. Bucket per model so each model
+  // family has independent failure-tracking. Default ('claude-sdk') stays
+  // for callers that don't pass a model — preserves the historical breaker
+  // identity that the Dim-4 R2 fix introduced.
+  //
+  // Round-2 audit W9: prefix-match by model FAMILY rather than exact-equality
+  // against the constant. Model IDs version (HAIKU_MODEL_ID has bumped from
+  // claude-haiku-3-5-* to claude-haiku-4-5-20251001) and exact-equality would
+  // silently collapse a future-bumped Haiku ID to the default 'claude-sdk'
+  // bucket — the precise drift this audit was added to prevent.
+  // Effective model: the caller's, else the benchmark default (Sonnet-tier
+  // A/B harness only; unset in the service), else SONNET_MODEL_ID. Feeds the
+  // breaker key, cache_diag, options.model and the actualModel default so a
+  // benchmark arm is attributed to the model it actually requested.
+  const effectiveModel =
+    opts.model ?? benchmarkOverride?.defaultModel ?? SONNET_MODEL_ID;
+  const sonnetEffort = process.env.SONNET_EFFORT;
+  const envSonnetEffort =
+    effectiveModel === SONNET_MODEL_ID &&
+    (sonnetEffort === "low" ||
+      sonnetEffort === "medium" ||
+      sonnetEffort === "high" ||
+      sonnetEffort === "max")
+      ? sonnetEffort
+      : undefined;
+  let breakerKey = "claude-sdk";
+  if (effectiveModel.startsWith("claude-haiku-"))
+    breakerKey = "claude-sdk-haiku";
+  else if (effectiveModel.startsWith("claude-opus-"))
+    breakerKey = "claude-sdk-opus";
+  const breaker = circuitRegistry.get(breakerKey);
+  const probe = breaker.admit();
+  if (probe === null) {
+    throw new Error(
+      `[${breakerKey}] Circuit breaker OPEN — refusing call until cooldown elapses`,
+    );
+  }
+  return { effectiveModel, envSonnetEffort, breakerKey, breaker, probe };
+}
+
+/** The SDK names of the call's registry and inline tools, plus ToolSearch when armed. */
+function sdkAllowedTools(
+  opts: ClaudeSdkQueryOptions,
+  extraTools: InlineSdkTool[],
+) {
+  const allowedTools = [
+    ...opts.toolNames.map((n) => `mcp__jarvis__${n}`),
+    ...extraTools.map((t) => `mcp__jarvis__${t.name}`),
+    // V8.5 Phase 3.2: the CLI refuses tool-search mode unless the built-in
+    // ToolSearchTool is available AND allowed ("mcp_search_unavailable" in
+    // tengu_tool_search_mode_decision) — the SDK options' `tools: []` removes
+    // every built-in, so it must be re-admitted explicitly when armed.
+    ...(toolSearchEnabled() ? ["ToolSearch"] : []),
+  ];
+  return allowedTools;
+}
+
+/** The prompt pair scrubbed and surrogate-repaired; on a throw the breaker probe is handed back first. */
+function scrubSdkPromptPair(
+  opts: ClaudeSdkQueryOptions,
+  breaker: ReturnType<typeof circuitRegistry.get>,
+  probe: number,
+) {
+  // Sanitize lone UTF-16 surrogates before sending to the API. The Claude
+  // server rejects JSON containing unpaired surrogates with a 400 error
+  // ("no low surrogate in string"). This catches any upstream slice/substring
+  // truncation that cut a non-BMP char (emoji, etc.) mid-pair. One-pass, zero
+  // copy for clean strings — only allocates when repair is needed.
+  //
+  // Outbound secret scrub (ruling 3c, audit round 4): EVERY SDK call —
+  // queryClaudeSdkAsInfer / AsInferWithTools (infer, inferWithTools), the
+  // tiered and Opus→Sonnet fallback wrappers, and every direct caller — sends
+  // its text only through this prompt + systemPrompt pair, so stored
+  // credential values are replaced by their placeholders here. Sessions are
+  // never resumed (persistSession: false), so no history reaches the model
+  // except what passes this point; in-turn tool results pass wrapTool's scrub.
+  // Throws (fail closed) only with no current index. Runs BEFORE the abort
+  // listener and the 15-minute timer are armed (audit round 5), so a throw
+  // leaves no timer or listener behind and nothing reaches the SDK.
+  let safePromptText: string;
+  let safeSystemPromptText: string;
+  try {
+    safePromptText = sanitizeSurrogates(scrubOutboundText(opts.prompt));
+    safeSystemPromptText = sanitizeSurrogates(
+      scrubOutboundText(opts.systemPrompt),
+    );
+  } catch (err) {
+    breaker.releaseProbe(probe);
+    // Not sent — a decision point on the run's timeline (combined audit SF2).
+    if (err instanceof SecretScrubUnavailableError) {
+      traceScrubUnavailable("claude_sdk");
+    }
+    throw err;
+  }
+  return { safePromptText, safeSystemPromptText };
+}
+
+/** The query's own abort controller, aborted with (or already by) the caller's signal. */
+function linkSdkCallerAbort(opts: ClaudeSdkQueryOptions) {
+  const abortController = new AbortController();
+  // Removed when queryClaudeSdk cleans up, so a long-lived caller signal does
+  // not keep one listener per finished query.
+  const onCallerAbort = () => abortController.abort();
+  if (opts.abortSignal) {
+    // A signal aborted BEFORE this point never fires the listener; for an
+    // `unlimited` query there is no timer to catch that race (qa-audit W6).
+    if (opts.abortSignal.aborted) abortController.abort();
+    else
+      opts.abortSignal.addEventListener("abort", onCallerAbort, {
+        once: true,
+      });
+  }
+  return { abortController, onCallerAbort };
+}
+
+/** Logs the prompt and tool-list hashes of the call when DEBUG_CACHE_DIAG is on. */
+function logSdkCacheDiag(
+  opts: ClaudeSdkQueryOptions,
+  safeSystemPromptText: string,
+  effectiveModel: string,
+): void {
+  // cache_diag (2026-05-22): diagnostic for grouping consecutive query() calls
+  // by scope to attribute cache misses (same/different promptHash × toolsHash —
+  // see git history for the decision table). The investigation concluded with
+  // the 2026-06 Sonnet-5 revert; hashing ~34K chars twice per message is pure
+  // overhead now, so it's opt-in behind DEBUG_CACHE_DIAG for future regressions.
+  if (process.env.DEBUG_CACHE_DIAG === "true") {
+    const promptHash = createHash("sha256")
+      .update(safeSystemPromptText)
+      .digest("hex")
+      .slice(0, 12);
+    const toolsHash = createHash("sha256")
+      .update([...opts.toolNames].sort().join(","))
+      .digest("hex")
+      .slice(0, 8);
+    console.log(
+      `[claude-sdk] cache_diag systemPromptHash=${promptHash} toolsHash=${toolsHash} toolsN=${opts.toolNames.length} chars=${safeSystemPromptText.length} model=${effectiveModel}`,
+    );
+  }
+}
+
+/** The run's V8.4 Stop hook (scrubbed; null when dormant) and the SDK helper path. */
+function sdkStopHookAndHelperPath(
+  opts: ClaudeSdkQueryOptions,
+  releaseProbeOnThrow: <T>(fn: () => T) => T,
+) {
+  // V8.4 ledger wall: an in-process Stop hook that blocks ending the turn
+  // while a runnable acceptance gate is FAILED. Null when dormant
+  // (TASK_GATES_STOP_HOOK unset / mode off / task has no ledger / no task id)
+  // so queryClaudeSdk's SDK options object is byte-for-byte today's shape.
+  const rawGatesStopHook =
+    opts.trace?.taskId && opts.gatesStopHook !== false
+      ? releaseProbeOnThrow(() => makeGatesStopHook(opts.trace!.taskId))
+      : null;
+  // The block reason quotes gate evidence (command output) back to the model.
+  const gatesStopHook = rawGatesStopHook
+    ? scrubHookOutput(rawGatesStopHook)
+    : null;
+  // Without this option the SDK looks up its helper on each query, taking a
+  // synchronous diagnostic report on linux that blocks the event loop.
+  // Undefined (not linux, or none or both candidates found): the key is left out.
+  const helperPath = sdkHelperPath();
+  return { gatesStopHook, helperPath };
+}
+
+/** The SDK prompt: a streaming user message with image blocks when images came, else the plain text. */
+function sdkPromptInput(
+  opts: ClaudeSdkQueryOptions,
+  safePromptText: string,
+) {
+  // When images are present, switch to streaming-input mode so the user
+  // message can carry Anthropic-format image blocks alongside the text.
+  // Otherwise use the plain string path (cheaper, preserves prompt caching).
+  const sdkPrompt: string | AsyncIterable<SDKUserMessage> =
+    opts.images && opts.images.length > 0
+      ? buildVisionPromptStream(safePromptText, opts.images)
+      : safePromptText;
+  return sdkPrompt;
+}
+
+/** Adds an assistant message's per-turn usage to `usage`; returns that turn's usage block. */
+function addSdkTurnUsage(
+  message: Extract<
+    Awaited<ReturnType<ReturnType<typeof query>["next"]>>["value"],
+    { type: "assistant" }
+  >,
+  usage: ClaudeSdkResult["usage"],
+) {
+  // Accumulate per-turn usage so abort/timeout paths capture partial
+  // spend instead of writing $0/0-tokens to cost_ledger. The `result`
+  // message at end carries the SDK's authoritative cumulative total
+  // and REPLACES this value (the terminal `result` message's success and
+  // error branches) — this accumulator is only the fallback for queries
+  // that never reach a result message (the stream loop's `catch`).
+  //
+  // Each Anthropic Message's `usage` block is per-call (per-turn),
+  // not cumulative; summing across turns matches `result.usage`.
+  // Surfaced 2026-05-23 from 5 phantom-$0 rows over 14d on fast Sonnet
+  // (all aborts/timeouts) — see feedback memory same date.
+  const turnUsage = (
+    message.message as {
+      usage?: {
+        input_tokens?: number;
+        output_tokens?: number;
+        cache_creation_input_tokens?: number;
+        cache_read_input_tokens?: number;
+      };
+    }
+  )?.usage;
+  if (turnUsage) {
+    const turnInput = turnUsage.input_tokens ?? 0;
+    const turnCacheCreation = turnUsage.cache_creation_input_tokens ?? 0;
+    const turnCacheRead = turnUsage.cache_read_input_tokens ?? 0;
+    usage.promptTokens += turnInput + turnCacheCreation + turnCacheRead;
+    usage.completionTokens += turnUsage.output_tokens ?? 0;
+    usage.cacheReadTokens += turnCacheRead;
+    usage.cacheCreationTokens += turnCacheCreation;
+  }
+  return turnUsage;
+}
+
+/** Emits the turn's `tool.called` rows and its `turn.completed` row for a task-correlated call. */
+function emitSdkTurnTrace(
+  opts: ClaudeSdkQueryOptions,
+  lastTurnEndedAt: number,
+  toolCountBeforeTurn: number,
+  toolCallNames: string[],
+  toolCallsWithArgs: Array<{ name: string; input: unknown }>,
+  assistantTurns: number,
+  turnUsage: ReturnType<typeof addSdkTurnUsage>,
+): void {
+  // Phase 6: per-turn trace events for task-correlated calls. Emitted
+  // AFTER the block scan so tool.called rows carry this turn's tools
+  // (the slice of toolCallNames this turn appended); turn tokens come
+  // from turnUsage (per-call, not cumulative).
+  if (opts.trace) {
+    const turnLatencyMs = Date.now() - lastTurnEndedAt;
+    // Queue 4ah-c (ruling 2026-10-23): each row carries the KEY NAMES
+    // of its own tool_use input (toolCallsWithArgs is index-aligned
+    // with toolCallNames), never the values; queue 4ce adds the
+    // boolean evicted_spill marker for file_read on a spill file.
+    for (let i = toolCountBeforeTurn; i < toolCallNames.length; i++) {
+      const attrs = toolCalledAttrs(
+        toolCallNames[i],
+        toolCallsWithArgs[i]?.input,
+      );
+      emitTraceEvent({
+        taskId: opts.trace.taskId,
+        runId: opts.trace.runId,
+        name: "tool.called",
+        round: assistantTurns,
+        tool: toolCallNames[i],
+        ...(attrs ? { attrs } : {}),
+      });
+    }
+    emitTraceEvent({
+      taskId: opts.trace.taskId,
+      runId: opts.trace.runId,
+      name: "turn.completed",
+      round: assistantTurns,
+      tokensIn: turnUsage
+        ? (turnUsage.input_tokens ?? 0) +
+          (turnUsage.cache_creation_input_tokens ?? 0) +
+          (turnUsage.cache_read_input_tokens ?? 0)
+        : undefined,
+      tokensOut: turnUsage?.output_tokens,
+      latencyMs: turnLatencyMs,
+      // V8.1 gate (ruling 2026-10-06): per-turn cache split, from the
+      // same usage object. A field the SDK did not report is omitted,
+      // never written as 0 (0 would read as a measured cache miss).
+      ...(typeof turnUsage?.cache_read_input_tokens === "number" ||
+      typeof turnUsage?.cache_creation_input_tokens === "number"
+        ? {
+            attrs: {
+              ...(typeof turnUsage?.cache_read_input_tokens ===
+                "number" && {
+                cache_read_tokens: turnUsage.cache_read_input_tokens,
+              }),
+              ...(typeof turnUsage?.cache_creation_input_tokens ===
+                "number" && {
+                cache_creation_tokens:
+                  turnUsage.cache_creation_input_tokens,
+              }),
+            },
+          }
+        : {}),
+    });
+  }
+}
+
+/** The run's turns, usage, cost, durations and attributed model; a terminal result overwrites them. */
+interface SdkRunMetrics {
+  numTurns: number;
+  usage: ClaudeSdkResult["usage"];
+  costUsd: number;
+  costAuthoritative: boolean;
+  durationMs: number;
+  apiDurationMs: number;
+  actualModel: string;
+  dominantUsage: ModelUsage | undefined;
+}
+
+/** Writes the turns, usage, cost, durations and attributed model a terminal success result reports into `metrics`. */
+function sdkSuccessMetrics(
+  success: SDKResultSuccess,
+  metrics: SdkRunMetrics,
+): void {
+  metrics.numTurns = success.num_turns;
+  // Anthropic Messages API: "Total input tokens in a request is the
+  // summation of `input_tokens`, `cache_creation_input_tokens`, and
+  // `cache_read_input_tokens`." Recording only `input_tokens` misses
+  // the cache-hit bulk (often 90%+ with SDK prompt caching active),
+  // which made cost_ledger.prompt_tokens show ~8 avg on Sonnet path
+  // vs. a true prompt size in the tens of thousands.
+  const inputTokens = success.usage?.input_tokens ?? 0;
+  const cacheCreation = success.usage?.cache_creation_input_tokens ?? 0;
+  const cacheRead = success.usage?.cache_read_input_tokens ?? 0;
+  metrics.usage = {
+    promptTokens: inputTokens + cacheCreation + cacheRead,
+    completionTokens: success.usage?.output_tokens ?? 0,
+    cacheReadTokens: cacheRead,
+    cacheCreationTokens: cacheCreation,
+  };
+  metrics.costUsd = success.total_cost_usd ?? 0;
+  metrics.costAuthoritative = true;
+  metrics.durationMs = success.duration_ms ?? 0;
+  metrics.apiDurationMs = success.duration_api_ms ?? 0;
+  // modelUsage keys are the exact model IDs the SDK invoked. Under
+  // SDK 0.2.x (in-process) the only key was the requested model, so
+  // keys[0] was safe. The 0.3.x native binary adds its own internal
+  // aux calls (Haiku) to modelUsage and key order is NOT
+  // primary-first — from the 07-12 cutover every fast run was
+  // misattributed to Haiku in cost_ledger while zero Haiku retry
+  // legs fired. Attribute to the dominant model instead.
+  const dominant = dominantModel(success.modelUsage ?? {});
+  if (dominant) {
+    metrics.actualModel = dominant;
+    metrics.dominantUsage = success.modelUsage[dominant];
+  }
+}
+
+/** A success result that ended on an API error: its marker text, error class and breaker outcome. */
+function sdkSuccessApiError(
+  success: SDKResultSuccess,
+  resolvedResult: string,
+  assistantErrorClass: string | null,
+  streamingText: string,
+  {
+    errorClass,
+    resultText,
+    providerOutcome,
+  }: {
+    errorClass: string | undefined;
+    resultText: string;
+    providerOutcome: "success" | "failure" | null;
+  },
+) {
+  // `subtype: "success"` + `is_error: true` is the SDK's shape for a
+  // turn that ENDED on an API error (dead login, 401/403, overload
+  // after retries): `result` is the error text, not an answer. Until
+  // 2026-09-19 this counted as a provider success — an expired OAuth
+  // login logged `Completed … tokens=0` and its error string became
+  // the task output. Same two-way split as the error subtypes below.
+  if (success.is_error) {
+    const rawErrText = resolvedResult.trim();
+    const errText = rawErrText || "unknown";
+    const marker = `[error_api_response — ${assistantErrorClass ?? "unknown"}, status ${success.api_error_status ?? "n/a"}: ${errText}]`;
+    // Both variants below (partial and zero-output BLOCKED) carry it.
+    errorClass = assistantErrorClass ?? "unknown";
+    console.warn(`[claude-sdk] result is_error: ${marker}`);
+    // The CLI streams the same error text as a synthetic assistant
+    // message — that is not content. Strip every copy, and only a
+    // real error text (never the "unknown" placeholder).
+    const partial = (
+      rawErrText ? streamingText.split(rawErrText).join("") : streamingText
+    ).trim();
+    if (partial) {
+      resultText =
+        `${marker} Partial response below — the turn ended on an API error.\n\n${partial}\n\n` +
+        `STATUS: DONE_WITH_CONCERNS — SDK reported an API error; content above is partial and the task did not formally complete.`;
+    } else {
+      // Request-shaped classes say nothing about provider health —
+      // one bad caller must not open the shared breaker (same
+      // reasoning as the refusal override below).
+      const requestFault =
+        assistantErrorClass === "invalid_request" ||
+        assistantErrorClass === "max_output_tokens" ||
+        assistantErrorClass === "model_not_found";
+      if (!requestFault) providerOutcome = "failure";
+      resultText =
+        `${marker} No content produced.\n\n` +
+        `STATUS: BLOCKED — SDK reported an API error with zero streamed output.`;
+    }
+  }
+  return { errorClass, resultText, providerOutcome };
+}
+
+/** Writes the turns, usage, cost, durations and attributed model a terminal error result reports into `metrics`. */
+function sdkErrorMetrics(
+  error: SDKResultError,
+  assistantTurns: number,
+  metrics: SdkRunMetrics,
+): void {
+  metrics.numTurns =
+    (error as unknown as { num_turns?: number }).num_turns ??
+    assistantTurns;
+  const errUsage = (
+    error as unknown as {
+      usage?: {
+        input_tokens?: number;
+        output_tokens?: number;
+        cache_creation_input_tokens?: number;
+        cache_read_input_tokens?: number;
+      };
+    }
+  ).usage;
+  const errInput = errUsage?.input_tokens ?? 0;
+  const errCacheCreation = errUsage?.cache_creation_input_tokens ?? 0;
+  const errCacheRead = errUsage?.cache_read_input_tokens ?? 0;
+  metrics.usage = {
+    promptTokens: errInput + errCacheCreation + errCacheRead,
+    completionTokens: errUsage?.output_tokens ?? 0,
+    cacheReadTokens: errCacheRead,
+    cacheCreationTokens: errCacheCreation,
+  };
+  metrics.costUsd =
+    (error as unknown as { total_cost_usd?: number }).total_cost_usd ??
+    0;
+  // Error subtype reached terminal `result`; cost+usage are SDK-reported
+  // (may legitimately be 0 under Max-plan auth). Marks the override
+  // path active for the dispatcher.
+  metrics.costAuthoritative = true;
+  metrics.durationMs =
+    (error as unknown as { duration_ms?: number }).duration_ms ?? 0;
+  metrics.apiDurationMs =
+    (error as unknown as { duration_api_ms?: number })
+      .duration_api_ms ?? 0;
+  // Attribution parity with the success branch (audit I1, 2026-07-13):
+  // SDKResultError also carries modelUsage — without this an
+  // error_max_turns on an Opus heavy run stayed labeled Sonnet
+  // (the `actualModel` default) in cost_ledger.
+  const errDominant = dominantModel(error.modelUsage ?? {});
+  if (errDominant) {
+    metrics.actualModel = errDominant;
+    metrics.dominantUsage = error.modelUsage[errDominant];
+  }
+}
+
+/** An error result's text and breaker outcome: partial content kept as DONE_WITH_CONCERNS, else BLOCKED. */
+function sdkErrorOutcome(
+  error: SDKResultError,
+  marker: string,
+  opts: ClaudeSdkQueryOptions,
+  streamingText: string,
+  toolCallNames: string[],
+  {
+    providerOutcome,
+    resultText,
+  }: {
+    providerOutcome: "success" | "failure" | null;
+    resultText: string;
+  },
+) {
+  if (
+    streamingText ||
+    ((opts.selectionProbe || opts.maxTurns === 1) &&
+      toolCallNames.length > 0)
+  ) {
+    // Partial content counts as a working provider — the turn/budget
+    // limit is an SDK-internal guard, not a provider outage. Avoids
+    // tripping the breaker on legitimate long-running queries that
+    // ran out of maxTurns while the model was still responsive.
+    // Probe tool_use counts the same as text (2026-07-10): a
+    // selection probe (see queryClaudeSdkAsInfer) whose model went
+    // STRAIGHT to tool calls — the correct behavior — ends here with
+    // zero prose once its rounds run out; without this clause every
+    // good probe recorded a breaker failure and the eval run tripped
+    // the claude-sdk breaker open mid-flight. Applies to an explicit
+    // `selectionProbe` (any round count, multi-round probes) and, as
+    // before, to any single-turn run (maxTurns===1): a NON-probe
+    // multi-turn run that looped tool calls to the ceiling with zero
+    // prose is a wedge and must keep its BLOCKED text +
+    // breaker-failure classification (qa-audit W1).
+    providerOutcome = "success";
+    resultText =
+      `${marker} Partial response below — turn/budget limit hit before completion.\n\n${streamingText}\n\n` +
+      `STATUS: DONE_WITH_CONCERNS — SDK reported ${error.subtype}; content above is partial and the task did not formally complete.`;
+  } else {
+    // Zero streamed text + non-success terminal = provider-side
+    // failure (auth, quota, or outage masquerading as error_during_execution).
+    providerOutcome = "failure";
+    resultText =
+      `${marker} No content produced before the limit was hit.\n\n` +
+      `STATUS: BLOCKED — SDK reported ${error.subtype} with zero streamed output.`;
+  }
+  return { providerOutcome, resultText };
+}
+
+/** Reclassifies a refused run as a working provider and gives it a deterministic text when it produced none. */
+function applySdkRefusalOverride(
+  {
+    sawRefusal,
+    timedOut,
+    crashedWithoutContent,
+  }: {
+    sawRefusal: boolean;
+    timedOut: boolean;
+    crashedWithoutContent: boolean;
+  },
+  streamingText: string,
+  refusalCategory: string | null,
+  {
+    providerOutcome,
+    errorClass,
+    resultText,
+  }: {
+    providerOutcome: "success" | "failure" | null;
+    errorClass: string | undefined;
+    resultText: string;
+  },
+) {
   // A refused turn is a WORKING provider making a safety decision, not an
   // outage — it must not trip the circuit breaker (which would cascade
   // healthy traffic onto the Haiku leg), and it must never reach the caller
@@ -1936,7 +2214,16 @@ export async function queryClaudeSdk(opts: {
         `STATUS: BLOCKED — safety refusal from the model; rephrasing or narrowing the request may help.`;
     }
   }
+  return { providerOutcome, errorClass, resultText };
+}
 
+/** Records the run's outcome on the circuit breaker, or hands back its probe on a caller abort. */
+function recordSdkBreakerOutcome(
+  providerOutcome: "success" | "failure" | null,
+  opts: ClaudeSdkQueryOptions,
+  breaker: ReturnType<typeof circuitRegistry.get>,
+  probe: number,
+): void {
   // Dim-4 round-2 M-RES-4 fix: default null → failure. The prior inversion
   // treated "no terminal signal ever emitted" (SDK subprocess died mid-stream,
   // abort without streamingText, etc.) as success, under-reporting outages to
@@ -1951,7 +2238,34 @@ export async function queryClaudeSdk(opts: {
   } else {
     breaker.recordFailure();
   }
+}
 
+/** Records one provider-health sample under the breaker's label. */
+function recordSdkProviderMetrics({
+  numTurns,
+  assistantTurns,
+  breakerKey,
+  costAuthoritative,
+  apiDurationMs,
+  durationMs,
+  queryStart,
+  lastTurnOrToolResultAt,
+  providerOutcome,
+  usage,
+  actualModel,
+}: {
+  numTurns: number;
+  assistantTurns: number;
+  breakerKey: string;
+  costAuthoritative: boolean;
+  apiDurationMs: number;
+  durationMs: number;
+  queryStart: number;
+  lastTurnOrToolResultAt: number;
+  providerOutcome: "success" | "failure" | null;
+  usage: ClaudeSdkResult["usage"];
+  actualModel: string;
+}): void {
   // Provider-health metric on BOTH success and failure paths, under the SAME
   // label the circuit breaker buckets on (`claude-sdk` / `claude-sdk-haiku` /
   // `claude-sdk-opus` — see `breakerKey` above) so the Prometheus provider
@@ -1993,20 +2307,30 @@ export async function queryClaudeSdk(opts: {
     },
     actualModel,
   );
+}
 
-  // If the loop ended without a "result" success message but streaming text
-  // exists (e.g. abort signaled externally), fall back to streamed text.
-  // Not after the gate's turn end: an empty closing turn stays empty.
-  if (!resultText && streamingText && !turnEndedByGate()) {
-    resultText = streamingText;
-  }
-
-  // If we timed out, annotate the partial response so the LLM/user know
-  // delivery was interrupted.
-  if (timedOut && resultText && !resultText.startsWith("[timeout]")) {
-    resultText = `[timeout after ${SDK_TIMEOUT_MS / 1000}s — partial response below]\n\n${resultText}\n\nSTATUS: DONE_WITH_CONCERNS — query hit the ${SDK_TIMEOUT_MS / 1000}s hard timeout, response is incomplete`;
-  }
-
+/** Logs the run's one-line completion summary. */
+function logSdkCompleted({
+  usage,
+  numTurns,
+  assistantTurns,
+  toolCallNames,
+  costUsd,
+  durationMs,
+  dominantUsage,
+  timedOut,
+  turnEndedByGate,
+}: {
+  usage: ClaudeSdkResult["usage"];
+  numTurns: number;
+  assistantTurns: number;
+  toolCallNames: string[];
+  costUsd: number;
+  durationMs: number;
+  dominantUsage: ModelUsage | undefined;
+  timedOut: boolean;
+  turnEndedByGate: () => boolean;
+}): void {
   const cacheHitRatio =
     usage.promptTokens > 0 ? usage.cacheReadTokens / usage.promptTokens : 0;
   console.log(
@@ -2021,10 +2345,28 @@ export async function queryClaudeSdk(opts: {
       (timedOut ? " [TIMED OUT]" : "") +
       (turnEndedByGate() ? " [TURN ENDED: pending confirmation]" : ""),
   );
+}
 
+/** Writes the run's cost-ledger row at the SDK seam, unless the caller opted out or there is nothing to record. */
+function recordSdkSeamCost(
+  opts: ClaudeSdkQueryOptions,
+  {
+    costAuthoritative,
+    usage,
+    actualModel,
+    costUsd,
+    dominantUsage,
+  }: {
+    costAuthoritative: boolean;
+    usage: ClaudeSdkResult["usage"];
+    actualModel: string;
+    costUsd: number;
+    dominantUsage: ModelUsage | undefined;
+  },
+): void {
   // Seam metering (V8.5 Phase 3.3): the ONE spot every host-side SDK call
   // flows through with authoritative usage+cost in scope — success, error
-  // subtype, and abort/timeout all reach this return. Recording here is what
+  // subtype, and abort/timeout all reach this call. Recording here is what
   // makes the budget windows complete: pre-3.3, only dispatched-runner /
   // reflection / skills / self-healing spend was recorded, so chat, messaging
   // aux, v8-2 delivery, tool-handler nested calls, audit critics, and tuning
@@ -2063,22 +2405,149 @@ export async function queryClaudeSdk(opts: {
       }
     }
   }
+}
 
-  const result: ClaudeSdkResult = {
-    text: resultText,
-    toolCalls: toolCallNames,
-    toolCallsWithArgs,
-    ...(opts.selectionProbe && { toolCallRounds }),
-    numTurns: numTurns || assistantTurns,
-    usage,
-    model: actualModel,
-    costUsd,
-    costAuthoritative,
-    durationMs,
-    ...(errorClass !== undefined && { errorClass }),
+/** The SDK options that keep the operator's settings, MCP servers, claude.ai sync and auto-memory out of the run. */
+function sdkIsolationOptions() {
+  return {
+    // EXPLICIT isolation (2026-07-12, V8.5 Phase 1b root cause). With
+    // settingSources UNSET, the 0.2.x CLI loaded the OPERATOR'S Claude Code
+    // config into every Jarvis call — ~/.claude/CLAUDE.md, ~/.claude/rules/*,
+    // /root/CLAUDE.md, repo CLAUDE.md, auto-memory MEMORY.md: ~23k tokens of
+    // someone else's operating rules silently coupled to Jarvis's behavior,
+    // eval scores (tool_selection 57.95 contaminated vs ~54 clean) and cache
+    // economics. Explicit [] is REQUIRED for isolation — per the installed
+    // 0.3.207 types, OMITTING settingSources still loads all sources (CLI
+    // defaults); do not trust any "lean default" to isolate. Do NOT remove:
+    // Jarvis's context comes from its own systemPrompt/KB, never from
+    // operator dotfiles. Pinned by spec in claude-sdk.test.ts.
+    // CORRECTION (2026-11-07): [] does NOT isolate the auto-memory MEMORY.md
+    // listed above — it stays on until a settings layer turns it off; that
+    // is autoMemoryEnabled: false in `settings` below.
+    settingSources: [],
+    // EXPLICIT MCP isolation (2026-07-15). settingSources: [] does NOT cover
+    // MCP config — without this flag the CLI merges the OPERATOR'S servers
+    // (/root/claude/.mcp.json playwright/supabase, claude.ai account
+    // connectors like Gmail/Drive) into every Jarvis subprocess. Execution
+    // was held by the allowedTools deny, but the schemas were visible: with
+    // tool search armed (Ph3.2) agents hunted for them — scheduled tasks
+    // attempted mcp__claude_ai_Gmail__create_draft and shipped "no tengo
+    // herramienta de Telegram" complaints inside deliverables (07-13..15).
+    // Only the jarvis server passed above may exist. Pinned by spec in
+    // claude-sdk.test.ts.
+    strictMcpConfig: true,
+    // EXPLICIT claude.ai sync opt-out (2026-10-07, SDK 0.3.285 / CLI
+    // 2.1.285). The CLI syncs the skills and (since 2.1.275) the plugins the
+    // operator enabled on claude.ai into every session signed in with that
+    // account — Jarvis's OAuth login included — and re-syncs plugins at each
+    // launch. settingSources: [] does not gate it (the opt-out is read from
+    // user settings or --settings only), so pass it in the flag-settings
+    // layer. Only `false` is honored. Pinned by spec in claude-sdk.test.ts.
+    // EXPLICIT auto-memory opt-out (2026-11-07, SDK 0.3.285). The CLI reads
+    // (and may write) ~/.claude/projects/<sanitized-cwd>/memory/MEMORY.md for
+    // cwd: process.cwd() — the OPERATOR'S Claude Code memory for this repo —
+    // and settingSources: [] does not gate it: auto-memory is on unless a
+    // settings layer sets autoMemoryEnabled: false (sdk.d.ts: "When false,
+    // Claude will not read from or write to the auto-memory directory").
+    // Proven by the continuity bench's extracted leg (Port 4): the nightly
+    // JME consolidator (Haiku) emitted a fact about another project
+    // in 16 of 26 scenarios; that project's name occurs nowhere in the corpus,
+    // the bench or jme.ts, only in that MEMORY.md. Every Jarvis SDK call ran
+    // with the same cwd and user. Pinned by spec in claude-sdk.test.ts.
+    settings: {
+      syncClaudeAiSkills: false,
+      syncClaudeAiPlugins: false,
+      autoMemoryEnabled: false,
+    },
   };
-  benchmarkOverride?.tap?.(result);
-  return result;
+}
+
+/** The environment the SDK's CLI subprocess runs with. */
+function sdkChildEnv() {
+  return {
+    ...process.env,
+    // The model process never holds the agent's GitHub token; GitHub children get it from github-authority.ts.
+    JARVIS_GH_TOKEN: undefined,
+    CLAUDE_AGENT_SDK_CLIENT_APP: "mission-control/1.0.0",
+    // V8.5 Phase 3.2: the tool-search capability lives behind a binary
+    // env flag read by the CLI subprocess — options.env REPLACES the
+    // child's environment (0.2.113+ contract), so the flag must be set
+    // here explicitly; the process.env spread above only forwards it if
+    // the operator exported it globally.
+    ...(toolSearchEnabled() && { ENABLE_TOOL_SEARCH: "true" }),
+    // v7.7.3: compact earlier than the 200k model ceiling to preserve
+    // context fidelity before the window fills. Adopted from NanoClaw
+    // v1.2.50 (2026-04-12) after they observed that compacting at the
+    // ceiling collapses too much history into summary. 165k leaves a
+    // 35k budget for the post-compact suffix instead of the ~10-15k
+    // you get at 200k. Operator override wins (env var respected).
+    // Range: SDK enforces 100k-1M bounds; auto-clamped to model default.
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW:
+      process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? "165000",
+    // Auto-memory backstop (2026-11-07): settings.autoMemoryEnabled is the documented switch; this env var is checked first by the CLI (DS() in 0.3.285) and wins over any inherited value.
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+  };
+}
+
+/** Keeps the partial streamed text when the message stream throws, else marks a content-less crash. */
+function applySdkStreamCrash(
+  err: unknown,
+  turnEndedByGate: () => boolean,
+  streamingText: string,
+  {
+    providerOutcome,
+    crashedWithoutContent,
+    resultText,
+  }: {
+    providerOutcome: "success" | "failure" | null;
+    crashedWithoutContent: boolean;
+    resultText: string;
+  },
+) {
+  // Abort/timeout paths throw here. Capture the partial streamed text as
+  // the result so whatever Jarvis produced before the abort isn't lost.
+  // The fast-runner's safety net promotes BLOCKED/NEEDS_CONTEXT with >100
+  // chars to DONE_WITH_CONCERNS so the partial delivery reaches the user.
+  // The gate's turn end (queue 3r) is handled below, not as a crash.
+  if (!resultText && !turnEndedByGate()) {
+    if (streamingText) {
+      // Partial content pre-abort = provider was working until we killed it.
+      providerOutcome ??= "success";
+      resultText = streamingText;
+    } else {
+      providerOutcome = "failure";
+      crashedWithoutContent = true;
+      resultText = `Error: query aborted — ${errMsg(err)}`;
+    }
+  }
+  return { providerOutcome, crashedWithoutContent, resultText };
+}
+
+/** A turn the confirmation gate ended counts as success and keeps only the text streamed after the card opened. */
+function applySdkGateTurnEnd(
+  turnEndedByGate: () => boolean,
+  streamingText: string,
+  pendingMark: number | null,
+  {
+    providerOutcome,
+    resultText,
+  }: {
+    providerOutcome: "success" | "failure" | null;
+    resultText: string;
+  },
+) {
+  // Queue 3r: the gate ended the turn after a pending confirmation — a
+  // working provider and a clean end. The text is the closing turn only:
+  // what the model streamed after the card opened, never the narration
+  // before the gated call (may be empty: the fast runner then shows the
+  // confirmation card).
+  if (turnEndedByGate()) {
+    providerOutcome = "success";
+    if (!resultText) {
+      resultText = streamingText.slice(pendingMark ?? 0).trimStart();
+    }
+  }
+  return { providerOutcome, resultText };
 }
 
 /**
@@ -2473,27 +2942,13 @@ export async function queryClaudeSdkAsInferWithTools(
    */
   costUsd?: number;
 }> {
-  const flat = flattenMessagesForSdk(messages);
-  const systemPrompt = flat.systemPrompt;
-  // v7.9 audit M1 partial: surface compressionContext on the SDK path by
-  // prepending it to the user prompt. The openai-path uses it mid-loop for
-  // wrap-up compaction, which we can't replicate without SDK token counters,
-  // but at least the signal reaches the model instead of being silently
-  // discarded.
-  const userPrompt = options?.compressionContext
-    ? `${options.compressionContext}\n\n---\n\n${flat.userPrompt}`
-    : flat.userPrompt;
-  const toolNames = tools.map((t) => t.function.name);
+  const { systemPrompt, userPrompt, toolNames } = sdkInferWithToolsPrompts(
+    messages,
+    tools,
+    options,
+  );
 
-  // V8.5 Phase 3.4 (flag-gated, dormant by default): map the caller's
-  // tokenBudget — which previously had NO enforcement on the SDK path
-  // (only the 15-minute timeout and maxTurns ceiling) — to the API-side
-  // task budget so the model paces itself and wraps up gracefully.
-  // Executor already passes TOKEN_BUDGET_HEAVY; fast-runner its own budget.
-  const taskBudgetTokens =
-    process.env.TASK_BUDGET_PACING_ENABLED === "true" && options?.tokenBudget
-      ? options.tokenBudget
-      : undefined;
+  const taskBudgetTokens = sdkTaskBudgetTokens(options);
 
   const result = await queryClaudeSdk({
     prompt: userPrompt,
@@ -2508,6 +2963,80 @@ export async function queryClaudeSdkAsInferWithTools(
     ...(options?.trace && { trace: options.trace, gatesStopHook: false }),
   });
 
+  const { syntheticMessages, exitReason } = sdkSyntheticMessages(
+    result,
+    systemPrompt,
+    userPrompt,
+  );
+
+  return {
+    content: result.text,
+    messages: syntheticMessages,
+    totalUsage: {
+      prompt_tokens: result.usage.promptTokens,
+      completion_tokens: result.usage.completionTokens,
+      // v8 S4 phase 2: emit only when nonzero (matches openai-path shape).
+      ...(result.usage.cacheReadTokens > 0 && {
+        cache_read_tokens: result.usage.cacheReadTokens,
+      }),
+      ...(result.usage.cacheCreationTokens > 0 && {
+        cache_creation_tokens: result.usage.cacheCreationTokens,
+      }),
+    },
+    toolRepairs: [],
+    exitReason,
+    roundsCompleted: result.numTurns,
+    contextPressure: 0,
+    model: result.model,
+    // Same costAuthoritative pattern as the infer() path: omit costUsd on
+    // abort/timeout so the dispatcher's optional-spread falls back to
+    // calculateCost() over the accumulated tokens instead of writing $0.
+    ...(result.costAuthoritative && { costUsd: result.costUsd }),
+  };
+}
+
+/** The system prompt, user prompt and tool names an inferWithTools call hands the SDK. */
+function sdkInferWithToolsPrompts(
+  messages: ChatMessage[],
+  tools: ToolDefinition[],
+  options: Parameters<typeof queryClaudeSdkAsInferWithTools>[3],
+) {
+  const flat = flattenMessagesForSdk(messages);
+  const systemPrompt = flat.systemPrompt;
+  // v7.9 audit M1 partial: surface compressionContext on the SDK path by
+  // prepending it to the user prompt. The openai-path uses it mid-loop for
+  // wrap-up compaction, which we can't replicate without SDK token counters,
+  // but at least the signal reaches the model instead of being silently
+  // discarded.
+  const userPrompt = options?.compressionContext
+    ? `${options.compressionContext}\n\n---\n\n${flat.userPrompt}`
+    : flat.userPrompt;
+  const toolNames = tools.map((t) => t.function.name);
+  return { systemPrompt, userPrompt, toolNames };
+}
+
+/** The API-side task budget for an inferWithTools call, when pacing is enabled. */
+function sdkTaskBudgetTokens(
+  options: Parameters<typeof queryClaudeSdkAsInferWithTools>[3],
+) {
+  // V8.5 Phase 3.4 (flag-gated, dormant by default): map the caller's
+  // tokenBudget — which previously had NO enforcement on the SDK path
+  // (only the 15-minute timeout and maxTurns ceiling) — to the API-side
+  // task budget so the model paces itself and wraps up gracefully.
+  // Executor already passes TOKEN_BUDGET_HEAVY; fast-runner its own budget.
+  const taskBudgetTokens =
+    process.env.TASK_BUDGET_PACING_ENABLED === "true" && options?.tokenBudget
+      ? options.tokenBudget
+      : undefined;
+  return taskBudgetTokens;
+}
+
+/** The synthetic system/user/assistant history and exit reason an inferWithTools caller receives. */
+function sdkSyntheticMessages(
+  result: ClaudeSdkResult,
+  systemPrompt: string,
+  userPrompt: string,
+) {
   // Build a synthetic assistant turn with all tool calls collapsed into one
   // message. Downstream consumers walk messages[].tool_calls to extract names;
   // this preserves that contract even though the real turn structure is lost.
@@ -2566,29 +3095,5 @@ export async function queryClaudeSdkAsInferWithTools(
     result.text.startsWith("[timeout")
       ? "max_rounds"
       : "stop";
-
-  return {
-    content: result.text,
-    messages: syntheticMessages,
-    totalUsage: {
-      prompt_tokens: result.usage.promptTokens,
-      completion_tokens: result.usage.completionTokens,
-      // v8 S4 phase 2: emit only when nonzero (matches openai-path shape).
-      ...(result.usage.cacheReadTokens > 0 && {
-        cache_read_tokens: result.usage.cacheReadTokens,
-      }),
-      ...(result.usage.cacheCreationTokens > 0 && {
-        cache_creation_tokens: result.usage.cacheCreationTokens,
-      }),
-    },
-    toolRepairs: [],
-    exitReason,
-    roundsCompleted: result.numTurns,
-    contextPressure: 0,
-    model: result.model,
-    // Same costAuthoritative pattern as the infer() path: omit costUsd on
-    // abort/timeout so the dispatcher's optional-spread falls back to
-    // calculateCost() over the accumulated tokens instead of writing $0.
-    ...(result.costAuthoritative && { costUsd: result.costUsd }),
-  };
+  return { syntheticMessages, exitReason };
 }

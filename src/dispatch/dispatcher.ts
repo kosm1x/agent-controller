@@ -616,8 +616,66 @@ export async function submitTask(submission: TaskSubmission): Promise<{
   });
   const textHash = scheduleTextHash(db, submission.tags);
 
+  insertTaskRow(
+    db,
+    taskId,
+    submission,
+    cleanDescription,
+    classification,
+    textHash,
+    project,
+  );
+  emitTraceEvent({
+    taskId,
+    name: "attribution.resolved",
+    attrs: { slug: project?.slug ?? null, source: project?.source ?? null },
+  });
+
+  declareSubmissionGates(taskId, submission, db);
+
+  // Emit event
+  try {
+    getEventBus().emitEvent("task.created", {
+      task_id: taskId,
+      title: submission.title,
+      description: cleanDescription,
+      priority: submission.priority ?? "medium",
+      tags: submission.tags ?? [],
+      created_by: "api",
+    });
+  } catch {
+    // Event bus emission should not block task creation
+  }
+
+  // Dispatch asynchronously
+  dispatchTask(taskId, classification.agentType, submission, gateContext).catch((err) => {
+    log.error({ err, taskId }, "failed to dispatch task");
+    updateTaskStatus(taskId, "failed", undefined, String(err));
+  });
+
+  return {
+    taskId,
+    agentType: classification.agentType,
+    classification: {
+      score: classification.score,
+      reason: classification.reason,
+      explicit: classification.explicit,
+    },
+  };
+}
+
+/** Writes the submitted task's row to the tasks table. */
+function insertTaskRow(
+  db: ReturnType<typeof getDatabase>,
+  taskId: string,
+  submission: TaskSubmission,
+  cleanDescription: string,
+  classification: ReturnType<typeof classify>,
+  textHash: string | undefined,
+  project: ReturnType<typeof attributeNewTask>,
+): void {
   // Insert task. retry_count defaults to 0 for fresh submissions; the
-  // required-tool retry in `dispatchWithSlot` and `attemptSubtaskRetry` in
+  // required-tool retry in `retryMissingRequiredTools` and `attemptSubtaskRetry` in
   // src/runners/swarm-runner.ts pass a `retryCount` to budget the
   // per-sub-task retry window (queue #231). Title, description and input pass
   // the mailbox-password store rule (store-withhold.ts); the runner still
@@ -667,12 +725,14 @@ export async function submitTask(submission: TaskSubmission): Promise<{
     projectSlug: project?.slug ?? null,
     projectSource: project?.source ?? null,
   });
-  emitTraceEvent({
-    taskId,
-    name: "attribution.resolved",
-    attrs: { slug: project?.slug ?? null, source: project?.source ?? null },
-  });
+}
 
+/** Declares the submission's acceptance gates; a failed declaration leaves the task ungated. */
+function declareSubmissionGates(
+  taskId: string,
+  submission: TaskSubmission,
+  db: ReturnType<typeof getDatabase>,
+): void {
   // V8.4: the ledger is written before any work happens (rule zero). A
   // malformed gates payload must not lose the task — log and run ungated.
   if (submission.gates?.length) {
@@ -690,36 +750,6 @@ export async function submitTask(submission: TaskSubmission): Promise<{
       );
     }
   }
-
-  // Emit event
-  try {
-    getEventBus().emitEvent("task.created", {
-      task_id: taskId,
-      title: submission.title,
-      description: cleanDescription,
-      priority: submission.priority ?? "medium",
-      tags: submission.tags ?? [],
-      created_by: "api",
-    });
-  } catch {
-    // Event bus emission should not block task creation
-  }
-
-  // Dispatch asynchronously
-  dispatchTask(taskId, classification.agentType, submission, gateContext).catch((err) => {
-    log.error({ err, taskId }, "failed to dispatch task");
-    updateTaskStatus(taskId, "failed", undefined, String(err));
-  });
-
-  return {
-    taskId,
-    agentType: classification.agentType,
-    classification: {
-      score: classification.score,
-      reason: classification.reason,
-      explicit: classification.explicit,
-    },
-  };
 }
 
 /**
@@ -953,24 +983,7 @@ async function dispatchWithSlot(
   const db = getDatabase();
   const runId = randomUUID();
 
-  // Create run row
-  db.prepare(
-    `
-    INSERT INTO runs (run_id, task_id, agent_type, status, input)
-    VALUES (@runId, @taskId, @agentType, 'running', @input)
-  `,
-  ).run({
-    runId,
-    taskId,
-    agentType,
-    // The full description already lives on tasks.description; copying it
-    // here duplicated ~57 MB (audit 2026-09-22). Keep the length only (no
-    // marker text). RunnerInput below still carries the full description.
-    input: JSON.stringify({
-      title: withholdForStore(submission.title),
-      descriptionChars: stripCacheMarker(submission.description).length,
-    }),
-  });
+  insertRunRow(db, runId, taskId, agentType, submission);
 
   // Atomic checkout: queued → running (CAS prevents double-dispatch)
   const claimId = `runner:${agentType}:${runId}`;
@@ -994,59 +1007,12 @@ async function dispatchWithSlot(
   // The runner that ultimately ANSWERS this task. Starts as the classified type
   // but is re-stamped to "fast" if the nanoclaw→fast misroute fallback below
   // succeeds, so cost + outcome are attributed to the runner that actually ran
-  // (not the sandbox that failed). See the fallback block for the rationale.
+  // (not the sandbox that failed). See `runFastFallback` for the rationale.
   let effectiveAgentType: AgentType = agentType;
-  // Has this task been cancelled? The task row decides: a cancel written
-  // there counts whoever wrote it (another process never reaches the
-  // signal), and a signal that fires after the row is already completed or
-  // failed does not. The signal answers alone while the row is not terminal,
-  // or when the row cannot be read: a broken read never fails a good run.
-  const isCancelled = (): boolean => {
-    let status: string | undefined;
-    try {
-      status = (
-        db
-          .prepare("SELECT status FROM tasks WHERE task_id = ?")
-          .get(taskId) as { status?: string } | undefined
-      )?.status;
-    } catch (err) {
-      log.warn(
-        { taskId, err: errMsg(err) },
-        "cancel check: task status unreadable, deciding by the abort signal",
-      );
-      return abortController.signal.aborted;
-    }
-    if (status === "cancelled") return true;
-    return (
-      abortController.signal.aborted &&
-      !TERMINAL_TASK_STATUSES.has(status ?? "")
-    );
-  };
-  // A cancel is announced on the bus exactly once. cancelTask() records the
-  // cancels it announced; any other cancel (a row written by another
-  // process, or an abort whose caller never got a cancel announced) is
-  // announced here by the cancelled close.
-  const announceCancelUnlessRecorded = (): void => {
-    if (announcedCancels.has(taskId)) return;
-    try {
-      getEventBus().emitEvent(
-        "task.cancelled",
-        abortController.signal.aborted
-          ? {
-              task_id: taskId,
-              cancelled_by: "signal",
-              reason: "Run aborted without a cancel request",
-            }
-          : {
-              task_id: taskId,
-              cancelled_by: "db",
-              reason: "Cancelled in the task store",
-            },
-      );
-    } catch {
-      // best-effort: the cancel is already recorded in the task row
-    }
-  };
+  const isCancelled = (): boolean =>
+    taskIsCancelled(db, taskId, abortController);
+  const announceCancelUnlessRecorded = (): void =>
+    announceUnrecordedCancel(taskId, abortController);
   // Registered on the line before the try whose finally removes it: a throw
   // above must not leave an entry (or a cancel record) behind.
   activeAborts.set(taskId, abortController);
@@ -1079,66 +1045,19 @@ async function dispatchWithSlot(
       ),
     );
 
-    // A cancelled task is closed as cancelled, whatever the runner handed back
-    // after the abort: never a completed run, never a completed delivery of the
-    // partial text, never a failure alarm (task.failed feeds the reaction
-    // engine). The cancel entry point already marked the task and announced
-    // the cancel. Nothing runs after the point of detection (no fallback
-    // re-run, retry or completion ledger); the spend is still booked. Called
-    // wherever the answer to isCancelled() can have changed.
-    const closeCancelled = (out: RunnerOutput, spendBooked = false): void => {
-      const cancelledMs = Date.now() - start;
-      db.prepare(
-        `
-        UPDATE runs SET
-          status = 'cancelled',
-          runner_status = NULL,
-          output = @output,
-          error = @error,
-          token_usage = @tokenUsage,
-          tool_calls = @toolCalls,
-          duration_ms = @durationMs,
-          completed_at = datetime('now')
-        WHERE run_id = @runId
-      `,
-      ).run({
+    // effectiveAgentType is read when the close runs, not when it is made.
+    const closeCancelled = (out: RunnerOutput, spendBooked = false): void =>
+      closeCancelledRun(
+        out,
+        spendBooked,
+        db,
         runId,
-        output: out.output
-          ? stringifyRedacted(out.output, ["pendingConfirmation"])
-          : null,
-        error: redactCredentialsForPersist(out.error),
-        tokenUsage: out.tokenUsage ? JSON.stringify(out.tokenUsage) : null,
-        toolCalls: out.toolCalls ? JSON.stringify(out.toolCalls) : "[]",
-        durationMs: cancelledMs,
-      });
-      updateTaskStatus(taskId, "cancelled");
-      // spendBooked: this usage was already booked (a first attempt whose
-      // re-run threw); the row keeps it, the ledger does not get it twice.
-      if (!spendBooked) {
-        recordRunCost(out, runId, taskId, agentType, effectiveAgentType);
-      }
-      // The one terminal timeline row of a cancelled run: counts and enum
-      // values only, no runner text.
-      emitTraceEvent({
         taskId,
-        runId,
-        name: "task.cancelled",
-        tokensIn: out.tokenUsage?.promptTokens,
-        tokensOut: out.tokenUsage?.completionTokens,
-        costUsd: out.tokenUsage?.actualCostUsd,
-        latencyMs: cancelledMs,
-        ...(out.toolCalls?.length && {
-          tool: out.toolCalls[out.toolCalls.length - 1],
-        }),
-        attrs: {
-          status: "cancelled",
-          termination_reason: "aborted",
-          agent_type: effectiveAgentType,
-          tool_calls: out.toolCalls?.length ?? 0,
-        },
-      });
-      announceCancelUnlessRecorded();
-    };
+        start,
+        agentType,
+        effectiveAgentType,
+        announceCancelUnlessRecorded,
+      );
 
     // After the first runner.
     if (isCancelled()) {
@@ -1166,74 +1085,20 @@ async function dispatchWithSlot(
     ) {
       const fastRunner = runners.get("fast");
       if (fastRunner) {
-        log.warn(
-          { taskId },
-          "nanoclaw chat failed (no-op/scope) — falling back to fast runner",
-        );
-        emitTraceEvent({
+        let fb: RunnerOutput | undefined;
+        ({ fb, result, effectiveAgentType } = await runFastFallback({
+          fastRunner,
           taskId,
           runId,
-          name: "task.fallback",
-          attrs: { from: "nanoclaw", to: "fast" },
-        });
-        // W2: the nanoclaw container already spawned + exited inside the runner;
-        // free the scarce container slot before the container-less fast re-run so
-        // other queued nanoclaw tasks aren't blocked by the extra round-trip.
-        releaseSlot();
-        // W1: record the failed nanoclaw attempt's own token spend before `result`
-        // is overwritten, so it isn't dropped from the cost ledger. Same phantom-
-        // zero guard as the main cost block (skip aborted/zero-usage rows).
-        if (result.tokenUsage && !isPhantomZeroCostRow(result)) {
-          try {
-            recordCost({
-              runId,
-              taskId,
-              agentType: "nanoclaw",
-              model: result.tokenUsage.actualModel ?? getModelFromTask(taskId),
-              promptTokens: result.tokenUsage.promptTokens,
-              completionTokens: result.tokenUsage.completionTokens,
-              ...(result.tokenUsage.actualCostUsd !== undefined && {
-                costUsdOverride: result.tokenUsage.actualCostUsd,
-              }),
-            });
-          } catch (err) {
-            // Cost recording must never block completion
-            noteWriteFailure("cost_attempt", err);
-          }
-        }
-        // Restart the stuck-task clock for the fallback attempt: the watchdog
-        // fails any running task whose liveness stamp (updated_at, refreshed
-        // by task.progress) is older than 15 min, and the
-        // dead nanoclaw attempt may have eaten most of that window (task
-        // fda02e04: 14 min in the sandbox left the fast fallback 2 minutes
-        // before the watchdog killed it mid-work).
-        db.prepare(
-          "UPDATE tasks SET started_at = datetime('now'), updated_at = datetime('now') WHERE task_id = ? AND status = 'running'",
-        ).run(taskId);
-        let fb: RunnerOutput | undefined;
-        try {
-          fb = await runWithExecutionContext(gateContext, () =>
-            enterRunToolContext(
-              taskId,
-              () => fastRunner.execute(input),
-              runOrigin,
-              abortController.signal,
-            ),
-          );
-          if (fb.success) {
-            result = fb;
-            // W1: attribute the rescued task to the runner that actually answered.
-            // Without this, the outcome tracker books a fast success as a nanoclaw
-            // success, and the classifier's outcome signal then nudges future
-            // similar chats BACK toward the sandbox — a self-reinforcing misroute.
-            effectiveAgentType = "fast";
-            db.prepare(
-              "UPDATE tasks SET agent_type = 'fast' WHERE task_id = ?",
-            ).run(taskId);
-          }
-        } catch (err) {
-          log.error({ err, taskId }, "fast-runner fallback threw");
-        }
+          releaseSlot,
+          result,
+          db,
+          gateContext,
+          input,
+          runOrigin,
+          abortController,
+          effectiveAgentType,
+        }));
         // After the fallback re-run: the row carries the re-run's own usage,
         // or the first attempt's when the re-run threw (booked above already).
         if (isCancelled()) {
@@ -1279,90 +1144,30 @@ async function dispatchWithSlot(
               .slice(0, 200)}`
           : "";
         if (submission._isRequiredToolRetry) {
-          // Retry also failed — alert and give up
-          log.error(
-            { taskId, missingTools: missing },
-            "required tools still missing after retry",
-          );
-          try {
-            getEventBus().emitEvent("notification.warning", {
-              title: "Required tools not called",
-              message: `Task "${submission.title}" completed without calling: ${missing.join(", ")} (even after retry)${why}`,
-              source: "dispatcher",
-              context: { taskId, missing },
-            });
-          } catch {
-            /* event emission should not block */
-          }
-          updateTaskStatus(
+          failRequiredToolsAfterRetry({
             taskId,
-            "failed",
-            result.output,
-            `Required tools not called after retry: ${missing.join(", ")}${why}`,
-          );
-          recordRunCost(result, runId, taskId, agentType, effectiveAgentType);
-          emitTraceEvent({
-            taskId,
+            missing,
+            submission,
+            why,
+            result,
             runId,
-            name: "task.failed",
-            latencyMs: durationMs,
-            attrs: {
-              termination_reason: "required_tools_missing",
-              error: `required tools missing after retry: ${missing.join(", ")}`,
-            },
+            agentType,
+            effectiveAgentType,
+            durationMs,
           });
           return;
         }
 
-        // First attempt — auto-retry once with explicit instruction.
-        // The `...submission` spread preserves agentType, tools, ritualId,
-        // and every other field automatically — if this block is ever
-        // refactored to explicit field forwarding, remember to include
-        // ritualId so reaction-retried rituals keep the flailing-guard
-        // exemption (commit `ef5b04e`).
-        log.warn(
-          { taskId, missingTools: missing },
-          "required tools missing, auto-retrying once",
-        );
-        const retrySubmission: TaskSubmission = {
-          ...submission,
-          description: `${submission.description}\n\nCRITICAL: You MUST call the following tools before completing this task: ${missing.join(", ")}. The previous attempt completed without calling them. Do not skip these tools.`,
-          _isRequiredToolRetry: true,
-          // queue #231: shared retry budget with swarm-retry-policy. The
-          // resubmitted task gets retry_count=1; if swarm-retry-policy then
-          // tries to retry this same lineage on a downstream failure, it
-          // sees retry_count>=MAX_RETRIES_PER_GOAL(=1) and gives up.
-          retryCount: 1,
-        };
-        submitTask(retrySubmission)
-          .then((retry) => {
-            // The ritual scheduler registered its completion watch on the
-            // ORIGINAL taskId; without re-registering here the retry's
-            // output is produced and never broadcast (reliability audit R5).
-            if (submission.ritualId) {
-              getRouter()?.watchRitualTask(retry.taskId, submission.ritualId);
-            }
-          })
-          .catch((err) => {
-            log.error({ err, taskId }, "required-tool retry failed");
-          });
-        // Mark original as failed with clear reason
-        updateTaskStatus(
+        retryMissingRequiredTools({
           taskId,
-          "failed",
-          result.output,
-          `Required tools not called: ${missing.join(", ")}${why}`,
-        );
-        recordRunCost(result, runId, taskId, agentType, effectiveAgentType);
-        emitTraceEvent({
-          taskId,
+          missing,
+          submission,
+          why,
+          result,
           runId,
-          name: "task.failed",
-          latencyMs: durationMs,
-          attrs: {
-            termination_reason: "required_tools_missing",
-            error: `required tools missing (auto-retrying): ${missing.join(", ")}`,
-          },
+          agentType,
+          effectiveAgentType,
+          durationMs,
         });
         return;
       }
@@ -1456,6 +1261,399 @@ async function dispatchWithSlot(
     // and thrown errors so the per-task buffer never outlives its run).
     takeToolEvidence(taskId);
   }
+}
+
+/** Writes the run's row, as running, to the runs table. */
+function insertRunRow(
+  db: ReturnType<typeof getDatabase>,
+  runId: string,
+  taskId: string,
+  agentType: AgentType,
+  submission: TaskSubmission,
+): void {
+  // Create run row
+  db.prepare(
+    `
+    INSERT INTO runs (run_id, task_id, agent_type, status, input)
+    VALUES (@runId, @taskId, @agentType, 'running', @input)
+  `,
+  ).run({
+    runId,
+    taskId,
+    agentType,
+    // The full description already lives on tasks.description; copying it
+    // here duplicated ~57 MB (audit 2026-09-22). Keep the length only (no
+    // marker text). The RunnerInput from `beginRun` still carries it in full.
+    input: JSON.stringify({
+      title: withholdForStore(submission.title),
+      descriptionChars: stripCacheMarker(submission.description).length,
+    }),
+  });
+}
+
+/** Tells whether the task of a running dispatch has been cancelled. */
+function taskIsCancelled(
+  db: ReturnType<typeof getDatabase>,
+  taskId: string,
+  abortController: AbortController,
+): boolean {
+  // Has this task been cancelled? The task row decides: a cancel written
+  // there counts whoever wrote it (another process never reaches the
+  // signal), and a signal that fires after the row is already completed or
+  // failed does not. The signal answers alone while the row is not terminal,
+  // or when the row cannot be read: a broken read never fails a good run.
+  let status: string | undefined;
+  try {
+    status = (
+      db
+        .prepare("SELECT status FROM tasks WHERE task_id = ?")
+        .get(taskId) as { status?: string } | undefined
+    )?.status;
+  } catch (err) {
+    log.warn(
+      { taskId, err: errMsg(err) },
+      "cancel check: task status unreadable, deciding by the abort signal",
+    );
+    return abortController.signal.aborted;
+  }
+  if (status === "cancelled") return true;
+  return (
+    abortController.signal.aborted &&
+    !TERMINAL_TASK_STATUSES.has(status ?? "")
+  );
+}
+
+/** Announces a run's cancel on the bus unless cancelTask() already did. */
+function announceUnrecordedCancel(
+  taskId: string,
+  abortController: AbortController,
+): void {
+  // A cancel is announced on the bus exactly once. cancelTask() records the
+  // cancels it announced; any other cancel (a row written by another
+  // process, or an abort whose caller never got a cancel announced) is
+  // announced here by the cancelled close.
+  if (announcedCancels.has(taskId)) return;
+  try {
+    getEventBus().emitEvent(
+      "task.cancelled",
+      abortController.signal.aborted
+        ? {
+            task_id: taskId,
+            cancelled_by: "signal",
+            reason: "Run aborted without a cancel request",
+          }
+        : {
+            task_id: taskId,
+            cancelled_by: "db",
+            reason: "Cancelled in the task store",
+          },
+    );
+  } catch {
+    // best-effort: the cancel is already recorded in the task row
+  }
+}
+
+/** Closes the run of a cancelled task as cancelled, books its spend and announces the cancel. */
+function closeCancelledRun(
+  out: RunnerOutput,
+  spendBooked: boolean,
+  db: ReturnType<typeof getDatabase>,
+  runId: string,
+  taskId: string,
+  start: number,
+  agentType: AgentType,
+  effectiveAgentType: AgentType,
+  announceCancelUnlessRecorded: () => void,
+): void {
+  // A cancelled task is closed as cancelled, whatever the runner handed back
+  // after the abort: never a completed run, never a completed delivery of the
+  // partial text, never a failure alarm (task.failed feeds the reaction
+  // engine). The cancel entry point already marked the task and announced
+  // the cancel. Nothing runs after the point of detection (no fallback
+  // re-run, retry or completion ledger); the spend is still booked. Called
+  // wherever the answer to isCancelled() can have changed.
+  const cancelledMs = Date.now() - start;
+  db.prepare(
+    `
+        UPDATE runs SET
+          status = 'cancelled',
+          runner_status = NULL,
+          output = @output,
+          error = @error,
+          token_usage = @tokenUsage,
+          tool_calls = @toolCalls,
+          duration_ms = @durationMs,
+          completed_at = datetime('now')
+        WHERE run_id = @runId
+      `,
+  ).run({
+    runId,
+    output: out.output
+      ? stringifyRedacted(out.output, ["pendingConfirmation"])
+      : null,
+    error: redactCredentialsForPersist(out.error),
+    tokenUsage: out.tokenUsage ? JSON.stringify(out.tokenUsage) : null,
+    toolCalls: out.toolCalls ? JSON.stringify(out.toolCalls) : "[]",
+    durationMs: cancelledMs,
+  });
+  updateTaskStatus(taskId, "cancelled");
+  // spendBooked: this usage was already booked (a first attempt whose
+  // re-run threw); the row keeps it, the ledger does not get it twice.
+  if (!spendBooked) {
+    recordRunCost(out, runId, taskId, agentType, effectiveAgentType);
+  }
+  // The one terminal timeline row of a cancelled run: counts and enum
+  // values only, no runner text.
+  emitTraceEvent({
+    taskId,
+    runId,
+    name: "task.cancelled",
+    tokensIn: out.tokenUsage?.promptTokens,
+    tokensOut: out.tokenUsage?.completionTokens,
+    costUsd: out.tokenUsage?.actualCostUsd,
+    latencyMs: cancelledMs,
+    ...(out.toolCalls?.length && {
+      tool: out.toolCalls[out.toolCalls.length - 1],
+    }),
+    attrs: {
+      status: "cancelled",
+      termination_reason: "aborted",
+      agent_type: effectiveAgentType,
+      tool_calls: out.toolCalls?.length ?? 0,
+    },
+  });
+  announceCancelUnlessRecorded();
+}
+
+/** Re-runs a no-op nanoclaw chat once on the fast runner; returns the re-run and the result and agent type the run goes on with. */
+async function runFastFallback({
+  fastRunner,
+  taskId,
+  runId,
+  releaseSlot,
+  result,
+  db,
+  gateContext,
+  input,
+  runOrigin,
+  abortController,
+  effectiveAgentType,
+}: {
+  fastRunner: Runner;
+  taskId: string;
+  runId: string;
+  releaseSlot: () => void;
+  result: RunnerOutput;
+  db: ReturnType<typeof getDatabase>;
+  gateContext: TaskExecutionContext;
+  input: RunnerInput;
+  runOrigin: RunOrigin | undefined;
+  abortController: AbortController;
+  effectiveAgentType: AgentType;
+}): Promise<{
+  fb: RunnerOutput | undefined;
+  result: RunnerOutput;
+  effectiveAgentType: AgentType;
+}> {
+  log.warn(
+    { taskId },
+    "nanoclaw chat failed (no-op/scope) — falling back to fast runner",
+  );
+  emitTraceEvent({
+    taskId,
+    runId,
+    name: "task.fallback",
+    attrs: { from: "nanoclaw", to: "fast" },
+  });
+  // W2: the nanoclaw container already spawned + exited inside the runner;
+  // free the scarce container slot before the container-less fast re-run so
+  // other queued nanoclaw tasks aren't blocked by the extra round-trip.
+  releaseSlot();
+  // W1: record the failed nanoclaw attempt's own token spend before `result`
+  // is overwritten, so it isn't dropped from the cost ledger. Same phantom-
+  // zero guard as the main cost block (skip aborted/zero-usage rows).
+  if (result.tokenUsage && !isPhantomZeroCostRow(result)) {
+    try {
+      recordCost({
+        runId,
+        taskId,
+        agentType: "nanoclaw",
+        model: result.tokenUsage.actualModel ?? getModelFromTask(taskId),
+        promptTokens: result.tokenUsage.promptTokens,
+        completionTokens: result.tokenUsage.completionTokens,
+        ...(result.tokenUsage.actualCostUsd !== undefined && {
+          costUsdOverride: result.tokenUsage.actualCostUsd,
+        }),
+      });
+    } catch (err) {
+      // Cost recording must never block completion
+      noteWriteFailure("cost_attempt", err);
+    }
+  }
+  // Restart the stuck-task clock for the fallback attempt: the watchdog
+  // fails any running task whose liveness stamp (updated_at, refreshed
+  // by task.progress) is older than 15 min, and the
+  // dead nanoclaw attempt may have eaten most of that window (task
+  // fda02e04: 14 min in the sandbox left the fast fallback 2 minutes
+  // before the watchdog killed it mid-work).
+  db.prepare(
+    "UPDATE tasks SET started_at = datetime('now'), updated_at = datetime('now') WHERE task_id = ? AND status = 'running'",
+  ).run(taskId);
+  let fb: RunnerOutput | undefined;
+  try {
+    fb = await runWithExecutionContext(gateContext, () =>
+      enterRunToolContext(
+        taskId,
+        () => fastRunner.execute(input),
+        runOrigin,
+        abortController.signal,
+      ),
+    );
+    if (fb.success) {
+      result = fb;
+      // W1: attribute the rescued task to the runner that actually answered.
+      // Without this, the outcome tracker books a fast success as a nanoclaw
+      // success, and the classifier's outcome signal then nudges future
+      // similar chats BACK toward the sandbox — a self-reinforcing misroute.
+      effectiveAgentType = "fast";
+      db.prepare(
+        "UPDATE tasks SET agent_type = 'fast' WHERE task_id = ?",
+      ).run(taskId);
+    }
+  } catch (err) {
+    log.error({ err, taskId }, "fast-runner fallback threw");
+  }
+  return { fb, result, effectiveAgentType };
+}
+
+/** Fails a required-tools retry that still missed a required tool, with a warning on the bus. */
+function failRequiredToolsAfterRetry({
+  taskId,
+  missing,
+  submission,
+  why,
+  result,
+  runId,
+  agentType,
+  effectiveAgentType,
+  durationMs,
+}: {
+  taskId: string;
+  missing: string[];
+  submission: TaskSubmission;
+  why: string;
+  result: RunnerOutput;
+  runId: string;
+  agentType: AgentType;
+  effectiveAgentType: AgentType;
+  durationMs: number;
+}): void {
+  // Retry also failed — alert and give up
+  log.error(
+    { taskId, missingTools: missing },
+    "required tools still missing after retry",
+  );
+  try {
+    getEventBus().emitEvent("notification.warning", {
+      title: "Required tools not called",
+      message: `Task "${submission.title}" completed without calling: ${missing.join(", ")} (even after retry)${why}`,
+      source: "dispatcher",
+      context: { taskId, missing },
+    });
+  } catch {
+    /* event emission should not block */
+  }
+  updateTaskStatus(
+    taskId,
+    "failed",
+    result.output,
+    `Required tools not called after retry: ${missing.join(", ")}${why}`,
+  );
+  recordRunCost(result, runId, taskId, agentType, effectiveAgentType);
+  emitTraceEvent({
+    taskId,
+    runId,
+    name: "task.failed",
+    latencyMs: durationMs,
+    attrs: {
+      termination_reason: "required_tools_missing",
+      error: `required tools missing after retry: ${missing.join(", ")}`,
+    },
+  });
+}
+
+/** Submits one retry of a run that missed a required tool and fails the original task. */
+function retryMissingRequiredTools({
+  taskId,
+  missing,
+  submission,
+  why,
+  result,
+  runId,
+  agentType,
+  effectiveAgentType,
+  durationMs,
+}: {
+  taskId: string;
+  missing: string[];
+  submission: TaskSubmission;
+  why: string;
+  result: RunnerOutput;
+  runId: string;
+  agentType: AgentType;
+  effectiveAgentType: AgentType;
+  durationMs: number;
+}): void {
+  // First attempt — auto-retry once with explicit instruction.
+  // The `...submission` spread preserves agentType, tools, ritualId,
+  // and every other field automatically — if this block is ever
+  // refactored to explicit field forwarding, remember to include
+  // ritualId so reaction-retried rituals keep the flailing-guard
+  // exemption (commit `ef5b04e`).
+  log.warn(
+    { taskId, missingTools: missing },
+    "required tools missing, auto-retrying once",
+  );
+  const retrySubmission: TaskSubmission = {
+    ...submission,
+    description: `${submission.description}\n\nCRITICAL: You MUST call the following tools before completing this task: ${missing.join(", ")}. The previous attempt completed without calling them. Do not skip these tools.`,
+    _isRequiredToolRetry: true,
+    // queue #231: shared retry budget with swarm-retry-policy. The
+    // resubmitted task gets retry_count=1; if swarm-retry-policy then
+    // tries to retry this same lineage on a downstream failure, it
+    // sees retry_count>=MAX_RETRIES_PER_GOAL(=1) and gives up.
+    retryCount: 1,
+  };
+  submitTask(retrySubmission)
+    .then((retry) => {
+      // The ritual scheduler registered its completion watch on the
+      // ORIGINAL taskId; without re-registering here the retry's
+      // output is produced and never broadcast (reliability audit R5).
+      if (submission.ritualId) {
+        getRouter()?.watchRitualTask(retry.taskId, submission.ritualId);
+      }
+    })
+    .catch((err) => {
+      log.error({ err, taskId }, "required-tool retry failed");
+    });
+  // Mark original as failed with clear reason
+  updateTaskStatus(
+    taskId,
+    "failed",
+    result.output,
+    `Required tools not called: ${missing.join(", ")}${why}`,
+  );
+  recordRunCost(result, runId, taskId, agentType, effectiveAgentType);
+  emitTraceEvent({
+    taskId,
+    runId,
+    name: "task.failed",
+    latencyMs: durationMs,
+    attrs: {
+      termination_reason: "required_tools_missing",
+      error: `required tools missing (auto-retrying): ${missing.join(", ")}`,
+    },
+  });
 }
 
 /** Prepares a run and marks it started; returns its abort controller and runner input. */
@@ -1702,6 +1900,16 @@ function recordRunOutcome({
     noteWriteFailure("completion_facts", err);
   }
 
+  emitRunEndEvent(result, taskId, effectiveAgentType, durationMs);
+}
+
+/** Emits a finished run's task.completed or task.failed event on the bus. */
+function emitRunEndEvent(
+  result: RunnerOutput,
+  taskId: string,
+  effectiveAgentType: AgentType,
+  durationMs: number,
+): void {
   // Emit completion event
   try {
     if (result.success) {
