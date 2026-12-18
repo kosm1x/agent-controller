@@ -192,13 +192,13 @@ describe("monitoring/alerts.yml", () => {
     });
   });
 
-  it("MCToolCallsFailing and MCOutboundSendFailing read only counters the service defines", () => {
+  it("MCToolCallsFailing, MCOutboundSendFailing and MCOutboundSendQueued read only counters the service defines", () => {
     const source = readFileSync(
       new URL("../observability/outcome-counters.ts", import.meta.url),
       "utf8",
     );
     const read = new Set<string>();
-    for (const name of ["MCToolCallsFailing", "MCOutboundSendFailing"]) {
+    for (const name of ["MCToolCallsFailing", "MCOutboundSendFailing", "MCOutboundSendQueued"]) {
       const rule = RULES.find((r) => r.alert === name);
       expect(rule?.group, name).toBe("mission-control");
       for (const m of rule!.expr.match(/\bmc_[a-z0-9_]+/g) ?? []) read.add(m);
@@ -208,6 +208,55 @@ describe("monitoring/alerts.yml", () => {
       "mc_tool_executions_total",
     ]);
     for (const m of read) expect(source, m).toContain(`"${m}"`);
+  });
+
+  it("MCOutboundSendFailing and MCOutboundSendQueued use only outcome values in SEND_OUTCOMES", () => {
+    const source = readFileSync(
+      new URL("../observability/outcome-counters.ts", import.meta.url),
+      "utf8",
+    );
+    const list = /const SEND_OUTCOMES = \[([^\]]*)\]/.exec(source);
+    expect(list, "SEND_OUTCOMES in outcome-counters.ts").not.toBeNull();
+    const known = [...list![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(known.length).toBeGreaterThan(0);
+    const used = (name: string): string[] => {
+      const rule = RULES.find((r) => r.alert === name);
+      expect(rule?.group, name).toBe("mission-control");
+      return [...rule!.expr.matchAll(/\boutcome="([^"]*)"/g)].map((m) => m[1]);
+    };
+    expect(used("MCOutboundSendFailing")).toEqual(["failed", "sent"]);
+    expect(used("MCOutboundSendQueued")).toEqual(["queued", "sent"]);
+    for (const name of ["MCOutboundSendFailing", "MCOutboundSendQueued"])
+      for (const v of used(name)) expect(known, `${name} outcome "${v}"`).toContain(v);
+  });
+
+  it("MCOutboundSendQueued: at least 3 queued sends on a channel in an hour with none sent, for 5m, warning", () => {
+    const rule = RULES.find((r) => r.alert === "MCOutboundSendQueued");
+    expect(rule).toEqual({
+      group: "mission-control",
+      alert: "MCOutboundSendQueued",
+      expr: [
+        'sum by (channel) (increase(mc_outbound_sends_total{outcome="queued"}[1h])) >= 3',
+        'unless on(channel) sum by (channel) (increase(mc_outbound_sends_total{outcome="sent"}[1h])) > 0',
+      ].join("\n"),
+      for: "5m",
+      severity: "warning",
+      summary: expect.stringContaining("{{ $labels.channel }}"),
+      problems: [],
+    });
+    const names = RULES.map((r) => r.alert);
+    expect(names.indexOf("MCOutboundSendQueued")).toBe(names.indexOf("MCOutboundSendFailing") + 1);
+  });
+
+  it("MCOutboundSendQueued has a description that names the queue", () => {
+    const start = TEXT.indexOf("- alert: MCOutboundSendQueued");
+    expect(start).toBeGreaterThan(-1);
+    const rest = TEXT.slice(start + 1);
+    const next = rest.search(/\n\s*- (alert|name): /);
+    const block = next === -1 ? rest : rest.slice(0, next);
+    const description = /^\s+description: (.+)$/m.exec(block);
+    expect(description, "description line").not.toBeNull();
+    expect(unquote(description![1])).toMatch(/\bqueue\b/);
   });
 
   // The monitoring server refuses a rules file with a duplicate key or broken

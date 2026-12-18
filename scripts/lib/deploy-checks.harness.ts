@@ -73,9 +73,12 @@ if [ "$1" = restart ]; then exit "$(cat "$STUB/restart.rc" 2>/dev/null || echo 0
 exit 0
 `,
   // journal-new.txt holding only FAIL is a failed read of the new process's lines: exit 1.
+  // The new process's read at priority err answers from journal-prio.txt (no file: no lines; FAIL: exit 1);
+  // without -q it first prints the "-- No entries --" line some journal versions print, which would be counted.
   journalctl: `#!/bin/bash
 echo "journalctl $*" >> "$STUB/calls"
 case "$*" in
+  *_PID=200*"-p err"*) case " $* " in *" -q "*) ;; *) echo "-- No entries --" ;; esac; if [ -f "$STUB/journal-prio.txt" ]; then if [ "$(cat "$STUB/journal-prio.txt")" = FAIL ]; then exit 1; fi; cat "$STUB/journal-prio.txt"; fi ;;
   *_PID=200*) if [ "$(cat "$STUB/journal-new.txt")" = FAIL ]; then exit 1; fi; cat "$STUB/journal-new.txt" ;;
   *_PID=100*) cat "$STUB/journal-old.txt" ;;
   # Without a PID filter the unit's journal holds the old process's lines too.

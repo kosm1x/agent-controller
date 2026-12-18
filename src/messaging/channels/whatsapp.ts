@@ -25,6 +25,7 @@ import type {
 } from "../types.js";
 import { formatForWhatsApp } from "../formatter.js";
 import { recordWhatsappDisconnect } from "../../observability/prometheus.js";
+import { recordOutboundSend } from "../../observability/outcome-counters.js";
 import { errMsg } from "../../lib/err-msg.js";
 
 const AUTH_DIR = "./data/whatsapp-session";
@@ -453,6 +454,7 @@ export class WhatsAppAdapter implements ChannelAdapter {
         const item = this.outgoingQueue[0];
         await this.sock.sendMessage(item.to, { text: item.text });
         this.outgoingQueue.shift();
+        recordOutboundSend(this.name, "sent");
         if (this.outgoingQueue.length > 0) {
           await new Promise((resolve) =>
             setTimeout(

@@ -595,7 +595,7 @@ deploy_post_restart_check; echo "rc=$?"`);
     expect(r.out, r.out).toContain("rc=0");
     expect(r.out).toContain("No fatal or error-level lines since the restart");
     const reads = calls().filter((c) => c.startsWith("journalctl") && c.includes("--since"));
-    expect(reads).toHaveLength(2);
+    expect(reads).toHaveLength(3);
     for (const c of reads) expect(c).toContain("_SYSTEMD_UNIT=mission-control.service _PID=200 ");
   });
 
@@ -747,6 +747,68 @@ deploy_post_restart_check; echo "rc=$?"`);
     expect(r.out).toContain("rc=3");
     expect(r.out).toContain("WARNING — no tool count line from this boot.");
     expect(r.out).not.toContain("FAILED");
+  });
+
+  it("lines at error priority fail with their count when the plain text holds no error lines", () => {
+    state("mainpid.seq", "200");
+    const marker = "PRIVATE-PRIORITY-TEXT-41c9";
+    state("journal-prio.txt", [`[whatsapp] Send failed, queued: ${marker}`, `${marker} second line`].join("\n"));
+    const r = post();
+    expect(r.out).toContain("rc=1");
+    expect(r.out).toContain("FAILED — 2 line(s) at error priority in the journal since the restart.");
+    expect(r.out).not.toContain("error-level line(s)");
+    expect(r.out).not.toContain("No fatal or error-level lines");
+    expect(r.out).toContain("--since '2026-11-10 10:00:00' (error priority: add -p err)");
+    expect(r.out).not.toContain(marker);
+  });
+
+  it("exactly one line at error priority is FAILED with a count of 1", () => {
+    state("mainpid.seq", "200");
+    state("journal-prio.txt", "one line");
+    const r = post();
+    expect(r.out).toContain("rc=1");
+    expect(r.out).toContain("FAILED — 1 line(s) at error priority in the journal since the restart.");
+    expect(r.out).not.toContain("No fatal or error-level lines");
+  });
+
+  it("both reads clean print the unchanged OK line", () => {
+    state("mainpid.seq", "200");
+    write(join(stub, "journal-prio.txt"), "");
+    const r = post();
+    expect(r.out).toContain("rc=0");
+    expect(r.out).toContain("[deploy] No fatal or error-level lines since the restart.\n");
+    expect(r.out).not.toContain("FAILED");
+  });
+
+  it("a priority read that fails is FAILED, never 'no lines'", () => {
+    state("mainpid.seq", "200");
+    state("journal-prio.txt", "FAIL");
+    const r = post();
+    expect(r.out).toContain("rc=1");
+    expect(r.out).toContain(
+      "FAILED — the error-priority lines of the new process could not be read, so the check cannot tell whether it logged errors.",
+    );
+    expect(r.out).not.toContain("No fatal or error-level lines");
+    expect(r.out).not.toMatch(/\d+ line\(s\) at error priority/);
+    expect(r.out).toContain("(error priority: add -p err)");
+  });
+
+  it("error-level text lines and error-priority lines both above 0 print both lines", () => {
+    state("mainpid.seq", "200");
+    state("journal-new.txt", [TOOLS(150), '{"level":"error","msg":"x"}'].join("\n"));
+    state("journal-prio.txt", "a\nb\nc");
+    const r = post();
+    expect(r.out).toContain("rc=1");
+    expect(r.out).toContain("FAILED — 1 error-level line(s) in the journal since the restart.");
+    expect(r.out).toContain("FAILED — 3 line(s) at error priority in the journal since the restart.");
+  });
+
+  it("the priority read carries the unit, the new process's pid and the same since value", () => {
+    state("mainpid.seq", "200");
+    post();
+    expect(calls()).toContain(
+      "journalctl _SYSTEMD_UNIT=mission-control.service _PID=200 --since 2026-11-10 10:00:00 -p err -q -o cat --no-pager",
+    );
   });
 
   it("journal lines are never printed, only counted", () => {

@@ -792,7 +792,7 @@ deploy_wait_old_exit() {
 # After the old PID is gone. Returns 0 = OK, 1 = FAILED, 3 = up with warnings.
 deploy_post_restart_check() {
   local t0 pid active nr_start nr_end failed=0 warned=0 tools journal counts fatal errors
-  local want line name ok got_any boot_pid="$DEPLOY_NEW_PID"
+  local want line name ok got_any boot_pid="$DEPLOY_NEW_PID" prio prio_failed=0
   # (1)+(2) one PID, unit active, no automatic restart for the whole window.
   # Polls at least once, whatever the window length.
   nr_start=$(_deploy_nrestarts)
@@ -894,16 +894,28 @@ deploy_post_restart_check() {
       _deploy_say "FAILED — ${errors} error-level line(s) in the journal since the restart."
       failed=1
     fi
-    if [[ "$failed" -eq 0 && "$warned" -eq 0 ]]; then
-      _deploy_say "No fatal or error-level lines since the restart."
-    fi
   else
     _deploy_say "FAILED — the journal of the new process could not be read, so the check cannot tell whether it logged errors."
     failed=1
   fi
+  # (5b) the same lines filtered by journal priority: console.error is stored
+  # at "err", which the plain text does not show. Counts only; unread is FAILED.
+  if journal=$("$JOURNALCTL" "_SYSTEMD_UNIT=${DEPLOY_SERVICE}.service" "_PID=${boot_pid}" --since "$DEPLOY_SINCE" -p err -q -o cat --no-pager 2>/dev/null); then
+    prio=$(grep -c . <<<"$journal" || true)
+    if [[ "$prio" -gt 0 ]]; then
+      _deploy_say "FAILED — ${prio} line(s) at error priority in the journal since the restart."
+      failed=1; prio_failed=1
+    fi
+  else
+    _deploy_say "FAILED — the error-priority lines of the new process could not be read, so the check cannot tell whether it logged errors."
+    failed=1; prio_failed=1
+  fi
+  if [[ "$failed" -eq 0 && "$warned" -eq 0 ]]; then
+    _deploy_say "No fatal or error-level lines since the restart."
+  fi
 
   if [[ "$failed" -ne 0 || "$warned" -ne 0 ]]; then
-    _deploy_say "Inspect: journalctl _SYSTEMD_UNIT=${DEPLOY_SERVICE}.service _PID=${boot_pid} --since '${DEPLOY_SINCE}'"
+    _deploy_say "Inspect: journalctl _SYSTEMD_UNIT=${DEPLOY_SERVICE}.service _PID=${boot_pid} --since '${DEPLOY_SINCE}'$([[ "$prio_failed" -eq 1 ]] && echo " (error priority: add -p err)")"
     if ! _deploy_way_back; then
       _deploy_say "To roll back: re-deploy the previous commit from a clean checkout."
     fi

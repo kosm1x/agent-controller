@@ -291,7 +291,7 @@ groups:
           description: 'More than half of the tool calls in the last 30 minutes returned an error or threw, over at least 10 calls, sustained 15m. Look first at the service log for the failing tools, then at the credentials or services those tools depend on.'
 
       # A channel kind had at least 3 failed direct sends in the last hour and
-      # no direct send went out: scheduled and proactive messages are probably
+      # no send went out: scheduled and proactive messages are probably
       # not being delivered on it. Streamed chat replies are not counted, all
       # mail boxes share one series, and queued sends (held for a reconnect)
       # count as neither failed nor sent.
@@ -304,7 +304,21 @@ groups:
           severity: warning
         annotations:
           summary: 'MC outbound sends failing on {{ $labels.channel }}'
-          description: 'At least 3 direct sends on {{ $labels.channel }} failed in the last hour and no direct send went out, sustained 5m. Scheduled and proactive messages on that channel are probably not being delivered; streamed chat replies are not counted here, and all mail boxes share one series. Look first at the channel connection in the service health status, then at the service log for the send errors.'
+          description: 'At least 3 direct sends on {{ $labels.channel }} failed in the last hour and no send went out, sustained 5m. Scheduled and proactive messages on that channel are probably not being delivered; streamed chat replies are not counted here, and all mail boxes share one series. Look first at the channel connection in the service health status, then at the service log for the send errors.'
+
+      # A channel kind had at least 3 sends queued in the last hour and none
+      # went out (a send from the reconnect flush counts as sent): the channel
+      # is probably disconnected and the messages wait in its queue.
+      - alert: MCOutboundSendQueued
+        expr: |
+          sum by (channel) (increase(mc_outbound_sends_total{outcome="queued"}[1h])) >= 3
+          unless on(channel) sum by (channel) (increase(mc_outbound_sends_total{outcome="sent"}[1h])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'MC outbound sends only queued on {{ $labels.channel }}'
+          description: 'At least 3 sends on {{ $labels.channel }} were queued in the last hour and none went out, sustained 5m. The channel is probably disconnected and the messages wait in its in-memory queue until it reconnects; a service restart empties that queue, and this alert can then stay up for up to an hour on a channel that is connected again. Check the channel connection in the service health status, then the service log for the reconnect attempts.'
 
   # Monitoring-of-monitoring: the exporters every vps-system + postgres rule
   # depends on. If node-exporter dies, CPU/mem/disk rules go dark with no alert;
