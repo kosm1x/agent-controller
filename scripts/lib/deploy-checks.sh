@@ -26,6 +26,9 @@ require_operator_context || return 2 2>/dev/null || exit 2
 #   channel is FAILED.
 # - Every attempt leaves one provenance line (tag mc-deploy) in the system log,
 #   so a refused, blocked or failed deploy stays answerable afterwards.
+# - The build in dist/ before a deploy is kept (one copy, dist-kept/kept) when
+#   the deploy that made it ended OK or WARNING; --rollback switches dist/ and
+#   the kept copy by renames, after every one of its refusals.
 # - Journal lines can carry message text: only counts are printed, never lines.
 # - Liveness is read from /proc; nothing here sends a signal.
 #
@@ -85,25 +88,33 @@ deploy_usage() {
   echo "  --force         restart even while tasks are running (they are killed) or unknown"
   echo "  --drain <secs>  wait up to <secs> for running tasks to finish (default 0 = no wait)"
   echo "  --allow-dirty   deploy uncommitted code changes (recorded in the provenance line)"
+  echo "  --rollback      switch dist/ back to the kept build of the previous deploy and restart (only --force may go with it)"
 }
 
-# Sets FORCE, DRAIN_SECS, DEPLOY_ALLOW_DIRTY. Returns 2 on a bad argument: a
-# --drain typo must be loud, never a silent 0.
+# Sets FORCE, DRAIN_SECS, DEPLOY_ALLOW_DIRTY, DEPLOY_ROLLBACK. Returns 2 on a
+# bad argument: a --drain typo must be loud, never a silent 0.
 deploy_parse_args() {
-  FORCE="no"; DRAIN_SECS=0; DEPLOY_ALLOW_DIRTY="no"
+  FORCE="no"; DRAIN_SECS=0; DEPLOY_ALLOW_DIRTY="no"; DEPLOY_ROLLBACK="no"
+  local other=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --force) FORCE="yes"; shift ;;
-      --allow-dirty) DEPLOY_ALLOW_DIRTY="yes"; shift ;;
+      --rollback) DEPLOY_ROLLBACK="yes"; shift ;;
+      --allow-dirty) DEPLOY_ALLOW_DIRTY="yes"; other="$1"; shift ;;
       --drain)
         if [[ -z "${2:-}" ]] || [[ ! "$2" =~ ^[0-9]+$ ]]; then
           _deploy_say "--drain requires a non-negative integer (seconds). Got: '${2:-<missing>}'"
           return 2
         fi
-        DRAIN_SECS="$2"; shift 2 ;;
+        DRAIN_SECS="$2"; other="$1"; shift 2 ;;
       *) _deploy_say "unknown arg: $1"; deploy_usage; return 2 ;;
     esac
   done
+  if [[ "$DEPLOY_ROLLBACK" == "yes" && -n "$other" ]]; then
+    _deploy_say "--rollback takes no other flag except --force. Got: $other"
+    deploy_usage
+    return 2
+  fi
 }
 
 # ---------------------------------------------------------------- dirty tree
@@ -199,6 +210,8 @@ _deploy_task_store_unknown() {
   if [[ "$1" == "pre-restart" ]]; then
     _deploy_say "The NEW BUILD IS ALREADY ON DISK under the old process: re-run the deploy to the end"
     _deploy_say "now, before anything else restarts the service. $3"
+  elif [[ "$1" == "rollback" ]]; then
+    _deploy_say "Nothing was moved. $3"
   else
     _deploy_say "Nothing was built. $3"
   fi
@@ -211,7 +224,7 @@ _deploy_task_store_unknown() {
 # (unless --force): the guard never reads "unknown" as "none". An unreadable
 # `queued` count only drops the note. $1 = pre-build | pre-restart: the second
 # run catches a task that started during the build, when the new build is
-# already on disk.
+# already on disk. rollback: before --rollback moves anything.
 deploy_task_guard() {
   local phase="$1" running queued qnote="" t0 last=0 d
   local unread="the task store ($DEPLOY_DB) could not be read"
@@ -250,6 +263,8 @@ deploy_task_guard() {
     if [[ "$phase" == "pre-restart" ]]; then
       _deploy_say "The NEW BUILD IS ALREADY ON DISK under the old process: re-run the deploy to the end"
       _deploy_say "now (--drain <secs> or --force), before anything else restarts the service."
+    elif [[ "$phase" == "rollback" ]]; then
+      _deploy_say "Nothing was moved. Pass --force to switch back anyway (the restart kills the running tasks)."
     else
       _deploy_say "Nothing was built. Pass --drain <secs> to wait, or --force to restart anyway. See feedback_check_inflight_tasks_before_restart."
     fi
@@ -397,6 +412,252 @@ deploy_image_gate() {
   else
     _deploy_say "Sandbox image lockfile matches host (${host_lock:0:12}…)."
   fi
+}
+
+# ---------------------------------------------------------------- kept build
+
+# One kept copy of an earlier build, for --rollback. It sits in the
+# repository folder next to dist/ (same filesystem, so a rename is atomic),
+# where neither the service, the compiler, the test runner nor build-info.sh
+# reads or writes. Layout:
+#   dist-kept/kept/dist     the kept build, complete: it appears by one rename
+#   dist-kept/kept/record   key=value lines (_deploy_kept_record)
+#   dist-kept/unproven      written right before a build, removed when that
+#                           deploy ends OK or WARNING: while it exists dist/
+#                           may hold a partial or failed build, never kept.
+_DEPLOY_KEPT_DIR=dist-kept
+
+# Reads commit, build time and dirty flag from a build-info.json ($1); a
+# missing or unreadable record gives "unknown". Values keep a safe charset.
+_DEPLOY_BUILD_INFO_JS='
+const clean = (v) => String(v).replace(/[^A-Za-z0-9:._+-]/g, "?") || "unknown";
+let b = {};
+try { b = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")) || {}; } catch {}
+const commit = typeof b.commitShort === "string" ? b.commitShort : typeof b.commit === "string" ? b.commit.slice(0, 8) : "unknown";
+console.log("commit=" + clean(commit));
+console.log("built=" + clean(typeof b.builtAt === "string" ? b.builtAt : "unknown"));
+console.log("dirty=" + (b.dirty === true ? "yes" : b.dirty === false ? "no" : "unknown"));
+'
+
+# The live schema version, read as deploy_snapshot_decision reads it; "none"
+# when there is no database file. Returns 1 when it cannot be read.
+_deploy_live_schema() {
+  local v
+  if [[ ! -f "$DEPLOY_DB" ]]; then echo none; return 0; fi
+  v=$("$SQLITE3" -readonly "$DEPLOY_DB" 'PRAGMA user_version;' 2>/dev/null)
+  [[ "$v" =~ ^[0-9]+$ ]] || return 1
+  echo "$v"
+}
+
+# Prints the sha256 of package-lock.json as committed in commit $1 (a hex
+# id); returns 1 when git cannot give that file.
+_deploy_commit_lock() {
+  local h
+  [[ "$1" =~ ^[0-9a-f]{7,40}$ ]] || return 1
+  "$GIT" cat-file -e "$1:package-lock.json" 2>/dev/null || return 1
+  h=$("$GIT" cat-file blob "$1:package-lock.json" 2>/dev/null | sha256sum) || return 1
+  echo "${h%% *}"
+}
+
+# Prints the record of the build in folder $1: its commit, build time and
+# dirty flag; lock = the hash of package-lock.json in that build's own commit
+# (the working tree may already hold the next commit's), "unknown" when the
+# build was dirty, has no commit, or git cannot give the file; schema = the
+# live schema version now ("unreadable" when it cannot be read); origin=$2
+# (deploy | switched-away); finished=$3 (yes when the deploy that made it
+# ended OK or WARNING).
+_deploy_kept_record() {
+  local info commit dirty lock="unknown" schema
+  info=$("$NODE" -e "$_DEPLOY_BUILD_INFO_JS" "$1/build-info.json" 2>/dev/null) \
+    || info=$'commit=unknown\nbuilt=unknown\ndirty=unknown'
+  commit=$(grep '^commit=' <<<"$info" | cut -d= -f2-)
+  dirty=$(grep '^dirty=' <<<"$info" | cut -d= -f2-)
+  if [[ "$dirty" == "no" ]]; then lock=$(_deploy_commit_lock "$commit") || lock="unknown"; fi
+  schema=$(_deploy_live_schema) || schema="unreadable"
+  printf '%s\nlock=%s\nschema=%s\norigin=%s\nfinished=%s\n' "$info" "$lock" "$schema" "$2" "$3"
+}
+
+# A schema value of a record or of _deploy_live_schema, in words.
+_deploy_schema_words() {
+  case "$1" in
+    none) echo "absent (no database file)" ;;
+    unreadable) echo "unreadable" ;;
+    *) echo "v$1" ;;
+  esac
+}
+
+# Prints the value of key $2 in record file $1; returns 1 when it is absent.
+_deploy_record_get() {
+  local k v
+  [[ -f "$1" ]] || return 1
+  while IFS='=' read -r k v; do
+    if [[ "$k" == "$2" ]]; then echo "$v"; return 0; fi
+  done < "$1"
+  return 1
+}
+
+# True when a kept build exists whose deploy finished, with a lock entry (a
+# hash or "unknown": --rollback refuses the second itself).
+_deploy_kept_ok() {
+  local r="$_DEPLOY_KEPT_DIR/kept/record"
+  [[ -d "$_DEPLOY_KEPT_DIR/kept/dist" ]] \
+    && [[ "$(_deploy_record_get "$r" finished)" == "yes" ]] \
+    && [[ -n "$(_deploy_record_get "$r" lock)" ]]
+}
+
+# A switch interrupted between its renames leaves a build in a temporary
+# folder: the live one in .incoming.N/dist while dist/ is absent, the kept one
+# in .outgoing.N while the kept slot is absent. Then it refuses (returns 1)
+# and prints the commands that put them back, so that no cleanup deletes them;
+# the deploy and --rollback both call it first.
+_deploy_check_stranded() {
+  local k="$_DEPLOY_KEPT_DIR" f
+  local -a live_left=() kept_left=()
+  if [[ ! -d dist ]]; then
+    for f in "$k"/.incoming.*; do if [[ -d "$f/dist" ]]; then live_left+=("$f"); fi; done
+  fi
+  if [[ ! -e "$k/kept" ]]; then
+    for f in "$k"/.outgoing.*; do if [[ -d "$f/dist" ]]; then kept_left+=("$f"); fi; done
+  fi
+  if [[ ${#live_left[@]} -eq 0 && ${#kept_left[@]} -eq 0 ]]; then return 0; fi
+  _deploy_say "REFUSED — an interrupted switch left builds in temporary folders; nothing was moved or deleted. To put them back as they were before it, run in the repository folder:"
+  if [[ ${#live_left[@]} -gt 1 ]]; then
+    _deploy_say "  (the build that was live is in one of: ${live_left[*]} — choose the newest and move its dist to dist/)"
+  elif [[ ${#live_left[@]} -eq 1 ]]; then
+    _deploy_say "  mv ${live_left[0]}/dist dist"
+  fi
+  if [[ ${#kept_left[@]} -gt 1 ]]; then
+    _deploy_say "  (the kept build is in one of: ${kept_left[*]} — choose the newest and move it to $k/kept)"
+  elif [[ ${#kept_left[@]} -eq 1 && ! -d dist && ${#live_left[@]} -eq 0 ]]; then
+    _deploy_say "  mv ${kept_left[0]}/dist dist"
+    _deploy_say "dist/ is missing and the build that was live is gone: the kept build is the only one left, and this command puts it in dist/ (no build is kept after it)."
+  elif [[ ${#kept_left[@]} -eq 1 ]]; then
+    _deploy_say "  mv ${kept_left[0]} $k/kept"
+  fi
+  if [[ ${#kept_left[@]} -eq 0 && -e "$k/kept" ]]; then
+    _deploy_say "The kept build is in its place ($k/kept)."
+  elif [[ ${#kept_left[@]} -eq 0 ]]; then
+    _deploy_say "No kept build is left; $k/kept stays empty."
+  fi
+  if [[ ${#live_left[@]} -eq 0 && -d dist ]]; then _deploy_say "dist/ is in place."; fi
+  _deploy_say "The interrupted switch did not restart the service; after these commands, run the command again."
+  return 1
+}
+
+# Keeps the build now in dist/ as the one kept copy, then writes the unproven
+# mark (the build comes next). dist/ is not kept when it is missing or when the
+# mark is still there from a deploy that did not end OK or WARNING: the kept
+# copy stays as it is. The copy goes to a temporary name and is renamed into
+# place; a failed copy refuses the deploy before the build and leaves the old
+# kept copy.
+deploy_keep_build() {
+  local k="$_DEPLOY_KEPT_DIR" tmp="$_DEPLOY_KEPT_DIR/.incoming.$$" old="$_DEPLOY_KEPT_DIR/.outgoing.$$" commit
+  local refuse="REFUSED — could not keep a copy of the build now in dist/ (is the disk full?); nothing was built, the kept build is unchanged."
+  _deploy_check_stranded || return 1
+  rm -rf -- "$k"/.incoming.* "$k"/.outgoing.*
+  if [[ ! -d dist ]]; then
+    _deploy_say "No build in dist/ to keep."
+  elif [[ -e "$k/unproven" ]]; then
+    commit=$(_deploy_record_get "$k/kept/record" commit) || commit=""
+    _deploy_say "Not keeping dist/: the last deploy did not end OK or WARNING, so it may hold a partial or failed build. Kept build: ${commit:-none}."
+  else
+    if ! mkdir -p -- "$tmp" || ! cp -a -- dist "$tmp/dist" \
+      || ! _deploy_kept_record "$tmp/dist" deploy yes > "$tmp/record"; then
+      rm -rf -- "$tmp"
+      _deploy_say "$refuse"
+      return 1
+    fi
+    if [[ -e "$k/kept" ]] && ! mv -- "$k/kept" "$old"; then
+      rm -rf -- "$tmp"
+      _deploy_say "REFUSED — could not move the kept build $k/kept aside (the rename to $old failed); nothing was built, the kept build is unchanged."
+      return 1
+    fi
+    if ! mv -- "$tmp" "$k/kept"; then
+      rm -rf -- "$tmp"
+      if [[ ! -e "$old" ]] || mv -- "$old" "$k/kept"; then
+        _deploy_say "REFUSED — could not rename the copy of dist/ into $k/kept; nothing was built, the kept build is unchanged."
+      else
+        _deploy_say "REFUSED — could not rename the copy of dist/ into $k/kept, and could not move the old kept build back: it is in $old (move it back to $k/kept); nothing was built, dist/ is unchanged."
+      fi
+      return 1
+    fi
+    rm -rf -- "$old"
+    commit=$(_deploy_record_get "$k/kept/record" commit)
+    _deploy_say "Kept the build now in dist/ (commit ${commit}) in $k/kept: ./scripts/deploy.sh --rollback switches back to it."
+  fi
+  if ! mkdir -p -- "$k" || ! echo "${DEPLOY_COMMIT:-unknown}" > "$k/unproven"; then
+    _deploy_say "REFUSED — could not write $k/unproven (is the disk full?); nothing was built."
+    return 1
+  fi
+}
+
+# The deploy (or --rollback) ended OK or WARNING: dist/ holds a build to keep.
+_deploy_mark_finished() {
+  rm -f -- "$_DEPLOY_KEPT_DIR/unproven" \
+    || _deploy_say "note: $_DEPLOY_KEPT_DIR/unproven could not be removed; the next deploy will not keep this build."
+}
+
+# Newest snapshot a migrating deploy took of schema v$1 (deploy_take_snapshot's
+# name); prints nothing when there is none.
+_deploy_snapshot_of() {
+  local f best=""
+  for f in "$DEPLOY_BACKUP_DIR"/pre-migrate-v"$1"-*.db; do
+    [[ -f "$f" ]] || continue
+    if [[ -z "$best" || "$f" -nt "$best" ]]; then best="$f"; fi
+  done
+  echo "$best"
+}
+
+# Puts the kept build in dist/ and the current dist/ in the kept slot, by
+# renames only. The build moved aside is recorded as switched away from, with
+# finished=no when the unproven mark is there (then --rollback never switches
+# to it). On a failed rename it puts back what it moved. $1 = the kept
+# commit, for the messages.
+deploy_swap_kept() {
+  local k="$_DEPLOY_KEPT_DIR" in="$_DEPLOY_KEPT_DIR/.incoming.$$" out="$_DEPLOY_KEPT_DIR/.outgoing.$$" finished="yes"
+  if [[ -e "$k/unproven" ]]; then finished="no"; fi
+  rm -rf -- "$in" "$out"
+  if ! mkdir -p -- "$in" || ! _deploy_kept_record dist switched-away "$finished" > "$in/record"; then
+    rm -rf -- "$in"
+    _deploy_say "FAILED — could not write the record of the build in dist/ (is the disk full?); nothing was moved."
+    return 1
+  fi
+  if ! mv -- "$k/kept" "$out"; then
+    rm -rf -- "$in"
+    _deploy_say "FAILED — could not move the kept build out of $k/kept; nothing was moved."
+    return 1
+  fi
+  if [[ -d dist ]] && ! mv -- dist "$in/dist"; then
+    if mv -- "$out" "$k/kept"; then
+      rm -rf -- "$in"
+      _deploy_say "FAILED — could not move dist/ aside; nothing changed: dist/ and $k/kept are as they were."
+    else
+      _deploy_say "FAILED — could not move dist/ aside, and could not move the kept build $1 back: dist/ is unchanged, the kept build is in $out/dist (move $out back to $k/kept); nothing was deleted."
+    fi
+    return 1
+  fi
+  if ! mv -- "$out/dist" dist; then
+    local live_at="dist/" kept_at="$k/kept/dist"
+    if [[ -d "$in/dist" ]] && ! mv -- "$in/dist" dist; then live_at="$in/dist"; fi
+    if ! mv -- "$out" "$k/kept"; then kept_at="$out/dist"; fi
+    if [[ "$live_at" == "dist/" && "$kept_at" == "$k/kept/dist" ]]; then
+      rm -rf -- "$in"
+      _deploy_say "FAILED — could not move build $1 into dist/; nothing changed: dist/ and $k/kept are as they were."
+    elif [[ "$live_at" == "dist/" ]]; then
+      _deploy_say "FAILED — could not move build $1 into dist/, and could not move it back to $k/kept: dist/ is unchanged, build $1 is in $kept_at (move $out back to $k/kept); nothing was deleted."
+    else
+      _deploy_say "FAILED — could not move build $1 into dist/, and could not move the build that was in dist/ back: dist/ is MISSING. That build is in $live_at, build $1 is in $kept_at. Move $live_at back to dist/ before anything else; nothing was deleted."
+    fi
+    return 1
+  fi
+  if [[ ! -d "$in/dist" ]]; then
+    rm -rf -- "$in"
+  elif ! mv -- "$in" "$k/kept"; then
+    _deploy_say "WARNING — the build switched away from could not be kept; it is left in $in until the next deploy."
+  fi
+  rm -rf -- "$out"
+  # dist/ now holds a build whose deploy finished.
+  _deploy_mark_finished
 }
 
 # ---------------------------------------------------------- service state
@@ -618,7 +879,11 @@ deploy_post_restart_check() {
 
   if [[ "$failed" -ne 0 || "$warned" -ne 0 ]]; then
     _deploy_say "Inspect: journalctl _SYSTEMD_UNIT=${DEPLOY_SERVICE}.service _PID=${boot_pid} --since '${DEPLOY_SINCE}'"
-    _deploy_say "To roll back: re-deploy the previous commit from a clean checkout."
+    if _deploy_kept_ok; then
+      _deploy_say "To put the kept build live: ./scripts/deploy.sh --rollback switches dist/ to build $(_deploy_record_get "$_DEPLOY_KEPT_DIR/kept/record" commit) and restarts (the database is not switched back)."
+    else
+      _deploy_say "To roll back: re-deploy the previous commit from a clean checkout."
+    fi
   fi
   if [[ "$failed" -ne 0 ]]; then return 1; fi
   if [[ "$warned" -ne 0 ]]; then return 3; fi
@@ -637,11 +902,13 @@ deploy_run() {
   DEPLOY_COMMIT=$("$GIT" rev-parse --short HEAD 2>/dev/null) || DEPLOY_COMMIT="unknown"
   DEPLOY_DIRTY=""; DEPLOY_OLD_PID=""; DEPLOY_NEW_PID=""
   deploy_parse_args "$@" || { _deploy_end REFUSED args 2; return; }
+  if [[ "$DEPLOY_ROLLBACK" == "yes" ]]; then deploy_rollback; return; fi
   deploy_check_dirty || { _deploy_end REFUSED dirty-tree 1; return; }
   deploy_check_host_deps || { _deploy_end REFUSED host-deps 1; return; }
   deploy_task_guard pre-build || { _deploy_end BLOCKED task-guard 1; return; }
   deploy_migration_preflight || { _deploy_end REFUSED migration-gate 1; return; }
   deploy_snapshot_decision || { _deploy_end REFUSED snapshot 1; return; }
+  deploy_keep_build || { _deploy_end REFUSED keep 1; return; }
 
   _deploy_say "Building..."
   local half="dist/ may now hold part of the new build under the old process: fix it and re-run the deploy to the end."
@@ -658,9 +925,82 @@ deploy_run() {
   deploy_post_restart_check
   case $? in
     0) _deploy_say "OK — commit=${DEPLOY_COMMIT} dirty=${DEPLOY_DIRTY} newPid=${DEPLOY_NEW_PID} (was ${DEPLOY_OLD_PID})."
+       _deploy_mark_finished
        _deploy_end OK post-restart 0 ;;
     3) _deploy_say "WARNING — deployed and up, see the warnings above (newPid=${DEPLOY_NEW_PID})."
+       _deploy_mark_finished
        _deploy_end WARNING post-restart 0 ;;
     *) _deploy_end FAILED post-restart 1 ;;
+  esac
+}
+
+# --rollback: switches dist/ back to the kept build and restarts. Every refusal
+# comes before anything is moved; the restart and its checks are the deploy's
+# own. The database is not switched back. The provenance line names the
+# commit this attempt puts live.
+deploy_rollback() {
+  local r="$_DEPLOY_KEPT_DIR/kept/record" kept live lock now was snap aside
+  DEPLOY_COMMIT="none"
+  _deploy_check_stranded || { _deploy_end REFUSED rollback-stranded 1; return; }
+  if ! _deploy_kept_ok; then
+    _deploy_say "REFUSED — there is no complete kept build to switch back to (nothing in $_DEPLOY_KEPT_DIR/kept, or it is a build whose deploy did not finish); nothing was moved."
+    _deploy_end REFUSED rollback-kept 1; return
+  fi
+  kept=$(_deploy_record_get "$r" commit)
+  DEPLOY_COMMIT="$kept"
+  DEPLOY_DIRTY=$(_deploy_record_get "$r" dirty)
+  live=$("$NODE" -e "$_DEPLOY_BUILD_INFO_JS" dist/build-info.json 2>/dev/null | grep '^commit=' | cut -d= -f2-)
+  if [[ "$(_deploy_record_get "$r" lock)" == "unknown" ]]; then
+    _deploy_say "REFUSED — the package-lock.json the kept build ${kept} was made with is not known (its build was not a clean commit, or git cannot give that commit's lockfile). The way back is then a re-deploy of commit ${kept} from a clean checkout of it; nothing was moved."
+    _deploy_end REFUSED rollback-lockfile-unknown 1; return
+  fi
+  lock=$(sha256sum package-lock.json 2>/dev/null) || lock=""
+  if [[ -z "$lock" || "${lock%% *}" != "$(_deploy_record_get "$r" lock)" ]]; then
+    _deploy_say "REFUSED — package-lock.json differs from the one the kept build ${kept} was made with: it needs other dependencies than the ones installed now. The way back is then a re-deploy of commit ${kept} from a clean checkout of it; nothing was moved."
+    _deploy_end REFUSED rollback-lockfile 1; return
+  fi
+  was=$(_deploy_record_get "$r" schema)
+  if ! now=$(_deploy_live_schema); then
+    now="unreadable"
+  fi
+  # An unreadable version, then or now, is never a match.
+  if [[ "$now" != "$was" || "$now" == "unreadable" || "$was" == "unreadable" ]]; then
+    snap=$(_deploy_snapshot_of "$was")
+    if [[ "${FORCE:-no}" != "yes" ]]; then
+      _deploy_say "REFUSED — the database schema is $(_deploy_schema_words "$now") now and was $(_deploy_schema_words "$was") when build ${kept} was kept: the newer build may have changed the database, and switching back does not undo that."
+      _deploy_say "The snapshot the deploy took before that change: ${snap:-none found in ${DEPLOY_BACKUP_DIR}/}. Pass --force to switch back anyway; nothing was moved."
+      _deploy_end REFUSED rollback-schema 1; return
+    fi
+    _deploy_say "WARNING — the database schema is $(_deploy_schema_words "$now") now and was $(_deploy_schema_words "$was") when build ${kept} was kept; --force given, switching back without changing the database (snapshot before that change: ${snap:-none found})."
+  fi
+  deploy_task_guard rollback || { _deploy_end BLOCKED rollback-task-guard 1; return; }
+
+  deploy_swap_kept "$kept" || { _deploy_end FAILED rollback-swap 1; return; }
+  if [[ -d "$_DEPLOY_KEPT_DIR/kept/dist" ]]; then
+    aside="build ${live:-unknown} is kept"
+    _deploy_say "Switched: build ${kept} is now in dist/; build ${live:-unknown} is kept in $_DEPLOY_KEPT_DIR/kept, and a second --rollback switches forward to it again."
+  else
+    aside="no other build is kept"
+    _deploy_say "Switched: build ${kept} is now in dist/; no other build is kept."
+  fi
+  deploy_capture_baseline
+  _deploy_say "Old MainPID=$DEPLOY_OLD_PID. Reloading systemd + restarting..."
+  deploy_restart || {
+    if [[ "$aside" == "no other build is kept" ]]; then
+      _deploy_say "FAILED — systemctl restart. dist/ already holds build ${kept} under the old process: restart the service."
+    else
+      _deploy_say "FAILED — systemctl restart. dist/ already holds build ${kept} under the old process: restart the service, or run --rollback again to put build ${live:-unknown} back."
+    fi
+    _deploy_end FAILED rollback-restart 1; return
+  }
+  deploy_wait_old_exit || { _deploy_end FAILED rollback-old-pid 1; return; }
+
+  deploy_post_restart_check
+  case $? in
+    0) _deploy_say "OK — switched back to commit=${kept} newPid=${DEPLOY_NEW_PID} (was ${DEPLOY_OLD_PID}); ${aside}."
+       _deploy_end OK rollback 0 ;;
+    3) _deploy_say "WARNING — switched back to commit=${kept} and up, see the warnings above (newPid=${DEPLOY_NEW_PID})."
+       _deploy_end WARNING rollback 0 ;;
+    *) _deploy_end FAILED rollback 1 ;;
   esac
 }

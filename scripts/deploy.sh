@@ -7,6 +7,7 @@
 #   --force         restart even while tasks are running (they are killed) or unknown
 #   --drain <secs>  wait up to <secs> for running tasks to finish (default 0 = no wait)
 #   --allow-dirty   deploy uncommitted code changes (recorded in the provenance line)
+#   --rollback      switch dist/ back to the kept build of the previous deploy and restart (only --force may go with it)
 # Env: MC_SKIP_MIGRATION_GATE=1 skips the fresh-boot schema gate (known-safe
 # emergency deploy only; a snapshot is then always taken);
 # MC_DEPLOY_TIMEOUT_SECS (default 300) bounds the wait for the old PID to exit.

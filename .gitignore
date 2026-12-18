@@ -1,5 +1,7 @@
 node_modules
 dist/
+# the deploy's kept build for --rollback (scripts/lib/deploy-checks.sh)
+/dist-kept/
 data/
 /tool-results/
 venv/
