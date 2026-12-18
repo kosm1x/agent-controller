@@ -166,32 +166,8 @@ export async function runSkill(
 
   // Cycle detection BEFORE DB lookup — cheap defense against runaway
   // recursion when the skill registry is busy.
-  if (callStack.includes(name)) {
-    bumpRunCounter(name, "cycle_detected");
-    return {
-      ok: false,
-      skillName: name,
-      skillId: null,
-      versionId: null,
-      output: null,
-      errorClass: "cycle_detected",
-      errorDetail: `skill "${name}" already in call stack [${callStack.join(" → ")}]`,
-      durationMs: Date.now() - t0,
-    };
-  }
-  if (callStack.length >= MAX_SKILL_CALL_DEPTH) {
-    bumpRunCounter(name, "cycle_detected");
-    return {
-      ok: false,
-      skillName: name,
-      skillId: null,
-      versionId: null,
-      output: null,
-      errorClass: "cycle_detected",
-      errorDetail: `max skill call depth ${MAX_SKILL_CALL_DEPTH} exceeded (stack: ${callStack.join(" → ")})`,
-      durationMs: Date.now() - t0,
-    };
-  }
+  const cycle = callStackRejection(name, callStack, t0);
+  if (cycle) return cycle;
 
   const skill = lookupSkill(name);
   if (!skill) {
@@ -357,6 +333,41 @@ export async function runSkill(
     errorDetail: null,
     durationMs: Date.now() - t0,
   };
+}
+
+/** The cycle_detected result when `name` is already on the call stack or the stack is at max depth, else null. */
+function callStackRejection(
+  name: string,
+  callStack: string[],
+  t0: number,
+): SkillRunResult | null {
+  if (callStack.includes(name)) {
+    bumpRunCounter(name, "cycle_detected");
+    return {
+      ok: false,
+      skillName: name,
+      skillId: null,
+      versionId: null,
+      output: null,
+      errorClass: "cycle_detected",
+      errorDetail: `skill "${name}" already in call stack [${callStack.join(" → ")}]`,
+      durationMs: Date.now() - t0,
+    };
+  }
+  if (callStack.length >= MAX_SKILL_CALL_DEPTH) {
+    bumpRunCounter(name, "cycle_detected");
+    return {
+      ok: false,
+      skillName: name,
+      skillId: null,
+      versionId: null,
+      output: null,
+      errorClass: "cycle_detected",
+      errorDetail: `max skill call depth ${MAX_SKILL_CALL_DEPTH} exceeded (stack: ${callStack.join(" → ")})`,
+      durationMs: Date.now() - t0,
+    };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------

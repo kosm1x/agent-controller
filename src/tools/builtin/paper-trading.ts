@@ -54,6 +54,74 @@ function fmtPct(n: number | null | undefined, digits = 2): string {
 // paper_rebalance (WRITE)
 // ---------------------------------------------------------------------------
 
+/** What the rebalance reply reports: the executor's summary and the runs and overrides it ran under. */
+type RebalanceReplyInput = {
+  summary: Awaited<ReturnType<typeof runRebalance>>;
+  alpha: AlphaRunResult;
+  backtest: NonNullable<ReturnType<typeof readLatestBacktest>>;
+  overrideShipGate: boolean;
+  shipBlocked: boolean;
+  overrideStale: boolean;
+};
+
+/** Format a finished (or stale-aborted) rebalance as the tool's text reply. */
+function formatRebalanceReply({
+  summary,
+  alpha,
+  backtest,
+  overrideShipGate,
+  shipBlocked,
+  overrideStale,
+}: RebalanceReplyInput): string {
+  const lines: string[] = [];
+  lines.push(
+    `paper_rebalance: thesis_id=${summary.thesisId}  alpha=${alpha.runId.slice(0, 8)}  backtest=${backtest.run.run_id.slice(0, 8)}  strategy=${backtest.run.strategy}`,
+  );
+
+  // Audit W-R2-2 round 2: surface stale-abort explicitly. Otherwise the
+  // operator sees a 0-order response with no reason to refresh prices.
+  if (summary.stalePositionsAborted) {
+    lines.push(
+      `  ⚠  ABORTED: stale quotes for ${summary.staleSymbols.join(", ")}. Refresh prices or pass override_stale=true.`,
+    );
+    return lines.join("\n");
+  }
+
+  lines.push(
+    `  equity: ${fmt(summary.totalEquityBefore)} → ${fmt(summary.totalEquityAfter)}  cash: ${fmt(summary.cashBefore)} → ${fmt(summary.cashAfter)}`,
+  );
+  lines.push(
+    `  orders: planned=${summary.ordersPlanned}  skipped=${summary.ordersSkipped}  filled=${summary.fills.length}  rejected=${summary.rejects.length}`,
+  );
+  if (overrideShipGate && shipBlocked) {
+    lines.push(
+      `  ⚠  SHIP_GATE OVERRIDDEN — PBO=${fmt(backtest.run.pbo, 4)} DSR_p=${fmt(backtest.run.dsr_pvalue, 4)}`,
+    );
+  }
+  if (overrideStale) {
+    lines.push(`  ⚠  STALE QUOTES ALLOWED — totalEquity may be distorted.`);
+  }
+  if (summary.fills.length > 0) {
+    lines.push(`  fills:`);
+    for (const f of summary.fills.slice(0, 10)) {
+      lines.push(
+        `    ${f.side.toUpperCase().padEnd(4)} ${f.symbol.padEnd(6)} ${fmt(f.quantity, 4)} @ ${fmt(f.price)}  notional=${fmt(f.grossNotional)}`,
+      );
+    }
+    if (summary.fills.length > 10) {
+      lines.push(`    (+ ${summary.fills.length - 10} more fills)`);
+    }
+  }
+  if (summary.rejects.length > 0) {
+    const byReason = new Map<string, number>();
+    for (const r of summary.rejects)
+      byReason.set(r.reason, (byReason.get(r.reason) ?? 0) + 1);
+    const parts = Array.from(byReason.entries()).map(([k, v]) => `${k}=${v}`);
+    lines.push(`  rejects: ${parts.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
 export const paperRebalanceTool: Tool = {
   name: "paper_rebalance",
   readOnlyHint: false,
@@ -172,53 +240,14 @@ no shorts, no options. MARKET orders only. Weekly cadence.`,
       notes: rawNotes,
     });
 
-    const lines: string[] = [];
-    lines.push(
-      `paper_rebalance: thesis_id=${summary.thesisId}  alpha=${alpha.runId.slice(0, 8)}  backtest=${backtest.run.run_id.slice(0, 8)}  strategy=${backtest.run.strategy}`,
-    );
-
-    // Audit W-R2-2 round 2: surface stale-abort explicitly. Otherwise the
-    // operator sees a 0-order response with no reason to refresh prices.
-    if (summary.stalePositionsAborted) {
-      lines.push(
-        `  ⚠  ABORTED: stale quotes for ${summary.staleSymbols.join(", ")}. Refresh prices or pass override_stale=true.`,
-      );
-      return lines.join("\n");
-    }
-
-    lines.push(
-      `  equity: ${fmt(summary.totalEquityBefore)} → ${fmt(summary.totalEquityAfter)}  cash: ${fmt(summary.cashBefore)} → ${fmt(summary.cashAfter)}`,
-    );
-    lines.push(
-      `  orders: planned=${summary.ordersPlanned}  skipped=${summary.ordersSkipped}  filled=${summary.fills.length}  rejected=${summary.rejects.length}`,
-    );
-    if (overrideShipGate && shipBlocked) {
-      lines.push(
-        `  ⚠  SHIP_GATE OVERRIDDEN — PBO=${fmt(backtest.run.pbo, 4)} DSR_p=${fmt(backtest.run.dsr_pvalue, 4)}`,
-      );
-    }
-    if (overrideStale) {
-      lines.push(`  ⚠  STALE QUOTES ALLOWED — totalEquity may be distorted.`);
-    }
-    if (summary.fills.length > 0) {
-      lines.push(`  fills:`);
-      for (const f of summary.fills.slice(0, 10)) {
-        lines.push(
-          `    ${f.side.toUpperCase().padEnd(4)} ${f.symbol.padEnd(6)} ${fmt(f.quantity, 4)} @ ${fmt(f.price)}  notional=${fmt(f.grossNotional)}`,
-        );
-      }
-      if (summary.fills.length > 10) {
-        lines.push(`    (+ ${summary.fills.length - 10} more fills)`);
-      }
-    }
-    if (summary.rejects.length > 0) {
-      const byReason = new Map<string, number>();
-      for (const r of summary.rejects)
-        byReason.set(r.reason, (byReason.get(r.reason) ?? 0) + 1);
-      const parts = Array.from(byReason.entries()).map(([k, v]) => `${k}=${v}`);
-      lines.push(`  rejects: ${parts.join(", ")}`);
-    }
-    return lines.join("\n");
+    return formatRebalanceReply({
+      summary,
+      alpha,
+      backtest,
+      overrideShipGate,
+      shipBlocked,
+      overrideStale,
+    });
   },
 };
 

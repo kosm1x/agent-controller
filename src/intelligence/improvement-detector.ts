@@ -78,6 +78,81 @@ export interface ImprovementCandidate {
   suggestedAction: string;
 }
 
+/** Appends the guard, tool-skip and failed-tool candidates found in the journal text to `candidates`, in place. */
+function addJournalCandidates(
+  logs: string,
+  hoursBack: number,
+  candidates: ImprovementCandidate[],
+): void {
+  const guardLines = logs
+    .split("\n")
+    .filter((l) =>
+      /hallucination.*detected|Failed-write hallucination|Guard input/i.test(
+        l,
+      ),
+    );
+
+  if (guardLines.length >= 3) {
+    candidates.push({
+      type: "guard-trigger",
+      description: `Hallucination guard fired ${guardLines.length} times in ${hoursBack}h`,
+      frequency: guardLines.length,
+      severity: guardLines.length >= 10 ? "high" : "medium",
+      suggestedAction:
+        "Check tool descriptions and scope patterns for ambiguity causing narration instead of tool calls",
+    });
+  }
+
+  // 3. Tool-skip nudges (LLM responds with text instead of calling tools)
+  const nudgeLines = logs
+    .split("\n")
+    .filter((l) => /tool skip detected|Post-nudge tool skip/i.test(l));
+
+  if (nudgeLines.length >= 3) {
+    candidates.push({
+      type: "scope-miss",
+      description: `Tool-skip nudge fired ${nudgeLines.length} times — LLM not calling expected tools`,
+      frequency: nudgeLines.length,
+      severity: nudgeLines.length >= 10 ? "high" : "medium",
+      suggestedAction:
+        "Review scope patterns — tools may not be in scope for the messages that need them",
+    });
+  }
+
+  // 4. Failed tool calls (tool called but returned error)
+  const failedToolLines = logs
+    .split("\n")
+    .filter((l) => /Failed tool calls \(excluded/i.test(l));
+
+  if (failedToolLines.length >= 3) {
+    // Extract tool names
+    const toolCounts = new Map<string, number>();
+    for (const line of failedToolLines) {
+      const match = line.match(/\[([^\]]+)\]/g);
+      if (match && match.length >= 2) {
+        const tools = match[match.length - 1].slice(1, -1);
+        for (const t of tools.split(", ")) {
+          // Only a name the registry holds is kept; the line is free text.
+          if (!toolRegistry.has(t)) continue;
+          toolCounts.set(t, (toolCounts.get(t) ?? 0) + 1);
+        }
+      }
+    }
+
+    for (const [tool, count] of toolCounts) {
+      if (count >= 2) {
+        candidates.push({
+          type: "tool-failure",
+          description: `Tool "${tool}" failed ${count} times`,
+          frequency: count,
+          severity: count >= 5 ? "high" : "medium",
+          suggestedAction: `Check ${tool} handler for bugs or missing validation`,
+        });
+      }
+    }
+  }
+}
+
 /**
  * Scan recent data for improvement candidates.
  * Returns candidates ranked by frequency × severity.
@@ -125,73 +200,7 @@ export async function detectImprovements(
     );
     p.child.stdin?.end();
     const logs = (await p).stdout;
-    const guardLines = logs
-      .split("\n")
-      .filter((l) =>
-        /hallucination.*detected|Failed-write hallucination|Guard input/i.test(
-          l,
-        ),
-      );
-
-    if (guardLines.length >= 3) {
-      candidates.push({
-        type: "guard-trigger",
-        description: `Hallucination guard fired ${guardLines.length} times in ${hoursBack}h`,
-        frequency: guardLines.length,
-        severity: guardLines.length >= 10 ? "high" : "medium",
-        suggestedAction:
-          "Check tool descriptions and scope patterns for ambiguity causing narration instead of tool calls",
-      });
-    }
-
-    // 3. Tool-skip nudges (LLM responds with text instead of calling tools)
-    const nudgeLines = logs
-      .split("\n")
-      .filter((l) => /tool skip detected|Post-nudge tool skip/i.test(l));
-
-    if (nudgeLines.length >= 3) {
-      candidates.push({
-        type: "scope-miss",
-        description: `Tool-skip nudge fired ${nudgeLines.length} times — LLM not calling expected tools`,
-        frequency: nudgeLines.length,
-        severity: nudgeLines.length >= 10 ? "high" : "medium",
-        suggestedAction:
-          "Review scope patterns — tools may not be in scope for the messages that need them",
-      });
-    }
-
-    // 4. Failed tool calls (tool called but returned error)
-    const failedToolLines = logs
-      .split("\n")
-      .filter((l) => /Failed tool calls \(excluded/i.test(l));
-
-    if (failedToolLines.length >= 3) {
-      // Extract tool names
-      const toolCounts = new Map<string, number>();
-      for (const line of failedToolLines) {
-        const match = line.match(/\[([^\]]+)\]/g);
-        if (match && match.length >= 2) {
-          const tools = match[match.length - 1].slice(1, -1);
-          for (const t of tools.split(", ")) {
-            // Only a name the registry holds is kept; the line is free text.
-            if (!toolRegistry.has(t)) continue;
-            toolCounts.set(t, (toolCounts.get(t) ?? 0) + 1);
-          }
-        }
-      }
-
-      for (const [tool, count] of toolCounts) {
-        if (count >= 2) {
-          candidates.push({
-            type: "tool-failure",
-            description: `Tool "${tool}" failed ${count} times`,
-            frequency: count,
-            severity: count >= 5 ? "high" : "medium",
-            suggestedAction: `Check ${tool} handler for bugs or missing validation`,
-          });
-        }
-      }
-    }
+    addJournalCandidates(logs, hoursBack, candidates);
   } catch {
     /* journalctl may not be available */
   }

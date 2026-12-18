@@ -574,6 +574,36 @@ function renderFrontmatter(
   return yaml + "---\n";
 }
 
+/** The Related section's wikilink lines: the inferred parent, then each relatedTo entry. */
+function buildRelatedLinks(
+  parentPath: string | null,
+  metadata?: DriveMetadata,
+): string[] {
+  const relatedLinks: string[] = [];
+
+  // Inferred parent first (if not already in relatedTo)
+  if (parentPath) {
+    const parentMd = `${parentPath}.md`;
+    const alreadyIncluded = metadata?.relatedTo?.some(
+      (r) => r === parentMd || r === parentPath,
+    );
+    if (!alreadyIncluded) {
+      const display = parentPath.split("/").pop() ?? parentPath;
+      relatedLinks.push(`- [[${parentPath}|${display}]]`);
+    }
+  }
+
+  // Explicit relatedTo entries
+  if (metadata?.relatedTo?.length) {
+    for (const p of metadata.relatedTo) {
+      const withoutExt = p.replace(/\.md$/, "");
+      const display = withoutExt.split("/").pop() ?? withoutExt;
+      relatedLinks.push(`- [[${withoutExt}|${display}]]`);
+    }
+  }
+  return relatedLinks;
+}
+
 /**
  * Transform content into Obsidian-native markdown:
  * - ONE YAML frontmatter block: the sync keys (title, qualifier, priority,
@@ -657,28 +687,7 @@ export function toObsidianContent(
   let result = head + enrichedContent;
 
   // --- Related section: inferred parent + explicit relatedTo ---
-  const relatedLinks: string[] = [];
-
-  // Inferred parent first (if not already in relatedTo)
-  if (parentPath) {
-    const parentMd = `${parentPath}.md`;
-    const alreadyIncluded = metadata?.relatedTo?.some(
-      (r) => r === parentMd || r === parentPath,
-    );
-    if (!alreadyIncluded) {
-      const display = parentPath.split("/").pop() ?? parentPath;
-      relatedLinks.push(`- [[${parentPath}|${display}]]`);
-    }
-  }
-
-  // Explicit relatedTo entries
-  if (metadata?.relatedTo?.length) {
-    for (const p of metadata.relatedTo) {
-      const withoutExt = p.replace(/\.md$/, "");
-      const display = withoutExt.split("/").pop() ?? withoutExt;
-      relatedLinks.push(`- [[${withoutExt}|${display}]]`);
-    }
-  }
+  const relatedLinks = buildRelatedLinks(parentPath, metadata);
 
   if (relatedLinks.length > 0) {
     const related = `\n\n## Related\n${relatedLinks.join("\n")}\n`;

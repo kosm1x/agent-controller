@@ -528,6 +528,27 @@ Pass the document ID (from the URL: docs.google.com/document/d/{ID}/edit).`,
 // gdocs_write
 // ---------------------------------------------------------------------------
 
+/** Read-back gate payload for a gdocs_write: the document id plus the scrubbed written text, cut. */
+function docWriteReadbackPayload(docId: string, text: string) {
+  // Ruling 3c, audit R7 B-1(b): a content_file can hold a stored
+  // value; the payload (stored at rest, quoted in evidence) gets the
+  // scrubbed text, scrubbed BEFORE the cut. No scrub → no snippet.
+  let shown: string;
+  try {
+    shown = scrubSecrets(text);
+  } catch {
+    return { document_id: docId };
+  }
+  return {
+    document_id: docId,
+    snippet: shown.slice(0, 120),
+    // R1 audit W1: the confirmed-figure contradiction check must run
+    // over what THIS write inserted, not the whole document — an
+    // untouched 2023 paragraph must not fail a 2026 write.
+    written_text: shown.slice(0, 800),
+  };
+}
+
 export const gdocsWriteTool: Tool = {
   name: "gdocs_write",
   readOnlyHint: false,
@@ -658,25 +679,7 @@ AFTER WRITING: Report the document title and what was appended.`,
         "gdocs_write",
         `doc:${docId}`,
         `Doc ${docId} contiene el texto escrito`,
-        (() => {
-          // Ruling 3c, audit R7 B-1(b): a content_file can hold a stored
-          // value; the payload (stored at rest, quoted in evidence) gets the
-          // scrubbed text, scrubbed BEFORE the cut. No scrub → no snippet.
-          let shown: string;
-          try {
-            shown = scrubSecrets(text);
-          } catch {
-            return { document_id: docId };
-          }
-          return {
-            document_id: docId,
-            snippet: shown.slice(0, 120),
-            // R1 audit W1: the confirmed-figure contradiction check must run
-            // over what THIS write inserted, not the whole document — an
-            // untouched 2023 paragraph must not fail a 2026 write.
-            written_text: shown.slice(0, 800),
-          };
-        })(),
+        docWriteReadbackPayload(docId, text),
       );
       return JSON.stringify({
         written: true,

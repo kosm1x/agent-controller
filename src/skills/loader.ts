@@ -101,42 +101,7 @@ export function loadSkillsFromJarvisFiles(log: LoaderLog): LoaderResult {
         log.warn("[skills:loader] version lower than current", { ...issue });
         continue;
       }
-      const skillId = ensureSkillRow(parsed.frontmatter, entry.path);
-      const outcome = recordVersion({
-        skillId,
-        fm: parsed.frontmatter,
-        body: parsed.body,
-        createdBy: "boot-scan",
-        criticVerdict: "skipped",
-        criticCritique: null,
-      });
-      if (outcome.kind === "inserted") {
-        pointSkillAtVersion(skillId, parsed.frontmatter, outcome.versionId);
-        result.loaded++;
-        log.info("[skills:loader] registered", {
-          name: parsed.frontmatter.name,
-          version: parsed.frontmatter.version,
-          version_id: outcome.versionId,
-        });
-      } else if (outcome.kind === "unchanged") {
-        result.skipped++;
-      } else {
-        // drift: existing version pinned to a different body. Operator
-        // must bump frontmatter `version` to register the new content.
-        result.drift++;
-        const issue: LoaderError = {
-          path: entry.path,
-          kind: "drift",
-          message: `body_sha256 drift on version ${parsed.frontmatter.version} (existing ${outcome.existingSha.slice(0, 8)}…); bump version to register new body`,
-        };
-        result.errors.push(issue);
-        log.warn("[skills:loader] body drift on pinned version", {
-          path: entry.path,
-          name: parsed.frontmatter.name,
-          version: parsed.frontmatter.version,
-          existing_sha_prefix: outcome.existingSha.slice(0, 8),
-        });
-      }
+      registerSkillVersion(entry, parsed, result, log);
     } catch (err) {
       const message = errMsg(err);
       const issue: LoaderError = {
@@ -156,4 +121,49 @@ export function loadSkillsFromJarvisFiles(log: LoaderLog): LoaderResult {
     errors: result.errors.length,
   });
   return result;
+}
+
+/** Record one parsed SKILL.md as a skill version; the outcome is tallied in `result`, the caller's tally, updated in place. */
+function registerSkillVersion(
+  entry: { path: string },
+  parsed: ReturnType<typeof parseSkillFile>,
+  result: LoaderResult,
+  log: LoaderLog,
+): void {
+  const skillId = ensureSkillRow(parsed.frontmatter, entry.path);
+  const outcome = recordVersion({
+    skillId,
+    fm: parsed.frontmatter,
+    body: parsed.body,
+    createdBy: "boot-scan",
+    criticVerdict: "skipped",
+    criticCritique: null,
+  });
+  if (outcome.kind === "inserted") {
+    pointSkillAtVersion(skillId, parsed.frontmatter, outcome.versionId);
+    result.loaded++;
+    log.info("[skills:loader] registered", {
+      name: parsed.frontmatter.name,
+      version: parsed.frontmatter.version,
+      version_id: outcome.versionId,
+    });
+  } else if (outcome.kind === "unchanged") {
+    result.skipped++;
+  } else {
+    // drift: existing version pinned to a different body. Operator
+    // must bump frontmatter `version` to register the new content.
+    result.drift++;
+    const issue: LoaderError = {
+      path: entry.path,
+      kind: "drift",
+      message: `body_sha256 drift on version ${parsed.frontmatter.version} (existing ${outcome.existingSha.slice(0, 8)}…); bump version to register new body`,
+    };
+    result.errors.push(issue);
+    log.warn("[skills:loader] body drift on pinned version", {
+      path: entry.path,
+      name: parsed.frontmatter.name,
+      version: parsed.frontmatter.version,
+      existing_sha_prefix: outcome.existingSha.slice(0, 8),
+    });
+  }
 }

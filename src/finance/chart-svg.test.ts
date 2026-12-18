@@ -142,3 +142,32 @@ describe("chartSvg", () => {
     expect(svg).not.toContain("Infinity");
   });
 });
+
+describe("chartSvg — signal marker pins", () => {
+  it("draws circle and square markers at their anchors and skips a signal with no matching bar", () => {
+    const svg = chartSvg({
+      symbol: "SPY",
+      bars: BARS,
+      signals: [
+        { time: "2026-04-02", position: "inBar", shape: "circle", color: "#123456" },
+        {
+          time: "2026-04-03",
+          position: "belowBar",
+          shape: "square",
+          color: "#654321",
+          text: "zz-sq",
+        },
+        { time: "2026-05-01", position: "aboveBar", shape: "circle", text: "zz-gone" },
+      ],
+    });
+    expect(svg.match(/<circle /g) ?? []).toHaveLength(1);
+    expect(svg).toMatch(/<circle cx="[\d.]+" cy="[\d.]+" r="5" fill="#123456"\/>/);
+    expect(svg).toMatch(
+      /<rect x="[\d.]+" y="[\d.]+" width="8" height="8" fill="#654321"\/>/,
+    );
+    expect(svg).toMatch(/<text [^>]*fill="#654321"[^>]*>zz-sq<\/text>/);
+    expect(svg).not.toContain("zz-gone");
+    // Markers sit after the candles and before the legend's closing tag.
+    expect(svg.indexOf("#123456")).toBeGreaterThan(svg.lastIndexOf("<line "));
+  });
+});

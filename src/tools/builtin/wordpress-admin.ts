@@ -170,36 +170,7 @@ DO NOT USE WHEN:
     const action = args.action as string;
 
     if (action === "list") {
-      const params = new URLSearchParams();
-      if (args.search) params.set("search", args.search as string);
-      const { status, data } = await wpFetch(resolved, `/plugins?${params}`);
-      if (status >= 200 && status < 300 && Array.isArray(data)) {
-        const items = data.map((p: Record<string, unknown>) => ({
-          plugin: p.plugin,
-          name: (p.name as string) ?? "",
-          status: p.status,
-          version: (p.version as string) ?? "",
-          description:
-            typeof p.description === "object"
-              ? ((p.description as Record<string, string>)?.raw ?? "").slice(
-                  0,
-                  100,
-                )
-              : String(p.description ?? "").slice(0, 100),
-        }));
-        return JSON.stringify({
-          success: true,
-          site: resolved.name,
-          count: items.length,
-          plugins: items,
-        });
-      }
-      return JSON.stringify({
-        error: `wp_plugins list: the site did not return a list of plugins (HTTP ${status})`,
-        site: resolved.name,
-        http_status: status,
-        body: data,
-      });
+      return listPluginsAction(resolved, args);
     }
 
     if (action === "activate" || action === "deactivate") {
@@ -270,6 +241,43 @@ DO NOT USE WHEN:
     });
   },
 };
+
+/** wp_plugins action "list": the site's plugins (optionally filtered by search), or the error envelope. */
+async function listPluginsAction(
+  resolved: Exclude<ReturnType<typeof resolveSite>, string>,
+  args: Record<string, unknown>,
+): Promise<string> {
+  const params = new URLSearchParams();
+  if (args.search) params.set("search", args.search as string);
+  const { status, data } = await wpFetch(resolved, `/plugins?${params}`);
+  if (status >= 200 && status < 300 && Array.isArray(data)) {
+    const items = data.map((p: Record<string, unknown>) => ({
+      plugin: p.plugin,
+      name: (p.name as string) ?? "",
+      status: p.status,
+      version: (p.version as string) ?? "",
+      description:
+        typeof p.description === "object"
+          ? ((p.description as Record<string, string>)?.raw ?? "").slice(
+              0,
+              100,
+            )
+          : String(p.description ?? "").slice(0, 100),
+    }));
+    return JSON.stringify({
+      success: true,
+      site: resolved.name,
+      count: items.length,
+      plugins: items,
+    });
+  }
+  return JSON.stringify({
+    error: `wp_plugins list: the site did not return a list of plugins (HTTP ${status})`,
+    site: resolved.name,
+    http_status: status,
+    body: data,
+  });
+}
 
 // ---------------------------------------------------------------------------
 // wp_settings — read and update core site settings

@@ -19,6 +19,17 @@ vi.mock("../briefing/delivery.js", () => ({
   isBriefingDeliveryEnabled: () => deliveryEnabledMock(),
 }));
 
+const producerEnabledMock = vi.fn(() => false);
+vi.mock("../lib/v8-2/flags.js", async (orig) => ({
+  ...(await orig<object>()),
+  isV82ProducerEnabled: () => producerEnabledMock(),
+}));
+
+const assemblyMock = vi.fn();
+vi.mock("../lib/v8-2/produce.js", () => ({
+  runJudgmentAssembly: (...a: unknown[]) => assemblyMock(...a),
+}));
+
 import { runMorningSurface } from "./morning-surface.js";
 
 function triggerRunRows(): { outcome: string; detail: string | null }[] {
@@ -102,5 +113,45 @@ describe("runMorningSurface", () => {
     expect(deliverMock).toHaveBeenCalledWith("b-9");
     expect(result.delivered).toBe(true);
     expect(triggerRunRows()[0].detail).toContain("delivered");
+  });
+});
+
+describe("runMorningSurface — shadow judgment-assembly pass", () => {
+  const briefing = { briefing_id: "b-7", critic_verdict: "pass", judgments: [{}] };
+
+  beforeEach(() => {
+    producerEnabledMock.mockReturnValue(false);
+    assemblyMock.mockReset();
+    constructMock.mockResolvedValue({ ok: true, briefing });
+  });
+
+  it("does not run while the producer flag is off", async () => {
+    const result = await runMorningSurface();
+    expect(assemblyMock).not.toHaveBeenCalled();
+    expect(result).toEqual({ ok: true, briefingId: "b-7" });
+  });
+
+  it("runs on the constructed briefing with a live abort signal when the flag is on", async () => {
+    producerEnabledMock.mockReturnValue(true);
+    assemblyMock.mockResolvedValue({ attempted: 1, written: 1, judgmentIds: ["j-zz-1"] });
+    const result = await runMorningSurface();
+    expect(assemblyMock).toHaveBeenCalledTimes(1);
+    const [arg, opts] = assemblyMock.mock.calls[0] as [unknown, { signal: AbortSignal }];
+    expect(arg).toBe(briefing);
+    expect(opts.signal).toBeInstanceOf(AbortSignal);
+    expect(opts.signal.aborted).toBe(false);
+    expect(result).toEqual({ ok: true, briefingId: "b-7" });
+    expect(triggerRunRows()[0].outcome).toBe("fired");
+  });
+
+  it("a failing pass is non-fatal: the briefing still fires and delivers", async () => {
+    producerEnabledMock.mockReturnValue(true);
+    deliveryEnabledMock.mockReturnValue(true);
+    deliverMock.mockResolvedValue({ delivered: true });
+    assemblyMock.mockRejectedValue(new Error("shadow pass failed"));
+    const result = await runMorningSurface();
+    expect(result).toEqual({ ok: true, briefingId: "b-7", delivered: true });
+    expect(deliverMock).toHaveBeenCalledWith("b-7");
+    expect(triggerRunRows()[0].outcome).toBe("fired");
   });
 });

@@ -53,6 +53,45 @@ export interface MorningSurfaceResult {
   detail?: string;
 }
 
+/** Run the flag-gated V8.2 shadow judgment-assembly pass on a constructed briefing, under a deadline; never throws from the pass. */
+async function runShadowJudgmentAssembly(
+  construct: Extract<Awaited<ReturnType<typeof constructBriefing>>, { ok: true }>,
+  briefingId: string,
+): Promise<void> {
+  // V8.2 §17 shadow — the judgment-assembly producer. Flag-gated
+  // (`V82_JUDGMENT_PRODUCER_ENABLED`), isolated in its OWN try/catch
+  // (mirrors the reflection-followup sweep in runMorningSurface): it writes `judgments` /
+  // `attributed_claims` rows + runs the critic for measurement, but those
+  // rows are NOT delivered (the brief still delivers its V8.1 prose). A
+  // producer failure here must NEVER break the live brief or its delivery.
+  // A pass-level AbortController caps the whole (serial, multi-LLM-call)
+  // pass so a slow shadow run can't hold the morning flow unbounded — each
+  // per-judgment step already honors the signal.
+  if (isV82ProducerEnabled()) {
+    const ac = new AbortController();
+    const deadline = setTimeout(
+      () => ac.abort(new Error("judgment-assembly pass deadline")),
+      JUDGMENT_ASSEMBLY_DEADLINE_MS,
+    );
+    try {
+      const produced = await runJudgmentAssembly(construct.briefing, {
+        signal: ac.signal,
+      });
+      log.info(
+        { briefingId, ...produced },
+        "v8.2 judgment-assembly produced shadow judgments",
+      );
+    } catch (err) {
+      log.error(
+        { err, briefingId },
+        "v8.2 judgment-assembly failed (non-fatal)",
+      );
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+}
+
 /**
  * Construct and persist one pending morning briefing — and, when
  * `V81_BRIEF_DELIVERY_ENABLED=true`, deliver it to the operator. Never throws:
@@ -83,38 +122,7 @@ export async function runMorningSurface(): Promise<MorningSurfaceResult> {
       const briefingId = construct.briefing.briefing_id;
       result = { ok: true, briefingId };
 
-      // V8.2 §17 shadow — the judgment-assembly producer. Flag-gated
-      // (`V82_JUDGMENT_PRODUCER_ENABLED`), isolated in its OWN try/catch
-      // (mirrors the reflection-followup sweep above): it writes `judgments` /
-      // `attributed_claims` rows + runs the critic for measurement, but those
-      // rows are NOT delivered (the brief still delivers its V8.1 prose). A
-      // producer failure here must NEVER break the live brief or its delivery.
-      // A pass-level AbortController caps the whole (serial, multi-LLM-call)
-      // pass so a slow shadow run can't hold the morning flow unbounded — each
-      // per-judgment step already honors the signal.
-      if (isV82ProducerEnabled()) {
-        const ac = new AbortController();
-        const deadline = setTimeout(
-          () => ac.abort(new Error("judgment-assembly pass deadline")),
-          JUDGMENT_ASSEMBLY_DEADLINE_MS,
-        );
-        try {
-          const produced = await runJudgmentAssembly(construct.briefing, {
-            signal: ac.signal,
-          });
-          log.info(
-            { briefingId, ...produced },
-            "v8.2 judgment-assembly produced shadow judgments",
-          );
-        } catch (err) {
-          log.error(
-            { err, briefingId },
-            "v8.2 judgment-assembly failed (non-fatal)",
-          );
-        } finally {
-          clearTimeout(deadline);
-        }
-      }
+      await runShadowJudgmentAssembly(construct, briefingId);
 
       // Phase 8 delivery — flag-gated. Off until Phase 9 activation, so by
       // default the briefing stays a persisted `pending` row.

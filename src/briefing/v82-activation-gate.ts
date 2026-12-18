@@ -170,6 +170,56 @@ function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }
 
+/** Counts the critic trail rows' verdicts, judgment-unfixables by defect class, and critic-infra `unverified` escalations. */
+function tallyCriticTrail(trailRows: { critic_trail_json: string }[]): {
+  verdictsTotal: number;
+  unfixable: number;
+  criticUnverified: number;
+  unfixableBreakdown: { contradicted: number; unsupported: number };
+} {
+  let verdictsTotal = 0;
+  let unfixable = 0;
+  let criticUnverified = 0;
+  const unfixableBreakdown = { contradicted: 0, unsupported: 0 };
+  for (const r of trailRows) {
+    try {
+      const t = JSON.parse(r.critic_trail_json) as {
+        verdict?: unknown;
+        unfixableReason?: unknown;
+        critique?: unknown;
+      };
+      if (typeof t.verdict !== "string") continue;
+      verdictsTotal++;
+      if (t.verdict !== "unfixable") continue;
+      // Structured field wins; fall back to the critic's own markers for rows
+      // written before `unfixableReason` was persisted (self-retires in ≤30d).
+      // Two markers: the newer escalation suffix AND the inner no-tool-call
+      // message that survives in both critique vintages (see critic.ts) — an
+      // older infra row (#38 vintage) carries only the latter.
+      const isInfraCritique =
+        typeof t.critique === "string" &&
+        (t.critique.includes(CRITIC_UNVERIFIED_MARKER) ||
+          t.critique.includes(CRITIC_NO_TOOL_CALL_MSG));
+      const reason =
+        typeof t.unfixableReason === "string"
+          ? t.unfixableReason
+          : isInfraCritique
+            ? "unverified"
+            : "contradicted";
+      if (reason === "unverified") criticUnverified++;
+      else {
+        unfixable++;
+        unfixableBreakdown[
+          reason === "unsupported" ? "unsupported" : "contradicted"
+        ]++;
+      }
+    } catch {
+      /* a malformed trail blob is not a verdict — skip it */
+    }
+  }
+  return { verdictsTotal, unfixable, criticUnverified, unfixableBreakdown };
+}
+
 /**
  * Evaluate the §17 V8.2 activation gate against the live DB. Safe to call any
  * time; returns `insufficient_data` throughout the shadow run.
@@ -249,46 +299,8 @@ export function evaluateV82Gate(): V82GateResult {
           AND critic_trail_json IS NOT NULL`,
     )
     .all() as { critic_trail_json: string }[];
-  let verdictsTotal = 0;
-  let unfixable = 0;
-  let criticUnverified = 0;
-  const unfixableBreakdown = { contradicted: 0, unsupported: 0 };
-  for (const r of trailRows) {
-    try {
-      const t = JSON.parse(r.critic_trail_json) as {
-        verdict?: unknown;
-        unfixableReason?: unknown;
-        critique?: unknown;
-      };
-      if (typeof t.verdict !== "string") continue;
-      verdictsTotal++;
-      if (t.verdict !== "unfixable") continue;
-      // Structured field wins; fall back to the critic's own markers for rows
-      // written before `unfixableReason` was persisted (self-retires in ≤30d).
-      // Two markers: the newer escalation suffix AND the inner no-tool-call
-      // message that survives in both critique vintages (see critic.ts) — an
-      // older infra row (#38 vintage) carries only the latter.
-      const isInfraCritique =
-        typeof t.critique === "string" &&
-        (t.critique.includes(CRITIC_UNVERIFIED_MARKER) ||
-          t.critique.includes(CRITIC_NO_TOOL_CALL_MSG));
-      const reason =
-        typeof t.unfixableReason === "string"
-          ? t.unfixableReason
-          : isInfraCritique
-            ? "unverified"
-            : "contradicted";
-      if (reason === "unverified") criticUnverified++;
-      else {
-        unfixable++;
-        unfixableBreakdown[
-          reason === "unsupported" ? "unsupported" : "contradicted"
-        ]++;
-      }
-    } catch {
-      /* a malformed trail blob is not a verdict — skip it */
-    }
-  }
+  const { verdictsTotal, unfixable, criticUnverified, unfixableBreakdown } =
+    tallyCriticTrail(trailRows);
   // Denominator = verdicts that actually MEASURED judgment quality.
   const measuredVerdicts = verdictsTotal - criticUnverified;
   const unfixablePct =

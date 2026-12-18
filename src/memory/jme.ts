@@ -495,6 +495,59 @@ const RECALL_STOPWORDS = new Set([
   "about", "there", "their", "they", "them", "then", "than", "into",
 ]);
 
+/** FTS5 keyword leg of a recall: fact id → normalized BM25 × confidence (empty when the query has no usable keywords). */
+function keywordScoresFor(
+  db: ReturnType<typeof getDatabase>,
+  query: string,
+  queryVec: Float32Array | null,
+  now: number,
+): Map<number, number> {
+  const keywordScores = new Map<number, number>();
+  try {
+    // W1: lowercase + strip FTS5 operators so user tokens can never be
+    // interpreted as query syntax (AND/OR/NOT/NEAR, column filters, etc.).
+    const keywords = extractKeywords(query);
+    const ftsQuery = keywords.join(" OR ");
+    // FTS-only path: a query of function words alone is not a recall.
+    const hasContentToken = keywords.some((w) => !RECALL_STOPWORDS.has(w));
+
+    if (ftsQuery && (queryVec || hasContentToken)) {
+      const keywordRows = db
+        .prepare(
+          `SELECT f.id, f.confidence, bm25(jme_facts_fts) AS bm25_score
+           FROM jme_facts_fts
+           JOIN jme_facts f ON f.id = jme_facts_fts.rowid
+           WHERE jme_facts_fts MATCH ?
+             AND (f.expires_at IS NULL OR f.expires_at > ?)
+             AND f.confidence >= ?
+           ORDER BY bm25(jme_facts_fts)
+           LIMIT 100`,
+        )
+        .all(ftsQuery, now, RECALL_MIN_CONFIDENCE) as Array<{
+        id: number;
+        confidence: number;
+        bm25_score: number;
+      }>;
+
+      // W2: BM25 in SQLite FTS5 is negative (lower = better). Normalize each
+      // score against the actual best (most negative) score in this result
+      // set — divide by Math.max of the |scores| so the top hit maps to 1.0.
+      // No hardcoded 0.001 default floor (which acted as a ceiling and flat-
+      // lined every score to ~1.0).
+      const magnitudes = keywordRows.map((r) => Math.abs(r.bm25_score));
+      const maxMagnitude = Math.max(...magnitudes, 0);
+      for (const row of keywordRows) {
+        const normalized =
+          maxMagnitude > 0 ? Math.abs(row.bm25_score) / maxMagnitude : 0;
+        keywordScores.set(row.id, normalized * row.confidence);
+      }
+    }
+  } catch (err) {
+    console.warn("[jme] FTS5 query failed:", errMsg(err));
+  }
+  return keywordScores;
+}
+
 /**
  * Query the semantic store — hybrid BM25 + vector search.
  *
@@ -575,49 +628,7 @@ export async function queryMemory(
   }
 
   // ── 2. FTS5 keyword search ─────────────────────────────────────────────────
-  const keywordScores = new Map<number, number>();
-  try {
-    // W1: lowercase + strip FTS5 operators so user tokens can never be
-    // interpreted as query syntax (AND/OR/NOT/NEAR, column filters, etc.).
-    const keywords = extractKeywords(query);
-    const ftsQuery = keywords.join(" OR ");
-    // FTS-only path: a query of function words alone is not a recall.
-    const hasContentToken = keywords.some((w) => !RECALL_STOPWORDS.has(w));
-
-    if (ftsQuery && (queryVec || hasContentToken)) {
-      const keywordRows = db
-        .prepare(
-          `SELECT f.id, f.confidence, bm25(jme_facts_fts) AS bm25_score
-           FROM jme_facts_fts
-           JOIN jme_facts f ON f.id = jme_facts_fts.rowid
-           WHERE jme_facts_fts MATCH ?
-             AND (f.expires_at IS NULL OR f.expires_at > ?)
-             AND f.confidence >= ?
-           ORDER BY bm25(jme_facts_fts)
-           LIMIT 100`,
-        )
-        .all(ftsQuery, now, RECALL_MIN_CONFIDENCE) as Array<{
-        id: number;
-        confidence: number;
-        bm25_score: number;
-      }>;
-
-      // W2: BM25 in SQLite FTS5 is negative (lower = better). Normalize each
-      // score against the actual best (most negative) score in this result
-      // set — divide by Math.max of the |scores| so the top hit maps to 1.0.
-      // No hardcoded 0.001 default floor (which acted as a ceiling and flat-
-      // lined every score to ~1.0).
-      const magnitudes = keywordRows.map((r) => Math.abs(r.bm25_score));
-      const maxMagnitude = Math.max(...magnitudes, 0);
-      for (const row of keywordRows) {
-        const normalized =
-          maxMagnitude > 0 ? Math.abs(row.bm25_score) / maxMagnitude : 0;
-        keywordScores.set(row.id, normalized * row.confidence);
-      }
-    }
-  } catch (err) {
-    console.warn("[jme] FTS5 query failed:", errMsg(err));
-  }
+  const keywordScores = keywordScoresFor(db, query, queryVec, now);
 
   // Single return path so telemetry (logRecall) fires for EVERY recall —
   // including empty-result recalls — preserving source:'jme' and latency.
@@ -1286,6 +1297,72 @@ export interface ConsolidateResult {
   factsDropped: number;
 }
 
+/** Upserts each extracted fact, counting outcomes on `result` in place; returns the first upsert error, else null. */
+async function upsertExtractedFacts(
+  facts: unknown[],
+  result: ConsolidateResult,
+): Promise<unknown> {
+  let upsertError: unknown = null;
+  for (const raw of facts) {
+    // A malformed element (qa R2 W1: missing factText threw inside
+    // redactForJme and kept the whole window) is dropped and logged — the
+    // rest of the reply is still good.
+    const f = parseExtractedFact(raw);
+    if (!f) {
+      console.warn(
+        `[jme] consolidateAll: malformed extracted fact dropped: ${redactForJme(String(JSON.stringify(raw))).slice(0, 200)}`,
+      );
+      result.factsDropped++;
+      continue;
+    }
+    const category = f.category;
+
+    if (isIdentityInversion(f.factText)) {
+      console.warn(
+        `[jme] consolidateAll: identity-inversion guard dropped "${redactForJme(f.factText).slice(0, 120)}"`,
+      );
+      result.factsSkipped++;
+      continue;
+    }
+
+    try {
+      // Track 2: an INFERRED preference is capped at 0.7 here, not just in
+      // the prompt — a Haiku reply that omits confidence would otherwise
+      // default to 1.0 and read as "stated" (qa-audit R1 W3). Fail-safe
+      // direction: a preference WITHOUT an explicit `inferred: false` is
+      // treated as inferred — a forgotten flag must never promote a guess
+      // to "stated" (qa-audit R2 W-f).
+      const rawConfidence = f.confidence;
+      const inferred = category === "preference" && f.inferred !== false;
+      // confidence 1.0 on a preference is the OPERATOR's mark (`mc-ctl
+      // jme-preferences --confirm`), which upsertFact never supersedes — a
+      // model-authored stated preference tops out at 0.99 so the model
+      // cannot mint operator consent (qa-audit R3 W2).
+      const confidence = inferred
+        ? Math.min(INFERRED_PREFERENCE_MAX_CONFIDENCE, rawConfidence)
+        : category === "preference"
+          ? Math.min(MODEL_PREFERENCE_MAX_CONFIDENCE, rawConfidence)
+          : rawConfidence;
+      const outcome = await upsertFact({
+        sourceTask: "consolidator-nightly",
+        factText: f.factText,
+        category,
+        confidence,
+      });
+      if (outcome === "inserted") result.factsInserted++;
+      else if (outcome === "skipped") result.factsSkipped++;
+      else if (outcome === "superseded") result.factsSuperseded++;
+      else if (outcome === "dropped") result.factsDropped++;
+    } catch (err) {
+      console.error(
+        `[jme] consolidateAll: upsertFact failed: ${errMsg(err)}`,
+      );
+      upsertError ??= err;
+    }
+  }
+  return upsertError;
+}
+
 /**
  * NIGHTLY batch consolidation of the episodic buffer into the semantic fact
  * store (operator decision 2026-07-14, audit C3: the previous per-task wiring
@@ -1423,64 +1500,7 @@ export async function consolidateAll(
     result.factsExtracted = facts.length;
 
     // 5. Upsert each fact (cosine dedup inside upsertFact)
-    let upsertError: unknown = null;
-    for (const raw of facts) {
-      // A malformed element (qa R2 W1: missing factText threw inside
-      // redactForJme and kept the whole window) is dropped and logged — the
-      // rest of the reply is still good.
-      const f = parseExtractedFact(raw);
-      if (!f) {
-        console.warn(
-          `[jme] consolidateAll: malformed extracted fact dropped: ${redactForJme(String(JSON.stringify(raw))).slice(0, 200)}`,
-        );
-        result.factsDropped++;
-        continue;
-      }
-      const category = f.category;
-
-      if (isIdentityInversion(f.factText)) {
-        console.warn(
-          `[jme] consolidateAll: identity-inversion guard dropped "${redactForJme(f.factText).slice(0, 120)}"`,
-        );
-        result.factsSkipped++;
-        continue;
-      }
-
-      try {
-        // Track 2: an INFERRED preference is capped at 0.7 here, not just in
-        // the prompt — a Haiku reply that omits confidence would otherwise
-        // default to 1.0 and read as "stated" (qa-audit R1 W3). Fail-safe
-        // direction: a preference WITHOUT an explicit `inferred: false` is
-        // treated as inferred — a forgotten flag must never promote a guess
-        // to "stated" (qa-audit R2 W-f).
-        const rawConfidence = f.confidence;
-        const inferred = category === "preference" && f.inferred !== false;
-        // confidence 1.0 on a preference is the OPERATOR's mark (`mc-ctl
-        // jme-preferences --confirm`), which upsertFact never supersedes — a
-        // model-authored stated preference tops out at 0.99 so the model
-        // cannot mint operator consent (qa-audit R3 W2).
-        const confidence = inferred
-          ? Math.min(INFERRED_PREFERENCE_MAX_CONFIDENCE, rawConfidence)
-          : category === "preference"
-            ? Math.min(MODEL_PREFERENCE_MAX_CONFIDENCE, rawConfidence)
-            : rawConfidence;
-        const outcome = await upsertFact({
-          sourceTask: "consolidator-nightly",
-          factText: f.factText,
-          category,
-          confidence,
-        });
-        if (outcome === "inserted") result.factsInserted++;
-        else if (outcome === "skipped") result.factsSkipped++;
-        else if (outcome === "superseded") result.factsSuperseded++;
-        else if (outcome === "dropped") result.factsDropped++;
-      } catch (err) {
-        console.error(
-          `[jme] consolidateAll: upsertFact failed: ${errMsg(err)}`,
-        );
-        upsertError ??= err;
-      }
-    }
+    const upsertError = await upsertExtractedFacts(facts, result);
 
     // A failed upsert means a fact from this window may be lost: keep the
     // turns so the next night re-extracts them (the ≥ 0.95 skip absorbs the

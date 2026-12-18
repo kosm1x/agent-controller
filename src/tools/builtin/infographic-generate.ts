@@ -168,6 +168,76 @@ async function loadAntv() {
   };
 }
 
+/** Writes the rendered SVG to the checked output path as SVG or PNG; returns the tool's error JSON on a PNG conversion failure, else undefined. */
+async function writeInfographicFile(
+  svg: string,
+  format: OutputFormat,
+  outputCheck: { abs: string },
+  dispatchMode: "data" | "dsl" | "llm",
+): Promise<string | undefined> {
+  // SVG path: write via tmp + rename for atomic visibility. Matches the
+  // v7.10 / v7.12 pattern. Fallback to direct write on cross-fs EXDEV.
+  // PNG path: write SVG to a temp file, shell out to ImageMagick `convert`
+  // to produce PNG at the final output path, then clean up the SVG temp.
+  if (format === "svg") {
+    const tmpPath = `/tmp/infographic-tmp-${randomUUID()}.svg`;
+    writeFileSync(tmpPath, svg, "utf8");
+    try {
+      renameSync(tmpPath, outputCheck.abs);
+    } catch {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        /* best-effort */
+      }
+      writeFileSync(outputCheck.abs, svg, "utf8");
+    }
+  } else {
+    // v7.14.1 PNG output via ImageMagick `convert`. No shell — execFile
+    // with argv array. SVG lands in /tmp first then convert reads it.
+    const svgTmp = `/tmp/infographic-svg-${randomUUID()}.svg`;
+    writeFileSync(svgTmp, svg, "utf8");
+    try {
+      await execFileAsync("convert", [svgTmp, outputCheck.abs], {
+        timeout: PNG_CONVERT_TIMEOUT_MS,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+    } catch (err) {
+      try {
+        unlinkSync(svgTmp);
+      } catch {
+        /* best-effort */
+      }
+      const e = err as Error & {
+        code?: number | string;
+        killed?: boolean;
+        signal?: string;
+      };
+      if (e.code === "ENOENT") {
+        return JSON.stringify({
+          error:
+            "ImageMagick `convert` not installed. Run `apt install imagemagick` on the VPS (or use format=svg).",
+        });
+      }
+      if (e.killed && e.signal === "SIGTERM") {
+        return JSON.stringify({
+          error: `PNG conversion timed out after ${PNG_CONVERT_TIMEOUT_MS}ms`,
+        });
+      }
+      return JSON.stringify({
+        error: `PNG conversion failed: ${e.message || String(err)}`,
+        mode: dispatchMode,
+      });
+    }
+    try {
+      unlinkSync(svgTmp);
+    } catch {
+      /* best-effort */
+    }
+  }
+  return undefined;
+}
+
 export const infographicGenerateTool: Tool = {
   name: "infographic_generate",
   readOnlyHint: false,
@@ -404,66 +474,13 @@ ${JSON.stringify(dslOrOptions, null, 2)}`;
       });
     }
 
-    // SVG path: write via tmp + rename for atomic visibility. Matches the
-    // v7.10 / v7.12 pattern. Fallback to direct write on cross-fs EXDEV.
-    // PNG path: write SVG to a temp file, shell out to ImageMagick `convert`
-    // to produce PNG at the final output path, then clean up the SVG temp.
-    if (format === "svg") {
-      const tmpPath = `/tmp/infographic-tmp-${randomUUID()}.svg`;
-      writeFileSync(tmpPath, svg, "utf8");
-      try {
-        renameSync(tmpPath, outputCheck.abs);
-      } catch {
-        try {
-          unlinkSync(tmpPath);
-        } catch {
-          /* best-effort */
-        }
-        writeFileSync(outputCheck.abs, svg, "utf8");
-      }
-    } else {
-      // v7.14.1 PNG output via ImageMagick `convert`. No shell — execFile
-      // with argv array. SVG lands in /tmp first then convert reads it.
-      const svgTmp = `/tmp/infographic-svg-${randomUUID()}.svg`;
-      writeFileSync(svgTmp, svg, "utf8");
-      try {
-        await execFileAsync("convert", [svgTmp, outputCheck.abs], {
-          timeout: PNG_CONVERT_TIMEOUT_MS,
-          maxBuffer: 10 * 1024 * 1024,
-        });
-      } catch (err) {
-        try {
-          unlinkSync(svgTmp);
-        } catch {
-          /* best-effort */
-        }
-        const e = err as Error & {
-          code?: number | string;
-          killed?: boolean;
-          signal?: string;
-        };
-        if (e.code === "ENOENT") {
-          return JSON.stringify({
-            error:
-              "ImageMagick `convert` not installed. Run `apt install imagemagick` on the VPS (or use format=svg).",
-          });
-        }
-        if (e.killed && e.signal === "SIGTERM") {
-          return JSON.stringify({
-            error: `PNG conversion timed out after ${PNG_CONVERT_TIMEOUT_MS}ms`,
-          });
-        }
-        return JSON.stringify({
-          error: `PNG conversion failed: ${e.message || String(err)}`,
-          mode: dispatchMode,
-        });
-      }
-      try {
-        unlinkSync(svgTmp);
-      } catch {
-        /* best-effort */
-      }
-    }
+    const writeError = await writeInfographicFile(
+      svg,
+      format,
+      outputCheck,
+      dispatchMode,
+    );
+    if (writeError !== undefined) return writeError;
 
     const bytes = statSync(outputCheck.abs).size;
     return `infographic_generate: ${dispatchMode}-mode, format=${format}

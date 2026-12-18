@@ -75,6 +75,57 @@ function priceTicks(min: number, max: number): number[] {
   return [min, min + range / 3, min + (2 * range) / 3, max];
 }
 
+/** SVG elements for the signal markers (shape plus optional label); a signal whose time has no bar is skipped. */
+function signalMarkerEls(
+  signals: SvgSignalMarker[],
+  bars: SvgBar[],
+  timeIndex: Map<string, number>,
+  xFromIndex: (i: number) => number,
+  yFromPrice: (p: number) => number,
+): string[] {
+  const markerEls: string[] = [];
+  for (const s of signals) {
+    const idx = timeIndex.get(s.time);
+    if (idx === undefined) continue;
+    const bar = bars[idx];
+    const x = xFromIndex(idx);
+    const color = s.color ?? "#fbbf24";
+    const offset =
+      s.position === "aboveBar" ? -10 : s.position === "belowBar" ? 10 : 0;
+    const anchorY =
+      s.position === "aboveBar"
+        ? yFromPrice(bar.high)
+        : s.position === "belowBar"
+          ? yFromPrice(bar.low)
+          : yFromPrice((bar.high + bar.low) / 2);
+    const y = anchorY + offset;
+    if (s.shape === "arrowUp") {
+      markerEls.push(
+        `<polygon points="${x.toFixed(1)},${(y + 6).toFixed(1)} ${(x - 5).toFixed(1)},${(y + 14).toFixed(1)} ${(x + 5).toFixed(1)},${(y + 14).toFixed(1)}" fill="${color}"/>`,
+      );
+    } else if (s.shape === "arrowDown") {
+      markerEls.push(
+        `<polygon points="${x.toFixed(1)},${(y - 6).toFixed(1)} ${(x - 5).toFixed(1)},${(y - 14).toFixed(1)} ${(x + 5).toFixed(1)},${(y - 14).toFixed(1)}" fill="${color}"/>`,
+      );
+    } else if (s.shape === "circle") {
+      markerEls.push(
+        `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5" fill="${color}"/>`,
+      );
+    } else {
+      markerEls.push(
+        `<rect x="${(x - 4).toFixed(1)}" y="${(y - 4).toFixed(1)}" width="8" height="8" fill="${color}"/>`,
+      );
+    }
+    if (s.text) {
+      const textY = s.position === "aboveBar" ? y - 18 : y + 26;
+      markerEls.push(
+        `<text x="${x.toFixed(1)}" y="${textY.toFixed(1)}" fill="${color}" font-size="11" text-anchor="middle" font-family="monospace">${escapeXml(s.text)}</text>`,
+      );
+    }
+  }
+  return markerEls;
+}
+
 export function chartSvg(opts: ChartSvgOptions): string {
   const {
     symbol,
@@ -183,46 +234,13 @@ export function chartSvg(opts: ChartSvgOptions): string {
   }
 
   // Signal markers.
-  const markerEls: string[] = [];
-  for (const s of signals) {
-    const idx = timeIndex.get(s.time);
-    if (idx === undefined) continue;
-    const bar = bars[idx];
-    const x = xFromIndex(idx);
-    const color = s.color ?? "#fbbf24";
-    const offset =
-      s.position === "aboveBar" ? -10 : s.position === "belowBar" ? 10 : 0;
-    const anchorY =
-      s.position === "aboveBar"
-        ? yFromPrice(bar.high)
-        : s.position === "belowBar"
-          ? yFromPrice(bar.low)
-          : yFromPrice((bar.high + bar.low) / 2);
-    const y = anchorY + offset;
-    if (s.shape === "arrowUp") {
-      markerEls.push(
-        `<polygon points="${x.toFixed(1)},${(y + 6).toFixed(1)} ${(x - 5).toFixed(1)},${(y + 14).toFixed(1)} ${(x + 5).toFixed(1)},${(y + 14).toFixed(1)}" fill="${color}"/>`,
-      );
-    } else if (s.shape === "arrowDown") {
-      markerEls.push(
-        `<polygon points="${x.toFixed(1)},${(y - 6).toFixed(1)} ${(x - 5).toFixed(1)},${(y - 14).toFixed(1)} ${(x + 5).toFixed(1)},${(y - 14).toFixed(1)}" fill="${color}"/>`,
-      );
-    } else if (s.shape === "circle") {
-      markerEls.push(
-        `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5" fill="${color}"/>`,
-      );
-    } else {
-      markerEls.push(
-        `<rect x="${(x - 4).toFixed(1)}" y="${(y - 4).toFixed(1)}" width="8" height="8" fill="${color}"/>`,
-      );
-    }
-    if (s.text) {
-      const textY = s.position === "aboveBar" ? y - 18 : y + 26;
-      markerEls.push(
-        `<text x="${x.toFixed(1)}" y="${textY.toFixed(1)}" fill="${color}" font-size="11" text-anchor="middle" font-family="monospace">${escapeXml(s.text)}</text>`,
-      );
-    }
-  }
+  const markerEls = signalMarkerEls(
+    signals,
+    bars,
+    timeIndex,
+    xFromIndex,
+    yFromPrice,
+  );
 
   // Grid + axis ticks.
   const gridEls: string[] = [];

@@ -95,6 +95,23 @@ export function ensureV83Tables(db: Database.Database): void {
     );
   `);
 
+  createDecisionTables(db);
+
+  // Operator-facing audit surface (§11).
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS audit_decisions AS
+    SELECT d.id, d.capability, d.autonomy_level, d.status, d.proposed_at, d.decided_at,
+           d.operator_override_kind, d.pheropath_signal,
+           cts.override_rate, cts.weeks_at_current_level, ca.level AS current_capability_level
+    FROM decisions d
+    JOIN capability_autonomy ca ON ca.capability = d.capability
+    LEFT JOIN capability_trust_signals cts ON cts.capability = d.capability
+    ORDER BY d.proposed_at DESC;
+  `);
+}
+
+/** Create the decision record: the `decisions` table, its append-only `decision_events` log and their indexes. */
+function createDecisionTables(db: Database.Database): void {
   // Central decision row — one per autonomous-or-confirmed write (none in v1).
   db.exec(`
     CREATE TABLE IF NOT EXISTS decisions (
@@ -144,16 +161,4 @@ export function ensureV83Tables(db: Database.Database): void {
   db.exec(
     `CREATE INDEX IF NOT EXISTS idx_decision_events_kind ON decision_events(event_kind, occurred_at)`,
   );
-
-  // Operator-facing audit surface (§11).
-  db.exec(`
-    CREATE VIEW IF NOT EXISTS audit_decisions AS
-    SELECT d.id, d.capability, d.autonomy_level, d.status, d.proposed_at, d.decided_at,
-           d.operator_override_kind, d.pheropath_signal,
-           cts.override_rate, cts.weeks_at_current_level, ca.level AS current_capability_level
-    FROM decisions d
-    JOIN capability_autonomy ca ON ca.capability = d.capability
-    LEFT JOIN capability_trust_signals cts ON cts.capability = d.capability
-    ORDER BY d.proposed_at DESC;
-  `);
 }

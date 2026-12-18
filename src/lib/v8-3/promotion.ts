@@ -91,11 +91,11 @@ function maxLevelOf(row: CapabilityAutonomyRow): number {
   }
 }
 
-export function promoteCapabilityL1toL2(
+/** The per-capability guards (seeded, at L1, Rule of Two, max_level): the first refusal, or undefined when all pass. */
+function capabilityGuardRefusal(
   capability: string,
-  opts: { confirm: boolean },
-  db: Database.Database = getDatabase(),
-): PromotionResult {
+  db: Database.Database,
+): PromotionRefusal | undefined {
   // A row left in the ledger by a retired capability (no longer in
   // CAPABILITY_SEEDS, e.g. `northstar_sync` 2026-10-06) is never promotable.
   const row = CAPABILITY_SEEDS.some((s) => s.capability === capability)
@@ -139,6 +139,16 @@ export function promoteCapabilityL1toL2(
       reason: `gate_config caps "${capability}" at max_level=${maxLevel}; L2 is not admissible.`,
     };
   }
+  return undefined;
+}
+
+export function promoteCapabilityL1toL2(
+  capability: string,
+  opts: { confirm: boolean },
+  db: Database.Database = getDatabase(),
+): PromotionResult {
+  const refusal = capabilityGuardRefusal(capability, db);
+  if (refusal) return refusal;
 
   const gate = evaluateV83Gate(db);
   if (gate.verdict !== "pass") {

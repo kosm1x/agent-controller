@@ -743,90 +743,113 @@ function formatIndicators(
   ];
 
   for (const name of which) {
-    switch (name) {
-      case "sma": {
-        const v = latest(sma(closes, 20));
-        lines.push(`  SMA(20)       = ${fmtValue(v)}`);
-        break;
-      }
-      case "ema": {
-        const v = latest(ema(closes, 20));
-        lines.push(`  EMA(20)       = ${fmtValue(v)}`);
-        break;
-      }
-      case "rsi": {
-        const v = latest(rsi(closes, 14));
-        const zone =
-          v === null
-            ? ""
-            : v >= 70
-              ? " (overbought)"
-              : v <= 30
-                ? " (oversold)"
-                : " (neutral)";
-        lines.push(`  RSI(14)       = ${fmtValue(v)}${zone}`);
-        break;
-      }
-      case "macd": {
-        const m = macd(closes);
-        const ml = latest(m.macd);
-        const sl = latest(m.signal);
-        const hl = latest(m.histogram);
-        const hint =
-          hl === null ? "" : hl > 0 ? " (bullish bias)" : " (bearish bias)";
-        lines.push(
-          `  MACD(12,26,9) = ${fmtValue(ml)}, signal ${fmtValue(sl)}, hist ${fmtValue(hl)}${hint}`,
-        );
-        break;
-      }
-      case "bollinger": {
-        const b = bollingerBands(closes, 20, 2);
-        lines.push(
-          `  Bollinger(20,2) = upper ${fmtValue(latest(b.upper))}, mid ${fmtValue(latest(b.middle))}, lower ${fmtValue(latest(b.lower))}`,
-        );
-        break;
-      }
-      case "vwap": {
-        // Audit W6: on daily bars VWAP accumulates across sessions with no
-        // reset — the value is not the chart-convention intraday VWAP.
-        // Skip silently on daily (only emitted when user explicitly requests it).
-        if (interval === "daily") {
-          lines.push(
-            `  VWAP          = (skipped on daily — cumulative across sessions, use intraday interval)`,
-          );
-        } else {
-          const v = latest(vwap(highs, lows, closes, volumes));
-          lines.push(`  VWAP          = ${fmtValue(v)}`);
-        }
-        break;
-      }
-      case "atr": {
-        const v = latest(atr(highs, lows, closes, 14));
-        lines.push(`  ATR(14)       = ${fmtValue(v)}`);
-        break;
-      }
-      case "roc": {
-        const v = latest(roc(closes, 10));
-        const sign = v === null ? "" : v >= 0 ? "+" : "";
-        lines.push(`  ROC(10)       = ${sign}${fmtValue(v)}%`);
-        break;
-      }
-      case "williams": {
-        const v = latest(williamsR(highs, lows, closes, 14));
-        const zone =
-          v === null
-            ? ""
-            : v <= -80
-              ? " (oversold)"
-              : v >= -20
-                ? " (overbought)"
-                : " (neutral)";
-        lines.push(`  Williams %R(14) = ${fmtValue(v)}${zone}`);
-        break;
-      }
-    }
+    appendIndicatorLine(lines, name, interval, {
+      closes,
+      highs,
+      lows,
+      volumes,
+    });
   }
   return lines.join("\n");
+}
+
+/** The four price series one indicator line is computed from. */
+interface IndicatorSeries {
+  closes: number[];
+  highs: number[];
+  lows: number[];
+  volumes: number[];
+}
+
+/** Append one indicator's latest-value line to `lines` (the caller's list, extended in place). */
+function appendIndicatorLine(
+  lines: string[],
+  name: AllIndicatorName,
+  interval: string,
+  { closes, highs, lows, volumes }: IndicatorSeries,
+): void {
+  switch (name) {
+    case "sma": {
+      const v = latest(sma(closes, 20));
+      lines.push(`  SMA(20)       = ${fmtValue(v)}`);
+      break;
+    }
+    case "ema": {
+      const v = latest(ema(closes, 20));
+      lines.push(`  EMA(20)       = ${fmtValue(v)}`);
+      break;
+    }
+    case "rsi": {
+      const v = latest(rsi(closes, 14));
+      const zone =
+        v === null
+          ? ""
+          : v >= 70
+            ? " (overbought)"
+            : v <= 30
+              ? " (oversold)"
+              : " (neutral)";
+      lines.push(`  RSI(14)       = ${fmtValue(v)}${zone}`);
+      break;
+    }
+    case "macd": {
+      const m = macd(closes);
+      const ml = latest(m.macd);
+      const sl = latest(m.signal);
+      const hl = latest(m.histogram);
+      const hint =
+        hl === null ? "" : hl > 0 ? " (bullish bias)" : " (bearish bias)";
+      lines.push(
+        `  MACD(12,26,9) = ${fmtValue(ml)}, signal ${fmtValue(sl)}, hist ${fmtValue(hl)}${hint}`,
+      );
+      break;
+    }
+    case "bollinger": {
+      const b = bollingerBands(closes, 20, 2);
+      lines.push(
+        `  Bollinger(20,2) = upper ${fmtValue(latest(b.upper))}, mid ${fmtValue(latest(b.middle))}, lower ${fmtValue(latest(b.lower))}`,
+      );
+      break;
+    }
+    case "vwap": {
+      // Audit W6: on daily bars VWAP accumulates across sessions with no
+      // reset — the value is not the chart-convention intraday VWAP.
+      // Skip silently on daily (only emitted when user explicitly requests it).
+      if (interval === "daily") {
+        lines.push(
+          `  VWAP          = (skipped on daily — cumulative across sessions, use intraday interval)`,
+        );
+      } else {
+        const v = latest(vwap(highs, lows, closes, volumes));
+        lines.push(`  VWAP          = ${fmtValue(v)}`);
+      }
+      break;
+    }
+    case "atr": {
+      const v = latest(atr(highs, lows, closes, 14));
+      lines.push(`  ATR(14)       = ${fmtValue(v)}`);
+      break;
+    }
+    case "roc": {
+      const v = latest(roc(closes, 10));
+      const sign = v === null ? "" : v >= 0 ? "+" : "";
+      lines.push(`  ROC(10)       = ${sign}${fmtValue(v)}%`);
+      break;
+    }
+    case "williams": {
+      const v = latest(williamsR(highs, lows, closes, 14));
+      const zone =
+        v === null
+          ? ""
+          : v <= -80
+            ? " (oversold)"
+            : v >= -20
+              ? " (overbought)"
+              : " (neutral)";
+      lines.push(`  Williams %R(14) = ${fmtValue(v)}${zone}`);
+      break;
+    }
+  }
 }
 
 function fmtValue(v: number | null): string {
@@ -1357,55 +1380,11 @@ Output: after the header, a "Newest bar:" line gives each scanned symbol's newes
       }
     }
 
-    const bySymbol = new Map<string, Signal[]>();
-    const skipped: { symbol: string; reason: string }[] = [];
-    const newest = new Map<string, NewestBar>();
-    let consecutiveRateLimit = 0;
-    let earlyExit = false;
-
-    for (const symbol of targetSymbols) {
-      if (earlyExit) {
-        skipped.push({ symbol, reason: "scan aborted (rate-limit cascade)" });
-        continue;
-      }
-      try {
-        const result =
-          interval === "daily"
-            ? await layer.getDaily(symbol, { lookback })
-            : await layer.getIntraday(symbol, "60min", { lookback });
-        const last = result.bars[result.bars.length - 1];
-        if (last) {
-          newest.set(symbol, {
-            date: last.timestamp.slice(0, interval === "daily" ? 10 : 16),
-            fallback: result.stale === true,
-          });
-        }
-        if (result.bars.length < 40) {
-          skipped.push({ symbol, reason: "insufficient bars" });
-          continue;
-        }
-        consecutiveRateLimit = 0;
-        const all = detectAllSignals(result.bars, {
-          priceThresholds,
-        });
-        const filtered = all.filter((s) => typesFilter.includes(s.type));
-        bySymbol.set(symbol, filtered);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        skipped.push({ symbol, reason: msg });
-        // Audit W5: 3 consecutive rate-limit errors → bail out rather than
-        // burning through the rest of the watchlist with doomed calls.
-        if (
-          /rate.?limit/i.test(msg) ||
-          (err instanceof Error && err.name === "RateLimitedError")
-        ) {
-          consecutiveRateLimit++;
-          if (consecutiveRateLimit >= 3) earlyExit = true;
-        } else {
-          consecutiveRateLimit = 0;
-        }
-      }
-    }
+    const { bySymbol, skipped, newest } = await scanSignals(
+      layer,
+      targetSymbols,
+      { interval, lookback, priceThresholds, typesFilter },
+    );
 
     // Persist
     const allSignals: Signal[] = [];
@@ -1421,6 +1400,76 @@ Output: after the header, a "Newest bar:" line gives each scanned symbol's newes
     );
   },
 };
+
+/** How market_signals fetches each symbol's bars and which firings it keeps. */
+interface SignalScanOptions {
+  interval: "daily" | "60min";
+  lookback: number;
+  priceThresholds: number[];
+  typesFilter: SignalType[];
+}
+
+/** Fetch each target's bars and run the detectors, stopping after three rate-limit errors in a row. */
+async function scanSignals(
+  layer: ReturnType<typeof getDataLayer>,
+  targetSymbols: string[],
+  { interval, lookback, priceThresholds, typesFilter }: SignalScanOptions,
+): Promise<{
+  bySymbol: Map<string, Signal[]>;
+  skipped: { symbol: string; reason: string }[];
+  newest: Map<string, NewestBar>;
+}> {
+  const bySymbol = new Map<string, Signal[]>();
+  const skipped: { symbol: string; reason: string }[] = [];
+  const newest = new Map<string, NewestBar>();
+  let consecutiveRateLimit = 0;
+  let earlyExit = false;
+
+  for (const symbol of targetSymbols) {
+    if (earlyExit) {
+      skipped.push({ symbol, reason: "scan aborted (rate-limit cascade)" });
+      continue;
+    }
+    try {
+      const result =
+        interval === "daily"
+          ? await layer.getDaily(symbol, { lookback })
+          : await layer.getIntraday(symbol, "60min", { lookback });
+      const last = result.bars[result.bars.length - 1];
+      if (last) {
+        newest.set(symbol, {
+          date: last.timestamp.slice(0, interval === "daily" ? 10 : 16),
+          fallback: result.stale === true,
+        });
+      }
+      if (result.bars.length < 40) {
+        skipped.push({ symbol, reason: "insufficient bars" });
+        continue;
+      }
+      consecutiveRateLimit = 0;
+      const all = detectAllSignals(result.bars, {
+        priceThresholds,
+      });
+      const filtered = all.filter((s) => typesFilter.includes(s.type));
+      bySymbol.set(symbol, filtered);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      skipped.push({ symbol, reason: msg });
+      // Audit W5: 3 consecutive rate-limit errors → bail out rather than
+      // burning through the rest of the watchlist with doomed calls.
+      if (
+        /rate.?limit/i.test(msg) ||
+        (err instanceof Error && err.name === "RateLimitedError")
+      ) {
+        consecutiveRateLimit++;
+        if (consecutiveRateLimit >= 3) earlyExit = true;
+      } else {
+        consecutiveRateLimit = 0;
+      }
+    }
+  }
+  return { bySymbol, skipped, newest };
+}
 
 /** A scanned symbol's newest bar date, and whether the data layer answered with its stored fallback. */
 interface NewestBar {

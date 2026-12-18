@@ -283,6 +283,34 @@ function keywordStuffing(text: string): {
   return { ratio: topCount / tokens.length, term: topTerm };
 }
 
+/** Count the page text's evidence markers: citations, statistics and quotes. */
+function countEvidenceMarkers(text: string): {
+  cites: number;
+  stats: number;
+  quoteCount: number;
+} {
+  // Citations: [1]-style brackets OR (Author, Year) OR inline-URL pattern.
+  const bracketCites = text.match(/\[\d{1,3}\]/g)?.length ?? 0;
+  const authorYearCites =
+    text.match(
+      /\([A-Z][a-z]+(?:\s(?:et al\.?|&|and)\s[A-Z][a-z]+)?,\s*\d{4}\)/g,
+    )?.length ?? 0;
+  const hyperlinks = text.match(/\bhttps?:\/\/\S+/g)?.length ?? 0;
+  const cites = bracketCites + authorYearCites + hyperlinks;
+
+  // Statistics: numbers with % / percent / × / x / std units.
+  const stats =
+    text.match(/\b\d+(?:\.\d+)?\s*(?:%|percent|×|x\b|USD|EUR|GBP)/gi)?.length ??
+    0;
+
+  // Quotes: ASCII double, curly double (U+201C/U+201D), OR >blockquote lines.
+  const straightQuotes = text.match(/"[^"]{5,}"/g)?.length ?? 0;
+  const curlyQuotes = text.match(/[“][^“”]{5,}[”]/g)?.length ?? 0;
+  const blockQuotes = text.match(/(?:^|\n)>\s+/g)?.length ?? 0;
+  const quoteCount = straightQuotes + curlyQuotes + blockQuotes;
+  return { cites, stats, quoteCount };
+}
+
 function computeContentQuality(parsed: ParsedPage): ContentQuality {
   const text = parsed.plain_text ?? "";
   const notes: string[] = [];
@@ -303,25 +331,7 @@ function computeContentQuality(parsed: ParsedPage): ContentQuality {
   const words = Math.max(1, parsed.word_count);
   const per1k = (n: number) => Math.round((n / words) * 10000) / 10;
 
-  // Citations: [1]-style brackets OR (Author, Year) OR inline-URL pattern.
-  const bracketCites = text.match(/\[\d{1,3}\]/g)?.length ?? 0;
-  const authorYearCites =
-    text.match(
-      /\([A-Z][a-z]+(?:\s(?:et al\.?|&|and)\s[A-Z][a-z]+)?,\s*\d{4}\)/g,
-    )?.length ?? 0;
-  const hyperlinks = text.match(/\bhttps?:\/\/\S+/g)?.length ?? 0;
-  const cites = bracketCites + authorYearCites + hyperlinks;
-
-  // Statistics: numbers with % / percent / × / x / std units.
-  const stats =
-    text.match(/\b\d+(?:\.\d+)?\s*(?:%|percent|×|x\b|USD|EUR|GBP)/gi)?.length ??
-    0;
-
-  // Quotes: ASCII double, curly double (U+201C/U+201D), OR >blockquote lines.
-  const straightQuotes = text.match(/"[^"]{5,}"/g)?.length ?? 0;
-  const curlyQuotes = text.match(/[“][^“”]{5,}[”]/g)?.length ?? 0;
-  const blockQuotes = text.match(/(?:^|\n)>\s+/g)?.length ?? 0;
-  const quoteCount = straightQuotes + curlyQuotes + blockQuotes;
+  const { cites, stats, quoteCount } = countEvidenceMarkers(text);
 
   const grade = fleschKincaidGrade(text);
   const stuffing = keywordStuffing(text);

@@ -598,6 +598,54 @@ TIPS:
 // glob — file discovery
 // ---------------------------------------------------------------------------
 
+/** Run the glob listing under searchPath: fd first, find only when fd is not installed. */
+async function runGlobListing(
+  pattern: string,
+  maxResults: number,
+  globCap: number,
+  searchPath: string,
+): Promise<{ cmd: string; run: CappedRun }> {
+  // fd first (fast, respects .gitignore)
+  let cmd = "fd";
+  let run = await runCapped(
+    "fd",
+    [
+      "--glob",
+      pattern,
+      "--type",
+      "f",
+      "--max-results",
+      String(maxResults + 1), // +1 so `truncated` can be detected (qa W3)
+    ],
+    globCap,
+    globTimeoutMs,
+    searchPath,
+  );
+  if (run.code === "ENOENT") {
+    // fd not found — fall back to find. Keep the glob's directory part
+    // (`-path` lets `*` span slashes, so `src/**/*.ts` → `./src/*.ts`),
+    // and prune node_modules/.git (logic audit F4: 5,126 of 6,793 hits
+    // were under node_modules).
+    const findArgs = pattern.includes("/")
+      ? ["-path", `./${pattern.replace(/\*\*\//g, "*").replace(/\*\*/g, "*")}`]
+      : ["-name", pattern];
+    cmd = "find";
+    run = await runCapped(
+      "find",
+      [
+        ".",
+        "-maxdepth", "10",
+        "(", "-name", "node_modules", "-o", "-name", ".git", ")", "-prune",
+        "-o", "-type", "f", ...findArgs, "-print",
+      ],
+      globCap,
+      globTimeoutMs,
+      searchPath,
+    );
+  }
+  return { cmd, run };
+}
+
 export const globTool: Tool = {
   name: "glob",
   readOnlyHint: true,
@@ -681,44 +729,7 @@ TIPS:
     // fallback held the event loop for 6.05 s (MCEventLoopBlock, 2026-10-26).
     try {
       const globCap = globByteCap;
-      // fd first (fast, respects .gitignore)
-      let cmd = "fd";
-      let run = await runCapped(
-        "fd",
-        [
-          "--glob",
-          pattern,
-          "--type",
-          "f",
-          "--max-results",
-          String(maxResults + 1), // +1 so `truncated` can be detected (qa W3)
-        ],
-        globCap,
-        globTimeoutMs,
-        searchPath,
-      );
-      if (run.code === "ENOENT") {
-        // fd not found — fall back to find. Keep the glob's directory part
-        // (`-path` lets `*` span slashes, so `src/**/*.ts` → `./src/*.ts`),
-        // and prune node_modules/.git (logic audit F4: 5,126 of 6,793 hits
-        // were under node_modules).
-        const findArgs = pattern.includes("/")
-          ? ["-path", `./${pattern.replace(/\*\*\//g, "*").replace(/\*\*/g, "*")}`]
-          : ["-name", pattern];
-        cmd = "find";
-        run = await runCapped(
-          "find",
-          [
-            ".",
-            "-maxdepth", "10",
-            "(", "-name", "node_modules", "-o", "-name", ".git", ")", "-prune",
-            "-o", "-type", "f", ...findArgs, "-print",
-          ],
-          globCap,
-          globTimeoutMs,
-          searchPath,
-        );
-      }
+      const { cmd, run } = await runGlobListing(pattern, maxResults, globCap, searchPath);
       if (run.timedOut && !run.capped) {
         return JSON.stringify({
           error: `glob timed out after ${globTimeoutMs} ms`,

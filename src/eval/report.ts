@@ -196,6 +196,37 @@ const largest = (b: readonly Bucket[]): string => {
 /** Bucket figure: n < MIN_BUCKET_N carries the SMALL_N note. */
 const bucketFig = (b: Bucket, notes: string[]): Figure => rate(b.finished, b.n, b.n > 0 && b.n < MIN_BUCKET_N ? [...notes, SMALL_N] : notes);
 
+/** The report's definition lines; the live-rows-only line only when the archive contributed. */
+function reportDefinitions(liveOnly: boolean): string[] {
+  return [
+    "finished = status 'completed' AND (operator W1 label when present ? label 'really done' : every runnable gate (shell, landing, harness read-back) in state 'met'); a pending, failed or abandoned runnable gate is not met; the label replaces only the gate condition (ruling 2026-10-18 #2); the W1 grader verdict is a separate column and never decides finished",
+    "sides (tasks.metadata, first match): operator = tag 'messaging' · ritual = metadata.ritualId · scheduled = tag 'scheduled' or 'schedule:<id>' · swarm_child = spawn_type 'subtask' · other_delegated = other valid metadata · unknown = metadata null/invalid; delegated_pooled = the four delegated sides",
+    "rates over terminal tasks; wall-clock and tool calls over finished tasks; tool calls from tool.called traces when the task has any, else the newest run's tool_calls, else output.toolCalls (counts per source in 'tool src')",
+    `[${CENSOR}]: GOAL_TIMEOUT_MS 5 min / ORCHESTRATOR_TIMEOUT_MS 15 min set the ceiling, long tasks fail or are cut off (ruling 1)`,
+    `[${ASYM}]: operator chat alone carries task_outcomes ratings; delegated figures rest on status + ledger only (ruling 2)`,
+    `[${TRACE30}]: from task_trace_events, kept 30 d (ruling 3)`,
+    ...(liveOnly
+      ? [`[${LIVE_ONLY}]: the archive holds tasks + runs only; gates, traces and cost come from live tables, archived tasks are excluded from cost`]
+      : []),
+    "costs are unaudited — run ./mc-ctl audit-claim before quoting any figure",
+  ];
+}
+
+/** One horizon group's bucket figures and largest-run lines; delegated groups carry ASYM. */
+function horizonModel(h: EvalData["horizon"][number]): ReportModel["horizon"][number] {
+  const notes = [CENSOR, ...(h.group === "operator" ? [] : [ASYM])];
+  return {
+    group: h.group,
+    tool: h.tool.map((b) => ({ bucket: b.label, finished: bucketFig(b, notes) })),
+    toolLargest: largest(h.tool),
+    toolUnknown: h.toolUnknown,
+    wall: h.wall.map((b) => ({ bucket: b.label, finished: bucketFig(b, notes) })),
+    wallLargest: largest(h.wall),
+    wallUnknown: h.wallUnknown,
+    wallBeyond: h.wallBeyond,
+  };
+}
+
 export function buildReportModel(d: EvalData): ReportModel {
   const liveOnly = d.archive.merged > 0;
   const lo = liveOnly ? [LIVE_ONLY] : [];
@@ -219,18 +250,7 @@ export function buildReportModel(d: EvalData): ReportModel {
       ? `operator W1 labels: ${d.labels.path} — ${d.labels.rows} labelled task ids (${d.labels.skipped} table rows skipped), ${d.labels.inWindow} in window`
       : `operator W1 labels: file not found at ${d.labels.path} — no labels, gates decide every task`,
     traceWindow: `traces: ${TRACE_RETENTION_DAYS}-d retention, earliest event ${o.traceEarliest ?? "none"}; trace figures cover that window only`,
-    definitions: [
-      "finished = status 'completed' AND (operator W1 label when present ? label 'really done' : every runnable gate (shell, landing, harness read-back) in state 'met'); a pending, failed or abandoned runnable gate is not met; the label replaces only the gate condition (ruling 2026-10-18 #2); the W1 grader verdict is a separate column and never decides finished",
-      "sides (tasks.metadata, first match): operator = tag 'messaging' · ritual = metadata.ritualId · scheduled = tag 'scheduled' or 'schedule:<id>' · swarm_child = spawn_type 'subtask' · other_delegated = other valid metadata · unknown = metadata null/invalid; delegated_pooled = the four delegated sides",
-      "rates over terminal tasks; wall-clock and tool calls over finished tasks; tool calls from tool.called traces when the task has any, else the newest run's tool_calls, else output.toolCalls (counts per source in 'tool src')",
-      `[${CENSOR}]: GOAL_TIMEOUT_MS 5 min / ORCHESTRATOR_TIMEOUT_MS 15 min set the ceiling, long tasks fail or are cut off (ruling 1)`,
-      `[${ASYM}]: operator chat alone carries task_outcomes ratings; delegated figures rest on status + ledger only (ruling 2)`,
-      `[${TRACE30}]: from task_trace_events, kept 30 d (ruling 3)`,
-      ...(liveOnly
-        ? [`[${LIVE_ONLY}]: the archive holds tasks + runs only; gates, traces and cost come from live tables, archived tasks are excluded from cost`]
-        : []),
-      "costs are unaudited — run ./mc-ctl audit-claim before quoting any figure",
-    ],
+    definitions: reportDefinitions(liveOnly),
     sides: d.cells.map((c) => sideRow(c, liveOnly)),
     orphanCost:
       o.orphanCost === null
@@ -250,19 +270,7 @@ export function buildReportModel(d: EvalData): ReportModel {
     }),
     gateWeeks: d.gateWeeks,
     gateWeeksNotes: lo,
-    horizon: d.horizon.map((h) => {
-      const notes = [CENSOR, ...(h.group === "operator" ? [] : [ASYM])];
-      return {
-        group: h.group,
-        tool: h.tool.map((b) => ({ bucket: b.label, finished: bucketFig(b, notes) })),
-        toolLargest: largest(h.tool),
-        toolUnknown: h.toolUnknown,
-        wall: h.wall.map((b) => ({ bucket: b.label, finished: bucketFig(b, notes) })),
-        wallLargest: largest(h.wall),
-        wallUnknown: h.wallUnknown,
-        wallBeyond: h.wallBeyond,
-      };
-    }),
+    horizon: d.horizon.map((h) => horizonModel(h)),
     w1: {
       labelled: d.w1.labelled,
       reallyDone: d.w1.labelledReallyDone,

@@ -37,6 +37,59 @@ function fmtPct(n: number | null | undefined, digits = 2): string {
 // pm_paper_rebalance (WRITE)
 // ---------------------------------------------------------------------------
 
+/** Format a finished PM rebalance summary as the tool's text reply. */
+function formatPmRebalanceReply(
+  summary: Awaited<ReturnType<typeof runPmRebalance>>,
+  pmAlpha: NonNullable<ReturnType<typeof readLatestPmAlphaRun>>,
+  cadence: "weekly" | "daily",
+  overrideShip: boolean,
+): string {
+  const lines: string[] = [];
+  lines.push(
+    `pm_paper_rebalance: thesis_id=${summary.thesisId}  pm_alpha=${pmAlpha.runId.slice(0, 8)}  cadence=${cadence}`,
+  );
+  lines.push(
+    `  equity: ${fmt(summary.totalEquityBefore)} → ${fmt(summary.totalEquityAfter)}  cash: ${fmt(summary.cashBefore)} → ${fmt(summary.cashAfter)}`,
+  );
+  lines.push(
+    `  orders: planned=${summary.ordersPlanned}  skipped=${summary.ordersSkipped}  filled=${summary.fills.length}  rejected=${summary.rejects.length}`,
+  );
+  if (overrideShip) {
+    lines.push(
+      `  ⚠  SHIP_GATE OVERRIDE flagged in thesis (no gate at v1; honored for audit)`,
+    );
+  }
+  if (summary.staleMarkets.length > 0) {
+    lines.push(
+      `  ⚠  stale markets: ${summary.staleMarkets.slice(0, 5).join(", ")}${summary.staleMarkets.length > 5 ? ` +${summary.staleMarkets.length - 5} more` : ""}`,
+    );
+  }
+  if (summary.stalePositionsAborted) {
+    lines.push(
+      `  ⛔ STALE_ABORT: rebalance skipped; pass allow_stale=true to force.`,
+    );
+  }
+  if (summary.fills.length > 0) {
+    lines.push(`  fills:`);
+    for (const f of summary.fills.slice(0, 10)) {
+      lines.push(
+        `    ${f.side.toUpperCase().padEnd(4)} ${f.symbol.padEnd(32)} ${fmt(f.quantity, 2).padStart(10)} sh @ ${fmt(f.price, 4)}  notional=${fmt(f.grossNotional)}`,
+      );
+    }
+    if (summary.fills.length > 10) {
+      lines.push(`    (+ ${summary.fills.length - 10} more fills)`);
+    }
+  }
+  if (summary.rejects.length > 0) {
+    const byReason = new Map<string, number>();
+    for (const r of summary.rejects)
+      byReason.set(r.reason, (byReason.get(r.reason) ?? 0) + 1);
+    const parts = Array.from(byReason.entries()).map(([k, v]) => `${k}=${v}`);
+    lines.push(`  rejects: ${parts.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
 export const pmPaperRebalanceTool: Tool = {
   name: "pm_paper_rebalance",
   readOnlyHint: false,
@@ -180,50 +233,7 @@ MARKET orders only. Dust threshold: $10 per trade.`,
       cadence,
     });
 
-    const lines: string[] = [];
-    lines.push(
-      `pm_paper_rebalance: thesis_id=${summary.thesisId}  pm_alpha=${pmAlpha.runId.slice(0, 8)}  cadence=${cadence}`,
-    );
-    lines.push(
-      `  equity: ${fmt(summary.totalEquityBefore)} → ${fmt(summary.totalEquityAfter)}  cash: ${fmt(summary.cashBefore)} → ${fmt(summary.cashAfter)}`,
-    );
-    lines.push(
-      `  orders: planned=${summary.ordersPlanned}  skipped=${summary.ordersSkipped}  filled=${summary.fills.length}  rejected=${summary.rejects.length}`,
-    );
-    if (overrideShip) {
-      lines.push(
-        `  ⚠  SHIP_GATE OVERRIDE flagged in thesis (no gate at v1; honored for audit)`,
-      );
-    }
-    if (summary.staleMarkets.length > 0) {
-      lines.push(
-        `  ⚠  stale markets: ${summary.staleMarkets.slice(0, 5).join(", ")}${summary.staleMarkets.length > 5 ? ` +${summary.staleMarkets.length - 5} more` : ""}`,
-      );
-    }
-    if (summary.stalePositionsAborted) {
-      lines.push(
-        `  ⛔ STALE_ABORT: rebalance skipped; pass allow_stale=true to force.`,
-      );
-    }
-    if (summary.fills.length > 0) {
-      lines.push(`  fills:`);
-      for (const f of summary.fills.slice(0, 10)) {
-        lines.push(
-          `    ${f.side.toUpperCase().padEnd(4)} ${f.symbol.padEnd(32)} ${fmt(f.quantity, 2).padStart(10)} sh @ ${fmt(f.price, 4)}  notional=${fmt(f.grossNotional)}`,
-        );
-      }
-      if (summary.fills.length > 10) {
-        lines.push(`    (+ ${summary.fills.length - 10} more fills)`);
-      }
-    }
-    if (summary.rejects.length > 0) {
-      const byReason = new Map<string, number>();
-      for (const r of summary.rejects)
-        byReason.set(r.reason, (byReason.get(r.reason) ?? 0) + 1);
-      const parts = Array.from(byReason.entries()).map(([k, v]) => `${k}=${v}`);
-      lines.push(`  rejects: ${parts.join(", ")}`);
-    }
-    return lines.join("\n");
+    return formatPmRebalanceReply(summary, pmAlpha, cadence, overrideShip);
   },
 };
 
