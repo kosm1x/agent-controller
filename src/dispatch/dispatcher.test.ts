@@ -1887,6 +1887,57 @@ describe("dispatchTask: a cancel that lands after the first runner returned", ()
     expect(busNames()).toEqual(["task.created", "task.cancelled"]);
   });
 
+  it("a fallback that returns failed after the cancel books the first attempt once and the re-run as fast", async () => {
+    vi.mocked(classify).mockReturnValueOnce({
+      agentType: "nanoclaw",
+      score: 5,
+      reason: "coding",
+      explicit: false,
+      modelTier: "standard",
+    } as unknown as ReturnType<typeof classify>);
+    registerRunner({
+      type: "nanoclaw",
+      execute: async () =>
+        ({ success: false, tokenUsage: { promptTokens: 10, completionTokens: 5 } }) as RunnerOutput,
+    });
+    let fallbackStarted = false;
+    registerRunner({
+      type: "fast",
+      execute: async (input) => {
+        fallbackStarted = true;
+        await new Promise<void>((resolve) => {
+          input.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return {
+          success: false,
+          error: "cancelled",
+          terminationReason: "aborted",
+          tokenUsage: { promptTokens: 40, completionTokens: 3 },
+          durationMs: 1,
+        } as RunnerOutput;
+      },
+    });
+    const { taskId } = await submitTask({
+      title: "misrouted chat",
+      description: "d",
+      tags: ["messaging"],
+    });
+    await vi.waitFor(() => {
+      if (!fallbackStarted) throw new Error("fallback not started");
+    });
+    cancelRunning(taskId);
+    await vi.waitFor(settled);
+
+    expectCancelledClose();
+    const costs = vi.mocked(recordCost).mock.calls.map((c) => c[0]);
+    expect(costs.map((c) => [c.agentType, c.promptTokens, c.completionTokens])).toEqual([
+      ["nanoclaw", 10, 5],
+      ["fast", 40, 3],
+    ]);
+    expect(costs[1].runId).toBe(costs[0].runId);
+    expect(busNames()).toEqual(["task.created", "task.cancelled"]);
+  });
+
   it.each([
     ["first attempt (would submit a retry task)", false],
     ["retry attempt (would raise the warning)", true],

@@ -227,15 +227,22 @@ describe("dispatchTask fast fallback of a no-op nanoclaw chat (lift pins)", () =
       tokensOut: 2,
       attrs: expect.objectContaining({ agent_type: "nanoclaw" }),
     });
-    // The sandbox attempt is booked twice: once before the re-run as the
-    // attempt, once as the run's result (the re-run's spend is not booked).
-    // This records what the code does today, not what it should do: a fix
-    // of the booking changes the list below.
+    // Each attempt is booked once: the sandbox attempt before the re-run, then
+    // the failed re-run under the fast agent type with its own usage. The
+    // run's result stays the sandbox attempt and is not booked again.
     const costs = vi.mocked(recordCost).mock.calls.map((c) => c[0]);
     expect(costs.map((c) => [c.agentType, c.promptTokens])).toEqual([
       ["nanoclaw", 11],
-      ["nanoclaw", 11],
+      ["fast", 7],
     ]);
+    expect(costs[1]).toMatchObject({
+      runId: costs[0].runId,
+      taskId,
+      agentType: "fast",
+      promptTokens: 7,
+      completionTokens: 1,
+      costUsdOverride: 0.2,
+    });
   });
 
   it("a fast re-run that throws leaves the sandbox result in place and logs the throw", async () => {
@@ -256,6 +263,11 @@ describe("dispatchTask fast fallback of a no-op nanoclaw chat (lift pins)", () =
       tokensIn: 11,
       attrs: expect.objectContaining({ agent_type: "nanoclaw" }),
     });
+    // The sandbox attempt is booked once; the thrown re-run has no usage.
+    const costs = vi.mocked(recordCost).mock.calls.map((c) => c[0]);
+    expect(costs.map((c) => [c.agentType, c.promptTokens])).toEqual([
+      ["nanoclaw", 11],
+    ]);
   });
 
   it("a sandbox attempt with zero usage and no reported cost books no attempt row", async () => {

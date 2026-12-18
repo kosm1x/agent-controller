@@ -146,6 +146,7 @@ import {
   TaskExecutionContext,
 } from "../inference/execution-context.js";
 import { terminationFromExit } from "./termination.js";
+import { calculateCost } from "../budget/pricing.js";
 
 const mockInfer = vi.mocked(inferWithTools);
 const mockSdk = vi.mocked(queryClaudeSdk);
@@ -573,6 +574,8 @@ describe("claude-sdk path: the parsed answer and the run's output", () => {
       cacheReadTokens: 7,
       cacheCreationTokens: 3,
       actualModel: "test-model",
+      // The SDK attempt's own dollars plus the loop's tokens at its model.
+      actualCostUsd: 0.01 + calculateCost("test-model", 200, 20, 0, 0),
     });
   });
 });

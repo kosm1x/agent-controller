@@ -115,6 +115,7 @@ import {
 import { errMsg } from "../lib/err-msg.js";
 import { getEventBus } from "../lib/event-bus.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
+import { calculateCost } from "../budget/pricing.js";
 import { buildFastRunnerMessages } from "./fast-runner-messages.js";
 // Moved with the message assembly; re-exported so existing importers keep working.
 export { GENERIC_SYSTEM_PROMPT, STATUS_SUFFIX } from "./fast-runner-messages.js";
@@ -1635,8 +1636,86 @@ function loopCheckpoint({
   return { parsed };
 }
 
+/** An SDK attempt the last line abandoned: its tokens, the model that spent
+ *  them and their dollars. Those legs run unmetered (costLedger: false), so
+ *  the run's report must carry them. */
+type AbandonedSdkAttempt = {
+  usage: LoopUsage;
+  model: string;
+  costUsd: number;
+};
+
+/** The abandoned attempt's record: the SDK's own dollars when it reported
+ *  them authoritatively, else its tokens at the list price of its model.
+ *  None when there is nothing to book (no authoritative figure and no
+ *  tokens), the rule the SDK module's own ledger hook applies, so no zero
+ *  row is booked for it. */
+function abandonedSdkAttempt(sdk: SdkResult): AbandonedSdkAttempt | null {
+  const u = sdk.usage;
+  if (!sdk.costAuthoritative && u.promptTokens + u.completionTokens === 0) {
+    return null;
+  }
+  return {
+    usage: sdkUsageAsLoop(u),
+    model: sdk.model,
+    costUsd: sdk.costAuthoritative
+      ? sdk.costUsd
+      : calculateCost(
+          sdk.model,
+          u.promptTokens,
+          u.completionTokens,
+          u.cacheReadTokens,
+          u.cacheCreationTokens,
+        ),
+  };
+}
+
+/** Dollars of a run that abandoned an SDK attempt: the attempt's own plus
+ *  the tool loop's own tokens at the loop's model, so neither part is priced
+ *  at the other model's rate. */
+function lastlineRunCostUsd(
+  abandoned: AbandonedSdkAttempt,
+  loopModel: string,
+  loopUsage: LoopUsage,
+): number {
+  return (
+    abandoned.costUsd +
+    calculateCost(
+      loopModel,
+      loopUsage.prompt_tokens,
+      loopUsage.completion_tokens,
+      loopUsage.cache_read_tokens ?? 0,
+      loopUsage.cache_creation_tokens ?? 0,
+    )
+  );
+}
+
+/** The usage an error exit reports: the abandoned SDK attempt's tokens,
+ *  model and dollars, so its spend is booked even when the fallback threw;
+ *  nothing when no attempt was abandoned. */
+function abandonedUsageOnError(
+  abandoned: AbandonedSdkAttempt | null,
+): Pick<RunnerOutput, "tokenUsage"> {
+  if (!abandoned) return {};
+  const u = abandoned.usage;
+  return {
+    tokenUsage: {
+      promptTokens: u.prompt_tokens,
+      completionTokens: u.completion_tokens,
+      ...(u.cache_read_tokens !== undefined && {
+        cacheReadTokens: u.cache_read_tokens,
+      }),
+      ...(u.cache_creation_tokens !== undefined && {
+        cacheCreationTokens: u.cache_creation_tokens,
+      }),
+      actualModel: abandoned.model,
+      actualCostUsd: abandoned.costUsd,
+    },
+  };
+}
+
 type LoopRunnerOutputArgs = {
-  abandonedSdkUsage: LoopUsage | null;
+  abandoned: AbandonedSdkAttempt | null;
   result: LoopResult;
   parsed: ParsedStatus;
   toolsCalled: string[];
@@ -1645,9 +1724,10 @@ type LoopRunnerOutputArgs = {
   start: number;
 };
 
-/** Maps the tool loop's result to the runner output, with the abandoned SDK usage added. */
+/** Maps the tool loop's result to the runner output, with the abandoned SDK
+ *  usage added and, when there is one, the dollars of both parts. */
 function loopRunnerOutput({
-  abandonedSdkUsage,
+  abandoned,
   result,
   parsed,
   toolsCalled,
@@ -1655,8 +1735,8 @@ function loopRunnerOutput({
   taskContext,
   start,
 }: LoopRunnerOutputArgs): RunnerOutput {
-  const reportedUsage = abandonedSdkUsage
-    ? sumLoopUsage(abandonedSdkUsage, result.totalUsage)
+  const reportedUsage = abandoned
+    ? sumLoopUsage(abandoned.usage, result.totalUsage)
     : result.totalUsage;
   return {
     success:
@@ -1696,6 +1776,14 @@ function loopRunnerOutput({
       // 2026-05-10 cutover audit C1: actualModel from inferWithTools
       // surfaces SDK-routed Haiku/Opus correctly; absent on OpenAI path.
       ...(result.model !== undefined && { actualModel: result.model }),
+      ...(abandoned &&
+        result.model !== undefined && {
+          actualCostUsd: lastlineRunCostUsd(
+            abandoned,
+            result.model,
+            result.totalUsage,
+          ),
+        }),
     },
     durationMs: Date.now() - start,
   };
@@ -1745,6 +1833,9 @@ const fastRunnerBranches = {
     }, 60_000);
     heartbeat.unref();
 
+    // The SDK attempt the last line abandons, if any: declared outside the
+    // try so the error exit can still report its spend.
+    let abandoned: AbandonedSdkAttempt | null = null;
     try {
       const {
         tokenBudget,
@@ -1761,9 +1852,6 @@ const fastRunnerBranches = {
       // fallback provider is armed (sdkLastline) — `break sdkPath` then runs
       // the request on the openai path below, with its post-processing.
       let lastline: { model: string } | null = null;
-      // Usage of the SDK attempts the last line abandons: those legs run
-      // unmetered (costLedger: false), so the reported total must carry them.
-      let abandonedSdkUsage: LoopUsage | null = null;
       const engageLastline = makeEngageLastline(input);
 
       // ---------------------------------------------------------------
@@ -1844,7 +1932,7 @@ const fastRunnerBranches = {
           const armed = sdkLastline();
           if (armed) {
             lastline = engageLastline(armed, "api_error", sdkResult.errorClass);
-            abandonedSdkUsage = sdkUsageAsLoop(sdkResult.usage);
+            abandoned = abandonedSdkAttempt(sdkResult);
             break sdkPath;
           }
         }
@@ -1969,8 +2057,8 @@ const fastRunnerBranches = {
                   : sdkLastline();
               if (armed) {
                 lastline = engageLastline(armed, "auth");
-                abandonedSdkUsage = sdkUsageAsLoop(
-                  mergeSdkLegs(sdkResult, authLeg).usage,
+                abandoned = abandonedSdkAttempt(
+                  mergeSdkLegs(sdkResult, authLeg),
                 );
                 break sdkPath;
               }
@@ -2411,7 +2499,7 @@ const fastRunnerBranches = {
       }));
 
       return loopRunnerOutput({
-        abandonedSdkUsage,
+        abandoned,
         result,
         parsed,
         toolsCalled,
@@ -2424,6 +2512,7 @@ const fastRunnerBranches = {
         success: false,
         error: errMsg(err),
         terminationReason: "error",
+        ...abandonedUsageOnError(abandoned),
         durationMs: Date.now() - start,
       };
     } finally {

@@ -46,7 +46,9 @@ const drill = vi.hoisted(() => {
     INFERENCE_SDK_LASTLINE_ENABLED: "true",
     INFERENCE_FALLBACK_URL: "http://127.0.0.1:1/v1",
     INFERENCE_FALLBACK_KEY: "drill-synthetic-key",
-    INFERENCE_FALLBACK_MODEL: "drill-fallback-model",
+    // An id of the price table, so the cost cases can tell its rate from the
+    // SDK model's.
+    INFERENCE_FALLBACK_MODEL: "gpt-oss-120b",
     INFERENCE_TERTIARY_URL: "",
     INFERENCE_TERTIARY_MODEL: "",
     INFERENCE_MAX_RETRIES: "1",
@@ -191,6 +193,7 @@ vi.mock("../prometheus/compaction-pipeline.js", () => ({
 
 import { fastRunner } from "./fast-runner.js";
 import { circuitRegistry } from "../lib/circuit-breaker.js";
+import { calculateCost } from "../budget/pricing.js";
 
 const FALLBACK_BASE = drill.env.INFERENCE_FALLBACK_URL;
 const FALLBACK_MODEL = drill.env.INFERENCE_FALLBACK_MODEL;
@@ -343,8 +346,15 @@ function streamedAnswer(
 // The SDK leg and the run.
 // ---------------------------------------------------------------------------
 
+/** The dollars each scripted SDK leg reports. */
+const SDK_COST = 0.0125;
+
+/** The fallback model's price for the tool loop's own tokens. */
+const fallbackCost = (prompt: number, completion: number) =>
+  calculateCost(FALLBACK_MODEL, prompt, completion, 0, 0);
+
 /** Leg 1 of the SDK path ends on an eligible API error: no auth text, no
- *  tool call, non-zero usage. */
+ *  tool call, non-zero usage and cost. */
 function sdkOverloaded() {
   return {
     text: "[error_api_response — overloaded, status 529: Overloaded] No content produced.\n\nSTATUS: BLOCKED — the SDK leg ended on an API error.",
@@ -357,7 +367,7 @@ function sdkOverloaded() {
       cacheCreationTokens: 0,
     },
     model: "drill-sdk-model",
-    costUsd: 0,
+    costUsd: SDK_COST,
     costAuthoritative: true,
     durationMs: 5,
     errorClass: "overloaded",
@@ -371,6 +381,29 @@ function sdkAuthFailure() {
     ...sdkOverloaded(),
     text: "[error_api_response — authentication_failed, status 401: OAuth session expired] No content produced.\n\nSTATUS: BLOCKED — the SDK leg ended on an API error.",
     errorClass: "unknown",
+  };
+}
+
+/** An id of the price table whose rates differ from the fallback model's:
+ *  $0.003 per 1k prompt tokens and $0.015 per 1k completion tokens. */
+const PRICED_SDK_MODEL = "claude-sonnet-4-6";
+
+/** Leg 1 as in `sdkOverloaded`, on the given model, with no authoritative
+ *  cost figure (no terminal result message). */
+function sdkUnpriced(model: string) {
+  return { ...sdkOverloaded(), model, costUsd: 0, costAuthoritative: false };
+}
+
+/** Leg 1 as in `sdkOverloaded` with no authoritative cost and no tokens. */
+function sdkEmptyUnpriced() {
+  return {
+    ...sdkUnpriced("drill-sdk-model"),
+    usage: {
+      promptTokens: 0,
+      completionTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+    },
   };
 }
 
@@ -481,10 +514,13 @@ describe("SDK last line — end to end through the real runner and adapter", () 
     expect(call.body.model).toBe(FALLBACK_MODEL);
     expect(call.body.stream).toBe(false);
     expect(call.headers.Authorization).toBe(`Bearer ${FALLBACK_KEY}`);
+    // Tokens summed; dollars = the SDK leg's own + the fallback round at the
+    // fallback model's price.
     expect(r.tokenUsage).toEqual({
       promptTokens: 300 + 40,
       completionTokens: 7 + 5,
       actualModel: FALLBACK_MODEL,
+      actualCostUsd: SDK_COST + fallbackCost(40, 5),
     });
     expect(
       traceMock.mock.calls
@@ -544,6 +580,7 @@ describe("SDK last line — end to end through the real runner and adapter", () 
       promptTokens: 300 + 300 + 40,
       completionTokens: 7 + 7 + 5,
       actualModel: FALLBACK_MODEL,
+      actualCostUsd: SDK_COST + SDK_COST + fallbackCost(40, 5),
     });
     expectSealed();
   });
@@ -581,6 +618,7 @@ describe("SDK last line — end to end through the real runner and adapter", () 
       promptTokens: 300 + 21 + 34 + 55 + 89,
       completionTokens: 7 + 3 + 4 + 6 + 8,
       actualModel: FALLBACK_MODEL,
+      actualCostUsd: SDK_COST + fallbackCost(21 + 34 + 55 + 89, 3 + 4 + 6 + 8),
     });
     // Main leg streams every round; the retry leg streams none.
     expect(wire.calls.map((c) => c.body.stream)).toEqual([true, true, false, false]);
@@ -691,6 +729,151 @@ describe("SDK last line — end to end through the real runner and adapter", () 
     expect(r.success).toBe(false);
     expect(r.error).toContain("Circuit breaker OPEN for fallback");
     expect(r.error).not.toContain("undefined");
+    // The abandoned SDK leg's spend is still reported, at the SDK's model and
+    // with the SDK's own dollars.
+    expect(r.tokenUsage).toEqual({
+      promptTokens: 300,
+      completionTokens: 7,
+      actualModel: "drill-sdk-model",
+      actualCostUsd: SDK_COST,
+    });
+    expectSealed();
+  });
+
+  it("an open fallback breaker after an SDK leg whose cost is not authoritative reports the leg priced at the SDK model", async () => {
+    sdk.queryClaudeSdk.mockReset();
+    sdk.queryClaudeSdk.mockResolvedValueOnce(sdkUnpriced(PRICED_SDK_MODEL));
+    circuitRegistry
+      .get("fallback", { failureThreshold: 1, cooldownMs: 60_000 })
+      .recordFailure();
+    stubFetch();
+
+    const r = await run();
+
+    expect(wire.calls).toHaveLength(0);
+    expect(r.success).toBe(false);
+    expect(r.tokenUsage).toMatchObject({
+      promptTokens: 300,
+      completionTokens: 7,
+      actualModel: PRICED_SDK_MODEL,
+    });
+    expect(Object.keys(r.tokenUsage ?? {}).sort()).toEqual([
+      "actualCostUsd",
+      "actualModel",
+      "completionTokens",
+      "promptTokens",
+    ]);
+    // 300 prompt tokens at $0.003 per 1k + 7 completion tokens at $0.015 per 1k.
+    expect(r.tokenUsage?.actualCostUsd).toBeCloseTo(0.0009 + 0.000105, 12);
+    expectSealed();
+  });
+
+  it("a hand-over after an SDK leg whose cost is not authoritative prices each part at the model that spent it", async () => {
+    sdk.queryClaudeSdk.mockReset();
+    sdk.queryClaudeSdk.mockResolvedValueOnce(sdkUnpriced(PRICED_SDK_MODEL));
+    stubFetch(
+      jsonAnswer({ content: "Example Corp has three offices.\n\nSTATUS: DONE" }, usage(40, 5)),
+    );
+
+    const r = await run();
+
+    expect(r.success).toBe(true);
+    expect(r.tokenUsage).toMatchObject({
+      promptTokens: 300 + 40,
+      completionTokens: 7 + 5,
+      actualModel: FALLBACK_MODEL,
+    });
+    // The SDK leg at the SDK model's rates (300 × $0.003 + 7 × $0.015 per 1k)
+    // plus the fallback round at the fallback model's rates (40 × $0.00015 +
+    // 5 × $0.0006 per 1k).
+    expect(r.tokenUsage?.actualCostUsd).toBeCloseTo(
+      0.0009 + 0.000105 + (0.000006 + 0.000003),
+      12,
+    );
+    expectSealed();
+  });
+
+  it("an SDK leg with no authoritative cost and no tokens has nothing to book: a refused hand-over reports no usage", async () => {
+    sdk.queryClaudeSdk.mockReset();
+    sdk.queryClaudeSdk.mockResolvedValueOnce(sdkEmptyUnpriced());
+    circuitRegistry
+      .get("fallback", { failureThreshold: 1, cooldownMs: 60_000 })
+      .recordFailure();
+    stubFetch();
+
+    const r = await run();
+
+    expect(r.success).toBe(false);
+    expect(r.error).toContain("Circuit breaker OPEN for fallback");
+    expect(r.tokenUsage).toBeUndefined();
+    expectSealed();
+  });
+
+  it("an SDK leg with no authoritative cost and no tokens adds nothing to a fallback answer: the usage is the round's alone, with no cost figure", async () => {
+    sdk.queryClaudeSdk.mockReset();
+    sdk.queryClaudeSdk.mockResolvedValueOnce(sdkEmptyUnpriced());
+    stubFetch(
+      jsonAnswer({ content: "Example Corp has three offices.\n\nSTATUS: DONE" }, usage(40, 5)),
+    );
+
+    const r = await run();
+
+    expect(r.success).toBe(true);
+    expect(r.tokenUsage).toStrictEqual({
+      promptTokens: 40,
+      completionTokens: 5,
+      actualModel: FALLBACK_MODEL,
+    });
+    expectSealed();
+  });
+
+  it("an SDK leg with an authoritative cost and no tokens is still booked: a refused hand-over reports its dollars", async () => {
+    sdk.queryClaudeSdk.mockReset();
+    sdk.queryClaudeSdk.mockResolvedValueOnce({
+      ...sdkOverloaded(),
+      usage: {
+        promptTokens: 0,
+        completionTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+      },
+      costUsd: SDK_COST,
+      costAuthoritative: true,
+    });
+    circuitRegistry
+      .get("fallback", { failureThreshold: 1, cooldownMs: 60_000 })
+      .recordFailure();
+    stubFetch();
+
+    const r = await run();
+
+    expect(r.success).toBe(false);
+    expect(r.error).toContain("Circuit breaker OPEN for fallback");
+    expect(r.tokenUsage).toStrictEqual({
+      promptTokens: 0,
+      completionTokens: 0,
+      actualModel: "drill-sdk-model",
+      actualCostUsd: SDK_COST,
+    });
+    expectSealed();
+  });
+
+  it("a hand-over after a thrown SDK leg abandons no usage: the report is the fallback round alone, with no cost figure", async () => {
+    sdk.queryClaudeSdk.mockReset();
+    sdk.queryClaudeSdk.mockRejectedValueOnce(new Error("drill: SDK leg crashed"));
+    stubFetch(
+      jsonAnswer({ content: "Example Corp has three offices.\n\nSTATUS: DONE" }, usage(40, 5)),
+    );
+
+    const r = await run();
+
+    expect(lastlineTraces()).toHaveLength(1);
+    expect(r.success).toBe(true);
+    expect(r.tokenUsage).toEqual({
+      promptTokens: 40,
+      completionTokens: 5,
+      actualModel: FALLBACK_MODEL,
+    });
     expectSealed();
   });
 });

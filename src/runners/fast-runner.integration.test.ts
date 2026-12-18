@@ -215,6 +215,7 @@ import { queryClaudeSdk } from "../inference/claude-sdk.js";
 import { getConfig } from "../config.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
 import { recordFastRetryOutcome } from "../observability/prometheus.js";
+import { calculateCost } from "../budget/pricing.js";
 import { shadowKbRows } from "../jev/shadow-kb.js";
 import { toolRegistry } from "../tools/registry.js";
 import { shadowMemoryRecall } from "../jev/shadow.js";
@@ -2460,6 +2461,8 @@ describe("SDK last line on the fast-runner chat path", () => {
       cacheReadTokens: 200,
       cacheCreationTokens: 50,
       actualModel: FW_MODEL,
+      // The SDK leg's own dollars plus the fallback run at its model.
+      actualCostUsd: 0.01 + calculateCost(FW_MODEL, 1000, 100, 0, 0),
     });
   });
 
@@ -2496,6 +2499,7 @@ describe("SDK last line on the fast-runner chat path", () => {
       promptTokens: 1300,
       completionTokens: 107,
       actualModel: FW_MODEL,
+      actualCostUsd: 0.01 + calculateCost(FW_MODEL, 1000, 100, 0, 0),
     });
   });
 
@@ -2540,6 +2544,9 @@ describe("SDK last line on the fast-runner chat path", () => {
       cacheReadTokens: 201,
       cacheCreationTokens: 40,
       actualModel: FW_MODEL,
+      // Both SDK legs' own dollars plus the fallback run (its cache read
+      // included) at its model.
+      actualCostUsd: 0.01 + 0.01 + calculateCost(FW_MODEL, 1000, 100, 1, 0),
     });
   });
 

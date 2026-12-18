@@ -111,7 +111,12 @@ export interface RunnerOutput {
    * `actualCostUsd` is the cost reported directly by the provider (e.g.
    * Anthropic SDK's `total_cost_usd`). Preferred over `calculateCost()`
    * when present since Max-auth subscriptions report $0 faithfully while
-   * local pricing tables would overstate.
+   * local pricing tables would overstate. A fast run that abandoned an SDK
+   * attempt to the last line computes it locally instead: the abandoned
+   * attempt's dollars plus the fallback's tokens at its model's price, so
+   * each part is priced at the model that spent it. An abandoned attempt
+   * with nothing to book (no authoritative figure, no tokens) adds no
+   * figure; the error exit carries only the abandoned attempt's dollars.
    */
   tokenUsage?: {
     promptTokens: number;

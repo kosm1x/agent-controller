@@ -1077,6 +1077,8 @@ async function dispatchWithSlot(
     // an ERROR-bearing nanoclaw failure (container crash, real coding error)
     // surfaces honestly instead of being masked by a confident fast non-answer.
     // Loop-free: a single inline fast.execute, gated on agentType==='nanoclaw'.
+    // True once `result`'s spend is in the cost ledger (the fallback booked it).
+    let resultSpendBooked = false;
     if (
       !result.success &&
       !result.error &&
@@ -1086,23 +1088,25 @@ async function dispatchWithSlot(
       const fastRunner = runners.get("fast");
       if (fastRunner) {
         let fb: RunnerOutput | undefined;
-        ({ fb, result, effectiveAgentType } = await runFastFallback({
-          fastRunner,
-          taskId,
-          runId,
-          releaseSlot,
-          result,
-          db,
-          gateContext,
-          input,
-          runOrigin,
-          abortController,
-          effectiveAgentType,
-        }));
+        ({ fb, result, effectiveAgentType, resultSpendBooked } =
+          await runFastFallback({
+            fastRunner,
+            taskId,
+            runId,
+            releaseSlot,
+            result,
+            db,
+            gateContext,
+            input,
+            runOrigin,
+            abortController,
+            effectiveAgentType,
+          }));
         // After the fallback re-run: the row carries the re-run's own usage,
-        // or the first attempt's when the re-run threw (booked above already).
+        // or the first attempt's when the re-run threw; the fallback already
+        // booked that usage in every case but a re-run that succeeded.
         if (isCancelled()) {
-          closeCancelled(fb ?? result, fb === undefined);
+          closeCancelled(fb ?? result, resultSpendBooked);
           return;
         }
       }
@@ -1230,7 +1234,7 @@ async function dispatchWithSlot(
     // before the cost, the terminal timeline row and the bus event: nothing
     // below awaits, so no cancel can land between this check and the emit.
     if (isCancelled()) {
-      closeCancelled(result);
+      closeCancelled(result, resultSpendBooked);
       return;
     }
 
@@ -1242,6 +1246,7 @@ async function dispatchWithSlot(
       effectiveAgentType,
       taskStatus,
       durationMs,
+      spendBooked: resultSpendBooked,
     });
   } catch (err) {
     closeThrownRun(
@@ -1397,8 +1402,9 @@ function closeCancelledRun(
     durationMs: cancelledMs,
   });
   updateTaskStatus(taskId, "cancelled");
-  // spendBooked: this usage was already booked (a first attempt whose
-  // re-run threw); the row keeps it, the ledger does not get it twice.
+  // spendBooked: this usage was already booked (by the fast fallback, for a
+  // first attempt or a failed re-run); the row keeps it, the ledger does not
+  // get it twice.
   if (!spendBooked) {
     recordRunCost(out, runId, taskId, agentType, effectiveAgentType);
   }
@@ -1450,11 +1456,7 @@ async function runFastFallback({
   runOrigin: RunOrigin | undefined;
   abortController: AbortController;
   effectiveAgentType: AgentType;
-}): Promise<{
-  fb: RunnerOutput | undefined;
-  result: RunnerOutput;
-  effectiveAgentType: AgentType;
-}> {
+}): Promise<FastFallbackOutcome> {
   log.warn(
     { taskId },
     "nanoclaw chat failed (no-op/scope) — falling back to fast runner",
@@ -1523,7 +1525,33 @@ async function runFastFallback({
   } catch (err) {
     log.error({ err, taskId }, "fast-runner fallback threw");
   }
-  return { fb, result, effectiveAgentType };
+  return settleFallbackSpend({ fb, result, effectiveAgentType }, runId, taskId);
+}
+
+/** The re-run, and the result and agent type the run goes on with; resultSpendBooked: that result's spend is in the cost ledger already. */
+type FastFallbackOutcome = {
+  fb: RunnerOutput | undefined;
+  result: RunnerOutput;
+  effectiveAgentType: AgentType;
+  resultSpendBooked: boolean;
+};
+
+/**
+ * Books a fast re-run that returned failed, under the fast agent type, and
+ * says whether the result the run goes on with is booked already: it is
+ * whenever that result is the sandbox attempt (the re-run failed or threw),
+ * which was booked before the re-run. A re-run that threw has no usage to
+ * book.
+ */
+function settleFallbackSpend(
+  out: Omit<FastFallbackOutcome, "resultSpendBooked">,
+  runId: string,
+  taskId: string,
+): FastFallbackOutcome {
+  if (out.fb && !out.fb.success) {
+    recordRunCost(out.fb, runId, taskId, "nanoclaw", "fast");
+  }
+  return { ...out, resultSpendBooked: !out.fb?.success };
 }
 
 /** Fails a required-tools retry that still missed a required tool, with a warning on the bus. */
@@ -1822,6 +1850,7 @@ function recordRunOutcome({
   effectiveAgentType,
   taskStatus,
   durationMs,
+  spendBooked,
 }: {
   result: RunnerOutput;
   runId: string;
@@ -1830,8 +1859,12 @@ function recordRunOutcome({
   effectiveAgentType: AgentType;
   taskStatus: string;
   durationMs: number;
+  /** The result's spend is in the cost ledger already (the fast fallback booked it). */
+  spendBooked: boolean;
 }): void {
-  recordRunCost(result, runId, taskId, agentType, effectiveAgentType);
+  if (!spendBooked) {
+    recordRunCost(result, runId, taskId, agentType, effectiveAgentType);
+  }
 
   // V8.5 Phase 6: terminal trace event. For a failed task the last
   // tool.called row before this one names the terminal round/tool; here we
@@ -2050,9 +2083,13 @@ function getModelTierFromTask(taskId: string): string | undefined {
 }
 
 /**
- * Book one run's token spend in the cost ledger. Called once per run on every
- * path that ends it after the runner returned (including the required-tools
- * early returns, whose retry is a separate task with its own run).
+ * Book one attempt's token spend in the cost ledger. Called once per booked
+ * attempt on every path that ends a run after the runner returned (including
+ * the required-tools early returns, whose retry is a separate task with its
+ * own run): `runFastFallback` books the sandbox attempt itself, directly,
+ * and books through this function a fast re-run after it that failed; the
+ * end of the run skips this call when the result it goes on with was booked
+ * there already.
  */
 function recordRunCost(
   result: RunnerOutput,
