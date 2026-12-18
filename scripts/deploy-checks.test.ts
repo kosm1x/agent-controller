@@ -77,10 +77,11 @@ if [ "$1" = is-active ]; then seq_next active; fi
 if [ "$1" = restart ]; then exit "$(cat "$STUB/restart.rc" 2>/dev/null || echo 0)"; fi
 exit 0
 `,
+  // journal-new.txt holding only FAIL is a failed read of the new process's lines: exit 1.
   journalctl: `#!/bin/bash
 echo "journalctl $*" >> "$STUB/calls"
 case "$*" in
-  *_PID=200*) cat "$STUB/journal-new.txt" ;;
+  *_PID=200*) if [ "$(cat "$STUB/journal-new.txt")" = FAIL ]; then exit 1; fi; cat "$STUB/journal-new.txt" ;;
   *_PID=100*) cat "$STUB/journal-old.txt" ;;
   # Without a PID filter the unit's journal holds the old process's lines too.
   *) cat "$STUB/journal-old.txt" "$STUB/journal-new.txt"; echo '{"level":"fatal","msg":"old process shutting down"}' ;;
@@ -94,17 +95,20 @@ code=\${l%% *}
 body=\${l#"$code"}; body=\${body# }
 printf '%s\\n%s' "$body" "$code"
 `,
+  // A count sequence entry FAIL is a failed read: nothing printed, exit 1.
+  // EMPTY prints nothing and exits 0; any other entry is printed as it is, exit 0.
   sqlite3: `#!/bin/bash
 . "$STUB/seq.sh"
 echo "sqlite3 $*" >> "$STUB/calls"
+count() { local l; l=$(seq_next "$1"); if [ "$l" = FAIL ]; then exit 1; fi; if [ "$l" = EMPTY ]; then exit 0; fi; echo "$l"; }
 case "$*" in
   *"PRAGMA user_version"*)
     case "$*" in
       *backups/*) cat "$STUB/snap_version" ;;
       *) cat "$STUB/live_version" ;;
     esac ;;
-  *"COUNT(*)"*"status='running'"*) seq_next running ;;
-  *"COUNT(*)"*) echo 0 ;;
+  *"COUNT(*)"*"status='running'"*) count running ;;
+  *"COUNT(*)"*"status='queued'"*) count queued ;;
   *task_id*) echo "t-1  nanoclaw  a running task" ;;
 esac
 `,
@@ -243,6 +247,7 @@ beforeEach(() => {
   state("active.seq", "active");
   state("health.seq", '200 {"status":"healthy","messaging":{"telegram":true}}');
   state("running.seq", "0");
+  state("queued.seq", "0");
   state("live_version", "3");
   state("snap_version", "3");
   state("validator.out", VALIDATOR_OK);
@@ -434,6 +439,134 @@ describe("deploy_run order: every refusal before the build", () => {
     expect(r.status).toBe(1);
     expect(r.out).toContain("re-run the deploy to the end");
     expect(order()).toEqual(["task-guard", "validator", "build"]);
+  });
+});
+
+describe("the task guard fails closed when it cannot read the task store", () => {
+  const UNREAD = "BLOCKED — the task store (data/mc.db) could not be read, so the check cannot tell whether a task is running.";
+  const RETRY = "Run the same line again; if it refuses again, pass --force only when you know nothing is running.";
+
+  it("a failed count read before the build is BLOCKED and nothing is built", () => {
+    state("running.seq", "FAIL");
+    const r = deploy();
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(UNREAD);
+    expect(r.out).toContain(`Nothing was built. ${RETRY}`);
+    expect(order()).toEqual(["task-guard"]);
+    expect(syslog().at(-1)).toMatch(/verdict=BLOCKED step=task-guard$/);
+  });
+
+  it("a failed count read at the second guard is BLOCKED before the restart", () => {
+    state("running.seq", "0\nFAIL");
+    const r = deploy();
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(UNREAD);
+    expect(r.out).toContain("NEW BUILD IS ALREADY ON DISK");
+    expect(r.out).toContain(`now, before anything else restarts the service. ${RETRY}`);
+    expect(order()).toEqual(["task-guard", "validator", "build", "build-info", "image", "task-guard"]);
+    expect(syslog().at(-1)).toMatch(/verdict=BLOCKED step=task-guard-pre-restart$/);
+  });
+
+  it("a failed count read during --drain is BLOCKED and nothing is built", () => {
+    state("running.seq", "2\nFAIL");
+    const r = deploy("--drain", "5");
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("2 task(s) running — draining for up to 5s");
+    expect(r.out).toContain(UNREAD);
+    expect(r.out).toContain(`Nothing was built. ${RETRY}`);
+    expect(order()).toEqual(["task-guard", "task-guard"]);
+    expect(syslog().at(-1)).toMatch(/verdict=BLOCKED step=task-guard$/);
+  });
+
+  it("a failed count read with --force proceeds with a warning", () => {
+    state("running.seq", "FAIL");
+    const r = deploy("--force");
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(
+      "WARN: the task store (data/mc.db) could not be read, --force given — restarting without knowing what is running.",
+    );
+    expect(r.out).not.toContain("BLOCKED");
+    expect(order()).toEqual(["task-guard", "validator", "build", "build-info", "image", "task-guard", "restart"]);
+    expect(syslog().at(-1)).toMatch(/verdict=OK step=post-restart$/);
+  });
+
+  it("a missing store file is BLOCKED; with --force it proceeds with a warning", () => {
+    rmSync(join(repo, "data/mc.db"));
+    let r = deploy();
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(
+      "BLOCKED — the task store file is not at data/mc.db, so the check cannot tell whether a task is running.",
+    );
+    expect(r.out).toContain("Nothing was built. If this is a first install (no task store yet), pass --force.");
+    expect(order()).toEqual([]);
+    expect(syslog()).toHaveLength(1);
+    expect(syslog()[0]).toMatch(/verdict=BLOCKED step=task-guard$/);
+
+    rmSync(join(stub, "calls"), { force: true });
+    rmSync(join(stub, "syslog"));
+    r = deploy("--force");
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(
+      "WARN: the task store file is not at data/mc.db, --force given — restarting without knowing what is running.",
+    );
+    expect(order()).toEqual(["validator", "build", "build-info", "image", "restart"]);
+    expect(syslog()).toHaveLength(1);
+    expect(syslog()[0]).toMatch(/verdict=OK step=post-restart$/);
+  });
+
+  it("only the queued count unreadable: the deploy proceeds and prints no queued note", () => {
+    state("queued.seq", "FAIL");
+    const r = deploy();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).not.toContain("queued");
+    expect(r.out).not.toContain("BLOCKED");
+    expect(order()).toEqual(["task-guard", "validator", "build", "build-info", "image", "task-guard", "restart"]);
+    expect(syslog().at(-1)).toMatch(/verdict=OK step=post-restart$/);
+  });
+
+  it("running tasks with the queued count unreadable: BLOCKED without a queued number", () => {
+    state("running.seq", "2");
+    state("queued.seq", "FAIL");
+    const r = deploy();
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("BLOCKED — 2 task(s) currently running:");
+    expect(r.out).not.toContain("queued=");
+    expect(order()).toEqual(["task-guard"]);
+    expect(syslog().at(-1)).toMatch(/verdict=BLOCKED step=task-guard$/);
+  });
+
+  it("a count read that exits 0 with no output is BLOCKED before the build", () => {
+    state("running.seq", "EMPTY");
+    const r = deploy();
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(UNREAD);
+    expect(r.out).toContain(`Nothing was built. ${RETRY}`);
+    expect(order()).toEqual(["task-guard"]);
+    expect(syslog().at(-1)).toMatch(/verdict=BLOCKED step=task-guard$/);
+  });
+
+  it("a count read that exits 0 with a non-number is BLOCKED before the build", () => {
+    state("running.seq", "Error: database is locked");
+    const r = deploy();
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(UNREAD);
+    expect(r.out).toContain(`Nothing was built. ${RETRY}`);
+    expect(r.out).not.toContain("database is locked");
+    expect(order()).toEqual(["task-guard"]);
+    expect(syslog().at(-1)).toMatch(/verdict=BLOCKED step=task-guard$/);
+  });
+
+  it("a readable queued count still prints its note and its number", () => {
+    state("queued.seq", "4");
+    let r = deploy();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain("note: 4 queued task(s)");
+
+    rmSync(join(stub, "running.n"), { force: true });
+    state("running.seq", "2");
+    r = deploy();
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("BLOCKED — 2 task(s) currently running (queued=4):");
   });
 });
 
@@ -799,19 +932,42 @@ deploy_post_restart_check; echo "rc=$?"`);
     expect(r.out).toContain("WARNING — tool count dropped: 150 before, 140 now");
   });
 
-  it("error-level lines warn with a count; fatal and uncaught lines fail", () => {
+  it("error-level lines fail with a count; fatal and uncaught lines fail", () => {
     state("mainpid.seq", "200");
     const err = '{"level":"error","time":"t","module":"mc","msg":"unhandled rejection"}';
     state("journal-new.txt", [TOOLS(150), err, err].join("\n"));
     let r = post();
-    expect(r.out).toContain("rc=3");
-    expect(r.out).toContain("WARNING — 2 error-level line(s)");
+    expect(r.out).toContain("rc=1");
+    expect(r.out).toContain("FAILED — 2 error-level line(s) in the journal since the restart.");
+    expect(r.out).not.toContain("WARNING");
 
     rmSync(join(stub, "mainpid.n"));
     state("journal-new.txt", [TOOLS(150), '{"level":"fatal","time":"t","module":"mc","msg":"cannot open the database — shutting down"}'].join("\n"));
     r = post();
     expect(r.out).toContain("rc=1");
     expect(r.out).toContain("FAILED — 1 fatal/uncaught line(s)");
+  });
+
+  it("a journal that cannot be read after the restart is FAILED, never 'no lines'", () => {
+    state("journal-new.txt", "FAIL");
+    const r = deploy();
+    expect(r.status, r.out).toBe(1);
+    expect(r.out).toContain(
+      "FAILED — the journal of the new process could not be read, so the check cannot tell whether it logged errors.",
+    );
+    expect(r.out).not.toContain("No fatal or error-level lines");
+    expect(r.out).not.toMatch(/\d+ (fatal\/uncaught|error-level) line\(s\)/);
+    expect(syslog()).toHaveLength(1);
+    expect(syslog()[0]).toMatch(/verdict=FAILED step=post-restart$/);
+  });
+
+  it("a journal that reads fine with no lines counts 0 and 0 (only the missing tool line warns)", () => {
+    state("mainpid.seq", "200");
+    write(join(stub, "journal-new.txt"), "");
+    const r = post();
+    expect(r.out).toContain("rc=3");
+    expect(r.out).toContain("WARNING — no tool count line from this boot.");
+    expect(r.out).not.toContain("FAILED");
   });
 
   it("journal lines are never printed, only counted", () => {
@@ -904,6 +1060,7 @@ describe("provenance (R4): one system-log line at every exit", () => {
     ["restart", () => state("restart.rc", "1"), [], "FAILED step=restart", 1],
     ["old pid never exits", () => state("mainpid.seq", "100"), [], "FAILED step=old-pid", 1],
     ["crash loop", () => state("mainpid.seq", "100\n200\n300"), [], "FAILED step=post-restart", 1],
+    ["error-level lines", () => state("journal-new.txt", [TOOLS(150), '{"level":"error","msg":"x"}'].join("\n")), [], "FAILED step=post-restart", 1],
     ["warning", () => state("journal-new.txt", TOOLS(10)), [], "WARNING step=post-restart", 0],
     ["ok", () => {}, [], "OK step=post-restart", 0],
   ];

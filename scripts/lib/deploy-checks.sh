@@ -21,8 +21,9 @@ require_operator_context || return 2 2>/dev/null || exit 2
 # - A deploy that will migrate the live database snapshots it first, so the
 #   migration can be undone from a known copy.
 # - "OK" means the new process kept one PID for the stability window, answered
-#   loopback health with its messaging channels connected, and logged no fatal
-#   or uncaught line since the restart. A crash loop or a dead channel is FAILED.
+#   loopback health with its messaging channels connected, and logged no fatal,
+#   uncaught or error-level line since the restart. A crash loop or a dead
+#   channel is FAILED.
 # - Every attempt leaves one provenance line (tag mc-deploy) in the system log,
 #   so a refused, blocked or failed deploy stays answerable afterwards.
 # - Journal lines can carry message text: only counts are printed, never lines.
@@ -81,7 +82,7 @@ _deploy_end() {
 
 deploy_usage() {
   echo "Usage: ./scripts/deploy.sh [--force] [--drain <seconds>] [--allow-dirty]"
-  echo "  --force         restart even while tasks are running (they are killed)"
+  echo "  --force         restart even while tasks are running (they are killed) or unknown"
   echo "  --drain <secs>  wait up to <secs> for running tasks to finish (default 0 = no wait)"
   echo "  --allow-dirty   deploy uncommitted code changes (recorded in the provenance line)"
 }
@@ -175,27 +176,66 @@ deploy_check_host_deps() {
 
 # ----------------------------------------------------------- running tasks
 
+# Prints the number of tasks with status $1. A failed read (the tool missing,
+# the store locked or unreadable, the table gone) prints nothing and returns 1:
+# an unread count is never taken as 0.
 _deploy_task_count() {
   local n
-  n=$("$SQLITE3" -readonly "$DEPLOY_DB" "SELECT COUNT(*) FROM tasks WHERE status='$1';" 2>/dev/null)
-  if [[ "$n" =~ ^[0-9]+$ ]]; then echo "$n"; else echo 0; fi
+  if ! n=$("$SQLITE3" -readonly "$DEPLOY_DB" "SELECT COUNT(*) FROM tasks WHERE status='$1';" 2>/dev/null) \
+    || [[ ! "$n" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  echo "$n"
+}
+
+# The guard cannot tell whether a task is running. $1 = phase, $2 = what went
+# wrong, $3 = what to do next. BLOCKED (1) unless --force, which warns (0).
+_deploy_task_store_unknown() {
+  if [[ "${FORCE:-no}" == "yes" ]]; then
+    _deploy_say "WARN: $2, --force given — restarting without knowing what is running."
+    return 0
+  fi
+  _deploy_say "BLOCKED — $2, so the check cannot tell whether a task is running."
+  if [[ "$1" == "pre-restart" ]]; then
+    _deploy_say "The NEW BUILD IS ALREADY ON DISK under the old process: re-run the deploy to the end"
+    _deploy_say "now, before anything else restarts the service. $3"
+  else
+    _deploy_say "Nothing was built. $3"
+  fi
+  return 1
 }
 
 # Blocks while tasks are `running` (mid-execution, with side effects) unless
 # --force; --drain waits for them first. `queued` tasks are listed, never
-# blocking. $1 = pre-build | pre-restart: the second run catches a task that
-# started during the build, when the new build is already on disk.
+# blocking. A missing store file or an unreadable `running` count blocks too
+# (unless --force): the guard never reads "unknown" as "none". An unreadable
+# `queued` count only drops the note. $1 = pre-build | pre-restart: the second
+# run catches a task that started during the build, when the new build is
+# already on disk.
 deploy_task_guard() {
-  local phase="$1" running queued t0 last=0 d
-  [[ -f "$DEPLOY_DB" ]] || return 0
-  running=$(_deploy_task_count running)
-  queued=$(_deploy_task_count queued)
+  local phase="$1" running queued qnote="" t0 last=0 d
+  local unread="the task store ($DEPLOY_DB) could not be read"
+  local retry="Run the same line again; if it refuses again, pass --force only when you know nothing is running."
+  if [[ ! -f "$DEPLOY_DB" ]]; then
+    _deploy_task_store_unknown "$phase" "the task store file is not at $DEPLOY_DB" \
+      "If this is a first install (no task store yet), pass --force."
+    return
+  fi
+  if ! running=$(_deploy_task_count running); then
+    _deploy_task_store_unknown "$phase" "$unread" "$retry"
+    return
+  fi
+  queued=$(_deploy_task_count queued) || queued=""
+  if [[ -n "$queued" ]]; then qnote=" (queued=$queued)"; fi
   if [[ "$running" -gt 0 ]] && [[ "${DRAIN_SECS:-0}" -gt 0 ]]; then
     _deploy_say "$running task(s) running — draining for up to ${DRAIN_SECS}s..."
     t0=$SECONDS
     while :; do
       sleep "$DEPLOY_POLL_SECS"
-      running=$(_deploy_task_count running)
+      if ! running=$(_deploy_task_count running); then
+        _deploy_task_store_unknown "$phase" "$unread" "$retry"
+        return
+      fi
       [[ "$running" -eq 0 ]] && break
       d=$((SECONDS - t0))
       (( d >= DRAIN_SECS )) && break
@@ -203,7 +243,7 @@ deploy_task_guard() {
     done
   fi
   if [[ "$running" -gt 0 ]] && [[ "${FORCE:-no}" != "yes" ]]; then
-    _deploy_say "BLOCKED — $running task(s) currently running (queued=$queued):"
+    _deploy_say "BLOCKED — $running task(s) currently running${qnote}:"
     "$SQLITE3" -readonly -separator '  ' "$DEPLOY_DB" \
       "SELECT task_id, agent_type, substr(title,1,60) FROM tasks WHERE status='running' ORDER BY started_at LIMIT 10;" \
       2>/dev/null | sed 's/^/  /'
@@ -217,7 +257,7 @@ deploy_task_guard() {
   fi
   if [[ "$running" -gt 0 ]]; then
     _deploy_say "WARN: $running task(s) still running, --force given — restart will kill them."
-  elif [[ "$queued" -gt 0 ]]; then
+  elif [[ -n "$queued" ]] && [[ "$queued" -gt 0 ]]; then
     _deploy_say "note: $queued queued task(s) will be re-failed by boot-time reconciler."
   fi
   return 0
@@ -465,7 +505,7 @@ deploy_wait_old_exit() {
 
 # After the old PID is gone. Returns 0 = OK, 1 = FAILED, 3 = up with warnings.
 deploy_post_restart_check() {
-  local t0 pid active nr_start nr_end failed=0 warned=0 tools counts fatal errors
+  local t0 pid active nr_start nr_end failed=0 warned=0 tools journal counts fatal errors
   local want line name ok got_any boot_pid="$DEPLOY_NEW_PID"
   # (1)+(2) one PID, unit active, no automatic restart for the whole window.
   # Polls at least once, whatever the window length.
@@ -555,20 +595,25 @@ deploy_post_restart_check() {
     _deploy_say "Tools: ${tools} (previous boot: ${DEPLOY_PREV_TOOLS:-unknown})."
   fi
 
-  # (5) fatal / error lines since the restart. Counts only.
-  counts=$("$JOURNALCTL" "_SYSTEMD_UNIT=${DEPLOY_SERVICE}.service" "_PID=${boot_pid}" --since "$DEPLOY_SINCE" -o cat --no-pager 2>/dev/null \
-    | deploy_count_log_levels)
-  fatal=${counts% *}; errors=${counts#* }
-  if [[ "$fatal" -gt 0 ]]; then
-    _deploy_say "FAILED — ${fatal} fatal/uncaught line(s) in the journal since the restart."
+  # (5) fatal / error lines since the restart. Counts only. A journal that
+  # cannot be read is FAILED: an unread journal is never "no lines".
+  if journal=$("$JOURNALCTL" "_SYSTEMD_UNIT=${DEPLOY_SERVICE}.service" "_PID=${boot_pid}" --since "$DEPLOY_SINCE" -o cat --no-pager 2>/dev/null); then
+    counts=$(deploy_count_log_levels <<<"$journal")
+    fatal=${counts% *}; errors=${counts#* }
+    if [[ "$fatal" -gt 0 ]]; then
+      _deploy_say "FAILED — ${fatal} fatal/uncaught line(s) in the journal since the restart."
+      failed=1
+    fi
+    if [[ "$errors" -gt 0 ]]; then
+      _deploy_say "FAILED — ${errors} error-level line(s) in the journal since the restart."
+      failed=1
+    fi
+    if [[ "$failed" -eq 0 && "$warned" -eq 0 ]]; then
+      _deploy_say "No fatal or error-level lines since the restart."
+    fi
+  else
+    _deploy_say "FAILED — the journal of the new process could not be read, so the check cannot tell whether it logged errors."
     failed=1
-  fi
-  if [[ "$errors" -gt 0 ]]; then
-    _deploy_say "WARNING — ${errors} error-level line(s) in the journal since the restart."
-    warned=1
-  fi
-  if [[ "$failed" -eq 0 && "$warned" -eq 0 ]]; then
-    _deploy_say "No fatal or error-level lines since the restart."
   fi
 
   if [[ "$failed" -ne 0 || "$warned" -ne 0 ]]; then

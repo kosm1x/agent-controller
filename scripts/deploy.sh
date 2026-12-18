@@ -4,7 +4,7 @@
 # when the new process does not stay up. The decisions and their reasons live
 # in scripts/lib/deploy-checks.sh (deploy_run is the ordered sequence).
 # Usage: ./scripts/deploy.sh [--force] [--drain <seconds>] [--allow-dirty]
-#   --force         restart even while tasks are running (they are killed)
+#   --force         restart even while tasks are running (they are killed) or unknown
 #   --drain <secs>  wait up to <secs> for running tasks to finish (default 0 = no wait)
 #   --allow-dirty   deploy uncommitted code changes (recorded in the provenance line)
 # Env: MC_SKIP_MIGRATION_GATE=1 skips the fresh-boot schema gate (known-safe
