@@ -87,6 +87,38 @@ async function minCpuMs<T>(fn: () => T): Promise<{ ms: number; result: T }> {
   return { ms, result };
 }
 
+// Scaling pins compare process CPU time on a full-size input with a half-size one. The two are sampled
+// alternately (half, full, half, full …, yielding to the event loop before each sample) so a burst of load
+// lands on both sides rather than on one block of samples. After 3 pairs the ratio of the two minimums is
+// returned if it is already below `limit`; otherwise sampling goes on, up to 9 pairs, and the ratio of the
+// minimums of all samples is returned. Noise mostly adds CPU time, so each minimum falls towards the
+// uncontended cost (not an exact truth: the cleanup of one sample can be paid in the next). A 2026-12-18
+// full-suite run failed at 3.75 with the full samples all taken after the half ones; a burst of load on the
+// full block is the likely cause.
+async function scalingRatio(
+  half: () => unknown,
+  full: () => unknown,
+  limit: number,
+): Promise<{ ratio: number; halfMs: number; fullMs: number; pairs: number }> {
+  const sample = async (fn: () => unknown): Promise<number> => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const c0 = process.cpuUsage();
+    fn();
+    const d = process.cpuUsage(c0);
+    return (d.user + d.system) / 1000;
+  };
+  let halfMs = Infinity;
+  let fullMs = Infinity;
+  let pairs = 0;
+  while (pairs < 9) {
+    halfMs = Math.min(halfMs, await sample(half));
+    fullMs = Math.min(fullMs, await sample(full));
+    pairs++;
+    if (pairs >= 3 && fullMs / halfMs < limit) break;
+  }
+  return { ratio: fullMs / halfMs, halfMs, fullMs, pairs };
+}
+
 // Speed normalisation: a bound tuned on the VPS sits at the linear edge on a runner ~3x slower.
 // refCpuMs is the min-of-3 CPU cost of a fixed pure-JS scan (4 passes over a 2.1 MB string counting
 // spaces), measured once at module load; bounds scale by how much slower this box runs it than the
@@ -114,6 +146,83 @@ function boundFor(base: number, ref: number): number {
 const refCpuMs = refScanCpuMs();
 const linearBound = (base: number): number => boundFor(base, refCpuMs);
 console.log(`[4ap] refCpuMs=${refCpuMs.toFixed(1)} speedFactor=${boundFor(1, refCpuMs).toFixed(2)}`);
+
+describe("scalingRatio — the alternating half/full sampler the scaling pins use", () => {
+  // A fixed CPU-bound loop of `units` x 2 million steps: 4 units take ~45 ms under vitest on the VPS, and
+  // the five tests below took 4.8 s together on 2026-12-18.
+  let sink = 0;
+  const burn = (units: number): void => {
+    let x = units;
+    for (let k = 0, n = 2_000_000 * units; k < n; k++) x = (x * 31 + k) | 0;
+    sink ^= x;
+  };
+
+  it("a linear workload (twice the work) measures below 3", async () => {
+    const s = await scalingRatio(() => burn(4), () => burn(8), 3);
+    expect(s.ratio, `${s.fullMs.toFixed(1)} / ${s.halfMs.toFixed(1)} ms, ${s.pairs} pairs`).toBeLessThan(3);
+    expect(s.ratio).toBeGreaterThan(1.5);
+  });
+
+  it("a quadratic workload (four times the work) is not below 3 even after the maximum of 9 pairs", async () => {
+    const s = await scalingRatio(() => burn(4), () => burn(16), 3);
+    expect(s.ratio, `${s.fullMs.toFixed(1)} / ${s.halfMs.toFixed(1)} ms, ${s.pairs} pairs`).toBeGreaterThanOrEqual(3);
+    expect(s.pairs).toBe(9);
+  });
+
+  it("takes the cheapest sample of each side: one slow half sample does not hide a quadratic", async () => {
+    // The first half sample burns 3x the later ones (as a cold or disturbed run would).
+    let halfCalls = 0;
+    const s = await scalingRatio(() => burn(++halfCalls === 1 ? 12 : 4), () => burn(16), 3);
+    expect(s.ratio, `${s.fullMs.toFixed(1)} / ${s.halfMs.toFixed(1)} ms, ${s.pairs} pairs`).toBeGreaterThanOrEqual(3);
+    expect(s.pairs).toBe(9);
+    expect(halfCalls).toBe(9);
+  });
+
+  it("takes the cheapest sample of each side: one slow full sample does not fail a linear input", async () => {
+    // The first full sample burns 3x the later ones (as a cold or disturbed run would).
+    let fullCalls = 0;
+    const s = await scalingRatio(() => burn(4), () => burn(++fullCalls === 1 ? 24 : 8), 3);
+    expect(s.ratio, `${s.fullMs.toFixed(1)} / ${s.halfMs.toFixed(1)} ms, ${s.pairs} pairs`).toBeLessThan(3);
+    expect(s.ratio).toBeGreaterThan(1.5);
+    expect(fullCalls).toBeGreaterThanOrEqual(3);
+  });
+
+  it("samples the two inputs alternately, half first", async () => {
+    const order: string[] = [];
+    const s = await scalingRatio(
+      () => {
+        order.push("half");
+        burn(1);
+      },
+      () => {
+        order.push("full");
+        burn(1);
+      },
+      3,
+    );
+    expect(order).toEqual(Array.from({ length: s.pairs }, () => ["half", "full"]).flat());
+    expect(s.pairs).toBeGreaterThanOrEqual(3);
+  });
+
+  it("stops after 3 pairs when the ratio is already below the limit", async () => {
+    let halfCalls = 0;
+    let fullCalls = 0;
+    const s = await scalingRatio(
+      () => {
+        halfCalls++;
+        burn(2);
+      },
+      () => {
+        fullCalls++;
+        burn(2);
+      },
+      3,
+    );
+    expect(s.ratio, `${s.fullMs.toFixed(1)} / ${s.halfMs.toFixed(1)} ms`).toBeLessThan(3);
+    expect([s.pairs, halfCalls, fullCalls]).toEqual([3, 3, 3]);
+    expect(sink).not.toBeNaN();
+  });
+});
 
 describe("minCpuMs — the timing helper the linear-time pins use (queue 4ap)", () => {
   it("calls fn exactly 3 times", async () => {
@@ -1273,6 +1382,10 @@ B`;
       // 12.7 s, ratio 3.82 (CPU, minimum of 5). No absolute bound is both CI-safe and tight: 1500 ms
       // flaked at 2174 ms on a shared GitHub runner, while that quadratic passed a 15 000 ms bound
       // here and would run ~8 s on a 2x faster box. A runner slow by a constant factor keeps the ratio.
+      // 2026-12-18: a full-suite commit run failed at `cat` 16383 lines 950 ms / 8192 lines 253 ms (3.75) with
+      // no code change: the 3 half runs, then the 3 full runs, most likely let one burst of load sit on the full
+      // block only.
+      // Now scalingRatio samples half and full alternately: 3 pairs, up to 9 while min(full)/min(half) is not below 3.
       // The 20 s of CPU per input is a sanity bound (testTimeout is 30 s per test, raised for this one).
       const time = async (input: string): Promise<number> => {
         const { ms } = await minCpuMs(() => validateShellCommand(input));
@@ -1280,10 +1393,13 @@ B`;
         return ms;
       };
       for (const line of ["sh <<a\n", "cat <<a\n"]) {
-        const half = await time(line.repeat(8192));
-        const full = await time(line.repeat(16383));
-        const ratio = full / half;
-        expect(ratio, `${line.trim()}: 16383 lines ${full.toFixed(0)} ms / 8192 lines ${half.toFixed(0)} ms`).toBeLessThan(3);
+        const halfInput = line.repeat(8192);
+        const fullInput = line.repeat(16383);
+        const s = await scalingRatio(() => validateShellCommand(halfInput), () => validateShellCommand(fullInput), 3);
+        for (const [input, ms] of [[halfInput, s.halfMs], [fullInput, s.fullMs]] as const) {
+          expect(ms, `${JSON.stringify(input.slice(0, 8))}… ${input.length} chars`).toBeLessThan(20_000);
+        }
+        expect(s.ratio, `${line.trim()}: 16383 lines ${s.fullMs.toFixed(0)} ms / 8192 lines ${s.halfMs.toFixed(0)} ms, ${s.pairs} pairs`).toBeLessThan(3);
       }
       await time(`sh -c ${"\"'".repeat(30_000)}`); // ~20 ms: too fast for a stable ratio, the sanity bound only
       expect(validateShellCommand("cat <<a\n".repeat(16383)).reason).toMatch(/nested 5 deep \(a heredoc body or a quoted string\) is not judged/);
@@ -1310,21 +1426,19 @@ B`;
 
     it("stays near-linear on a chain of relative `cd`s (the tracked cwd stops at 4096 bytes)", async () => {
       // Each `cd b` lengthens the tracked cwd and every later target carries it. Past 4096 bytes the cwd is
-      // unknowable, so no target is longer. CPU time, minimum of 3, ratio as in the heredoc test above.
-      const time = async (n: number): Promise<number> =>
-        (await minCpuMs(() => validateShellCommand("cd b;echo>c;".repeat(n), { cwd: "/tmp" }))).ms;
-      const half = await time(5000);
-      const full = await time(10000);
-      expect(full / half, `10000: ${full.toFixed(0)} ms / 5000: ${half.toFixed(0)} ms`).toBeLessThan(3);
+      // unknowable, so no target is longer. CPU time, half and full sampled alternately (scalingRatio), ratio as
+      // in the heredoc test above.
+      const run = (n: number) => () => validateShellCommand("cd b;echo>c;".repeat(n), { cwd: "/tmp" });
+      const s = await scalingRatio(run(5000), run(10000), 3);
+      expect(s.ratio, `10000: ${s.fullMs.toFixed(0)} ms / 5000: ${s.halfMs.toFixed(0)} ms, ${s.pairs} pairs`).toBeLessThan(3);
     }, 120_000);
 
     it("stays linear on many relative targets under a deep cwd (a byte budget on their joined paths)", async () => {
       // Every relative target is walked in full, so their joined length is capped per command.
       const cmd = (n: number): string => `cd /tmp/zzq-none${"/d".repeat(2040)} && :` + ">a".repeat(n);
-      const time = async (n: number): Promise<number> => (await minCpuMs(() => validateShellCommand(cmd(n), { cwd: "/tmp" }))).ms;
-      const half = await time(30_000);
-      const full = await time(60_000);
-      expect(full / half, `60000: ${full.toFixed(0)} ms / 30000: ${half.toFixed(0)} ms`).toBeLessThan(3);
+      const run = (n: number) => () => validateShellCommand(cmd(n), { cwd: "/tmp" });
+      const s = await scalingRatio(run(30_000), run(60_000), 3);
+      expect(s.ratio, `60000: ${s.fullMs.toFixed(0)} ms / 30000: ${s.halfMs.toFixed(0)} ms, ${s.pairs} pairs`).toBeLessThan(3);
     }, 120_000);
   });
 
