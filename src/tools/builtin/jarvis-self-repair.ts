@@ -269,7 +269,7 @@ Files on the protected list are changed only by the operator.`,
 
     // 4. Scope limit reminder
     lines.push(
-      `\n**Modifiable files:** ${ALLOWED_PATHS.join(", ")}. ${SELF_IMPROVEMENT_PROTECTED_CLAUSE}`,
+      `\n**Keep repairs to files in:** ${ALLOWED_PATHS.join(", ")}. ${SELF_IMPROVEMENT_PROTECTED_CLAUSE}`,
       `**Current branch:** ${(await currentBranch(MC_DIR)) ?? "HEAD"}`,
       `**Next step:** Use code_search to find the relevant code, then jarvis_dev to create a fix branch.`,
     );

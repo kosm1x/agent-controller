@@ -590,7 +590,7 @@ describe("jarvis_diagnose — async children, same output", () => {
     execFile.mock.calls.filter((c) => c[0] === "journalctl");
   const tick = () => new Promise<void>((r) => setImmediate(r));
   const STATIC_TAIL = [
-    "\n**Modifiable files:** src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/. Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.",
+    "\n**Keep repairs to files in:** src/tools/, src/intel/, src/messaging/scope.ts, src/messaging/prompt-sections.ts, src/video/. Files on the protected list inside these paths are refused by the write tools; to change one, ask the operator.",
   ];
 
   it("reports error logs, guard triggers and the branch; child args and the options other than env unchanged", async () => {
@@ -687,7 +687,8 @@ describe("jarvis_diagnose — async children, same output", () => {
         { killed: true, code: null, signal: "SIGTERM", stdout: "", stderr: "" },
       );
     });
-    expect(await jarvisDiagnoseTool.execute({})).toBe(
+    const out = await jarvisDiagnoseTool.execute({});
+    expect(out).toBe(
       [
         "🔍 **Diagnosis** (last 1h)",
         "\n**Error logs:** Could not read journalctl",
@@ -697,6 +698,7 @@ describe("jarvis_diagnose — async children, same output", () => {
         "**Next step:** Use code_search to find the relevant code, then jarvis_dev to create a fix branch.",
       ].join("\n"),
     );
+    expect(out).not.toContain("Modifiable files");
   });
 
   it("closes stdin on every child it spawns", async () => {
