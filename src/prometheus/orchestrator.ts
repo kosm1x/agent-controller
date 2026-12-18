@@ -44,7 +44,9 @@ const log = createLogger("orchestrator");
 // ---------------------------------------------------------------------------
 
 /**
- * Run the full Plan-Execute-Reflect loop for a task.
+ * Run the full Plan-Execute-Reflect loop for a task. A throw out of the loop
+ * carries the spend counted up to it (`PlanningSpend`), so the runner that
+ * catches it books the paid replies its result would have reported.
  */
 export async function orchestrate(
   taskId: string,
@@ -52,6 +54,32 @@ export async function orchestrate(
   config?: Partial<OrchestratorConfig>,
   toolNames?: string[],
   snapshot?: PrometheusSnapshot,
+): Promise<OrchestratorResult> {
+  const totals: { read?: () => TokenUsage } = {};
+  try {
+    return await runOrchestration(
+      taskId,
+      taskDescription,
+      config,
+      toolNames,
+      snapshot,
+      (read) => {
+        totals.read = read;
+      },
+    );
+  } catch (err) {
+    throw withCountedSpend(err, totals.read?.());
+  }
+}
+
+/** The loop of `orchestrate`; `countSpend` registers the reader of its running totals. */
+async function runOrchestration(
+  taskId: string,
+  taskDescription: string,
+  config: Partial<OrchestratorConfig> | undefined,
+  toolNames: string[] | undefined,
+  snapshot: PrometheusSnapshot | undefined,
+  countSpend: (read: () => TokenUsage) => void,
 ): Promise<OrchestratorResult> {
   const cfg = defaultConfig(config);
   const trace = createTrace();
@@ -82,6 +110,15 @@ export async function orchestrate(
   // runners write real cost into cost_ledger instead of $0 (the
   // calculateCost() fallback returns $0 for Claude models).
   let totalActualCostUsd: number | undefined;
+  // Read live when a throw leaves `orchestrate` (resumed totals included).
+  countSpend(() => ({
+    promptTokens: totalPromptTokens,
+    completionTokens: totalCompletionTokens,
+    cacheReadTokens: totalCacheReadTokens,
+    cacheCreationTokens: totalCacheCreationTokens,
+    actualModel: totalActualModel,
+    actualCostUsd: totalActualCostUsd,
+  }));
   // Autoreason Phase 1: k=2 stability rule for soft replan signals.
   // Counter increments on each consecutive soft vote from checkReplan; the
   // replan only fires when the counter reaches 2. Any iteration with no
@@ -732,6 +769,43 @@ function sumSpend(a: TokenUsage | undefined, b: TokenUsage): TokenUsage {
     ...(cacheCreation !== undefined && { cacheCreationTokens: cacheCreation }),
     ...(model !== undefined && { actualModel: model }),
     ...(cost !== undefined && { actualCostUsd: cost }),
+  };
+}
+
+/**
+ * `err` with the running totals attached as its `planningUsage`, for the
+ * runner's catch to book. A spend the error already carries is not in the
+ * totals (the planning failure holds its attempts apart; the replan catch
+ * books its spend and does not rethrow), so the two are summed. Zero totals
+ * add nothing; with nothing to carry the error stays as it is. A non-object
+ * throw cannot carry a field and is returned unchanged; `Reflect.set` on a
+ * frozen error fails without throwing, so the original failure always goes on.
+ */
+function withCountedSpend(
+  err: unknown,
+  totals: TokenUsage | undefined,
+): unknown {
+  if (typeof err !== "object" || err === null) return err;
+  const counted = totals && spendCounted(totals);
+  const carried = (err as Partial<PlanningSpend>).planningUsage;
+  const spend = carried ? sumSpend(counted, carried) : counted;
+  if (spend) Reflect.set(err, "planningUsage", spend);
+  return err;
+}
+
+/** The running totals in the result's `tokenUsage` shape; `undefined` when nothing was counted. */
+function spendCounted(t: TokenUsage): TokenUsage | undefined {
+  const cacheRead = t.cacheReadTokens ?? 0;
+  const cacheCreation = t.cacheCreationTokens ?? 0;
+  const tokens = t.promptTokens + t.completionTokens + cacheRead + cacheCreation;
+  if (tokens === 0 && t.actualCostUsd === undefined) return undefined;
+  return {
+    promptTokens: t.promptTokens,
+    completionTokens: t.completionTokens,
+    ...(cacheRead > 0 && { cacheReadTokens: cacheRead }),
+    ...(cacheCreation > 0 && { cacheCreationTokens: cacheCreation }),
+    ...(t.actualModel !== undefined && { actualModel: t.actualModel }),
+    ...(t.actualCostUsd !== undefined && { actualCostUsd: t.actualCostUsd }),
   };
 }
 

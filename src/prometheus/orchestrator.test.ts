@@ -1352,3 +1352,202 @@ describe("orchestrate books a paid planning reply that did not parse, once", () 
     expect(result.tokenUsage.actualCostUsd).toBeCloseTo(0.4, 10);
   });
 });
+
+describe("a throw out of orchestrate carries every paid reply counted so far, once", () => {
+  type Carrier = Error & { planningUsage?: Record<string, unknown> };
+  const planSpend = {
+    promptTokens: 1000,
+    completionTokens: 100,
+    cacheReadTokens: 10,
+    actualModel: "model-zz-p",
+    actualCostUsd: 0.5,
+  };
+  const goalSpend = {
+    promptTokens: 20000,
+    completionTokens: 2000,
+    cacheCreationTokens: 7,
+    actualModel: "model-zz-g",
+    actualCostUsd: 0.25,
+  };
+
+  async function thrownBy(run: Promise<unknown>): Promise<unknown> {
+    try {
+      await run;
+    } catch (err) {
+      return err;
+    }
+    throw new Error("expected orchestrate to throw");
+  }
+
+  /** g-1 completed, g-2 pending; the pass spent `goalSpend` and voted a soft replan, deferred (work remains). */
+  function planThenOnePass(): void {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal 1", status: GoalStatus.COMPLETED });
+    graph.addGoal({ id: "g-2", description: "Goal 2", status: GoalStatus.PENDING });
+    mockPlan.mockResolvedValueOnce({ graph, usage: planSpend });
+    const exec = makeExecResult();
+    exec.summary = { ...exec.summary, completed: 1, pending: 1 };
+    exec.totalToolCalls = 4;
+    exec.totalToolFailures = 3;
+    exec.tokenUsage = goalSpend;
+    mockExecuteGraph.mockResolvedValueOnce(exec);
+  }
+
+  it("plan P, one executed pass G, then an undressed throw in the loop: the error carries exactly P+G and its own text", async () => {
+    planThenOnePass();
+    mockExecuteGraph.mockRejectedValueOnce(new Error("executor exploded zz"));
+
+    const caught = (await thrownBy(orchestrate("task-zz-7", "Throw task"))) as Carrier;
+
+    expect(mockExecuteGraph).toHaveBeenCalledTimes(2);
+    expect(mockReflect).not.toHaveBeenCalled();
+    expect(caught.message).toBe("executor exploded zz");
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 21000,
+      completionTokens: 2100,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 7,
+      actualModel: "model-zz-g",
+      actualCostUsd: 0.75,
+    });
+  });
+
+  it("a replan that throws with its own spend R, then an undressed throw: the error carries exactly P+G+R", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal 1", status: GoalStatus.COMPLETED });
+    graph.addGoal({ id: "g-2", description: "Goal 2", status: GoalStatus.FAILED });
+    mockPlan.mockResolvedValueOnce({ graph, usage: planSpend });
+    const exec = makeExecResult();
+    exec.goalResults["g-2"] = {
+      goalId: "g-2",
+      ok: false,
+      error: "Goal g-2 timed out after 120000ms",
+      durationMs: 1,
+      toolCalls: 0,
+      toolNames: [],
+      toolFailures: 0,
+      tokenUsage: { promptTokens: 0, completionTokens: 0 },
+    };
+    exec.summary = { ...exec.summary, completed: 1, failed: 1 };
+    exec.tokenUsage = goalSpend;
+    mockExecuteGraph.mockResolvedValueOnce(exec);
+    mockReplan.mockRejectedValueOnce(
+      Object.assign(new Error("Replan: LLM returned unparseable JSON"), {
+        planningUsage: {
+          promptTokens: 300000,
+          completionTokens: 30000,
+          cacheReadTokens: 50,
+          actualCostUsd: 0.125,
+        },
+      }),
+    );
+    mockReflect.mockRejectedValueOnce(new Error("reflector exploded zz"));
+
+    const caught = (await thrownBy(orchestrate("task-zz-8", "Replan throw task"))) as Carrier;
+
+    expect(mockReplan).toHaveBeenCalledTimes(1);
+    expect(caught.message).toBe("reflector exploded zz");
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 321000,
+      completionTokens: 32100,
+      cacheReadTokens: 60,
+      cacheCreationTokens: 7,
+      actualModel: "model-zz-g",
+      actualCostUsd: 0.875,
+    });
+  });
+
+  it("a non-object throw (a string, null) reaches the caller as it was thrown", async () => {
+    planThenOnePass();
+    mockExecuteGraph.mockRejectedValueOnce("zz plain string failure");
+    expect(await thrownBy(orchestrate("task-zz-9", "String throw"))).toBe(
+      "zz plain string failure",
+    );
+
+    planThenOnePass();
+    mockExecuteGraph.mockRejectedValueOnce(null);
+    expect(await thrownBy(orchestrate("task-zz-10", "Null throw"))).toBeNull();
+  });
+
+  // No current path throws a carried spend once the totals are non-zero (the
+  // planning failure comes before any counting, a resumed run does not plan,
+  // the replan catch does not rethrow): this pins the sum for an error from
+  // the loop that relays one.
+  it("an error carrying its own spend C after P+G were counted: the error carries exactly P+G+C on every field", async () => {
+    planThenOnePass();
+    mockExecuteGraph.mockRejectedValueOnce(
+      Object.assign(new Error("relayed zz"), {
+        planningUsage: {
+          promptTokens: 400000,
+          completionTokens: 40000,
+          cacheReadTokens: 300,
+          cacheCreationTokens: 9,
+          actualModel: "model-zz-c",
+          actualCostUsd: 0.0625,
+        },
+      }),
+    );
+
+    const caught = (await thrownBy(orchestrate("task-zz-11", "Carried throw"))) as Carrier;
+
+    expect(caught.message).toBe("relayed zz");
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 421000,
+      completionTokens: 42100,
+      cacheReadTokens: 310,
+      cacheCreationTokens: 16,
+      actualModel: "model-zz-c",
+      actualCostUsd: 0.8125,
+    });
+  });
+
+  it("a counted cost with zero tokens is still carried", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal 1", status: GoalStatus.PENDING });
+    mockPlan.mockResolvedValueOnce({
+      graph,
+      usage: { promptTokens: 0, completionTokens: 0, actualCostUsd: 0.03125 },
+    });
+    mockExecuteGraph.mockRejectedValueOnce(new Error("executor exploded zz"));
+
+    const caught = (await thrownBy(orchestrate("task-zz-12", "Cost only"))) as Carrier;
+
+    expect(caught.message).toBe("executor exploded zz");
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 0,
+      completionTokens: 0,
+      actualCostUsd: 0.03125,
+    });
+  });
+
+  it("a frozen error reaches the caller as the same object, unchanged", async () => {
+    planThenOnePass();
+    const frozen = Object.freeze(new Error("frozen zz"));
+    mockExecuteGraph.mockRejectedValueOnce(frozen);
+
+    const caught = await thrownBy(orchestrate("task-zz-13", "Frozen throw"));
+
+    expect(caught).toBe(frozen);
+    expect(Object.isFrozen(caught)).toBe(true);
+    expect(frozen.message).toBe("frozen zz");
+    expect("planningUsage" in frozen).toBe(false);
+  });
+
+  it("a throw before the reader is registered (reading the config) reaches the caller unchanged, with no spend field", async () => {
+    const boom = new Error("config read zz");
+    const config = {
+      get maxIterations(): number {
+        throw boom;
+      },
+    };
+
+    const caught = await thrownBy(
+      orchestrate("task-zz-14", "Early throw", config),
+    );
+
+    expect(caught).toBe(boom);
+    expect(boom.message).toBe("config read zz");
+    expect("planningUsage" in boom).toBe(false);
+    expect(mockPlan).not.toHaveBeenCalled();
+  });
+});

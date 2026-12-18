@@ -436,6 +436,44 @@ describe("heavyRunner", () => {
     expect("tokenUsage" in result).toBe(false);
   });
 
+  it("a throw after planning that carries the counted spend (plan + executed goals) books exactly that, with the original text", async () => {
+    const counted = {
+      promptTokens: 21000,
+      completionTokens: 2100,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 7,
+      actualModel: "model-zz-g",
+      actualCostUsd: 0.75,
+    };
+    mockOrchestrate.mockRejectedValueOnce(
+      Object.assign(new Error("executor exploded zz"), {
+        planningUsage: counted,
+      }),
+    );
+    const result = await heavyRunner.execute({
+      taskId: "task-zz-loop",
+      runId: "run-zz-loop",
+      title: "Loop throws",
+      description: "Throws after a pass",
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("executor exploded zz");
+    expect(result.tokenUsage).toEqual(counted);
+  });
+
+  it("a non-object throw keeps its text and books nothing", async () => {
+    mockOrchestrate.mockRejectedValueOnce("zz plain string failure");
+    const result = await heavyRunner.execute({
+      taskId: "task-zz-str",
+      runId: "run-zz-str",
+      title: "String throw",
+      description: "Throws a string",
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("zz plain string failure");
+    expect("tokenUsage" in result).toBe(false);
+  });
+
   describe("failure paths return the tools the run already called (2026-09-29)", () => {
     // The dispatcher runs every runner inside a run-tool context; the
     // registry records each call there. Simulated with recordRunTool.

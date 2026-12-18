@@ -178,7 +178,7 @@ async function executeInProcess(input: RunnerInput): Promise<RunnerOutput> {
       trace: result.trace,
     };
   } catch (err) {
-    // A planning failure carries the spend of its paid planner replies.
+    // A throw out of orchestrate() carries the spend counted up to it.
     const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
     return {
       success: false,
