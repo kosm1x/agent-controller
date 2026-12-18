@@ -10,6 +10,9 @@
 import { HindsightClient } from "../memory/hindsight-client.js";
 import type { MentalModelCreateRequest } from "../memory/hindsight-client.js";
 import { errMsg } from "../lib/err-msg.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("mental-models");
 
 /** The 4 mental models that power adaptive intelligence. */
 const MODELS: Array<MentalModelCreateRequest & { bank: string }> = [
@@ -93,7 +96,7 @@ export async function seedMentalModels(
   for (const { bank, ...model } of MODELS) {
     try {
       await client.createMentalModel(bank, model);
-      console.log(
+      log.info(
         `[intelligence] Mental model "${model.id}" seeded in ${bank}`,
       );
     } catch (err) {
@@ -104,7 +107,7 @@ export async function seedMentalModels(
         msg.includes("422") ||
         msg.includes("already")
       ) {
-        console.log(`[intelligence] Mental model "${model.id}" already exists`);
+        log.info(`[intelligence] Mental model "${model.id}" already exists`);
       } else {
         console.warn(
           `[intelligence] Mental model "${model.id}" seed failed: ${msg}`,

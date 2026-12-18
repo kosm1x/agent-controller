@@ -25,6 +25,9 @@ import {
 } from "./store.js";
 import { errMsg } from "../lib/err-msg.js";
 import { toIsoUtc } from "../lib/timezone.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("manager");
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -194,7 +197,7 @@ export class ReactionManager {
       this.checkStuckTasks();
     }, STUCK_CHECK_INTERVAL_MS);
 
-    console.log("[mc] Reaction engine started");
+    log.info("[mc] Reaction engine started");
   }
 
   /** Stop the reaction engine. */
@@ -283,7 +286,7 @@ export class ReactionManager {
     // Evaluate rules
     const match = evaluateRules(DEFAULT_RULES, ctx);
     if (!match) {
-      console.log(
+      log.info(
         `[reactions] Task ${taskId}: no rule matched (attempts=${ctx.previousAttempts})`,
       );
       return;

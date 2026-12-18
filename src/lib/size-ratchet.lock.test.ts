@@ -64,7 +64,7 @@ const CEILING: Counts = {
   functionsOver100: 212,
   functionsOver200: 47,
   functionsOver500: 6,
-  consoleCalls: 954,
+  consoleCalls: 898,
   envReadsOutsideConfig: 202,
   unreferencedTypeExports: 13,
 };

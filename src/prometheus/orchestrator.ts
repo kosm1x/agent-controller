@@ -33,6 +33,9 @@ import {
   syncGradeSpecs,
   withdrawGradeSpecsForGoals,
 } from "../lib/v8-4/grade-specs.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("orchestrator");
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -59,7 +62,7 @@ export async function orchestrate(
   // [ENVIRONMENT] note appended to coding prompts doesn't skew it). Kill switch:
   // PROMETHEUS_ECONOMY_MODEL=false forces Opus everywhere (pre-tiering behavior).
   const useOpus = resolveUseOpus(taskDescription);
-  console.log(
+  log.info(
     `[orchestrator] Task ${taskId}: model tier = ${useOpus ? "Opus (complex)" : "Sonnet (simple)"}`,
   );
 
@@ -132,7 +135,7 @@ export async function orchestrate(
       taskId: snapshot.taskId,
       priorGoals: Object.keys(snapshot.goalResults).length,
     });
-    console.log(
+    log.info(
       `[orchestrator] Task ${taskId}: resumed from snapshot (${Object.keys(snapshot.goalResults).length} prior results, budget ${budget.remaining} remaining)`,
     );
     emitProgress(taskId, Phase.EXECUTE, 30, "Resuming from snapshot");
@@ -187,7 +190,7 @@ export async function orchestrate(
       goalCount: graph.size,
     });
     emitProgress(taskId, Phase.PLAN, 25, `Planned ${graph.size} goals`);
-    console.log(`[orchestrator] Task ${taskId}: planned ${graph.size} goals`);
+    log.info(`[orchestrator] Task ${taskId}: planned ${graph.size} goals`);
 
     // V8.4: runnable completion criteria the planner emitted become the
     // task's ledger (source "plan") BEFORE execution starts; the dispatcher's
@@ -198,7 +201,7 @@ export async function orchestrate(
         .flatMap((g) => gateSpecsFromGoal(g.id, g.metadata));
       if (planGates.length > 0) {
         const n = declareGates(taskId, planGates, "plan");
-        console.log(
+        log.info(
           `[orchestrator] Task ${taskId}: declared ${n} plan gate(s) in the ledger`,
         );
       }
@@ -233,7 +236,7 @@ export async function orchestrate(
       taskDescription,
     );
     if (r.registered > 0) {
-      console.log(
+      log.info(
         `[orchestrator] Task ${taskId}: ${r.registered} grade spec(s) registered`,
       );
     }
@@ -420,7 +423,7 @@ export async function orchestrate(
           { reason: `goal removed or rewritten by replan ${replanCount}` },
         );
         if (gs.registered > 0 || gs.withdrawn > 0) {
-          console.log(
+          log.info(
             `[orchestrator] Task ${taskId}: replan ${replanCount} grade specs +${gs.registered} / -${gs.withdrawn}`,
           );
         }
@@ -475,7 +478,7 @@ export async function orchestrate(
         `goal unfinished — orchestrator ${exitReason}`,
       );
       if (n > 0) {
-        console.log(
+        log.info(
           `[orchestrator] Task ${taskId}: abandoned ${n} plan gate(s) of unfinished goals (${exitReason})`,
         );
       }
@@ -493,7 +496,7 @@ export async function orchestrate(
       `goal unfinished — orchestrator ${exitReason}`,
     );
     if (gw > 0) {
-      console.log(
+      log.info(
         `[orchestrator] Task ${taskId}: withdrew ${gw} grade spec(s) of unfinished goals (${exitReason})`,
       );
     }
@@ -622,7 +625,7 @@ export async function orchestrate(
       (exitReason !== undefined &&
         finalSummary.completed * 2 >= finalSummary.total));
 
-  console.log(
+  log.info(
     `[orchestrator] Task ${taskId}: complete — success=${reflection.success} score=${reflection.score.toFixed(2)} tokens=${totalPromptTokens + totalCompletionTokens} iterations=${budget.consumed}` +
       (exitReason
         ? ` (${exitReason}: ${unfinishedGoals.join(", ")} unfinished)`

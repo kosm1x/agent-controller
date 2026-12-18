@@ -20,6 +20,9 @@ import { executeGraph } from "./executor.js";
 import { reflect } from "./reflector.js";
 import { resolveUseOpus } from "./model-tier.js";
 import { loadResumableRun } from "./resume-loader.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("resume");
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -61,7 +64,7 @@ export async function resumeFromGoal(
   const resetIds = resetFromGoal(graph, goalId);
   const resetSet = new Set(resetIds);
 
-  console.log(
+  log.info(
     `[resume] Task ${taskId}: re-executing from ${goalId}, reset ${resetIds.length} goals: ${resetIds.join(", ")}`,
   );
 

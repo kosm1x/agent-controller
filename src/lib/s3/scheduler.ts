@@ -30,6 +30,9 @@ import { seedSignalsIdempotent } from "./seed-signals.js";
 import { RITUALS_TIMEZONE } from "../../rituals/config.js";
 import { errMsg } from "../err-msg.js";
 import { noteJobFailure } from "../../observability/failure-counters.js";
+import { createLogger } from "../logger.js";
+
+const log = createLogger("scheduler");
 
 // Derive from the env-overridable canonical value — a hardcoded literal here
 // would silently split this cron from the rituals if RITUALS_TIMEZONE is set.
@@ -60,7 +63,7 @@ export function registerS3CronJobs(): number {
   // boot — seedSignalsIdempotent skips rows that already exist.
   try {
     const { inserted, skipped } = seedSignalsIdempotent();
-    console.log(
+    log.info(
       `[s3] Seed signals: ${inserted} inserted, ${skipped} skipped (already present)`,
     );
   } catch (err) {
@@ -82,7 +85,7 @@ export function registerS3CronJobs(): number {
     );
     scheduledJobs.push(job);
   }
-  console.log(
+  log.info(
     `[s3] Registered ${scheduledJobs.length} cron jobs (timezone ${S3_TIMEZONE})`,
   );
   return scheduledJobs.length;
@@ -220,7 +223,7 @@ export async function runCadenceTick(cadence: Cadence): Promise<{
     }
   }
 
-  console.log(
+  log.info(
     `[s3] ${cadence} tick: ${signals.length} signals evaluated, ${alertsEmitted} alerts, ${bundlesEmitted} bundles, ${pushesDispatched} push(es)`,
   );
   return {

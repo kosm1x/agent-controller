@@ -12,6 +12,9 @@ import {
   CB_COOLDOWN_MS,
   CB_PROBE_TIMEOUT_MS,
 } from "../config/constants.js";
+import { createLogger } from "./logger.js";
+
+const log = createLogger("circuit-breaker");
 
 export type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
 
@@ -74,7 +77,7 @@ export class CircuitBreaker {
     // HALF_OPEN: already allowed one probe, block further until resolved —
     // unless that probe never reported (backstop: grant a new one).
     if (Date.now() - this.lastStateChange >= this.probeTimeoutMs) {
-      console.log(
+      log.info(
         `[circuit-breaker] ${this.name}: HALF_OPEN probe expired unreported → new probe`,
       );
       this.lastStateChange = Date.now();
@@ -137,7 +140,7 @@ export class CircuitBreaker {
   }
 
   private transition(newState: CircuitState, note = ""): void {
-    console.log(
+    log.info(
       `[circuit-breaker] ${this.name}: ${this.state} → ${newState}${note}`,
     );
     this.state = newState;

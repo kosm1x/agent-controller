@@ -15,6 +15,9 @@ import { errMsg } from "../lib/err-msg.js";
 import { scheduleCron } from "../lib/cron.js";
 import { noteJobFailure } from "../observability/failure-counters.js";
 import { RITUALS_TIMEZONE } from "../rituals/config.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("scheduler");
 
 const timers = new Map<string, ReturnType<typeof setInterval>>();
 let pruneJob: ReturnType<typeof scheduleCron> | null = null;
@@ -57,7 +60,7 @@ async function runCollector(adapter: CollectorAdapter): Promise<void> {
       h.lastSuccess = new Date().toISOString();
 
       if (deltas.length > 0) {
-        console.log(
+        log.info(
           `[intel] ${adapter.source}: ${inserted} signals, ${deltas.length} deltas (${deltas.map((d) => `${d.key}:${d.severity}`).join(", ")})`,
         );
 
@@ -112,7 +115,7 @@ async function runCollector(adapter: CollectorAdapter): Promise<void> {
  */
 export function startIntelCollectors(): void {
   const adapters = getAllAdapters();
-  console.log(
+  log.info(
     `[intel] Starting ${adapters.length} collectors: ${adapters.map((a) => a.source).join(", ")}`,
   );
 
@@ -150,7 +153,7 @@ export function startIntelCollectors(): void {
     () => {
       try {
         const deleted = pruneOldSignals(30);
-        if (deleted > 0) console.log(`[intel] Pruned ${deleted} old signals`);
+        if (deleted > 0) log.info(`[intel] Pruned ${deleted} old signals`);
       } catch (err) {
         // writeWithRetry rethrows after its retries; an uncaught throw here
         // would take the whole service down via the uncaughtException handler.
@@ -166,7 +169,7 @@ export function startIntelCollectors(): void {
 export function stopIntelCollectors(): void {
   for (const [source, timer] of timers) {
     clearInterval(timer);
-    console.log(`[intel] Stopped collector: ${source}`);
+    log.info(`[intel] Stopped collector: ${source}`);
   }
   timers.clear();
   pruneJob?.stop();

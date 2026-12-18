@@ -33,6 +33,9 @@ import type {
 import { errMsg } from "../lib/err-msg.js";
 import { scrubSecrets } from "../lib/secret-refs.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("hindsight-backend");
 
 // applyOutcomeFilter (binary drop) replaced by applyOutcomeBias (drop +
 // score adjustment + re-sort). 2026-05-07 queue #7 part 2. See
@@ -180,7 +183,7 @@ export class HindsightMemoryBackend implements MemoryService {
         mode: resolveRecallMode(options),
       });
       if (excluded > 0) {
-        console.log(
+        log.info(
           `[memory] recall(bank-disabled) bank=${options.bank} filtered ${excluded} outcome-tagged result(s)`,
         );
       }
@@ -232,7 +235,7 @@ export class HindsightMemoryBackend implements MemoryService {
         mode: resolveRecallMode(options),
       });
       if (excluded > 0) {
-        console.log(
+        log.info(
           `[memory] recall(sqlite-only) filtered ${excluded} outcome-tagged result(s)`,
         );
       }
@@ -240,7 +243,7 @@ export class HindsightMemoryBackend implements MemoryService {
     }
     if (this.isCircuitOpen()) {
       // Hindsight down — fall back to SQLite keyword recall
-      console.log(
+      log.info(
         "[memory] Hindsight circuit open — recall falling back to SQLite",
       );
       const start = Date.now();
@@ -257,7 +260,7 @@ export class HindsightMemoryBackend implements MemoryService {
         mode: resolveRecallMode(options),
       });
       if (excluded > 0) {
-        console.log(
+        log.info(
           `[memory] recall(circuit-open) filtered ${excluded} outcome-tagged result(s)`,
         );
       }
@@ -278,7 +281,7 @@ export class HindsightMemoryBackend implements MemoryService {
       });
       this.recordSuccess();
       const ms = Date.now() - start;
-      console.log(
+      log.info(
         `[memory] recall(hindsight) bank=${options.bank} results=${response.results.length} ${ms}ms`,
       );
       // Round-2 audit fix (queue #7 part 2, 2026-05-07): synthesize relevance
@@ -303,7 +306,7 @@ export class HindsightMemoryBackend implements MemoryService {
         options,
       );
       if (excluded > 0) {
-        console.log(
+        log.info(
           `[memory] recall(hindsight) filtered ${excluded} outcome-tagged result(s)`,
         );
       }
@@ -329,12 +332,12 @@ export class HindsightMemoryBackend implements MemoryService {
       const fbStart = Date.now();
       const raw = await this.sqliteFallback.recall(query, options);
       const fbMs = Date.now() - fbStart;
-      console.log(
+      log.info(
         `[memory] recall(sqlite-fallback) results=${raw.length} ${fbMs}ms`,
       );
       const { kept, excluded, breakdown } = applyOutcomeBias(raw, options);
       if (excluded > 0) {
-        console.log(
+        log.info(
           `[memory] recall(sqlite-fallback) filtered ${excluded} outcome-tagged result(s)`,
         );
       }
@@ -406,7 +409,7 @@ export class HindsightMemoryBackend implements MemoryService {
       // requests also pay the timeout tax.
       this.circuit.open = false;
       this.circuit.probeInFlight = true;
-      console.log("[memory] Circuit breaker: half-open, retrying Hindsight");
+      log.info("[memory] Circuit breaker: half-open, retrying Hindsight");
       return false;
     }
     return true;
@@ -450,7 +453,7 @@ export class HindsightMemoryBackend implements MemoryService {
     try {
       await this.client.upsertBank(bankId, config);
       this.initializedBanks.add(bankId);
-      console.log(`[memory] Bank "${bankId}" initialized`);
+      log.info(`[memory] Bank "${bankId}" initialized`);
     } catch (err) {
       // Non-fatal — bank may already exist
       console.warn(

@@ -27,6 +27,9 @@ import type { ReadableStream as WebReadableStream } from "stream/web";
 import { promisify } from "util";
 import { errMsg } from "../lib/err-msg.js";
 import { safeFetch } from "../lib/url-safety.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("backgrounds");
 
 /** Model-supplied direct URLs stream to /tmp; bound the disk they can fill. */
 export const MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024;
@@ -235,7 +238,7 @@ async function runDownload(
   const outputPath = join(cacheDir, `${name}.mp4`);
 
   try {
-    console.log(`[backgrounds] Downloading ${name} from ${url}...`);
+    log.info(`[backgrounds] Downloading ${name} from ${url}...`);
 
     // Pexels direct download URLs use curl (yt-dlp has no Pexels extractor).
     // YouTube/other URLs fall back to yt-dlp.
@@ -346,7 +349,7 @@ async function runDownload(
     };
 
     writeFileSync(getMetadataPath(name), JSON.stringify(meta, null, 2));
-    console.log(
+    log.info(
       `[backgrounds] Cached ${name}: ${duration.toFixed(0)}s, ${outputPath}`,
     );
     return meta;

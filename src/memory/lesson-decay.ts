@@ -20,6 +20,9 @@ import {
 } from "../db/pgvector.js";
 import { errMsg } from "../lib/err-msg.js";
 import { scheduleCron } from "../lib/cron.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("lesson-decay");
 
 const SUPABASE_RPC_URL = "https://db.mycommit.net/rest/v1/rpc";
 
@@ -56,7 +59,7 @@ export async function runDecaySweep(
 
     const affected = (await res.json()) as number;
     if (affected > 0) {
-      console.log(
+      log.info(
         `[lesson-decay] Sweep complete: ${affected} entries marked stale`,
       );
     }
@@ -175,7 +178,7 @@ export async function runRetentionSweep(
     if (rows.length === 0) return null;
 
     const result = rows[0];
-    console.log(
+    log.info(
       `[retention] Sweep: ${result.swept} evicted | hot=${result.hot} warm=${result.warm} cold=${result.cold} evictable=${result.evictable}`,
     );
     return result;
@@ -194,7 +197,7 @@ export async function runRetentionSweep(
 
 export function registerDecayCron(): void {
   if (!isPgvectorEnabled()) {
-    console.log("[lesson-decay] pgvector not enabled, skipping crons");
+    log.info("[lesson-decay] pgvector not enabled, skipping crons");
     return;
   }
 
@@ -234,7 +237,7 @@ export function registerDecayCron(): void {
     { timezone: "America/Mexico_City" },
   );
 
-  console.log(
+  log.info(
     "[lesson-decay] Crons scheduled: M1 Sundays 2 AM + M2+S4 nightly 3 AM",
   );
 }

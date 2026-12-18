@@ -37,6 +37,9 @@ import {
 } from "./provenance.js";
 import { errMsg } from "../lib/err-msg.js";
 import { redactSecretText } from "../lib/redact-secrets.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("executor");
 
 // v7.9 Prometheus Sonnet port — see planner.ts for the rationale.
 function useSdkPath(): boolean {
@@ -754,11 +757,11 @@ export async function executeGoal(
       // "completed after 2 rounds" when both rounds had reported criteria-not-met.
       if (selfAssessRounds > 0) {
         if (criteriaMet === true) {
-          console.log(
+          log.info(
             `[executor] Goal ${goal.id} completed after ${selfAssessRounds} self-assessment round(s)`,
           );
         } else {
-          console.log(
+          log.info(
             `[executor] Goal ${goal.id} best-effort after ${selfAssessRounds} self-assessment round(s) — criteria still unmet`,
           );
         }

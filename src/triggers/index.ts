@@ -24,6 +24,9 @@ import { handleTaskCompleted } from "./n-turn.js";
 import { runMorningSurface } from "./morning-surface.js";
 import { runIdleDetectCheck } from "./idle-detect.js";
 import { noteJobFailure } from "../observability/failure-counters.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("index");
 
 const jobs: ScheduledTask[] = [];
 
@@ -34,13 +37,13 @@ const IDLE_DETECT_CRON = "9,39 * * * *";
 
 export function startTriggers(): void {
   if (process.env.V81_TRIGGERS_ENABLED === "false") {
-    console.log("[triggers] disabled via V81_TRIGGERS_ENABLED=false");
+    log.info("[triggers] disabled via V81_TRIGGERS_ENABLED=false");
     return;
   }
 
   // Trigger 1 — N-turn reflection on foreground task completion.
   getEventBus().subscribe("task.completed", handleTaskCompleted);
-  console.log("[triggers] n-turn: subscribed to task.completed");
+  log.info("[triggers] n-turn: subscribed to task.completed");
 
   // Trigger 2 — daily morning surface.
   const requested = process.env.V81_MORNING_BRIEF_CRON || DEFAULT_MORNING_CRON;
@@ -57,7 +60,7 @@ export function startTriggers(): void {
       timezone: RITUALS_TIMEZONE,
     }),
   );
-  console.log(
+  log.info(
     `[triggers] morning-surface: scheduled (${morningExpr}, tz=${RITUALS_TIMEZONE})`,
   );
 
@@ -76,7 +79,7 @@ export function startTriggers(): void {
       { timezone: RITUALS_TIMEZONE },
     ),
   );
-  console.log(
+  log.info(
     `[triggers] idle-detect: scheduled (${IDLE_DETECT_CRON}, tz=${RITUALS_TIMEZONE})`,
   );
 }
@@ -86,5 +89,5 @@ export function startTriggers(): void {
 export function stopTriggers(): void {
   for (const job of jobs) job.stop();
   jobs.length = 0;
-  console.log("[triggers] all cron jobs stopped");
+  log.info("[triggers] all cron jobs stopped");
 }

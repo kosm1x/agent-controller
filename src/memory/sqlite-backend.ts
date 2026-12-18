@@ -52,6 +52,9 @@ import {
   type Tombstone,
   type TombstoneMode,
 } from "./tombstones.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("sqlite-backend");
 
 export { RARE_DOC_SHARE, rareDocThreshold, rareTermCandidates };
 
@@ -365,7 +368,7 @@ export class SqliteMemoryBackend implements MemoryService {
       mode: resolveRecallMode(options),
     });
     if (excluded > 0) {
-      console.log(
+      log.info(
         `[memory] recall(sqlite-primary) bank=${options.bank} filtered ${excluded} outcome-tagged result(s)`,
       );
     }
@@ -725,7 +728,7 @@ export class SqliteMemoryBackend implements MemoryService {
       // entities. Pattern adapted from memorypilot (conceptually, not copied).
       const { reranked, coherence } = rerankByCoherence(scored);
 
-      console.log(
+      log.info(
         `[memory] Hybrid recall: FTS5=${ftsResults.length}, embed=${embeddingResults.length}, merged=${allResults.size}, coherence=${coherence.toFixed(2)}`,
       );
 

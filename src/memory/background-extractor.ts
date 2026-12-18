@@ -31,6 +31,9 @@ import {
 } from "../db/pgvector.js";
 import { errMsg } from "../lib/err-msg.js";
 import { nowMexIsoDate } from "../lib/timezone.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("background-extractor");
 
 // ---------------------------------------------------------------------------
 // Extraction trigger gate
@@ -153,7 +156,7 @@ export async function storeFacts(
         // Fact already known — reinforce confidence
         await pgReinforce(existing.path);
         reinforced++;
-        console.log(
+        log.info(
           `[extractor] Reinforced existing fact: ${existing.path} (confidence boosted)`,
         );
       } else {
@@ -175,7 +178,7 @@ export async function storeFacts(
           source_task_id: taskId,
         });
         stored++;
-        console.log(`[extractor] Stored new fact: ${path}`);
+        log.info(`[extractor] Stored new fact: ${path}`);
       }
     } catch (err) {
       console.warn(
@@ -209,7 +212,7 @@ export async function runBackgroundExtraction(
 
     const result = await storeFacts(facts, taskId);
     if (result.stored + result.reinforced > 0) {
-      console.log(
+      log.info(
         `[extractor] Task ${taskId.slice(0, 8)}: ${result.stored} new, ${result.reinforced} reinforced`,
       );
     }
@@ -234,7 +237,7 @@ export async function runBackgroundExtraction(
           taskId,
         });
       }
-      console.log(
+      log.info(
         `[extractor] Task ${taskId.slice(0, 8)}: ${triples.length} KG triples extracted`,
       );
     }
@@ -361,7 +364,7 @@ async function storeLessons(
           source_task_id: taskId,
         });
         stored++;
-        console.log(`[crystal] Stored lesson: ${path}`);
+        log.info(`[crystal] Stored lesson: ${path}`);
       }
     } catch (err) {
       console.warn(
@@ -395,7 +398,7 @@ export async function runCrystallization(
 
     const result = await storeLessons(lessons, taskId);
     if (result.stored + result.reinforced > 0) {
-      console.log(
+      log.info(
         `[crystal] Task ${taskId.slice(0, 8)}: ${result.stored} new lessons, ${result.reinforced} reinforced`,
       );
     }

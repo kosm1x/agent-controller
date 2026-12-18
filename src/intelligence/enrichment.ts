@@ -17,6 +17,9 @@ import { retrieveSkills } from "../skills/retrieval.js";
 import { closeOpenFence } from "../messaging/kb-injection.js";
 import { isNorthStarPath } from "../tools/builtin/immutable-core.js";
 import { getJarvisKbRoot } from "../db/jarvis-fs.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("enrichment");
 
 export interface EnrichmentResult {
   contextBlock: string;
@@ -166,7 +169,7 @@ export async function enrichContext(
 
           // Guard: don't mutate sections after timeout (race condition C1)
           if (pgTimedOut) return;
-          console.log(
+          log.info(
             `[enrichment] pgvector: ${results.length} hits in ${Date.now() - pgStart} ms`,
           );
 
@@ -201,7 +204,7 @@ export async function enrichContext(
           pgTimedOut = true;
           // A dropped section is otherwise silent (qa R1 W2).
           if (!pgDone) {
-            console.log(
+            log.info(
               `[enrichment] pgvector: timed out (${PGVECTOR_TIMEOUT_MS} ms)`,
             );
           }
