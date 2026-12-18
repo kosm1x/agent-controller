@@ -333,7 +333,7 @@ describe('ruling 3d — "Just real credentials. Everything must be accessible"',
       [["svc", "host"], SITE_HOST],
       [["svc", "user"], LOGIN_EMAIL],
     ];
-    for (const [path, value] of visible) {
+    for (const [path] of visible) {
       expect(
         secretRefName(projectIdentity("acme-site", "credentials", path)),
       ).toBeUndefined();

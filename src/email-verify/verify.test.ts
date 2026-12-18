@@ -44,7 +44,7 @@ function verifier(ports: number[], extra: Partial<ConstructorParameters<typeof E
     sleep: async () => {},
     // One MX host per port: exchange "127.0.0.1" — the client connects to `port`, so
     // failover tests inject a probe that maps host→port instead.
-    mxLookup: async () => ports.map((p, i) => ({ exchange: `mx${i}.127.0.0.1`, priority: (i + 1) * 10 })),
+    mxLookup: async () => [...ports.keys()].map((i) => ({ exchange: `mx${i}.127.0.0.1`, priority: (i + 1) * 10 })),
     resolveTargets: async () => [{ address: "127.0.0.1", family: 4 }],
     ...extra,
   });

@@ -7,7 +7,6 @@
  * drives REAL git and fs; these pins mock child_process and fs file-wide.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { promisify } from "util";
 
 const CACHE_FILE =
   "/root/claude/mission-control-jarvis/.git/jarvis-test-cache.json";

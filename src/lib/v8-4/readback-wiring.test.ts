@@ -314,7 +314,7 @@ describe("audit R7 B-1(b) — read-back payloads never hold a stored value", () 
 
   it("gsheets_write: each first-row cell is scrubbed before its 60-char cut", async () => {
     await storeSecret();
-    google.googleFetch.mockImplementation(async (url: string, opts?: { method?: string }) => {
+    google.googleFetch.mockImplementation(async (...[, opts]: [string, { method?: string }?]) => {
       if (opts?.method === "PUT") return { updatedRange: "Hoja!A1:B1", updatedRows: 1, updatedCells: 2 };
       return { values: [] };
     });

@@ -283,7 +283,7 @@ describe("mc-ctl — RW subcommands are operator-context gated", () => {
       ((f === "sql" || f === "sql_raw") && l.includes('sqlite3 "${SQLITE_RO[@]}" ')) ||
       (f === "cmd_db" && /^\s+sqlite3 -header -column "\$DB_PATH"( "\$\*")?$/.test(l)) ||
       gatedHandler(f);
-    const bad = calls.filter(([i, l, f]) => !exempt(l, f) && !/\bsqlite3 -readonly /.test(l));
+    const bad = calls.filter(([, l, f]) => !exempt(l, f) && !/\bsqlite3 -readonly /.test(l));
     expect(bad.map(([i, l, f]) => `${i + 1} ${f}: ${l.trim()}`), "RW sqlite3 outside a gated handler").toEqual([]);
     // The helpers default read-only; only the router clears it, right after the gate.
     expect(MC_CTL.match(/\bSQLITE_RO=/g)).toHaveLength(2);

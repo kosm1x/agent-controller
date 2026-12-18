@@ -106,6 +106,7 @@ async function main(): Promise<void> {
   await checkPort(config.port);
   // One process per DB even when MC_PORT differs (abstract-socket lock).
   instanceGuard = await acquireSingleInstance(config.dbPath);
+  void instanceGuard; // held, never used: the guard socket must stay referenced for the process lifetime
 
   // Initialize database
   const db = initDatabase(config.dbPath);

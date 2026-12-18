@@ -13,7 +13,7 @@ import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js
 import { closeDatabase, initDatabase } from "../db/index.js";
 import { createProject, updateProject } from "../db/projects.js";
 import { getDatabase } from "../db/index.js";
-import { cachedProjectStatus, invalidateProjectStatus } from "../lib/project-status-cache.js";
+import { invalidateProjectStatus } from "../lib/project-status-cache.js";
 import { getToolAnnotations } from "../tools/types.js";
 import { resetSecretRefsForTest } from "../lib/secret-refs.js";
 import { ToolRegistry } from "../tools/registry.js";

@@ -904,7 +904,7 @@ describe("runBenchmark (injected fetch, no network)", () => {
       cases: [cases[0], broken],
       unreachable: [],
       deps: {
-        fetch: async (url, init) => {
+        fetch: async (url) => {
           if (url.includes("/v1/accounts/fireworks/models")) return json(200, catalogBody);
           return json(200, completion({ tools: [{ name: "web_search", args: "{}" }] }));
         },

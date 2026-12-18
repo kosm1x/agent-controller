@@ -1,12 +1,12 @@
 /**
  * V8.3 — Autonomous Execution Gates: domain types (Phase 0 + Phase 1).
  *
- * Mirrors the 4-table decision data model in `docs/planning/v8-capability-3-spec.md`
- * §5. Scope of THIS increment is the substrate (schema + types + capability seed) —
- * the decision pipeline (resolver/ODD-evaluator/reversal/ADR) lands in Phase 2+, so
- * the per-decision JSON column shapes (`capability_token_json`, `reversal_op_json`,
- * `pre_state_json`, `payload_json`) are deliberately NOT modeled here yet — they
- * arrive with the code that reads/writes them, to avoid speculative types.
+ * Types for the capability side of the data model in
+ * `docs/planning/v8-capability-3-spec.md` §5: autonomy levels, blast radius, the
+ * decision status and event-kind vocabularies, the reversal strategy, gate and ODD
+ * configuration, the row shapes of the two capability tables
+ * (`capability_autonomy`, `capability_trust_signals`) and the capability seed.
+ * The decision tables have no row types in this file.
  *
  * Reconciliation note (verified against the live registry 2026-06-24): the spec's
  * R2 #2 frames `blast_radius`/`reversible_default` as "derived from the tool's
@@ -45,13 +45,6 @@ export type DecisionEventKind =
 
 /** PheroPath closed signal taxonomy (§3 / §5 `decisions.pheropath_signal`). */
 export type PheropathSignal = "DANGER" | "TODO" | "SAFE" | "INSIGHT";
-
-/** How the operator reacted to a proposed/executed decision (§5). */
-export type OperatorOverrideKind =
-  | "vetoed"
-  | "accepted_with_modification"
-  | "accepted"
-  | "none";
 
 /**
  * Named reversal mechanism for a capability (§7). `reversible_default` is DERIVED
@@ -108,7 +101,7 @@ export interface GateConfig {
   readonly max_level: AutonomyLevel;
 }
 
-// ── Row types (mirror the §5 DDL exactly; *_json columns are TEXT at rest) ──
+// ── Row types of the two capability tables (mirror their §5 DDL exactly; *_json columns are TEXT at rest) ──
 
 /** `capability_autonomy` row — per-capability autonomy state (§5). */
 export interface CapabilityAutonomyRow {
@@ -137,38 +130,6 @@ export interface CapabilityTrustSignalsRow {
   weeks_at_current_level: number;
   median_time_to_promote_weeks: number | null;
   last_computed_at: string;
-}
-
-/** `decisions` row — one per autonomous-or-confirmed write (§5; none written in v1). */
-export interface DecisionRow {
-  id: number;
-  capability: string;
-  judgment_id: number | null;
-  autonomy_level: AutonomyLevel;
-  status: DecisionStatus;
-  capability_token_json: string;
-  payload_json: string;
-  pre_state_json: string | null;
-  reversal_op_json: string | null;
-  pheropath_signal: PheropathSignal | null;
-  proposed_at: string;
-  decided_at: string | null;
-  reverted_at: string | null;
-  superseded_by: number | null;
-  supersedes: number | null;
-  operator_override_kind: OperatorOverrideKind | null;
-  thread_id: string;
-}
-
-/** `decision_events` row — append-only event-source (§5). */
-export interface DecisionEventRow {
-  id: number;
-  decision_id: number;
-  sequence_no: number;
-  event_kind: DecisionEventKind;
-  payload_json: string | null;
-  occurred_at: string;
-  parent_event_seq: number | null;
 }
 
 /**

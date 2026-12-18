@@ -1,0 +1,9 @@
+{
+  "functionsOver100": 230,
+  "functionsOver200": 54,
+  "functionsOver500": 8,
+  "consoleCalls": 954,
+  "envReadsOutsideConfig": 202,
+  "unreferencedTypeExports": 13,
+  "unreferencedValueExports": []
+}

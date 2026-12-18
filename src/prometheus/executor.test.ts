@@ -479,7 +479,7 @@ describe("executeGraph", () => {
     graph.addGoal({ id: "g-2", description: "Goal B" });
     // No dependency — both should be ready
 
-    const result = await executeGraph(graph);
+    await executeGraph(graph);
 
     expect(graph.getGoal("g-1").status).toBe(GoalStatus.COMPLETED);
     expect(graph.getGoal("g-2").status).toBe(GoalStatus.COMPLETED);

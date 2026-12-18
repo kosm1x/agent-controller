@@ -84,10 +84,10 @@ describe("runConsolidation on the real schema", () => {
     // tier 1 never.
     const t4Old = seed("mc-jarvis", "unverified tokentfourold", 4, 61);
     const t4New = seed("mc-jarvis", "unverified recent", 4, 30);
-    const t3Old = seed("mc-jarvis", "provisional tokentthreeold", 3, 181);
+    seed("mc-jarvis", "provisional tokentthreeold", 3, 181);
     const t3New = seed("mc-jarvis", "provisional recent", 3, 90);
     const t1Old = seed("mc-jarvis", "verified ancient", 1, 400);
-    const t2Old = seed("mc-jarvis", "inferred ancient", 2, 400);
+    seed("mc-jarvis", "inferred ancient", 2, 400);
     embed(dupOld);
     embed(dupNew);
     embed(t4Old);

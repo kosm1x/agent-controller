@@ -555,7 +555,7 @@ describe("JME — lifecycle", () => {
   });
 
   it("pruneExpiredFacts removes low-confidence stale rows", async () => {
-    const { writeFact, pruneExpiredFacts, jmeStats } = await getJme();
+    const { pruneExpiredFacts, jmeStats } = await getJme();
 
     // Manually insert a stale low-confidence fact (ts 60 days ago)
     const sixtyDaysAgo = Date.now() - 60 * 24 * 60 * 60 * 1000;

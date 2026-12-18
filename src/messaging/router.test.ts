@@ -487,7 +487,6 @@ import {
   getPendingConfirmation,
   storePendingConfirmation,
   storePendingConfirmationList,
-  detectConfirmationResponse,
   argsSha256,
   renderConfirmationSummary,
 } from "./confirmations.js";

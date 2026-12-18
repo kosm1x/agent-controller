@@ -19,8 +19,6 @@ import { emitTraceEvent } from "../observability/task-trace.js";
 import { hasReadback } from "../lib/v8-4/readback.js";
 import { toolRegistry } from "../tools/registry.js";
 
-const MC_DIR = "/root/claude/mission-control";
-
 // Async on purpose (2026-10-26): execFileSync blocked the event loop for the
 // child's whole run, so a slow `journalctl` read during the autonomous
 // improvement ritual froze every other task and could cross the 5 s

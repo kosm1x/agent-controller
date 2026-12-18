@@ -5,7 +5,7 @@
  * with sentinel-delimited output parsing, and activity-aware timeouts.
  */
 
-import { spawn, execSync, execFile } from "child_process";
+import { spawn, execFile } from "child_process";
 import { createHash } from "crypto";
 import { existsSync, readFileSync } from "fs";
 import { posix } from "path";

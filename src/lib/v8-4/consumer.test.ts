@@ -1681,7 +1681,6 @@ describe("applyCompletionLedger — ONE verdict for trace, footer and output.gat
 describe("applyCompletionLedger — a mailbox password needs proof from this run", () => {
   const PW = "FakeTestPassWordXYZ2345";
   const STALE = "PriorTestPassWordQRS2345";
-  const DIGITS = "2345678923456789"; // a value the numbers audit reads as a figure
   const BOX = "box@example.test";
   const verifiedOut = (pw: string) =>
     JSON.stringify({

@@ -17,7 +17,7 @@ import {
 } from "./embeddings.js";
 import { rerankByCoherence } from "./graph-rerank.js";
 import { recordRetainOutcome } from "../observability/prometheus.js";
-import { extractContentTokens, logRecall } from "./recall-utility.js";
+import { logRecall } from "./recall-utility.js";
 import { applyOutcomeBias } from "./outcome-bias.js";
 import type { OutcomeBiasResult } from "./outcome-bias.js";
 import { resolveRecallMode } from "./recall-mode.js";

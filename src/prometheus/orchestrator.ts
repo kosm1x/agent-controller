@@ -18,7 +18,6 @@ import type {
 } from "./types.js";
 import { plan, replan } from "./planner.js";
 import { executeGraph } from "./executor.js";
-import { TaskExecutionContext } from "../inference/execution-context.js";
 import { reflect } from "./reflector.js";
 import { resolveUseOpus } from "./model-tier.js";
 import { getEventBus } from "../lib/event-bus.js";
@@ -64,608 +63,601 @@ export async function orchestrate(
     `[orchestrator] Task ${taskId}: model tier = ${useOpus ? "Opus (complex)" : "Sonnet (simple)"}`,
   );
 
-  // Per-task execution context: isolates mutable state for concurrent safety
-  const _taskContext = new TaskExecutionContext(taskId);
+  let replanCount = 0;
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalCacheCreationTokens = 0;
+  // 2026-05-10 cutover round-2 C1: surface SDK-reported model so dispatcher
+  // attributes Opus/Haiku in cost_ledger correctly. Last-write-wins across
+  // execute/replan/reflect cycles.
+  let totalActualModel: string | undefined;
+  // SDK-reported cost summed across plan + executeGraph + replan + reflect.
+  // Surfaced as OrchestratorResult.tokenUsage.actualCostUsd so heavy/swarm
+  // runners write real cost into cost_ledger instead of $0 (the
+  // calculateCost() fallback returns $0 for Claude models).
+  let totalActualCostUsd: number | undefined;
+  // Autoreason Phase 1: k=2 stability rule for soft replan signals.
+  // Counter increments on each consecutive soft vote from checkReplan; the
+  // replan only fires when the counter reaches 2. Any iteration with no
+  // vote (or a hard vote that routes around this) resets to 0. Prevents
+  // replan thrashing on transient single-pass metric blips.
+  let consecutiveSoftReplanVotes = 0;
 
-  try {
-    let replanCount = 0;
-    let totalPromptTokens = 0;
-    let totalCompletionTokens = 0;
-    let totalCacheReadTokens = 0;
-    let totalCacheCreationTokens = 0;
-    // 2026-05-10 cutover round-2 C1: surface SDK-reported model so dispatcher
-    // attributes Opus/Haiku in cost_ledger correctly. Last-write-wins across
-    // execute/replan/reflect cycles.
-    let totalActualModel: string | undefined;
-    // SDK-reported cost summed across plan + executeGraph + replan + reflect.
-    // Surfaced as OrchestratorResult.tokenUsage.actualCostUsd so heavy/swarm
-    // runners write real cost into cost_ledger instead of $0 (the
-    // calculateCost() fallback returns $0 for Claude models).
-    let totalActualCostUsd: number | undefined;
-    // Autoreason Phase 1: k=2 stability rule for soft replan signals.
-    // Counter increments on each consecutive soft vote from checkReplan; the
-    // replan only fires when the counter reaches 2. Any iteration with no
-    // vote (or a hard vote that routes around this) resets to 0. Prevents
-    // replan thrashing on transient single-pass metric blips.
-    let consecutiveSoftReplanVotes = 0;
+  // Global timeout — abort the entire orchestration
+  const timeoutController = new AbortController();
+  const globalTimer = setTimeout(
+    () => timeoutController.abort(),
+    cfg.timeoutMs,
+  );
 
-    // Global timeout — abort the entire orchestration
-    const timeoutController = new AbortController();
-    const globalTimer = setTimeout(
-      () => timeoutController.abort(),
-      cfg.timeoutMs,
+  let graph: GoalGraph;
+  let executionResults: ExecutionResult;
+
+  if (snapshot) {
+    // --- RESUME PATH: restore state from snapshot ---
+    graph = GoalGraph.fromJSON(snapshot.goalGraph);
+    // Reset any IN_PROGRESS goals to PENDING (they were interrupted mid-execution)
+    for (const goal of graph.getAll()) {
+      if (goal.status === GoalStatus.IN_PROGRESS) {
+        graph.updateStatus(goal.id, GoalStatus.PENDING);
+      }
+    }
+    replanCount = snapshot.executionState.replanCount;
+    totalPromptTokens = snapshot.executionState.tokenUsage.promptTokens;
+    totalCacheReadTokens =
+      snapshot.executionState.tokenUsage.cacheReadTokens ?? 0;
+    totalCacheCreationTokens =
+      snapshot.executionState.tokenUsage.cacheCreationTokens ?? 0;
+    totalCompletionTokens =
+      snapshot.executionState.tokenUsage.completionTokens;
+    for (let i = 0; i < snapshot.executionState.budgetConsumed; i++) {
+      budget.consume();
+    }
+    trace.events.push(
+      ...(snapshot.executionState.traceEvents as Array<
+        Record<string, unknown> & { type: string; timestamp: number }
+      >),
     );
+    executionResults = {
+      goalResults: snapshot.goalResults,
+      summary: graph.summary(),
+      totalToolCalls: 0,
+      totalToolNames: [],
+      totalToolFailures: 0,
+      tokenUsage: { promptTokens: 0, completionTokens: 0 },
+      toolRepairs: [],
+    };
+    traceRecord(trace, "resumed_from_snapshot", {
+      taskId: snapshot.taskId,
+      priorGoals: Object.keys(snapshot.goalResults).length,
+    });
+    console.log(
+      `[orchestrator] Task ${taskId}: resumed from snapshot (${Object.keys(snapshot.goalResults).length} prior results, budget ${budget.remaining} remaining)`,
+    );
+    emitProgress(taskId, Phase.EXECUTE, 30, "Resuming from snapshot");
+  } else {
+    // --- PLAN ---
+    emitProgress(taskId, Phase.PLAN, 10, "Planning task decomposition");
+    traceRecord(trace, "phase_start", { phase: Phase.PLAN });
 
-    let graph: GoalGraph;
-    let executionResults: ExecutionResult;
-
-    if (snapshot) {
-      // --- RESUME PATH: restore state from snapshot ---
-      graph = GoalGraph.fromJSON(snapshot.goalGraph);
-      // Reset any IN_PROGRESS goals to PENDING (they were interrupted mid-execution)
-      for (const goal of graph.getAll()) {
-        if (goal.status === GoalStatus.IN_PROGRESS) {
-          graph.updateStatus(goal.id, GoalStatus.PENDING);
+    // Phase 4.3 (usability plan): retry ONCE when the planner returns
+    // unparseable JSON — a malformed planning response is stochastic, and
+    // "Planning failed: LLM returned unparseable JSON" delivered on the
+    // first bad parse wasted the whole task. Any other planning error
+    // (and a second bad parse) still fails immediately.
+    for (let planAttempt = 1; ; planAttempt++) {
+      try {
+        const { graph: g, usage: planUsage } = await plan(
+          taskDescription,
+          useOpus,
+        );
+        graph = g;
+        totalPromptTokens += planUsage.promptTokens;
+        totalCompletionTokens += planUsage.completionTokens;
+        totalCacheReadTokens += planUsage.cacheReadTokens ?? 0;
+        totalCacheCreationTokens += planUsage.cacheCreationTokens ?? 0;
+        if (planUsage.actualCostUsd !== undefined) {
+          totalActualCostUsd =
+            (totalActualCostUsd ?? 0) + planUsage.actualCostUsd;
         }
-      }
-      replanCount = snapshot.executionState.replanCount;
-      totalPromptTokens = snapshot.executionState.tokenUsage.promptTokens;
-      totalCacheReadTokens =
-        snapshot.executionState.tokenUsage.cacheReadTokens ?? 0;
-      totalCacheCreationTokens =
-        snapshot.executionState.tokenUsage.cacheCreationTokens ?? 0;
-      totalCompletionTokens =
-        snapshot.executionState.tokenUsage.completionTokens;
-      for (let i = 0; i < snapshot.executionState.budgetConsumed; i++) {
-        budget.consume();
-      }
-      trace.events.push(
-        ...(snapshot.executionState.traceEvents as Array<
-          Record<string, unknown> & { type: string; timestamp: number }
-        >),
-      );
-      executionResults = {
-        goalResults: snapshot.goalResults,
-        summary: graph.summary(),
-        totalToolCalls: 0,
-        totalToolNames: [],
-        totalToolFailures: 0,
-        tokenUsage: { promptTokens: 0, completionTokens: 0 },
-        toolRepairs: [],
-      };
-      traceRecord(trace, "resumed_from_snapshot", {
-        taskId: snapshot.taskId,
-        priorGoals: Object.keys(snapshot.goalResults).length,
-      });
-      console.log(
-        `[orchestrator] Task ${taskId}: resumed from snapshot (${Object.keys(snapshot.goalResults).length} prior results, budget ${budget.remaining} remaining)`,
-      );
-      emitProgress(taskId, Phase.EXECUTE, 30, "Resuming from snapshot");
-    } else {
-      // --- PLAN ---
-      emitProgress(taskId, Phase.PLAN, 10, "Planning task decomposition");
-      traceRecord(trace, "phase_start", { phase: Phase.PLAN });
-
-      // Phase 4.3 (usability plan): retry ONCE when the planner returns
-      // unparseable JSON — a malformed planning response is stochastic, and
-      // "Planning failed: LLM returned unparseable JSON" delivered on the
-      // first bad parse wasted the whole task. Any other planning error
-      // (and a second bad parse) still fails immediately.
-      for (let planAttempt = 1; ; planAttempt++) {
-        try {
-          const { graph: g, usage: planUsage } = await plan(
-            taskDescription,
-            useOpus,
-          );
-          graph = g;
-          totalPromptTokens += planUsage.promptTokens;
-          totalCompletionTokens += planUsage.completionTokens;
-          totalCacheReadTokens += planUsage.cacheReadTokens ?? 0;
-          totalCacheCreationTokens += planUsage.cacheCreationTokens ?? 0;
-          if (planUsage.actualCostUsd !== undefined) {
-            totalActualCostUsd =
-              (totalActualCostUsd ?? 0) + planUsage.actualCostUsd;
-          }
-          break;
-        } catch (err) {
-          if (planAttempt === 1 && /unparseable JSON/i.test(errMsg(err))) {
-            traceRecord(trace, "phase_error", {
-              phase: Phase.PLAN,
-              error: String(err),
-              retrying: true,
-            });
-            console.warn(
-              `[orchestrator] Task ${taskId}: planner returned unparseable JSON — retrying once`,
-            );
-            continue;
-          }
+        break;
+      } catch (err) {
+        if (planAttempt === 1 && /unparseable JSON/i.test(errMsg(err))) {
           traceRecord(trace, "phase_error", {
             phase: Phase.PLAN,
             error: String(err),
+            retrying: true,
           });
-          throw new Error(`Planning failed: ${errMsg(err)}`);
-        }
-      }
-
-      traceRecord(trace, "phase_end", {
-        phase: Phase.PLAN,
-        goalCount: graph.size,
-      });
-      emitProgress(taskId, Phase.PLAN, 25, `Planned ${graph.size} goals`);
-      console.log(`[orchestrator] Task ${taskId}: planned ${graph.size} goals`);
-
-      // V8.4: runnable completion criteria the planner emitted become the
-      // task's ledger (source "plan") BEFORE execution starts; the dispatcher's
-      // consumer runs them at completion. Additions only, never blocking.
-      try {
-        const planGates = graph
-          .getAll()
-          .flatMap((g) => gateSpecsFromGoal(g.id, g.metadata));
-        if (planGates.length > 0) {
-          const n = declareGates(taskId, planGates, "plan");
-          console.log(
-            `[orchestrator] Task ${taskId}: declared ${n} plan gate(s) in the ledger`,
+          console.warn(
+            `[orchestrator] Task ${taskId}: planner returned unparseable JSON — retrying once`,
           );
-        }
-      } catch (err) {
-        console.warn(
-          `[orchestrator] Task ${taskId}: plan gates not declared: ${errMsg(err)}`,
-        );
-      }
-
-      executionResults = {
-        goalResults: {},
-        summary: graph.summary(),
-        totalToolCalls: 0,
-        totalToolNames: [],
-        totalToolFailures: 0,
-        tokenUsage: { promptTokens: 0, completionTokens: 0 },
-        toolRepairs: [],
-      };
-    }
-
-    // V9 W1: the prose criteria (no runnable check) become grade specs for
-    // the completion grader — registry (shadow) or GR-* rows (enforce);
-    // TASK_GATES_GRADER=off (default) ⇒ no-op. Never blocks planning. Runs
-    // for a resumed plan too (the shadow registry does not survive a
-    // restart); a replan re-syncs and the early exit withdraws (below).
-    const gradePlan = newGradeSpecPlan();
-    {
-      const r = syncGradeSpecs(
-        taskId,
-        gradePlan,
-        graph.getAll(),
-        taskDescription,
-      );
-      if (r.registered > 0) {
-        console.log(
-          `[orchestrator] Task ${taskId}: ${r.registered} grade spec(s) registered`,
-        );
-      }
-    }
-
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      emitProgress(taskId, Phase.EXECUTE, 30, "Executing goals");
-      traceRecord(trace, "phase_start", { phase: Phase.EXECUTE });
-
-      // Check for global timeout before execution
-      if (timeoutController.signal.aborted) {
-        console.warn(`[orchestrator] Task ${taskId}: global timeout reached`);
-        break;
-      }
-
-      const newExecResults = await executeGraph(
-        graph,
-        toolNames,
-        budget,
-        cfg.goalTimeoutMs,
-        timeoutController.signal,
-        useOpus,
-        // Goal legs emit per-tool trace rows (queue 3p readout 2026-10-23).
-        { taskId, runId: cfg.runId },
-      );
-      // Merge: keep prior snapshot results + add newly executed results
-      executionResults = {
-        ...newExecResults,
-        goalResults: {
-          ...executionResults.goalResults,
-          ...newExecResults.goalResults,
-        },
-      };
-      trace.totalToolCalls += newExecResults.totalToolCalls;
-      trace.totalToolFailures += newExecResults.totalToolFailures;
-      totalPromptTokens += executionResults.tokenUsage.promptTokens;
-      totalCompletionTokens += executionResults.tokenUsage.completionTokens;
-      totalCacheReadTokens += executionResults.tokenUsage.cacheReadTokens ?? 0;
-      totalCacheCreationTokens +=
-        executionResults.tokenUsage.cacheCreationTokens ?? 0;
-      if (executionResults.tokenUsage.actualModel) {
-        totalActualModel = executionResults.tokenUsage.actualModel;
-      }
-      if (executionResults.tokenUsage.actualCostUsd !== undefined) {
-        totalActualCostUsd =
-          (totalActualCostUsd ?? 0) + executionResults.tokenUsage.actualCostUsd;
-      }
-
-      // Record tool repairs to scope telemetry (non-fatal)
-      if (executionResults.toolRepairs.length > 0) {
-        try {
-          const { recordToolRepairs } =
-            await import("../intelligence/scope-telemetry.js");
-          recordToolRepairs(taskId, executionResults.toolRepairs);
-        } catch {
-          /* telemetry should never block execution */
-        }
-      }
-
-      // Record research provenance to database (non-fatal, S5c)
-      if (
-        executionResults.provenanceRecords &&
-        executionResults.provenanceRecords.length > 0
-      ) {
-        try {
-          const { insertProvenance } = await import("../db/provenance.js");
-          insertProvenance(
-            executionResults.provenanceRecords.map((r) => ({
-              task_id: taskId,
-              goal_id: r.goalId,
-              tool_name: r.tool_name,
-              url: r.url,
-              query: r.query,
-              status: r.status,
-              content_hash: null,
-              snippet: r.snippet,
-            })),
-          );
-        } catch {
-          /* provenance should never block execution */
-        }
-      }
-
-      traceRecord(trace, "phase_end", {
-        phase: Phase.EXECUTE,
-        summary: graph.summary(),
-      });
-
-      const summary = graph.summary();
-      // Progress label: count + last completed goal description (git-commit-subject style)
-      // Pattern from Claude Code's ToolUseSummary: short, past-tense, names the thing.
-      const lastCompleted = graph
-        .getAll()
-        .filter((g) => g.status === "completed")
-        .pop();
-      const progressLabel = lastCompleted
-        ? `${summary.completed}/${summary.total} — ${lastCompleted.description.slice(0, 50)}`
-        : `${summary.completed}/${summary.total} completed, ${summary.failed} failed`;
-      emitProgress(taskId, Phase.EXECUTE, 70, progressLabel);
-
-      console.log(
-        `[orchestrator] Task ${taskId}: execution done — ${JSON.stringify(summary)}`,
-      );
-
-      // Check replan triggers. Soft votes are gated by the k=2 stability
-      // rule: require two consecutive votes before firing a replan. Hard
-      // votes (dead-end states) fire immediately.
-      const vote = checkReplan(graph, trace, executionResults, cfg);
-
-      if (!vote) {
-        consecutiveSoftReplanVotes = 0;
-        break;
-      }
-
-      // Soft votes: defer the first one, act on the second.
-      if (vote.severity === "soft") {
-        consecutiveSoftReplanVotes++;
-        if (consecutiveSoftReplanVotes < 2) {
-          // k=2 defer: skip this replan, give the current plan another
-          // execution pass. If the metric washes out (transient), the next
-          // iteration will reset the counter and exit normally.
-          // Use executionResults.summary (the LAST execution's view) rather
-          // than graph.summary() so deferral is gated on what the most
-          // recent pass actually reported as remaining work.
-          const summary = executionResults.summary;
-          const workRemains =
-            summary.pending > 0 ||
-            summary.in_progress > 0 ||
-            summary.blocked > 0;
-          traceRecord(trace, "replan_deferred", {
-            reason: vote.reason,
-            votes: consecutiveSoftReplanVotes,
-            workRemains,
-          });
-          console.log(
-            `[orchestrator] Task ${taskId}: soft replan vote deferred (k=2 stability) — ${vote.reason}`,
-          );
-          if (!workRemains) {
-            // Nothing left to re-execute — the deferred vote can't be
-            // resolved by another pass. Exit cleanly.
-            break;
-          }
           continue;
         }
-        // counter >= 2: act on the vote
-        consecutiveSoftReplanVotes = 0;
-      }
-
-      if (replanCount < cfg.maxReplans) {
-        replanCount++;
-        traceRecord(trace, "replan", {
-          reason: vote.reason,
-          severity: vote.severity,
-          attempt: replanCount,
+        traceRecord(trace, "phase_error", {
+          phase: Phase.PLAN,
+          error: String(err),
         });
-        emitProgress(
-          taskId,
-          Phase.PLAN,
-          30,
-          `Replanning (${replanCount}/${cfg.maxReplans}): ${vote.reason}`,
-        );
+        throw new Error(`Planning failed: ${errMsg(err)}`);
+      }
+    }
 
+    traceRecord(trace, "phase_end", {
+      phase: Phase.PLAN,
+      goalCount: graph.size,
+    });
+    emitProgress(taskId, Phase.PLAN, 25, `Planned ${graph.size} goals`);
+    console.log(`[orchestrator] Task ${taskId}: planned ${graph.size} goals`);
+
+    // V8.4: runnable completion criteria the planner emitted become the
+    // task's ledger (source "plan") BEFORE execution starts; the dispatcher's
+    // consumer runs them at completion. Additions only, never blocking.
+    try {
+      const planGates = graph
+        .getAll()
+        .flatMap((g) => gateSpecsFromGoal(g.id, g.metadata));
+      if (planGates.length > 0) {
+        const n = declareGates(taskId, planGates, "plan");
         console.log(
-          `[orchestrator] Task ${taskId}: replanning (${replanCount}/${cfg.maxReplans}, ${vote.severity}): ${vote.reason}`,
+          `[orchestrator] Task ${taskId}: declared ${n} plan gate(s) in the ledger`,
         );
+      }
+    } catch (err) {
+      console.warn(
+        `[orchestrator] Task ${taskId}: plan gates not declared: ${errMsg(err)}`,
+      );
+    }
 
-        try {
-          const { graph: rg, usage: replanUsage } = await replan(
-            taskDescription,
-            graph,
-            vote.reason,
-            useOpus,
-          );
-          graph = rg;
-          // V9 W1: removed / rewritten goals' grade specs are withdrawn,
-          // new goals' criteria registered under fresh ids (never graded
-          // against a goal the plan no longer has).
-          const gs = syncGradeSpecs(
-            taskId,
-            gradePlan,
-            graph.getAll(),
-            taskDescription,
-            { reason: `goal removed or rewritten by replan ${replanCount}` },
-          );
-          if (gs.registered > 0 || gs.withdrawn > 0) {
-            console.log(
-              `[orchestrator] Task ${taskId}: replan ${replanCount} grade specs +${gs.registered} / -${gs.withdrawn}`,
-            );
-          }
-          totalPromptTokens += replanUsage.promptTokens;
-          totalCompletionTokens += replanUsage.completionTokens;
-          totalCacheReadTokens += replanUsage.cacheReadTokens ?? 0;
-          totalCacheCreationTokens += replanUsage.cacheCreationTokens ?? 0;
-          if (replanUsage.actualCostUsd !== undefined) {
-            totalActualCostUsd =
-              (totalActualCostUsd ?? 0) + replanUsage.actualCostUsd;
-          }
-        } catch (err) {
-          console.warn(`[orchestrator] Replan failed: ${errMsg(err)}`);
+    executionResults = {
+      goalResults: {},
+      summary: graph.summary(),
+      totalToolCalls: 0,
+      totalToolNames: [],
+      totalToolFailures: 0,
+      tokenUsage: { promptTokens: 0, completionTokens: 0 },
+      toolRepairs: [],
+    };
+  }
+
+  // V9 W1: the prose criteria (no runnable check) become grade specs for
+  // the completion grader — registry (shadow) or GR-* rows (enforce);
+  // TASK_GATES_GRADER=off (default) ⇒ no-op. Never blocks planning. Runs
+  // for a resumed plan too (the shadow registry does not survive a
+  // restart); a replan re-syncs and the early exit withdraws (below).
+  const gradePlan = newGradeSpecPlan();
+  {
+    const r = syncGradeSpecs(
+      taskId,
+      gradePlan,
+      graph.getAll(),
+      taskDescription,
+    );
+    if (r.registered > 0) {
+      console.log(
+        `[orchestrator] Task ${taskId}: ${r.registered} grade spec(s) registered`,
+      );
+    }
+  }
+
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    emitProgress(taskId, Phase.EXECUTE, 30, "Executing goals");
+    traceRecord(trace, "phase_start", { phase: Phase.EXECUTE });
+
+    // Check for global timeout before execution
+    if (timeoutController.signal.aborted) {
+      console.warn(`[orchestrator] Task ${taskId}: global timeout reached`);
+      break;
+    }
+
+    const newExecResults = await executeGraph(
+      graph,
+      toolNames,
+      budget,
+      cfg.goalTimeoutMs,
+      timeoutController.signal,
+      useOpus,
+      // Goal legs emit per-tool trace rows (queue 3p readout 2026-10-23).
+      { taskId, runId: cfg.runId },
+    );
+    // Merge: keep prior snapshot results + add newly executed results
+    executionResults = {
+      ...newExecResults,
+      goalResults: {
+        ...executionResults.goalResults,
+        ...newExecResults.goalResults,
+      },
+    };
+    trace.totalToolCalls += newExecResults.totalToolCalls;
+    trace.totalToolFailures += newExecResults.totalToolFailures;
+    totalPromptTokens += executionResults.tokenUsage.promptTokens;
+    totalCompletionTokens += executionResults.tokenUsage.completionTokens;
+    totalCacheReadTokens += executionResults.tokenUsage.cacheReadTokens ?? 0;
+    totalCacheCreationTokens +=
+      executionResults.tokenUsage.cacheCreationTokens ?? 0;
+    if (executionResults.tokenUsage.actualModel) {
+      totalActualModel = executionResults.tokenUsage.actualModel;
+    }
+    if (executionResults.tokenUsage.actualCostUsd !== undefined) {
+      totalActualCostUsd =
+        (totalActualCostUsd ?? 0) + executionResults.tokenUsage.actualCostUsd;
+    }
+
+    // Record tool repairs to scope telemetry (non-fatal)
+    if (executionResults.toolRepairs.length > 0) {
+      try {
+        const { recordToolRepairs } =
+          await import("../intelligence/scope-telemetry.js");
+        recordToolRepairs(taskId, executionResults.toolRepairs);
+      } catch {
+        /* telemetry should never block execution */
+      }
+    }
+
+    // Record research provenance to database (non-fatal, S5c)
+    if (
+      executionResults.provenanceRecords &&
+      executionResults.provenanceRecords.length > 0
+    ) {
+      try {
+        const { insertProvenance } = await import("../db/provenance.js");
+        insertProvenance(
+          executionResults.provenanceRecords.map((r) => ({
+            task_id: taskId,
+            goal_id: r.goalId,
+            tool_name: r.tool_name,
+            url: r.url,
+            query: r.query,
+            status: r.status,
+            content_hash: null,
+            snippet: r.snippet,
+          })),
+        );
+      } catch {
+        /* provenance should never block execution */
+      }
+    }
+
+    traceRecord(trace, "phase_end", {
+      phase: Phase.EXECUTE,
+      summary: graph.summary(),
+    });
+
+    const summary = graph.summary();
+    // Progress label: count + last completed goal description (git-commit-subject style)
+    // Pattern from Claude Code's ToolUseSummary: short, past-tense, names the thing.
+    const lastCompleted = graph
+      .getAll()
+      .filter((g) => g.status === "completed")
+      .pop();
+    const progressLabel = lastCompleted
+      ? `${summary.completed}/${summary.total} — ${lastCompleted.description.slice(0, 50)}`
+      : `${summary.completed}/${summary.total} completed, ${summary.failed} failed`;
+    emitProgress(taskId, Phase.EXECUTE, 70, progressLabel);
+
+    console.log(
+      `[orchestrator] Task ${taskId}: execution done — ${JSON.stringify(summary)}`,
+    );
+
+    // Check replan triggers. Soft votes are gated by the k=2 stability
+    // rule: require two consecutive votes before firing a replan. Hard
+    // votes (dead-end states) fire immediately.
+    const vote = checkReplan(graph, trace, executionResults, cfg);
+
+    if (!vote) {
+      consecutiveSoftReplanVotes = 0;
+      break;
+    }
+
+    // Soft votes: defer the first one, act on the second.
+    if (vote.severity === "soft") {
+      consecutiveSoftReplanVotes++;
+      if (consecutiveSoftReplanVotes < 2) {
+        // k=2 defer: skip this replan, give the current plan another
+        // execution pass. If the metric washes out (transient), the next
+        // iteration will reset the counter and exit normally.
+        // Use executionResults.summary (the LAST execution's view) rather
+        // than graph.summary() so deferral is gated on what the most
+        // recent pass actually reported as remaining work.
+        const summary = executionResults.summary;
+        const workRemains =
+          summary.pending > 0 ||
+          summary.in_progress > 0 ||
+          summary.blocked > 0;
+        traceRecord(trace, "replan_deferred", {
+          reason: vote.reason,
+          votes: consecutiveSoftReplanVotes,
+          workRemains,
+        });
+        console.log(
+          `[orchestrator] Task ${taskId}: soft replan vote deferred (k=2 stability) — ${vote.reason}`,
+        );
+        if (!workRemains) {
+          // Nothing left to re-execute — the deferred vote can't be
+          // resolved by another pass. Exit cleanly.
           break;
         }
         continue;
       }
-      break;
+      // counter >= 2: act on the vote
+      consecutiveSoftReplanVotes = 0;
     }
 
-    // --- SNAPSHOT on early exit ---
-    const postExecSummary = graph.summary();
-    // "aborted" = the loop left for another reason (replan threw, deferred
-    // vote with nothing to re-run) — not a budget event; the label is
-    // load-bearing now (heavy-runner turns it into the error / concern).
-    const exitReason: "timeout" | "budget_exhausted" | "aborted" | undefined =
-      postExecSummary.pending > 0 || postExecSummary.in_progress > 0
-        ? timeoutController.signal.aborted
-          ? "timeout"
-          : budget.remaining <= 0
-            ? "budget_exhausted"
-            : "aborted"
-        : undefined;
-    const unfinishedGoals = exitReason
-      ? graph
-          .getAll()
-          .filter(
-            (g) =>
-              g.status === GoalStatus.PENDING ||
-              g.status === GoalStatus.IN_PROGRESS,
-          )
-          .map((g) => g.id)
-      : [];
-    if (exitReason) {
-      // Surrender the plan gates of goals that never ran: left pending they
-      // FAIL at completion and again at the parent's re-verify, demoting a
-      // promoted partial for work that was never attempted (qa R2 #4).
+    if (replanCount < cfg.maxReplans) {
+      replanCount++;
+      traceRecord(trace, "replan", {
+        reason: vote.reason,
+        severity: vote.severity,
+        attempt: replanCount,
+      });
+      emitProgress(
+        taskId,
+        Phase.PLAN,
+        30,
+        `Replanning (${replanCount}/${cfg.maxReplans}): ${vote.reason}`,
+      );
+
+      console.log(
+        `[orchestrator] Task ${taskId}: replanning (${replanCount}/${cfg.maxReplans}, ${vote.severity}): ${vote.reason}`,
+      );
+
       try {
-        const n = abandonPlanGatesForGoals(
-          taskId,
-          unfinishedGoals,
-          `goal unfinished — orchestrator ${exitReason}`,
+        const { graph: rg, usage: replanUsage } = await replan(
+          taskDescription,
+          graph,
+          vote.reason,
+          useOpus,
         );
-        if (n > 0) {
+        graph = rg;
+        // V9 W1: removed / rewritten goals' grade specs are withdrawn,
+        // new goals' criteria registered under fresh ids (never graded
+        // against a goal the plan no longer has).
+        const gs = syncGradeSpecs(
+          taskId,
+          gradePlan,
+          graph.getAll(),
+          taskDescription,
+          { reason: `goal removed or rewritten by replan ${replanCount}` },
+        );
+        if (gs.registered > 0 || gs.withdrawn > 0) {
           console.log(
-            `[orchestrator] Task ${taskId}: abandoned ${n} plan gate(s) of unfinished goals (${exitReason})`,
+            `[orchestrator] Task ${taskId}: replan ${replanCount} grade specs +${gs.registered} / -${gs.withdrawn}`,
           );
         }
+        totalPromptTokens += replanUsage.promptTokens;
+        totalCompletionTokens += replanUsage.completionTokens;
+        totalCacheReadTokens += replanUsage.cacheReadTokens ?? 0;
+        totalCacheCreationTokens += replanUsage.cacheCreationTokens ?? 0;
+        if (replanUsage.actualCostUsd !== undefined) {
+          totalActualCostUsd =
+            (totalActualCostUsd ?? 0) + replanUsage.actualCostUsd;
+        }
       } catch (err) {
-        console.warn(
-          `[orchestrator] Task ${taskId}: plan gates of unfinished goals not abandoned: ${errMsg(err)}`,
-        );
+        console.warn(`[orchestrator] Replan failed: ${errMsg(err)}`);
+        break;
       }
-      // V9 W1: the same goals' grade specs are withdrawn, not graded `failed`
-      // for work that never ran. Never throws.
-      const gw = withdrawGradeSpecsForGoals(
+      continue;
+    }
+    break;
+  }
+
+  // --- SNAPSHOT on early exit ---
+  const postExecSummary = graph.summary();
+  // "aborted" = the loop left for another reason (replan threw, deferred
+  // vote with nothing to re-run) — not a budget event; the label is
+  // load-bearing now (heavy-runner turns it into the error / concern).
+  const exitReason: "timeout" | "budget_exhausted" | "aborted" | undefined =
+    postExecSummary.pending > 0 || postExecSummary.in_progress > 0
+      ? timeoutController.signal.aborted
+        ? "timeout"
+        : budget.remaining <= 0
+          ? "budget_exhausted"
+          : "aborted"
+      : undefined;
+  const unfinishedGoals = exitReason
+    ? graph
+        .getAll()
+        .filter(
+          (g) =>
+            g.status === GoalStatus.PENDING ||
+            g.status === GoalStatus.IN_PROGRESS,
+        )
+        .map((g) => g.id)
+    : [];
+  if (exitReason) {
+    // Surrender the plan gates of goals that never ran: left pending they
+    // FAIL at completion and again at the parent's re-verify, demoting a
+    // promoted partial for work that was never attempted (qa R2 #4).
+    try {
+      const n = abandonPlanGatesForGoals(
         taskId,
-        gradePlan,
         unfinishedGoals,
         `goal unfinished — orchestrator ${exitReason}`,
       );
-      if (gw > 0) {
+      if (n > 0) {
         console.log(
-          `[orchestrator] Task ${taskId}: withdrew ${gw} grade spec(s) of unfinished goals (${exitReason})`,
+          `[orchestrator] Task ${taskId}: abandoned ${n} plan gate(s) of unfinished goals (${exitReason})`,
         );
       }
-      try {
-        const { saveSnapshot } = await import("./snapshot.js");
-        saveSnapshot({
-          taskId,
-          goalGraph: graph.toJSON(),
-          goalResults: executionResults.goalResults,
-          executionState: {
-            budgetConsumed: budget.consumed,
-            replanCount,
-            tokenUsage: {
-              promptTokens: totalPromptTokens,
-              completionTokens: totalCompletionTokens,
-              ...(totalCacheReadTokens > 0 && {
-                cacheReadTokens: totalCacheReadTokens,
-              }),
-              ...(totalCacheCreationTokens > 0 && {
-                cacheCreationTokens: totalCacheCreationTokens,
-              }),
-            },
-            traceEvents: trace.events,
-          },
-          taskDescription,
-          toolNames: toolNames ?? null,
-          config: config ?? null,
-          exitReason,
-          createdAt: new Date().toISOString(),
-        });
-        traceRecord(trace, "snapshot_saved", {
-          exitReason,
-          pending: postExecSummary.pending,
-        });
-      } catch (err) {
-        console.warn(`[orchestrator] Failed to save snapshot: ${errMsg(err)}`);
-      }
+    } catch (err) {
+      console.warn(
+        `[orchestrator] Task ${taskId}: plan gates of unfinished goals not abandoned: ${errMsg(err)}`,
+      );
     }
-
-    // --- REFLECT ---
-    emitProgress(taskId, Phase.REFLECT, 85, "Reflecting on execution");
-    traceRecord(trace, "phase_start", { phase: Phase.REFLECT });
-
-    const { result: reflection, usage: reflectUsage } = await reflect(
-      taskDescription,
-      graph,
-      executionResults,
+    // V9 W1: the same goals' grade specs are withdrawn, not graded `failed`
+    // for work that never ran. Never throws.
+    const gw = withdrawGradeSpecsForGoals(
       taskId,
-      useOpus,
+      gradePlan,
+      unfinishedGoals,
+      `goal unfinished — orchestrator ${exitReason}`,
     );
-    totalPromptTokens += reflectUsage.promptTokens;
-    totalCompletionTokens += reflectUsage.completionTokens;
-    totalCacheReadTokens += reflectUsage.cacheReadTokens ?? 0;
-    totalCacheCreationTokens += reflectUsage.cacheCreationTokens ?? 0;
-    if (reflectUsage.actualCostUsd !== undefined) {
-      totalActualCostUsd =
-        (totalActualCostUsd ?? 0) + reflectUsage.actualCostUsd;
+    if (gw > 0) {
+      console.log(
+        `[orchestrator] Task ${taskId}: withdrew ${gw} grade spec(s) of unfinished goals (${exitReason})`,
+      );
     }
-
-    traceRecord(trace, "phase_end", {
-      phase: Phase.REFLECT,
-      success: reflection.success,
-      score: reflection.score,
-    });
-
-    // H2 Layer 5: Drift detection — post-reflection, zero execution latency
     try {
-      const { checkAndRecordDrift, pruneBaselines } =
-        await import("./drift.js");
-      const taskType =
-        taskDescription.match(/^\[([^\]]+)\]/)?.[1]?.toLowerCase() ??
-        taskDescription
-          .split(/\s+/)
-          .slice(0, 3)
-          .join(" ")
-          .toLowerCase()
-          .slice(0, 50);
-      const drift = checkAndRecordDrift(taskType, reflection.score);
-      if (drift.drifting) {
-        console.warn(
-          `[orchestrator] DRIFT ALERT: "${taskType}" score ${drift.currentScore.toFixed(2)} ` +
-            `< avg ${drift.rollingAvg.toFixed(2)} - 1σ (${drift.stdDev.toFixed(2)})`,
-        );
-        traceRecord(trace, "drift_alert", {
-          taskType,
-          currentScore: drift.currentScore,
-          rollingAvg: drift.rollingAvg,
-        });
-      }
-      pruneBaselines(taskType);
-    } catch {
-      // Drift detection is best-effort
+      const { saveSnapshot } = await import("./snapshot.js");
+      saveSnapshot({
+        taskId,
+        goalGraph: graph.toJSON(),
+        goalResults: executionResults.goalResults,
+        executionState: {
+          budgetConsumed: budget.consumed,
+          replanCount,
+          tokenUsage: {
+            promptTokens: totalPromptTokens,
+            completionTokens: totalCompletionTokens,
+            ...(totalCacheReadTokens > 0 && {
+              cacheReadTokens: totalCacheReadTokens,
+            }),
+            ...(totalCacheCreationTokens > 0 && {
+              cacheCreationTokens: totalCacheCreationTokens,
+            }),
+          },
+          traceEvents: trace.events,
+        },
+        taskDescription,
+        toolNames: toolNames ?? null,
+        config: config ?? null,
+        exitReason,
+        createdAt: new Date().toISOString(),
+      });
+      traceRecord(trace, "snapshot_saved", {
+        exitReason,
+        pending: postExecSummary.pending,
+      });
+    } catch (err) {
+      console.warn(`[orchestrator] Failed to save snapshot: ${errMsg(err)}`);
     }
-
-    trace.endTime = Date.now();
-    clearTimeout(globalTimer);
-    emitProgress(taskId, Phase.REFLECT, 100, "Complete");
-
-    // Clear snapshot on successful completion (if we resumed from one)
-    if (snapshot) {
-      try {
-        const { clearSnapshot } = await import("./snapshot.js");
-        clearSnapshot(snapshot.taskId);
-      } catch {
-        /* best-effort */
-      }
-    }
-
-    // Grading-vs-execution split: when every goal that finished completed
-    // (none failed or blocked) but reflection scored below the success gate
-    // (best-effort discount, convergence penalty), the deliverable exists —
-    // flag it so the runner promotes to DONE_WITH_CONCERNS instead of
-    // discarding the answer as "failed". Covers the early-exit shape too
-    // (`exitReason`: the remaining goals ran out of time/budget, none
-    // failed) — with a floor: at least half the goals completed. A 1-of-8
-    // partial is not a deliverable, and the swarm maps the child's
-    // completed_with_concerns to a COMPLETED goal (qa R2 #3).
-    const finalSummary = graph.summary();
-    const completedWithConcerns =
-      !reflection.success &&
-      finalSummary.total > 0 &&
-      finalSummary.completed > 0 &&
-      finalSummary.failed === 0 &&
-      finalSummary.blocked === 0 &&
-      (finalSummary.completed === finalSummary.total ||
-        (exitReason !== undefined &&
-          finalSummary.completed * 2 >= finalSummary.total));
-
-    console.log(
-      `[orchestrator] Task ${taskId}: complete — success=${reflection.success} score=${reflection.score.toFixed(2)} tokens=${totalPromptTokens + totalCompletionTokens} iterations=${budget.consumed}` +
-        (exitReason
-          ? ` (${exitReason}: ${unfinishedGoals.join(", ")} unfinished)`
-          : "") +
-        (completedWithConcerns ? " (finished goals completed → concerns)" : ""),
-    );
-
-    return {
-      success: reflection.success,
-      completedWithConcerns,
-      ...(exitReason && { exitReason, unfinishedGoals }),
-      goalGraph: graph.toJSON(),
-      executionResults,
-      reflection,
-      trace: trace.events,
-      traceId: trace.traceId,
-      durationMs: trace.endTime - trace.startTime,
-      tokenUsage: {
-        promptTokens: totalPromptTokens,
-        completionTokens: totalCompletionTokens,
-        ...(totalCacheReadTokens > 0 && {
-          cacheReadTokens: totalCacheReadTokens,
-        }),
-        ...(totalCacheCreationTokens > 0 && {
-          cacheCreationTokens: totalCacheCreationTokens,
-        }),
-        ...(totalActualModel !== undefined && {
-          actualModel: totalActualModel,
-        }),
-        ...(totalActualCostUsd !== undefined && {
-          actualCostUsd: totalActualCostUsd,
-        }),
-      },
-      iterationsUsed: budget.consumed,
-    };
-  } finally {
-    // TaskExecutionContext is GC'd with the task — no global cleanup needed
   }
+
+  // --- REFLECT ---
+  emitProgress(taskId, Phase.REFLECT, 85, "Reflecting on execution");
+  traceRecord(trace, "phase_start", { phase: Phase.REFLECT });
+
+  const { result: reflection, usage: reflectUsage } = await reflect(
+    taskDescription,
+    graph,
+    executionResults,
+    taskId,
+    useOpus,
+  );
+  totalPromptTokens += reflectUsage.promptTokens;
+  totalCompletionTokens += reflectUsage.completionTokens;
+  totalCacheReadTokens += reflectUsage.cacheReadTokens ?? 0;
+  totalCacheCreationTokens += reflectUsage.cacheCreationTokens ?? 0;
+  if (reflectUsage.actualCostUsd !== undefined) {
+    totalActualCostUsd =
+      (totalActualCostUsd ?? 0) + reflectUsage.actualCostUsd;
+  }
+
+  traceRecord(trace, "phase_end", {
+    phase: Phase.REFLECT,
+    success: reflection.success,
+    score: reflection.score,
+  });
+
+  // H2 Layer 5: Drift detection — post-reflection, zero execution latency
+  try {
+    const { checkAndRecordDrift, pruneBaselines } =
+      await import("./drift.js");
+    const taskType =
+      taskDescription.match(/^\[([^\]]+)\]/)?.[1]?.toLowerCase() ??
+      taskDescription
+        .split(/\s+/)
+        .slice(0, 3)
+        .join(" ")
+        .toLowerCase()
+        .slice(0, 50);
+    const drift = checkAndRecordDrift(taskType, reflection.score);
+    if (drift.drifting) {
+      console.warn(
+        `[orchestrator] DRIFT ALERT: "${taskType}" score ${drift.currentScore.toFixed(2)} ` +
+          `< avg ${drift.rollingAvg.toFixed(2)} - 1σ (${drift.stdDev.toFixed(2)})`,
+      );
+      traceRecord(trace, "drift_alert", {
+        taskType,
+        currentScore: drift.currentScore,
+        rollingAvg: drift.rollingAvg,
+      });
+    }
+    pruneBaselines(taskType);
+  } catch {
+    // Drift detection is best-effort
+  }
+
+  trace.endTime = Date.now();
+  clearTimeout(globalTimer);
+  emitProgress(taskId, Phase.REFLECT, 100, "Complete");
+
+  // Clear snapshot on successful completion (if we resumed from one)
+  if (snapshot) {
+    try {
+      const { clearSnapshot } = await import("./snapshot.js");
+      clearSnapshot(snapshot.taskId);
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  // Grading-vs-execution split: when every goal that finished completed
+  // (none failed or blocked) but reflection scored below the success gate
+  // (best-effort discount, convergence penalty), the deliverable exists —
+  // flag it so the runner promotes to DONE_WITH_CONCERNS instead of
+  // discarding the answer as "failed". Covers the early-exit shape too
+  // (`exitReason`: the remaining goals ran out of time/budget, none
+  // failed) — with a floor: at least half the goals completed. A 1-of-8
+  // partial is not a deliverable, and the swarm maps the child's
+  // completed_with_concerns to a COMPLETED goal (qa R2 #3).
+  const finalSummary = graph.summary();
+  const completedWithConcerns =
+    !reflection.success &&
+    finalSummary.total > 0 &&
+    finalSummary.completed > 0 &&
+    finalSummary.failed === 0 &&
+    finalSummary.blocked === 0 &&
+    (finalSummary.completed === finalSummary.total ||
+      (exitReason !== undefined &&
+        finalSummary.completed * 2 >= finalSummary.total));
+
+  console.log(
+    `[orchestrator] Task ${taskId}: complete — success=${reflection.success} score=${reflection.score.toFixed(2)} tokens=${totalPromptTokens + totalCompletionTokens} iterations=${budget.consumed}` +
+      (exitReason
+        ? ` (${exitReason}: ${unfinishedGoals.join(", ")} unfinished)`
+        : "") +
+      (completedWithConcerns ? " (finished goals completed → concerns)" : ""),
+  );
+
+  return {
+    success: reflection.success,
+    completedWithConcerns,
+    ...(exitReason && { exitReason, unfinishedGoals }),
+    goalGraph: graph.toJSON(),
+    executionResults,
+    reflection,
+    trace: trace.events,
+    traceId: trace.traceId,
+    durationMs: trace.endTime - trace.startTime,
+    tokenUsage: {
+      promptTokens: totalPromptTokens,
+      completionTokens: totalCompletionTokens,
+      ...(totalCacheReadTokens > 0 && {
+        cacheReadTokens: totalCacheReadTokens,
+      }),
+      ...(totalCacheCreationTokens > 0 && {
+        cacheCreationTokens: totalCacheCreationTokens,
+      }),
+      ...(totalActualModel !== undefined && {
+        actualModel: totalActualModel,
+      }),
+      ...(totalActualCostUsd !== undefined && {
+        actualCostUsd: totalActualCostUsd,
+      }),
+    },
+    iterationsUsed: budget.consumed,
+  };
 }
 
 // ---------------------------------------------------------------------------
