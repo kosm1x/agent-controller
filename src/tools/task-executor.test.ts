@@ -46,6 +46,20 @@ vi.mock("../db/task-mutations.js", async (importActual) => ({
   recordMutationFromResult: recordMutationMock,
 }));
 
+// The executor's own journal lines; every other module keeps the real logger.
+const logMock = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn() }));
+vi.mock("../lib/logger.js", async (importActual) => {
+  const actual = await importActual<typeof import("../lib/logger.js")>();
+  return {
+    ...actual,
+    createLogger: (module: string) =>
+      module === "task-executor" ? logMock : actual.createLogger(module),
+  };
+});
+
+/** The messages of the executor's info lines since the last clear. */
+const infoLines = () => logMock.info.mock.calls.map((c) => String(c[1]));
+
 /** The fast runner's context on a router-tracked operator chat root. */
 const askable = (taskId: string) =>
   new TaskExecutionContext(taskId, true, {
@@ -398,10 +412,16 @@ describe("confirmation gate bypass for non-interactive tasks", () => {
     const ctx = new TaskExecutionContext("task-api", true);
     const exec = createTaskExecutor(reg, ctx);
 
+    logMock.info.mockClear();
     const result = await exec("wp_delete", { id: 7 });
     expect(JSON.parse(result)).toEqual({ error: NO_CONFIRM_CHANNEL_ERROR });
     expect(reg.execute).not.toHaveBeenCalled();
     expect(ctx.getPendingConfirmation()).toBeNull();
+    // The journal line names the missing conversation, not an undeclared tool.
+    const lines = infoLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/no conversation/);
+    expect(lines[0]).not.toMatch(/not declared/);
   });
 });
 
@@ -1419,6 +1439,7 @@ describe("undeclared high-risk tools in background sub-tasks (ruling 2026-10-03)
       isDestructiveMcp: vi.fn().mockReturnValue(false),
     } as unknown as import("./registry.js").ToolRegistry;
     const ctx = child(["web_search"]);
+    logMock.info.mockClear();
     const out = await createTaskExecutor(registry, ctx)("gmail_send", { to: "user5@example.com" });
     expect(JSON.parse(out)).toEqual({ error: undeclaredToolError("gmail_send") });
     expect(registry.execute).not.toHaveBeenCalled();
@@ -1429,6 +1450,11 @@ describe("undeclared high-risk tools in background sub-tasks (ruling 2026-10-03)
       tool: "gmail_send",
       attrs: { decision: "refused_undeclared" },
     });
+    // The journal line names the undeclared tool, not a missing conversation.
+    const lines = infoLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/not declared/);
+    expect(lines[0]).not.toMatch(/no conversation/);
   });
 });
 

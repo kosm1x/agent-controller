@@ -533,6 +533,25 @@ describe("rated-case exemption (operator ruling 2026-12-17)", () => {
     expect(taskIds()).toEqual(["task-zz-1", "task-zz-p"]);
   });
 
+  it("counts only the rated task the age rule would have deleted, not a recent one", () => {
+    insertTask("task-zz-1", "completed", OLD);
+    insertTask("task-zz-2", "completed", RECENT);
+    insertCase("flywheel-auto-task-zz-1", {
+      minedFrom: "flywheel:excelente:task-zz-1",
+    });
+    insertCase("flywheel-auto-task-zz-2", {
+      minedFrom: "flywheel:excelente:task-zz-2",
+    });
+
+    const r = runTasksRetention(dataDir, NOW);
+    expect(r).toMatchObject({
+      candidates: 1,
+      ratedCaseKept: 1,
+      tasksDeleted: 0,
+    });
+    expect(taskIds()).toEqual(["task-zz-1", "task-zz-2"]);
+  });
+
   it("the telemetry sweep keeps only the rated request's row among old rows", () => {
     insertCase("flywheel-auto-task-zz-1", {
       minedFrom: "flywheel:excelente:task-zz-1",
