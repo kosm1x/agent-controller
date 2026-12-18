@@ -71,8 +71,8 @@ export function storeCacheKib(fileBytes: number): number {
   );
 }
 
-/** Pragmas, schema and migrations for a freshly opened connection. */
-function setUpDatabase(_db: Database.Database): void {
+/** Connection pragmas: WAL, synchronous, page cache sized to the file, busy timeout, foreign keys, WAL cap. */
+function applyPragmas(_db: Database.Database): void {
   // Performance pragmas
   _db.pragma("journal_mode = WAL");
   _db.pragma("synchronous = NORMAL");
@@ -91,27 +91,11 @@ function setUpDatabase(_db: Database.Database): void {
   // Cap the WAL file left behind after a checkpoint (it otherwise keeps its
   // high-water size on disk).
   _db.pragma("journal_size_limit = 67108864"); // 64MB
+}
 
-  // Apply schema
-  const __dirname = dirname(fileURLToPath(import.meta.url));
-  const schemaPath = resolve(__dirname, "schema.sql");
-  const schema = readFileSync(schemaPath, "utf-8");
-  _db.exec(schema);
-
-  // ── Schema version gate (2026-07-05 efficiency audit, Phase 4.3) ─────────
-  // PRAGMA user_version marks how far this DB's COLUMN migrations have run.
-  // The legacy ALTER-probe blocks below (34 ALTERs + 7 table_info scans,
-  // accreted 2026-03→07) are wrapped in `if (schemaVersion < 1)` IN PLACE —
-  // original execution order is preserved by construction, and once a DB is
-  // stamped v1 every later boot skips them all. Fresh DBs run everything once
-  // (identical to the old behavior), then get stamped.
-  // POLICY for future schema changes: do NOT add new bare ALTER probes here —
-  // append a numbered entry to SCHEMA_MIGRATIONS (end of this function).
-  const schemaVersion = _db.pragma("user_version", {
-    simple: true,
-  }) as number;
-
-  // Additive migrations (v0 legacy probes — see version gate above)
+/** The first legacy skills column probe and the cost ledger with its indexes and column probes. */
+function legacyCostLedger(_db: Database.Database, schemaVersion: number): void {
+  // Additive migrations (v0 legacy probes — see the schema version gate in setUpDatabase)
   if (schemaVersion < 1) {
     const skillCols = _db.prepare("PRAGMA table_info(skills)").all() as Array<{
       name: string;
@@ -163,7 +147,10 @@ function setUpDatabase(_db: Database.Database): void {
       );
     }
   }
+}
 
+/** The recall audit table with its indexes and legacy column probes. */
+function legacyRecallAudit(_db: Database.Database, schemaVersion: number): void {
   // v8 S4 follow-up: recall utility audit (was_used instrumentation)
   // Logs every recall call with snippets; matcher fills was_used/task_id at
   // turn end so we can answer "is recall actually useful?" with data.
@@ -238,7 +225,10 @@ function setUpDatabase(_db: Database.Database): void {
       );
     }
   }
+}
 
+/** Conversation and task-outcome indexes with the legacy task-outcome column probes. */
+function outcomeIndexes(_db: Database.Database, schemaVersion: number): void {
   // v4.0 S1: composite indexes for query performance
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_conversations_bank_created ON conversations(bank, created_at DESC)",
@@ -272,7 +262,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_outcomes_feedback ON task_outcomes(created_at, feedback_signal, ran_on, model_tier)",
   );
+}
 
+/** The conversations full-text index with its sync triggers and backfill, and the embedding table. */
+function conversationsFts(_db: Database.Database): void {
   // v4.0 S3: FTS5 full-text search + embedding vectors
   _db.exec(`
     CREATE VIRTUAL TABLE IF NOT EXISTS conversations_fts USING fts5(
@@ -309,7 +302,10 @@ function setUpDatabase(_db: Database.Database): void {
       embedding       BLOB NOT NULL
     )
   `);
+}
 
+/** The knowledge-base file table with its indexes, column probe, full-text index and backfill. */
+function jarvisFiles(_db: Database.Database, schemaVersion: number): void {
   // v5.0: Jarvis internal file system — persistent knowledge base
   _db.exec(`CREATE TABLE IF NOT EXISTS jarvis_files (
     id          TEXT PRIMARY KEY,
@@ -394,7 +390,10 @@ function setUpDatabase(_db: Database.Database): void {
       "INSERT INTO jarvis_files_fts(jarvis_files_fts) VALUES('rebuild')",
     );
   }
+}
 
+/** SEO and AI-overview telemetry, the NorthStar sync journal and the safeguard state table. */
+function seoAndSyncTables(_db: Database.Database): void {
   // v7.3 Phase 2: SEO telemetry snapshots (PSI + GSC time-series)
   _db.exec(`CREATE TABLE IF NOT EXISTS seo_telemetry_snapshots (
     id                 INTEGER PRIMARY KEY,
@@ -451,7 +450,10 @@ function setUpDatabase(_db: Database.Database): void {
     value      TEXT NOT NULL,
     updated_at TEXT DEFAULT (datetime('now'))
   )`);
+}
 
+/** Task trace events and durable tool approvals with their indexes. */
+function traceAndApprovalTables(_db: Database.Database): void {
   // V8.5 Phase 6: per-task trace events (task.started → tool.called →
   // turn.completed → task.completed/failed), correlated by task_id.
   // Writer/reader: src/observability/task-trace.ts; viewer: mc-ctl trace.
@@ -497,7 +499,10 @@ function setUpDatabase(_db: Database.Database): void {
     "CREATE INDEX IF NOT EXISTS idx_tool_approvals_thread ON tool_approvals(thread_key, id)",
   );
   _db.exec("CREATE INDEX IF NOT EXISTS idx_trace_ts ON task_trace_events(ts)");
+}
 
+/** Knowledge maps and nodes, research provenance and Prometheus snapshots with their indexes. */
+function prometheusTables(_db: Database.Database): void {
   // v5.0 S5b: Knowledge maps for Prometheus
   _db.exec(`CREATE TABLE IF NOT EXISTS knowledge_maps (
     id          TEXT PRIMARY KEY,
@@ -559,7 +564,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_prom_snap_task ON prometheus_snapshots(task_id, created_at DESC)",
   );
+}
 
+/** The knowledge-triple and report tables with their indexes. */
+function triplesAndReportsTables(_db: Database.Database): void {
   // v6.5 M1: Temporal knowledge graph — entity-relationship triples with validity windows
   _db.exec(`CREATE TABLE IF NOT EXISTS knowledge_triples (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -615,7 +623,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_reports_produced ON reports(produced_at DESC)",
   );
+}
 
+/** The drift signal and drift alert tables with their indexes. */
+function driftTables(_db: Database.Database): void {
   // v7.7 Spine 2 (S3 substrate): out-of-band drift detector.
   // Two tables: drift_signals (registry), drift_alerts (history). See
   // docs/planning/v8-substrate-s3-spec.md §5/§6 for schemas.
@@ -683,7 +694,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_drift_alerts_bundle ON drift_alerts(bundle_id) WHERE bundle_id IS NOT NULL",
   );
+}
 
+/** The legacy column probes on the skills table. */
+function skillColumnProbes(_db: Database.Database, schemaVersion: number): void {
   // v7.7 Spine 3 (S5 substrate): skills as stored procedures.
   // Phase 1 — additive migrations on `skills` + 3 new tables (versions /
   // test_runs / failures). See docs/planning/v8-substrate-s5-spec.md §5 for
@@ -755,7 +769,10 @@ function setUpDatabase(_db: Database.Database): void {
       _db.exec("ALTER TABLE skills ADD COLUMN description_embedding BLOB");
     }
   } // end schemaVersion < 1 (skills column probes)
+}
 
+/** Skill versions with the monotonic-version trigger, skill test runs and skill failures. */
+function skillVersionTables(_db: Database.Database): void {
   // skill_versions — write-only history. Natural key (skill_id, version).
   // INSERT OR IGNORE on (skill_id, version) collision; body drift on the
   // same version is detected via body_sha256 mismatch and logged by the
@@ -841,7 +858,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_skill_failures_active ON skill_failures(skill_id, resolved_at) WHERE resolved_at IS NULL",
   );
+}
 
+/** The general-events table and its episodic links with their indexes. */
+function generalEventTables(_db: Database.Database): void {
   // v7.7 Spine 4 (Conway Pattern 1 substrate): general-events middle layer.
   // Two tables: general_events (the middle-layer records) +
   // general_event_episodic_links (descent edges to episodic sources).
@@ -908,7 +928,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_geel_ref ON general_event_episodic_links(episodic_kind, episodic_ref)",
   );
+}
 
+/** The self-defining cohort and operator profile tables with their indexes. */
+function cohortTables(_db: Database.Database): void {
   // v7.7 Spine 5 (Conway Pattern 2 substrate): self-defining cohort + the
   // operator-profile skeleton (Q3 carve-out). See
   // docs/planning/v7.7-spine-5-impl.md for the canonical record.
@@ -961,7 +984,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_operator_profile_member ON operator_profile(cohort_member_id)",
   );
+}
 
+/** Reflection cursors and the recurring-blocker table with its index. */
+function cursorAndBlockerTables(_db: Database.Database): void {
   // V8.1 Phase 4 (Proactive Context Engine — reflection runner). Bounded-diff
   // cursors: each reflection pass reads only events after its cursor, never
   // "all memory" (Letta pattern). `last_event_id` anchors on `tasks.id`
@@ -999,7 +1025,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_rb_active ON recurring_blockers(resolved_at) WHERE resolved_at IS NULL",
   );
+}
 
+/** Proposed briefings with their legacy column probe, triage policies and trigger runs. */
+function briefingTables(_db: Database.Database, schemaVersion: number): void {
   // V8.1 Phase 6 (briefing schema + judgment). A constructed morning/alert
   // briefing, held pending the operator's first interaction. See
   // docs/planning/v8-capability-1-spec.md §9. The full typed Briefing is
@@ -1079,7 +1108,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_trigger_runs_kind ON trigger_runs(trigger_kind, fired_at)",
   );
+}
 
+/** The judgments and reflection follow-up tables with their indexes. */
+function judgmentTables(_db: Database.Database): void {
   // ── V8.2 Phase 0 — substrate reconciliation (spec §5) ──────────────────────
   // V8.2 (Strategic Initiative Layer) makes briefs opinionated, cited, and
   // multi-option. R1 assumed an `ALTER TABLE judgments`, but V8.1 shipped
@@ -1140,7 +1172,10 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_reflection_followups_due ON reflection_followups(fire_after) WHERE fired_at IS NULL",
   );
+}
 
+/** The citation ledger and sycophancy probe tables with their indexes. */
+function claimTables(_db: Database.Database): void {
   // ── V8.2 Phase 1 — schema + types (spec §6) ────────────────────────────────
   // `attributed_claims` — the normalized citation ledger. R1 overloaded
   // `marker_index` to mean BOTH prose-marker-position AND evidence-ledger-slot
@@ -1200,23 +1235,13 @@ function setUpDatabase(_db: Database.Database): void {
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_sycophancy_probes_at ON sycophancy_probes(probed_at)",
   );
-
-  ensureTuningTables(_db);
-  ensureIntelTables(_db);
-  ensureVideoTables(_db);
-  ensureSelfHealingTables(_db);
-  // V8.3 Phase 0+1 substrate — creates the (inert) decision-ledger tables. No
-  // pipeline reads/writes them yet. The V8.2 hard-dependency check is a boot
-  // precondition run from src/index.ts (assertV82Dependencies), not here.
-  ensureV83Tables(_db);
-  // V8.4 completion ledger (2026-08-16): harness-owned acceptance gates.
-  ensureV84Tables(_db);
+}
 
   // ── Versioned migrations (2026-07-05, Phase 4.3) ──────────────────────────
   // Runs AFTER all CREATE/ensure DDL so every migration can assume the full
   // current schema exists. Each entry runs at most once per DB (user_version
   // gate). Append-only: new schema changes get the next number — never edit
-  // or reorder shipped entries, and never add bare ALTER probes above.
+  // or reorder shipped entries, and never add bare ALTER probes to the set-up helpers.
   const SCHEMA_MIGRATIONS: Array<{
     version: number;
     description: string;
@@ -1674,6 +1699,9 @@ function setUpDatabase(_db: Database.Database): void {
       },
     },
   ];
+
+/** Runs every SCHEMA_MIGRATIONS entry newer than the database's version, in order. */
+function runSchemaMigrations(_db: Database.Database, schemaVersion: number): void {
   for (const m of SCHEMA_MIGRATIONS) {
     if (schemaVersion < m.version) {
       m.up(_db);
@@ -1683,6 +1711,79 @@ function setUpDatabase(_db: Database.Database): void {
       );
     }
   }
+}
+
+/** Pragmas, schema and migrations for a freshly opened connection. */
+function setUpDatabase(_db: Database.Database): void {
+  applyPragmas(_db);
+
+  // Apply schema
+  const __dirname = dirname(fileURLToPath(import.meta.url));
+  const schemaPath = resolve(__dirname, "schema.sql");
+  const schema = readFileSync(schemaPath, "utf-8");
+  _db.exec(schema);
+
+  // ── Schema version gate (2026-07-05 efficiency audit, Phase 4.3) ─────────
+  // PRAGMA user_version marks how far this DB's COLUMN migrations have run.
+  // The legacy ALTER-probe blocks in the helpers called below (34 ALTERs + 7 table_info scans,
+  // accreted 2026-03→07) are wrapped in `if (schemaVersion < 1)` IN PLACE —
+  // original execution order is preserved by construction, and once a DB is
+  // stamped v1 every later boot skips them all. Fresh DBs run everything once
+  // (identical to the old behavior), then get stamped.
+  // POLICY for future schema changes: do NOT add new bare ALTER probes here —
+  // append a numbered entry to SCHEMA_MIGRATIONS (the module constant above this function).
+  const schemaVersion = _db.pragma("user_version", {
+    simple: true,
+  }) as number;
+
+  legacyCostLedger(_db, schemaVersion);
+
+  legacyRecallAudit(_db, schemaVersion);
+
+  outcomeIndexes(_db, schemaVersion);
+
+  conversationsFts(_db);
+
+  jarvisFiles(_db, schemaVersion);
+
+  seoAndSyncTables(_db);
+
+  traceAndApprovalTables(_db);
+
+  prometheusTables(_db);
+
+  triplesAndReportsTables(_db);
+
+  driftTables(_db);
+
+  skillColumnProbes(_db, schemaVersion);
+
+  skillVersionTables(_db);
+
+  generalEventTables(_db);
+
+  cohortTables(_db);
+
+  cursorAndBlockerTables(_db);
+
+  briefingTables(_db, schemaVersion);
+
+  judgmentTables(_db);
+
+  claimTables(_db);
+
+  ensureTuningTables(_db);
+  ensureIntelTables(_db);
+  ensureVideoTables(_db);
+  ensureSelfHealingTables(_db);
+  // V8.3 Phase 0+1 substrate — creates the (inert) decision-ledger tables. No
+  // pipeline reads/writes them yet. The V8.2 hard-dependency check is a boot
+  // precondition run from src/index.ts (assertV82Dependencies), not here.
+  ensureV83Tables(_db);
+  // V8.4 completion ledger (2026-08-16): harness-owned acceptance gates.
+  ensureV84Tables(_db);
+
+  runSchemaMigrations(_db, schemaVersion);
 }
 
 /**
