@@ -45,10 +45,6 @@ export const HIGH_STAKES_DATA_PATTERNS_EXPORTED: readonly RegExp[] = [
   /\bqué (ageb|municipio|colonia|manzana|bloque)\b/i,
 ];
 
-export function hasHighStakesDataSignal(text: string): boolean {
-  return HIGH_STAKES_DATA_PATTERNS_EXPORTED.some((p) => p.test(text));
-}
-
 export type ModelTier = "flash" | "standard" | "capable";
 
 export interface ClassificationInput {

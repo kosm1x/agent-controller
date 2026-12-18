@@ -165,15 +165,6 @@ export function getProject(slugOrId: string): Project | null {
   return row ? rowToProject(row) : null;
 }
 
-/** Get project by NorthStar goal ID (commit_goal_id column — legacy name preserved). */
-export function getProjectByGoalId(goalId: string): Project | null {
-  const db = getDatabase();
-  const row = db
-    .prepare("SELECT * FROM projects WHERE commit_goal_id = ?")
-    .get(goalId) as Record<string, unknown> | undefined;
-  return row ? rowToProject(row) : null;
-}
-
 /** Create a new project. */
 export function createProject(
   slug: string,

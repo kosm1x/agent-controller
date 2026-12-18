@@ -28,12 +28,6 @@
 /** §8 trust levels. Default (and the safe fallback) is `untrusted`. */
 export type ExternalTrust = "trusted" | "partially_trusted" | "untrusted";
 
-export const EXTERNAL_TRUST_LEVELS: readonly ExternalTrust[] = [
-  "trusted",
-  "partially_trusted",
-  "untrusted",
-] as const;
-
 export interface ExternalContent {
   /** Provenance id — e.g. `operator_message:msg_42`, `kb_entry:<path>`, `web:<url>`. */
   source: string;

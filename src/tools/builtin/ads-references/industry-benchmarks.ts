@@ -443,15 +443,6 @@ export function lookupBenchmark(
   );
 }
 
-/** Which industries have at least one benchmark on `platform`. */
-export function industriesWithBenchmark(
-  platform: BenchmarkPlatform,
-): Industry[] {
-  const set = new Set<Industry>();
-  for (const b of BENCHMARKS) if (b.platform === platform) set.add(b.industry);
-  return [...set];
-}
-
 export const ALL_INDUSTRIES: Industry[] = [
   "ecommerce",
   "retail",

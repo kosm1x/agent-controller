@@ -113,11 +113,3 @@ export async function seedMentalModels(
     }
   }
 }
-
-/** Model IDs for use by enrichment service. */
-export const MODEL_IDS = {
-  userBehavior: "user-behavior",
-  activeProjects: "active-projects",
-  taskEffectiveness: "task-effectiveness",
-  conversationThemes: "conversation-themes",
-} as const;

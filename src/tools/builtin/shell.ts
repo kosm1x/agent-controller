@@ -3,9 +3,8 @@
  * the command text check, which lives in shell-check.ts.
  */
 
-import { exec, spawn } from "child_process";
+import { spawn } from "child_process";
 import { existsSync } from "fs";
-import { promisify } from "util";
 import type { Tool } from "../types.js";
 import { homedir } from "os";
 import { dirname, resolve as resolvePath } from "path";
@@ -22,16 +21,6 @@ import { noStoredLoginEnv } from "../../mcp/env-deny.js";
 import { agentGithubEnv, redactAgentToken } from "../../lib/github-authority.js";
 import { currentRunTaskId } from "../rule-of-two.js";
 import { recordShellWrites } from "./project-write-count.js";
-
-/**
- * Async command runner. Uses child_process.exec (not execSync) so it does NOT
- * block the Node event loop while a command runs. Critical for in-process
- * runners (fast/ritual): a synchronous exec would freeze the loopback HTTP
- * server for the command's full duration — which historically made any
- * in-process `curl http://localhost:8080/...` self-deadlock and return HTTP 000.
- */
-const execAsync = promisify(exec);
-void execAsync; // superseded by execGroupKill (group-kill on timeout); kept for import parity
 
 /**
  * exec-compatible runner that kills the ENTIRE process group on timeout.

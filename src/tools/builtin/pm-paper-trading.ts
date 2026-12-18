@@ -392,12 +392,6 @@ Reads only, except that it creates the paper account row when none exists yet.`,
   },
 };
 
-export const pmPaperTradingTools: Tool[] = [
-  pmPaperRebalanceTool,
-  pmPaperPortfolioTool,
-  pmPaperHistoryTool,
-];
-
 // Suppress unused-import warning for UUID_RE — retained for future
 // operator-facing run_id validation when explain tool lands (F8.1b.2).
 void UUID_RE;

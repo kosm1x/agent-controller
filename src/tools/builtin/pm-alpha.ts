@@ -376,5 +376,3 @@ DO NOT USE WHEN:
     return lines.join("\n");
   },
 };
-
-export const pmAlphaTools: Tool[] = [pmAlphaRunTool, pmAlphaLatestTool];

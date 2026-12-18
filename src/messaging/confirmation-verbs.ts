@@ -3,14 +3,14 @@
  *
  * Two parallel CONFIRM_PATTERN regexes existed before v7.6 Spine 1:
  *   - messaging/confirmations.ts (pending-tool re-execution flow)
- *   - runners/fast-runner.ts (deletion confirmation flow, `hasUserConfirmedDeletion`)
+ *   - runners/fast-runner.ts (deletion confirmation flow, since removed)
  * They diverged silently — neither covered the natural Spanish imperative-clitic
  * replies users produce in response to LLM-asked confirmation questions like
  * "¿Subo el archivo?" / "¿Creo el evento?" / "¿Lanzo el experimento?". This
  * is the producer/consumer mismatch class the v7.6 gatekeeper audit was built
  * to find. See `docs/audit/v7.6-gatekeepers.md` F5.
  *
- * Both call sites now compose their own anchored regex from these shared
+ * Call sites compose their own anchored regex from these shared
  * fragments. Add new verbs here when a new confirmation-eliciting tool ships.
  */
 
@@ -149,9 +149,8 @@ export const DECLINE_SRC =
  *
  * Audit refinement (round 2, 2026-05-08): the round-1 strict mode dropped
  * action verbs entirely; this regressed the deletion two-step where users
- * naturally reply "Dale" to "¿Confirmo la eliminación?" (existing test
- * "returns true when assistant asked and user said dale" in the
- * `hasUserConfirmedDeletion` block of `runners/fast-runner.test.ts`). Fix: action verbs are op-indifferent
+ * naturally reply "Dale" to "¿Confirmo la eliminación?" (a test of the
+ * fast runner's deletion flow, since removed). Fix: action verbs are op-indifferent
  * and stay in strict; only verb-typed clitics are gated by op semantics.
  */
 export function buildConfirmRegex(mode: "lax" | "strict" = "lax"): RegExp {

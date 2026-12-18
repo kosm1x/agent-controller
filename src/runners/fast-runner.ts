@@ -32,8 +32,6 @@ import { isReadOnlyTool } from "../inference/guards.js";
 import { terminationFromExit } from "./termination.js";
 import { writeCheckpoint } from "./checkpoint.js";
 import { dumpPrompt } from "./prompt-dump.js";
-import { conditionMatches } from "../messaging/kb-injection.js";
-import { buildConfirmRegex } from "../messaging/confirmation-verbs.js";
 import { getConfig } from "../config.js";
 import {
   queryClaudeSdk,
@@ -51,8 +49,6 @@ import {
   mentionsDenue,
 } from "./denue-guard.js";
 
-// Re-export for back-compat with existing imports (e.g. tests).
-export { conditionMatches };
 // Defined in modules of their own that never import the fast runner;
 // re-exported here so existing importers keep working.
 export { WRITE_TOOLS, classifyToolError, detectsHallucinatedExecution };
@@ -122,17 +118,6 @@ import { emitTraceEvent } from "../observability/task-trace.js";
 import { buildFastRunnerMessages } from "./fast-runner-messages.js";
 // Moved with the message assembly; re-exported so existing importers keep working.
 export { GENERIC_SYSTEM_PROMPT, STATUS_SUFFIX } from "./fast-runner-messages.js";
-
-/** Confirmation words from the user — built from the shared vocabulary in
- * `messaging/confirmation-verbs.ts` so this regex stays in lockstep with
- * `messaging/confirmations.ts`. Two parallel regexes diverged before v7.6
- * Spine 1; the unified vocabulary prevents future drift. F5 audit fix.
- *
- * Uses **strict** mode because `hasUserConfirmedDeletion` is inherently a
- * destructive flow — accepting `súbelo`/`créalo` for a deletion two-step
- * would be the exact verb/op-mismatch the strict mode was designed to
- * prevent. C3 audit fix (round 2, 2026-05-08). */
-const CONFIRM_PATTERN = buildConfirmRegex("strict");
 
 /** Phase 4.3: auth-class provider failures — expired/revoked OAuth or API
  *  key. Matched against the run's final content, which carries the SDK's
@@ -284,51 +269,6 @@ export function stripConcernsTrailer(text: string): string {
 export function stripFinalStatusLine(text: string): string {
   const i = text.indexOf("STATUS:", text.lastIndexOf("\n") + 1);
   return i < 0 ? text : cutWithLeadingNewlines(text, i);
-}
-
-/** Pattern in assistant messages that indicates a deletion confirmation was requested. */
-const DELETION_ASK_PATTERN =
-  /(?:delete_item|eliminar|borrar|¿confirmo|confirmas|¿(?:lo|la|los|las)\s+(?:elimino|borro)|quieres que\s+(?:\S+\s+)?(?:elimine|borre)|want me to (?:delete|remove)|shall I (?:delete|remove)|should I (?:delete|remove)|confirm.*(?:delet|elimin|borr)|(?:delet|elimin|borr)\S*\s*\?|procedo con la eliminaci[oó]n|CONFIRMATION_REQUIRED)/i;
-
-/** Direct user deletion command — the user explicitly tells Jarvis to delete.
- *  Three forms:
- *  1. Explicit target: "elimina lo que" / "delete those"
- *  2. Clitic pronoun: "elimínala" / "bórralas"
- *  3. Delete verb + optional adjectives + task noun: "delete completed tasks" */
-const DIRECT_DELETE_COMMAND =
-  /\b(?:elimina|borra|delete|quita|remueve)\w*\s+(?:lo que|las? que|los que|todo lo que|tareas? que|what|those|them|the ones|(?:\S+\s+){0,3}(?:tareas?|tasks?|metas?|goals?|objetivos?|objectives?|ideas?))|\b(?:elim[ií]nal[aoe]s?|b[oó]rral[aoe]s?|qu[ií]tal[aoe]s?)\b/i;
-
-/**
- * Check conversation history for a confirmed deletion request.
- * Returns true if:
- * 1. An assistant asked about deletion AND the user confirmed after, OR
- * 2. The user's CURRENT message is a direct deletion command (no two-step needed)
- */
-export function hasUserConfirmedDeletion(
-  history: { role: string; content: string }[],
-): boolean {
-  // Check for direct deletion command in the LAST user message.
-  // "Elimina lo que no está en el roadmap" = explicit, unambiguous command.
-  const lastUserMsg = [...history].reverse().find((t) => t.role === "user");
-  if (lastUserMsg && DIRECT_DELETE_COMMAND.test(lastUserMsg.content)) {
-    return true;
-  }
-
-  // Two-step confirmation: assistant asked → user confirmed
-  let assistantAskedDeletion = false;
-  for (const turn of history) {
-    if (turn.role === "assistant" && DELETION_ASK_PATTERN.test(turn.content)) {
-      assistantAskedDeletion = true;
-    }
-    if (
-      assistantAskedDeletion &&
-      turn.role === "user" &&
-      CONFIRM_PATTERN.test(turn.content.trim())
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 const READ_HALLUCINATION_RE =

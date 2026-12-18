@@ -87,6 +87,5 @@ export interface Sm2State {
 }
 
 export const MASTERY_ADVANCE_THRESHOLD = 0.7;
-export const MASTERY_DISPLAY_CEIL = 1;
 export const EF_FLOOR = 1.3;
 export const DEFAULT_EF = 2.5;

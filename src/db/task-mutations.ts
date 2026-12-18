@@ -195,36 +195,3 @@ export function getMutations(taskId: string): Array<{
     return [];
   }
 }
-
-/**
- * Get a summary of mutations for a task (for display).
- */
-export function getMutationSummary(taskId: string): string {
-  const mutations = getMutations(taskId);
-  if (mutations.length === 0) return "No file mutations recorded.";
-
-  const creates = mutations.filter((m) => m.operation === "create");
-  const modifies = mutations.filter((m) => m.operation === "modify");
-  const deletes = mutations.filter((m) => m.operation === "delete");
-
-  const lines: string[] = [
-    `Mutations for task ${taskId.slice(0, 8)}: ${mutations.length} total`,
-  ];
-  if (creates.length > 0) {
-    lines.push(
-      `  [+] Created (${creates.length}): ${creates.map((m) => m.file_path).join(", ")}`,
-    );
-  }
-  if (modifies.length > 0) {
-    lines.push(
-      `  [~] Modified (${modifies.length}): ${modifies.map((m) => m.file_path).join(", ")}`,
-    );
-  }
-  if (deletes.length > 0) {
-    lines.push(
-      `  [-] Deleted (${deletes.length}): ${deletes.map((m) => m.file_path).join(", ")}`,
-    );
-  }
-
-  return lines.join("\n");
-}

@@ -244,9 +244,3 @@ export const AI_BOTS: readonly AIBot[] = [
     docs_url: "https://search.brave.com/help/bravebot",
   },
 ];
-
-/** Case-insensitive lookup by user-agent token. */
-export function findBot(userAgent: string): AIBot | undefined {
-  const needle = userAgent.trim().toLowerCase();
-  return AI_BOTS.find((b) => b.user_agent.toLowerCase() === needle);
-}

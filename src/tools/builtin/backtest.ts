@@ -692,9 +692,3 @@ Reads the stored run, its per-trial/per-fold paths and its overfit metrics. No s
     return lines.join("\n");
   },
 };
-
-export const backtestTools: Tool[] = [
-  backtestRunTool,
-  backtestLatestTool,
-  backtestExplainTool,
-];

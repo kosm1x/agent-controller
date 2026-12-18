@@ -177,8 +177,3 @@ DO NOT USE WHEN:
     return lines.join("\n");
   },
 };
-
-export const marketRitualTools: Tool[] = [
-  marketCalendarTool,
-  alertBudgetStatusTool,
-];

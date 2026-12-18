@@ -222,25 +222,6 @@ export function getRecentExperiments(limit: number): Experiment[] {
 }
 
 // ---------------------------------------------------------------------------
-// Eval result CRUD
-// ---------------------------------------------------------------------------
-
-export function insertEvalResult(
-  experimentId: string,
-  caseId: string,
-  score: number,
-  details: Record<string, unknown>,
-  tokensUsed: number,
-): void {
-  const db = getDatabase();
-  db.prepare(
-    `INSERT INTO tune_eval_results
-       (experiment_id, case_id, score, details, tokens_used)
-     VALUES (?, ?, ?, ?, ?)`,
-  ).run(experimentId, caseId, score, JSON.stringify(details), tokensUsed);
-}
-
-// ---------------------------------------------------------------------------
 // Run CRUD
 // ---------------------------------------------------------------------------
 
@@ -306,14 +287,6 @@ export function getLatestRun(): TuneRun | null {
   return row ?? null;
 }
 
-export function getRunById(runId: string): TuneRun | null {
-  const db = getDatabase();
-  const row = db
-    .prepare("SELECT * FROM tune_runs WHERE run_id = ?")
-    .get(runId) as TuneRun | undefined;
-  return row ?? null;
-}
-
 // ---------------------------------------------------------------------------
 // Variant archive CRUD
 // ---------------------------------------------------------------------------
@@ -339,18 +312,6 @@ export function insertVariant(v: TuneVariant): void {
   );
 }
 
-export function getLatestVariant(): TuneVariant | null {
-  const db = getDatabase();
-  const row = db
-    .prepare(
-      `SELECT * FROM tune_variants WHERE valid = 1
-       ORDER BY created_at DESC LIMIT 1`,
-    )
-    .get() as (Omit<TuneVariant, "valid"> & { valid: number }) | undefined;
-  if (!row) return null;
-  return { ...row, valid: row.valid === 1 };
-}
-
 export function getValidVariants(limit = 50): TuneVariant[] {
   const db = getDatabase();
   const rows = db
@@ -374,22 +335,4 @@ export function markVariantActivated(variantId: string): void {
   db.prepare(
     `UPDATE tune_variants SET activated_at = datetime('now') WHERE variant_id = ?`,
   ).run(variantId);
-}
-
-export function getActiveVariant(): TuneVariant | null {
-  const db = getDatabase();
-  const row = db
-    .prepare(
-      `SELECT * FROM tune_variants WHERE activated_at IS NOT NULL LIMIT 1`,
-    )
-    .get() as (Omit<TuneVariant, "valid"> & { valid: number }) | undefined;
-  if (!row) return null;
-  return { ...row, valid: row.valid === 1 };
-}
-
-export function invalidateVariant(variantId: string): void {
-  const db = getDatabase();
-  db.prepare(`UPDATE tune_variants SET valid = 0 WHERE variant_id = ?`).run(
-    variantId,
-  );
 }

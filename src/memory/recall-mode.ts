@@ -25,12 +25,6 @@ export type RecallMode = "coherence" | "correspondence" | "unfiltered";
 
 export const DEFAULT_RECALL_MODE: RecallMode = "coherence";
 
-export const RECALL_MODES: readonly RecallMode[] = [
-  "coherence",
-  "correspondence",
-  "unfiltered",
-] as const;
-
 /** The outcome tags excluded for a given mode. Only `coherence` filters. */
 export function excludeOutcomesForMode(mode: RecallMode): readonly string[] {
   return mode === "coherence" ? DEFAULT_EXCLUDE_OUTCOMES : [];
