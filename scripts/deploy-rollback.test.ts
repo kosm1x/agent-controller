@@ -482,7 +482,9 @@ describe("the kept build and --rollback", () => {
       expect(r.out).toContain("Stable — MainPID 200 active");
       expect(r.out).toContain(`OK — switched back to commit=${a} newPid=200 (was 100); build ${b} is kept.`);
       expect(syslog()).toHaveLength(1);
-      expect(syslog()[0]).toMatch(new RegExp(`commit=${a} dirty=no .*old_pid=100 new_pid=200 verdict=OK step=rollback$`));
+      expect(syslog()[0]).toMatch(new RegExp(`commit=${a} dirty=no .*ci=none old_pid=100 new_pid=200 verdict=OK step=rollback$`));
+      // The kept build was deployed under its own check: --rollback reads none.
+      expect(calls().filter((c) => c.startsWith("gh ") || c.startsWith("timeout "))).toEqual([]);
       expect(calls().filter((c) => c.startsWith("DENIED"))).toEqual([]);
       expect(keptDir()).toEqual(["kept"]);
     });
@@ -505,6 +507,7 @@ describe("the kept build and --rollback", () => {
       [["--rollback", "--drain", "5"], "--drain"],
       [["--allow-dirty", "--rollback"], "--allow-dirty"],
       [["--rollback", "--force", "--allow-dirty"], "--allow-dirty"],
+      [["--rollback", "--skip-ci"], "--skip-ci"],
     ])("%j is a usage error", (args, flag) => {
       seedDist(A);
       const r = run(B, ...args);

@@ -14,12 +14,15 @@ require_operator_context || return 2 2>/dev/null || exit 2
 # (scripts/deploy-checks.test.ts; the kept build and --rollback in scripts/deploy-rollback.test.ts).
 #
 # What a deploy guarantees, and why:
-# - Every refusal (dirty tree, host dependencies, running tasks, migration
+# - Every refusal (dirty tree, checks, host dependencies, running tasks, migration
 #   gate, snapshot) happens before the build writes dist/. The service and
 #   every unattended restart path boot whatever dist/ holds, so a refused
 #   deploy must leave dist/ as the running process last saw it.
 # - A deploy that will migrate the live database snapshots it first, so the
 #   migration can be undone from a known copy.
+# - The commit deployed has green checks on the code-hosting site (a run of the
+#   workflow ci among them), read through gh within 30 s; checks it cannot read
+#   refuse. --skip-ci deploys without reading them (ci=skipped in the provenance line).
 # - "OK" means the new process kept one PID for the stability window, answered
 #   loopback health with its messaging channels connected, and logged no fatal,
 #   uncaught or error-level line since the restart. A crash loop or a dead
@@ -33,7 +36,9 @@ require_operator_context || return 2 2>/dev/null || exit 2
 #   so it is kept too, under that record's lockfile. --rollback exchanges
 #   dist/ and the kept copy in one system call, after every one of its refusals.
 # - Journal lines can carry message text: only counts are printed, never lines.
-# - Liveness is read from /proc; nothing here sends a signal.
+# - Liveness is read from /proc; nothing here signals the service or a task (the
+#   only signals are the time bound's, to the checks query it started: one at
+#   30 s, and a forced one 5 s later if the query is still running).
 #
 # Sourced from the repository root. External commands are variables so tests
 # substitute stubs; scripts/deploy.sh assigns their real values before sourcing.
@@ -44,6 +49,9 @@ source "$_DEPLOY_LIB_DIR/code-paths.sh"
 
 : "${SYSTEMCTL:=systemctl}" "${JOURNALCTL:=journalctl}" "${CURL:=curl}"
 : "${SQLITE3:=sqlite3}" "${LOGGER:=logger}" "${GIT:=git}" "${NODE:=node}" "${PYTHON3:=python3}" "${FLOCK:=flock}"
+: "${GH:=gh}" "${TIMEOUT:=timeout}"
+# The repository whose checks are read: its own home, never the caller's GH_REPO/GH_HOST or gh's pick among the remotes.
+: "${DEPLOY_CI_REPO:=github.com/kosm1x/agent-controller}"
 : "${PROC_ROOT:=/proc}"
 # deploy_single_run's file: a root-only memory folder, emptied at boot, outside dist/ and dist-kept/.
 : "${DEPLOY_SINGLE_RUN_FILE:=/run/mission-control-deploy.lock}"
@@ -72,7 +80,7 @@ _deploy_say() { echo "[deploy] $*"; }
 # (OK, WARNING, REFUSED, BLOCKED, FAILED), $2 = the step that decided it.
 deploy_provenance() {
   local line
-  line="commit=${DEPLOY_COMMIT:-unknown} dirty=${DEPLOY_DIRTY:-unknown} allow_dirty=${DEPLOY_ALLOW_DIRTY:-no}"
+  line="commit=${DEPLOY_COMMIT:-unknown} dirty=${DEPLOY_DIRTY:-unknown} allow_dirty=${DEPLOY_ALLOW_DIRTY:-no} ci=${DEPLOY_CI:-none}"
   line+=" old_pid=${DEPLOY_OLD_PID:-none} new_pid=${DEPLOY_NEW_PID:-none} verdict=$1 step=$2"
   if ! "$LOGGER" -t mc-deploy -- "$line" 2>/dev/null; then
     _deploy_say "note: the provenance line could not be written to the system log"
@@ -89,23 +97,25 @@ _deploy_end() {
 # ----------------------------------------------------------------- arguments
 
 deploy_usage() {
-  echo "Usage: ./scripts/deploy.sh [--force] [--drain <seconds>] [--allow-dirty]"
+  echo "Usage: ./scripts/deploy.sh [--force] [--drain <seconds>] [--allow-dirty] [--skip-ci]"
   echo "  --force         restart even while tasks are running (they are killed) or unknown"
   echo "  --drain <secs>  wait up to <secs> for running tasks to finish (default 0 = no wait)"
   echo "  --allow-dirty   deploy uncommitted code changes (recorded in the provenance line)"
+  echo "  --skip-ci       deploy without reading the commit's checks (emergencies only; recorded as ci=skipped)"
   echo "  --rollback      switch dist/ back to the kept build of the previous deploy and restart (only --force may go with it)"
 }
 
-# Sets FORCE, DRAIN_SECS, DEPLOY_ALLOW_DIRTY, DEPLOY_ROLLBACK. Returns 2 on a
+# Sets FORCE, DRAIN_SECS, DEPLOY_ALLOW_DIRTY, DEPLOY_SKIP_CI, DEPLOY_ROLLBACK. Returns 2 on a
 # bad argument: a --drain typo must be loud, never a silent 0.
 deploy_parse_args() {
-  FORCE="no"; DRAIN_SECS=0; DEPLOY_ALLOW_DIRTY="no"; DEPLOY_ROLLBACK="no"
+  FORCE="no"; DRAIN_SECS=0; DEPLOY_ALLOW_DIRTY="no"; DEPLOY_SKIP_CI="no"; DEPLOY_ROLLBACK="no"
   local other=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --force) FORCE="yes"; shift ;;
       --rollback) DEPLOY_ROLLBACK="yes"; shift ;;
       --allow-dirty) DEPLOY_ALLOW_DIRTY="yes"; other="$1"; shift ;;
+      --skip-ci) DEPLOY_SKIP_CI="yes"; other="$1"; shift ;;
       --drain)
         if [[ -z "${2:-}" ]] || [[ ! "$2" =~ ^[0-9]+$ ]]; then
           _deploy_say "--drain requires a non-negative integer (seconds). Got: '${2:-<missing>}'"
@@ -149,6 +159,109 @@ deploy_check_dirty() {
   if [[ "${DEPLOY_ALLOW_DIRTY:-no}" == "yes" ]]; then return 0; fi
   _deploy_say "Commit them first, or pass --allow-dirty to deploy the working tree as it is."
   return 1
+}
+
+# -------------------------------------------------------------------- checks
+
+# One row per workflow run of the commit: id, status, conclusion, name, tab-separated.
+_DEPLOY_CI_JQ='.[] | [.databaseId, .status, .conclusion, .name] | @tsv'
+
+# Refuses unless the code-hosting site reports the checks of the commit being
+# deployed as green. The query asks gh for the runs of the FULL HEAD sha (a short
+# one finds nothing) in DEPLOY_CI_REPO, bounded to 30 s (forced 5 s later), with
+# no terminal to prompt on. Per workflow name the newest run (highest id)
+# decides; green needs a run of the workflow named ci and every deciding run
+# completed with conclusion success. Anything it cannot read refuses, and so
+# does a row that repeats the id of the run now deciding its name with another status or conclusion. The rows are data: compared as strings,
+# printed with control characters replaced, never run. --skip-ci makes no
+# query. Sets DEPLOY_CI (green, skipped or refused).
+deploy_check_ci() {
+  local sha out rc line tabs id st con name i found waiting="" failed="" has_ci="no"
+  local -a names=() ids=() sts=() cons=()
+  local skip="To deploy without this check (emergencies only): pass --skip-ci."
+  if [[ "${DEPLOY_SKIP_CI:-no}" == "yes" ]]; then
+    DEPLOY_CI="skipped"
+    _deploy_say "WARNING — --skip-ci given: the checks of commit ${DEPLOY_COMMIT:-unknown} were not read."
+    return 0
+  fi
+  DEPLOY_CI="refused"
+  local unread="REFUSED — could not read the checks of commit ${DEPLOY_COMMIT:-unknown}"
+  local retry="Check that gh is installed and logged in and that the network is up, then run the deploy again."
+  if ! sha=$("$GIT" rev-parse HEAD 2>/dev/null) || [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    _deploy_say "$unread: git did not name the full commit. $retry"
+    _deploy_say "$skip"
+    return 1
+  fi
+  out=$("$TIMEOUT" -k 5 30 "$GH" run list -R "$DEPLOY_CI_REPO" --commit "$sha" --limit 50 --json name,status,conclusion,databaseId --jq "$_DEPLOY_CI_JQ" </dev/null 2>/dev/null)
+  rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    # 124: ended at 30 s; 137: forced end 5 s later.
+    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+      _deploy_say "$unread: no answer within 30 s. $retry"
+    else
+      _deploy_say "$unread: the query exited $rc. $retry"
+    fi
+    _deploy_say "$skip"
+    return 1
+  fi
+  if [[ -n "$out" ]]; then
+    while IFS= read -r line; do
+      tabs=${line//[!$'\t']/}
+      id=${line%%$'\t'*}; line=${line#*$'\t'}
+      st=${line%%$'\t'*}; line=${line#*$'\t'}
+      con=${line%%$'\t'*}; name=${line#*$'\t'}
+      if [[ "${#tabs}" != 3 || ! "$id" =~ ^[1-9][0-9]{0,17}$ || ! "$st" =~ ^[a-z_]+$ || ! "$con" =~ ^[a-z_]*$ ]]; then
+        _deploy_say "$unread: the answer was not in the expected shape. $retry"
+        _deploy_say "$skip"
+        return 1
+      fi
+      found=""
+      for i in "${!names[@]}"; do
+        if [[ "${names[i]}" == "$name" ]]; then found="$i"; break; fi
+      done
+      if [[ -z "$found" ]]; then
+        names+=("$name"); ids+=("$id"); sts+=("$st"); cons+=("$con")
+      elif [[ "$id" == "${ids[found]}" ]]; then
+        if [[ "$st" != "${sts[found]}" || "$con" != "${cons[found]}" ]]; then
+          _deploy_say "$unread: the answer was not in the expected shape. $retry"
+          _deploy_say "$skip"
+          return 1
+        fi
+      elif [[ "$id" -gt "${ids[found]}" ]]; then
+        ids[found]="$id"; sts[found]="$st"; cons[found]="$con"
+      fi
+    done <<<"$out"
+  fi
+  for i in "${!names[@]}"; do
+    name="'${names[i]//[![:print:]]/?}'"
+    if [[ "${names[i]}" == "ci" ]]; then has_ci="yes"; fi
+    if [[ "${sts[i]}" != "completed" ]]; then
+      waiting+="${waiting:+, }$name"
+    elif [[ "${cons[i]}" != "success" ]]; then
+      failed+="${failed:+, }$name ended ${cons[i]:-without a conclusion}"
+    fi
+  done
+  if [[ "$has_ci" != "yes" ]]; then
+    _deploy_say "REFUSED — no checks found for this commit (${DEPLOY_COMMIT:-unknown}) — push it, checks start a few seconds after the push; then run the deploy again."
+    _deploy_say "$skip"
+    return 1
+  fi
+  if [[ -n "$waiting" || -n "$failed" ]]; then
+    if [[ -n "$waiting" ]]; then
+      _deploy_say "REFUSED — checks still running for commit ${DEPLOY_COMMIT:-unknown}: $waiting — wait and run the deploy again."
+    fi
+    if [[ -n "$failed" ]]; then
+      _deploy_say "REFUSED — the checks of commit ${DEPLOY_COMMIT:-unknown} did not pass: $failed. Fix the commit and push it (or re-run its checks), then run the deploy again."
+    fi
+    _deploy_say "$skip"
+    return 1
+  fi
+  DEPLOY_CI="green"
+  _deploy_say "Checks green for commit ${DEPLOY_COMMIT:-unknown} (${#names[@]} workflow(s), ci among them)."
+  if [[ "${DEPLOY_ALLOW_DIRTY:-no}" == "yes" && "${DEPLOY_DIRTY:-no}" == "yes" ]]; then
+    _deploy_say "WARNING — the checks are of the commit only: the uncommitted files deployed with --allow-dirty were checked by nobody."
+  fi
+  return 0
 }
 
 # ---------------------------------------------------------------- single run
@@ -966,11 +1079,13 @@ deploy_run() {
     || { echo "[deploy] REFUSED — operator gate unavailable or refused; nothing ran." >&2; return 2; }
   set +e
   DEPLOY_COMMIT=$("$GIT" rev-parse --short HEAD 2>/dev/null) || DEPLOY_COMMIT="unknown"
-  DEPLOY_DIRTY=""; DEPLOY_OLD_PID=""; DEPLOY_NEW_PID=""
+  DEPLOY_DIRTY=""; DEPLOY_CI=""; DEPLOY_OLD_PID=""; DEPLOY_NEW_PID=""
   deploy_parse_args "$@" || { _deploy_end REFUSED args 2; return; }
   deploy_single_run || { _deploy_end REFUSED single-run 1; return; }
+  # --rollback reads no checks: the kept build was deployed under its own check.
   if [[ "$DEPLOY_ROLLBACK" == "yes" ]]; then deploy_rollback; return; fi
   deploy_check_dirty || { _deploy_end REFUSED dirty-tree 1; return; }
+  deploy_check_ci || { _deploy_end REFUSED ci 1; return; }
   deploy_check_host_deps || { _deploy_end REFUSED host-deps 1; return; }
   deploy_task_guard pre-build || { _deploy_end BLOCKED task-guard 1; return; }
   deploy_migration_preflight || { _deploy_end REFUSED migration-gate 1; return; }

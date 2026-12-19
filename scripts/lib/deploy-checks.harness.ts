@@ -113,10 +113,27 @@ esac
   logger: `#!/bin/bash
 echo "$*" >> "$STUB/syslog"
 `,
+  // The checks query: prints gh.out (the rows a case prepared), gh.err to its error stream, and exits gh.rc (default 0).
+  gh: `#!/bin/bash
+echo "gh $*" >> "$STUB/calls"
+if [ -f "$STUB/gh.err" ]; then cat "$STUB/gh.err" >&2; fi
+if [ -f "$STUB/gh.out" ]; then cat "$STUB/gh.out"; fi
+exit "$(cat "$STUB/gh.rc" 2>/dev/null || echo 0)"
+`,
+  // The time bound: records its call; with timeout.rc it exits that code without
+  // running the command (as when the bound ran out); otherwise it runs the command
+  // (after the -k option and the duration).
+  timeout: `#!/bin/bash
+echo "timeout $*" >> "$STUB/calls"
+if [ -f "$STUB/timeout.rc" ]; then exit "$(cat "$STUB/timeout.rc")"; fi
+if [ "$1" = -k ]; then shift 2; fi
+shift
+exec "$@"
+`,
 };
 
 // Anything reached by bare name instead of through the command variables.
-const DENY = ["systemctl", "journalctl", "logger", "curl", "sqlite3", "npm", "npx", "docker"];
+const DENY = ["systemctl", "journalctl", "logger", "curl", "sqlite3", "npm", "npx", "docker", "gh", "timeout"];
 
 // Step functions replaced with recorders; each one's exit code comes from <step>.rc.
 // The operator gate is stubbed BEFORE sourcing (the lib calls it at load time):
@@ -140,8 +157,9 @@ deploy_run_snapshot_helper() {
 // timeout cannot interrupt during a synchronous call. The only place a test's process is ended.
 const DRIVE_LIMIT_MS = 60_000;
 
-export function drive(body: string, args: string[] = []): { status: number | null; out: string } {
-  const r = spawnSync("bash", ["-c", PRELUDE + body, "driver", ...args], { cwd: repo, env, encoding: "utf8", timeout: DRIVE_LIMIT_MS });
+/** `pre` runs before the lib is sourced, as scripts/deploy.sh's own assignments do. */
+export function drive(body: string, args: string[] = [], pre = ""): { status: number | null; out: string } {
+  const r = spawnSync("bash", ["-c", pre + PRELUDE + body, "driver", ...args], { cwd: repo, env, encoding: "utf8", timeout: DRIVE_LIMIT_MS });
   if (r.error) {
     const why =
       (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? `did not finish within ${DRIVE_LIMIT_MS / 1000} s and was ended` : "could not be run";
@@ -222,6 +240,8 @@ beforeEach(() => {
     CURL: join(bin, "curl"),
     SQLITE3: join(bin, "sqlite3"),
     LOGGER: join(bin, "logger"),
+    GH: join(bin, "gh"),
+    TIMEOUT: join(bin, "timeout"),
     GIT: "git",
     NODE: process.execPath,
     PROC_ROOT: join(root, "proc"),
@@ -249,6 +269,8 @@ beforeEach(() => {
   state("validator.out", VALIDATOR_OK);
   state("journal-old.txt", TOOLS(150));
   state("journal-new.txt", [TOOLS(150), INFO].join("\n"));
+  // The commit's checks: one run of the workflow ci, completed with success.
+  state("gh.out", "1\tcompleted\tsuccess\tci");
 });
 
 afterEach(() => {

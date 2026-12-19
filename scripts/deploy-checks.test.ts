@@ -1,7 +1,7 @@
 /**
  * scripts/lib/deploy-checks.sh — the deploy's decisions, driven through small
  * bash snippets that source the lib. Every external command the deploy uses
- * (systemctl, journalctl, curl, sqlite3, logger) is a stub that records its
+ * (systemctl, journalctl, curl, sqlite3, logger, gh, timeout) is a stub that records its
  * call; the build, image, migration validator and snapshot helper are stubbed
  * as functions. A PATH-first directory makes any command that slips past the
  * variables fail loudly instead of reaching the host. Each case runs inside a
@@ -11,7 +11,7 @@
  * and --rollback) through lib/deploy-checks.harness.ts.
  */
 import { describe, it, expect } from "vitest";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
@@ -400,6 +400,285 @@ describe("dirty tree (ruling 5)", () => {
       expect(text).toMatch(/source "(\$\(dirname "\$\{BASH_SOURCE\[0\]\}"\)|\$_DEPLOY_LIB_DIR)\/(lib\/)?code-paths\.sh"/);
       expect(text).not.toContain("--porcelain");
     }
+  });
+});
+
+describe("the checks of the commit (ruling 2026-12-19): green on the code-hosting site, or refused", () => {
+  const JQ = ".[] | [.databaseId, .status, .conclusion, .name] | @tsv";
+  const row = (id: number, status: string, conclusion: string, name: string) => [id, status, conclusion, name].join("\t");
+  const rows = (...r: string[]) => state("gh.out", r.join("\n"));
+  const ghCalls = () => calls().filter((c) => c.startsWith("gh "));
+  const boundCalls = () => calls().filter((c) => c.startsWith("timeout "));
+  const rev = (...args: string[]) => execFileSync("git", ["rev-parse", ...args, "HEAD"], { cwd: repo, env, encoding: "utf8" }).trim();
+  const REPO = "github.com/kosm1x/agent-controller";
+  const QUERY = (sha: string) => `run list -R ${REPO} --commit ${sha} --limit 50 --json name,status,conclusion,databaseId --jq ${JQ}`;
+  const BOUND = (sha: string) => `timeout -k 5 30 ${env.GH} ${QUERY(sha)}`;
+  // The repository scripts/deploy.sh pins, as its own assignment word.
+  const ENTRY_PIN = readFileSync(DEPLOY, "utf8")
+    .split("\n")
+    .filter((l) => /^[A-Z_]+=\S/.test(l))
+    .flatMap((l) => l.split(" "))
+    .filter((kv) => kv.startsWith("DEPLOY_CI_REPO="));
+  const SKIP = "[deploy] To deploy without this check (emergencies only): pass --skip-ci.";
+  const RETRY = "Check that gh is installed and logged in and that the network is up, then run the deploy again.";
+  const UNREAD = (c: string, why: string) => `[deploy] REFUSED — could not read the checks of commit ${c}: ${why}. ${RETRY}`;
+  const NONE = (c: string) =>
+    `[deploy] REFUSED — no checks found for this commit (${c}) — push it, checks start a few seconds after the push; then run the deploy again.`;
+  const RUNNING = (c: string, names: string) => `[deploy] REFUSED — checks still running for commit ${c}: ${names} — wait and run the deploy again.`;
+  const FAILED = (c: string, what: string) =>
+    `[deploy] REFUSED — the checks of commit ${c} did not pass: ${what}. Fix the commit and push it (or re-run its checks), then run the deploy again.`;
+  const GREEN = (c: string, n: number) => `[deploy] Checks green for commit ${c} (${n} workflow(s), ci among them).`;
+
+  /** Refused at the checks step: the message, the override as the last line before the provenance line, and nothing after the step. */
+  const expectRefused = (r: { status: number | null; out: string }, message: string) => {
+    expect(r.status, r.out).toBe(1);
+    expect(r.out).toContain(message);
+    const lines = r.out.trim().split("\n");
+    expect(lines.at(-1)).toMatch(/^\[deploy\] provenance: /);
+    expect(lines.at(-2)).toBe(SKIP);
+    expect(syslog()).toHaveLength(1);
+    expect(syslog()[0]).toMatch(/ allow_dirty=(yes|no) ci=refused old_pid=none new_pid=none verdict=REFUSED step=ci$/);
+    expect(order()).toEqual([]);
+    expect(calls().filter((c) => !c.startsWith("gh ") && !c.startsWith("timeout "))).toEqual([]);
+    expect(r.out).not.toContain("Checks green");
+  };
+
+  it("green: one ci run completed with success — one query with the full 40-character sha, through the 30 s bound; the deploy goes on with ci=green", () => {
+    const r = deploy();
+    expect(r.status, r.out).toBe(0);
+    const sha = rev();
+    expect(sha).toMatch(/^[0-9a-f]{40}$/);
+    expect(ghCalls()).toEqual([`gh ${QUERY(sha)}`]);
+    expect(boundCalls()).toEqual([BOUND(sha)]);
+    expect(r.out).toContain(GREEN(rev("--short"), 1));
+    expect(order()).toEqual(["task-guard", "validator", "build", "build-info", "image", "task-guard", "restart"]);
+    expect(calls().findIndex((c) => c.startsWith("gh "))).toBeLessThan(calls().findIndex((c) => c.startsWith("sqlite3 ")));
+    expect(syslog()).toHaveLength(1);
+    expect(syslog()[0]).toMatch(/ allow_dirty=no ci=green old_pid=100 new_pid=200 verdict=OK step=post-restart$/);
+  });
+
+  it("green with several workflows, each newest run completed with success", () => {
+    rows(row(3, "completed", "success", "lint-scripts"), row(2, "completed", "success", "ci"), row(4, "completed", "success", "protected-mark"));
+    const r = deploy();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(GREEN(rev("--short"), 3));
+  });
+
+  const REFUSALS: Array<[string, () => void, (c: string) => string]> = [
+    ["the query exits non-zero", () => state("gh.rc", "1"), (c) => UNREAD(c, "the query exited 1")],
+    ["the query prints nothing", () => write(join(stub, "gh.out"), ""), NONE],
+    ["runs, but none named ci", () => rows(row(5, "completed", "success", "lint-scripts"), row(6, "completed", "success", "cii")), NONE],
+    ["ci in progress", () => rows(row(5, "in_progress", "", "ci")), (c) => RUNNING(c, "'ci'")],
+    ["ci queued", () => rows(row(5, "queued", "", "ci")), (c) => RUNNING(c, "'ci'")],
+    ["ci failure", () => rows(row(5, "completed", "failure", "ci")), (c) => FAILED(c, "'ci' ended failure")],
+    ["ci cancelled", () => rows(row(5, "completed", "cancelled", "ci")), (c) => FAILED(c, "'ci' ended cancelled")],
+    [
+      "ci success plus another workflow failure",
+      () => rows(row(5, "completed", "success", "ci"), row(6, "completed", "failure", "lint-scripts")),
+      (c) => FAILED(c, "'lint-scripts' ended failure"),
+    ],
+    ["a conclusion that only begins with success", () => rows(row(5, "completed", "success_partly", "ci")), (c) => FAILED(c, "'ci' ended success_partly")],
+    ["ci completed without a conclusion", () => rows(row(5, "completed", "", "ci")), (c) => FAILED(c, "'ci' ended without a conclusion")],
+    ["output in another shape (json)", () => state("gh.out", '[{"name":"ci","status":"completed","conclusion":"success","databaseId":5}]'), (c) => UNREAD(c, "the answer was not in the expected shape")],
+    ["a row with three fields", () => rows("5\tcompleted\tsuccess"), (c) => UNREAD(c, "the answer was not in the expected shape")],
+    ["a row with five fields", () => rows("5\tcompleted\tsuccess\tci\textra"), (c) => UNREAD(c, "the answer was not in the expected shape")],
+    ["a row whose id is not a number", () => rows("5x\tcompleted\tsuccess\tci"), (c) => UNREAD(c, "the answer was not in the expected shape")],
+    [
+      "a good ci row followed by a row in another shape",
+      () => rows(row(5, "completed", "success", "ci"), "no runs found"),
+      (c) => UNREAD(c, "the answer was not in the expected shape"),
+    ],
+  ];
+
+  it.each(REFUSALS)("refused: %s", (_name, arrange, message) => {
+    arrange();
+    const r = deploy();
+    expectRefused(r, message(rev("--short")));
+    expect(ghCalls()).toHaveLength(1);
+  });
+
+  it.each([
+    ["124", "ended at 30 s"],
+    ["137", "forced to end 5 s after the first signal"],
+  ])("the time bound: a query the bound ends (exit code %s, %s) is refused as unread", (rc) => {
+    state("timeout.rc", rc);
+    const r = deploy();
+    expectRefused(r, UNREAD(rev("--short"), "no answer within 30 s"));
+    expect(boundCalls()).toEqual([BOUND(rev())]);
+    expect(ghCalls()).toEqual([]);
+  });
+
+  it("the time bound wraps the checks query and nothing else in the lib", () => {
+    const code = readFileSync(LIB, "utf8")
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("#"));
+    const bound = code.filter((l) => l.includes("$TIMEOUT"));
+    expect(bound).toHaveLength(1);
+    expect(bound[0]).toContain('"$TIMEOUT" -k 5 30 "$GH" run list -R "$DEPLOY_CI_REPO" --commit "$sha" ');
+    expect(code.filter((l) => l.includes("$GH"))).toEqual(bound);
+  });
+
+  it("scripts/deploy.sh pins the repository asked to the repository's own home", () => {
+    expect(ENTRY_PIN).toEqual([`DEPLOY_CI_REPO=${REPO}`]);
+  });
+
+  it.each([
+    ["DEPLOY_CI_REPO", "github.com/someone/fork"],
+    // The stand-in cannot show what the real gh does with these two; the case asserts only that -R with the pinned value is in the call.
+    ["GH_REPO", "someone/fork"],
+    ["GH_HOST", "git.example.invalid"],
+  ])("a caller's %s cannot change the repository asked: the entry script's pin is in the call", (name, value) => {
+    env[name] = value;
+    const r = drive('deploy_run "$@"', [], `${ENTRY_PIN.join(" ")}\n`);
+    expect(r.status, r.out).toBe(0);
+    expect(ghCalls()).toEqual([`gh ${QUERY(rev())}`]);
+  });
+
+  it("a DEPLOY_SKIP_CI=yes preset in the caller's environment is not --skip-ci: a red commit is refused after one query", () => {
+    env.DEPLOY_SKIP_CI = "yes";
+    rows(row(5, "completed", "failure", "ci"));
+    expectRefused(deploy(), FAILED(rev("--short"), "'ci' ended failure"));
+    expect(ghCalls()).toHaveLength(1);
+  });
+
+  it.each([
+    ["a dirty tree", () => write(join(repo, "src/x.ts"), "export const x = 2;\n"), [], "dirty-tree"],
+    ["--rollback", () => {}, ["--rollback"], "rollback-kept"],
+  ])("a DEPLOY_CI=green preset in the caller's environment does not reach the provenance line (%s)", (_n, arrange, args, step) => {
+    env.DEPLOY_CI = "green";
+    arrange();
+    const r = deploy(...args);
+    expect(r.status).toBe(1);
+    expect(syslog()).toHaveLength(1);
+    expect(syslog()[0]).toMatch(new RegExp(` ci=none .*verdict=REFUSED step=${step}$`));
+    expect(ghCalls()).toEqual([]);
+  });
+
+  it("a warning on the query's error stream is not part of the answer: green stays green", () => {
+    state("gh.err", "A new release of gh is available: 9.9.9");
+    const r = deploy();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(GREEN(rev("--short"), 1));
+    expect(r.out).not.toContain("A new release");
+  });
+
+  it.each([
+    ["success, then failure", [row(5, "completed", "success", "ci"), row(5, "completed", "failure", "ci")]],
+    ["failure, then success", [row(5, "completed", "failure", "ci"), row(5, "completed", "success", "ci")]],
+  ])("one run id named twice with different outcomes is not an answer in the expected shape (%s)", (_n, r) => {
+    rows(...r);
+    expectRefused(deploy(), UNREAD(rev("--short"), "the answer was not in the expected shape"));
+  });
+
+  it("one run id named twice with the same conclusion but another status is not an answer in the expected shape", () => {
+    rows(row(5, "completed", "success", "ci"), row(5, "in_progress", "success", "ci"));
+    expectRefused(deploy(), UNREAD(rev("--short"), "the answer was not in the expected shape"));
+  });
+
+  it("one run id named twice with the same outcome stays green", () => {
+    rows(row(5, "completed", "success", "ci"), row(5, "completed", "success", "ci"));
+    const r = deploy();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(GREEN(rev("--short"), 1));
+  });
+
+  it.each([
+    ["ids in rising order", [row(9, "completed", "failure", "ci"), row(10, "completed", "success", "ci")]],
+    ["ids in falling order", [row(10, "completed", "success", "ci"), row(9, "completed", "failure", "ci")]],
+  ])("newest decides — a later ci success over an earlier failure is green (%s)", (_n, r) => {
+    rows(...r);
+    const out = deploy();
+    expect(out.status, out.out).toBe(0);
+    expect(out.out).toContain(GREEN(rev("--short"), 1));
+    expect(syslog()[0]).toMatch(/ ci=green .*verdict=OK step=post-restart$/);
+  });
+
+  it.each([
+    ["ids in rising order", [row(9, "completed", "success", "ci"), row(10, "completed", "failure", "ci")]],
+    ["ids in falling order", [row(10, "completed", "failure", "ci"), row(9, "completed", "success", "ci")]],
+  ])("newest decides — a later ci failure over an earlier success is refused (%s)", (_n, r) => {
+    rows(...r);
+    expectRefused(deploy(), FAILED(rev("--short"), "'ci' ended failure"));
+  });
+
+  it("--skip-ci makes no query, prints one WARNING line and the deploy goes on with ci=skipped", () => {
+    state("gh.rc", "1");
+    const r = deploy("--skip-ci");
+    expect(r.status, r.out).toBe(0);
+    expect(ghCalls()).toEqual([]);
+    expect(boundCalls()).toEqual([]);
+    expect(r.out.split("\n").filter((l) => l.includes("--skip-ci"))).toEqual([
+      `[deploy] WARNING — --skip-ci given: the checks of commit ${rev("--short")} were not read.`,
+    ]);
+    expect(order()).toEqual(["task-guard", "validator", "build", "build-info", "image", "task-guard", "restart"]);
+    expect(syslog()[0]).toMatch(/ allow_dirty=no ci=skipped old_pid=100 new_pid=200 verdict=OK step=post-restart$/);
+  });
+
+  it("--rollback makes no query (ci=none); --rollback with --skip-ci is a usage error", () => {
+    let r = deploy("--rollback");
+    expect(r.status).toBe(1);
+    expect(ghCalls()).toEqual([]);
+    expect(boundCalls()).toEqual([]);
+    expect(syslog()[0]).toMatch(/ ci=none .*verdict=REFUSED step=rollback-kept$/);
+
+    for (const args of [["--rollback", "--skip-ci"], ["--skip-ci", "--rollback"]]) {
+      rmSync(join(stub, "syslog"));
+      r = deploy(...args);
+      expect(r.status, args.join(" ")).toBe(2);
+      expect(r.out).toContain("--rollback takes no other flag except --force. Got: --skip-ci");
+      expect(r.out).toContain("  --skip-ci       deploy without reading the commit's checks");
+      expect(syslog()).toHaveLength(1);
+      expect(syslog()[0]).toMatch(/ ci=none .*verdict=REFUSED step=args$/);
+    }
+    expect(ghCalls()).toEqual([]);
+  });
+
+  it("a refusal before the step (dirty tree) makes no query and records ci=none", () => {
+    write(join(repo, "src/x.ts"), "export const x = 2;\n");
+    const r = deploy();
+    expect(r.status).toBe(1);
+    expect(ghCalls()).toEqual([]);
+    expect(syslog()[0]).toMatch(/ allow_dirty=no ci=none .*verdict=REFUSED step=dirty-tree$/);
+  });
+
+  it("--allow-dirty with a green commit goes on and says the uncommitted files were checked by nobody; a red commit is still refused", () => {
+    write(join(repo, "src/x.ts"), "export const x = 2;\n");
+    const NOBODY = "[deploy] WARNING — the checks are of the commit only: the uncommitted files deployed with --allow-dirty were checked by nobody.";
+    let r = deploy("--allow-dirty");
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(`${GREEN(rev("--short"), 1)}\n${NOBODY}\n`);
+    expect(ghCalls()).toEqual([`gh ${QUERY(rev())}`]);
+    expect(syslog()[0]).toMatch(/ dirty=yes allow_dirty=yes ci=green .*verdict=OK step=post-restart$/);
+
+    for (const f of ["calls", "syslog", "mainpid.n", "running.n", "health.n", "active.n", "nrestarts.n", "queued.n"]) rmSync(join(stub, f), { force: true });
+    rows(row(5, "completed", "failure", "ci"));
+    r = deploy("--allow-dirty");
+    expectRefused(r, FAILED(rev("--short"), "'ci' ended failure"));
+    expect(r.out).not.toContain("checked by nobody");
+  });
+
+  // Text a run could execute if it were evaluated: each command would write PWNED into the call log.
+  const HOSTILE = `my "ci" x; $(echo PWNED1 >> "$STUB/calls") \`echo PWNED2 >> "$STUB/calls"\` $HOME`;
+
+  it("hostile workflow names are printed as text and decide nothing; only status and conclusion decide", () => {
+    rows(row(1, "completed", "success", "ci"), row(2, "completed", "success", HOSTILE), row(3, "completed", "success", "*"));
+    let r = deploy();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain(GREEN(rev("--short"), 3));
+    expect(calls().filter((c) => c.includes("PWNED"))).toEqual([]);
+
+    for (const f of ["calls", "syslog", "mainpid.n", "running.n", "health.n", "active.n", "nrestarts.n", "queued.n"]) rmSync(join(stub, f), { force: true });
+    rows(row(1, "completed", "success", "ci"), row(2, "completed", "failure", HOSTILE), row(3, "completed", "failure", "*"), row(4, "in_progress", "", "esc\u001b[2Jname"));
+    r = deploy();
+    expectRefused(r, RUNNING(rev("--short"), "'esc?[2Jname'"));
+    expect(r.out).toContain(FAILED(rev("--short"), `'${HOSTILE}' ended failure, '*' ended failure`));
+    expect(r.out).not.toContain("\u001b");
+    expect(calls().filter((c) => c.includes("PWNED"))).toEqual([]);
+  });
+
+  it("a name that is ci only after a glob or with spaces is not ci", () => {
+    rows(row(5, "completed", "success", "ci "), row(6, "completed", "success", "c*"), row(7, "completed", "success", " ci"));
+    expectRefused(deploy(), NONE(rev("--short")));
   });
 });
 
@@ -874,7 +1153,7 @@ describe("old PID exit without signals (/proc)", () => {
     expect(r.out.trim()).toBe("alive:[4242]");
   });
 
-  it("neither the lib nor deploy.sh sends a signal", () => {
+  it("neither the lib nor deploy.sh signals the service or a task (the one signal is the time bound of the checks query)", () => {
     for (const file of [LIB, DEPLOY]) {
       const code = readFileSync(file, "utf8")
         .split("\n")
@@ -883,6 +1162,8 @@ describe("old PID exit without signals (/proc)", () => {
       expect(code.filter((l) => /(^|[;&|(`]|\$\()\s*(kill|pkill|killall|trap|timeout)\b/.test(l.trim())), file).toEqual([]);
     }
     expect(readFileSync(LIB, "utf8")).toContain('[[ -d "$PROC_ROOT/$1" ]]');
+    const lib = readFileSync(LIB, "utf8").split("\n").filter((l) => !l.trim().startsWith("#"));
+    expect(lib.filter((l) => l.includes('"$TIMEOUT"'))).toHaveLength(1);
   });
 });
 
@@ -890,6 +1171,7 @@ describe("provenance (R4): one system-log line at every exit", () => {
   const cases: Array<[string, () => void, string[], string, number]> = [
     ["bad argument", () => {}, ["--drain", "x"], "REFUSED step=args", 2],
     ["dirty tree", () => write(join(repo, "scripts/s.sh"), "echo t\n"), [], "REFUSED step=dirty-tree", 1],
+    ["checks not green", () => state("gh.out", "1\tcompleted\tfailure\tci"), [], "REFUSED step=ci", 1],
     ["host deps", () => rmSync(join(repo, "node_modules/.package-lock.json")), [], "REFUSED step=host-deps", 1],
     ["running tasks", () => state("running.seq", "1"), [], "BLOCKED step=task-guard", 1],
     ["migration gate", () => state("validator.rc", "1"), [], "REFUSED step=migration-gate", 1],
@@ -914,7 +1196,9 @@ describe("provenance (R4): one system-log line at every exit", () => {
       const lines = syslog();
       expect(lines).toHaveLength(1);
       expect(lines[0]).toMatch(
-        new RegExp(`^-t mc-deploy -- commit=[0-9a-f]{7,} dirty=(yes|no|unknown) allow_dirty=(yes|no) old_pid=\\S* new_pid=\\S* verdict=${verdict}$`),
+        new RegExp(
+          `^-t mc-deploy -- commit=[0-9a-f]{7,} dirty=(yes|no|unknown) allow_dirty=(yes|no) ci=(green|skipped|refused|none) old_pid=\\S* new_pid=\\S* verdict=${verdict}$`,
+        ),
       );
       expect(r.out).toContain(`provenance: commit=`);
     });
@@ -941,8 +1225,8 @@ describe("scripts/deploy.sh is the thin ordered sequence", () => {
       "cd /root/claude/mission-control",
       "source scripts/lib/operator-gate.sh",
       "require_operator_context",
-      "SYSTEMCTL=systemctl JOURNALCTL=journalctl CURL=curl SQLITE3=sqlite3 LOGGER=logger GIT=git NODE=node PYTHON3=python3 FLOCK=flock",
-      "PROC_ROOT=/proc DEPLOY_SERVICE=mission-control DEPLOY_DB=data/mc.db DEPLOY_BACKUP_DIR=backups DEPLOY_SINGLE_RUN_FILE=/run/mission-control-deploy.lock",
+      "SYSTEMCTL=systemctl JOURNALCTL=journalctl CURL=curl SQLITE3=sqlite3 LOGGER=logger GIT=git NODE=node PYTHON3=python3 FLOCK=flock GH=gh TIMEOUT=timeout",
+      "PROC_ROOT=/proc DEPLOY_SERVICE=mission-control DEPLOY_DB=data/mc.db DEPLOY_BACKUP_DIR=backups DEPLOY_SINGLE_RUN_FILE=/run/mission-control-deploy.lock DEPLOY_CI_REPO=github.com/kosm1x/agent-controller",
       "DEPLOY_HEALTH_URL=http://127.0.0.1:8080/health DEPLOY_STABLE_SECS=15 DEPLOY_HEALTH_WAIT_SECS=60 DEPLOY_POLL_SECS=2",
       "source scripts/lib/deploy-checks.sh",
       'deploy_run "$@"',
@@ -969,7 +1253,7 @@ describe("scripts/deploy.sh is the thin ordered sequence", () => {
   });
 
   it("documents every flag and the two env knobs", () => {
-    for (const s of ["--force", "--drain <secs>", "--allow-dirty", "MC_SKIP_MIGRATION_GATE", "MC_DEPLOY_TIMEOUT_SECS"]) {
+    for (const s of ["--force", "--drain <secs>", "--allow-dirty", "--skip-ci", "MC_SKIP_MIGRATION_GATE", "MC_DEPLOY_TIMEOUT_SECS"]) {
       expect(text).toContain(s);
     }
   });

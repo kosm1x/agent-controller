@@ -195,7 +195,7 @@ Source edits to mission-control have **NO effect** until deployed. The service r
 
 ```bash
 ./scripts/deploy.sh          # check + build + restart + verify (preferred; OPERATOR-RUN — the mc-guard hook denies Claude executing it)
-# refuses BEFORE building on: uncommitted code (--allow-dirty), host node_modules ≠ lockfile, running tasks (--drain N / --force), a task store it cannot read or find (--force; both checked again before the restart);
+# refuses BEFORE building on: uncommitted code (--allow-dirty), a commit whose checks are not green (gh, asked of the repository's own home only, 30 s: a ci run among them, each workflow's newest run success; unreadable refuses too; --skip-ci for emergencies, ci= in the provenance line), host node_modules ≠ lockfile, running tasks (--drain N / --force), a task store it cannot read or find (--force; both checked again before the restart);
 # FAILS after the restart on a fatal or error-level journal line from the new process, or a journal it cannot read;
 # snapshots data/mc.db to backups/pre-migrate-v<N>-<commit>-<epoch>.db when a migration will run (consumes that day's mc-<date>.db; the deploy does not prune them; the backup tool's sweep, when that tool is called, deletes files older than 7 days in that folder); FAILED on a restart loop, health ≠ 200 or a lost channel
 # or manually:
