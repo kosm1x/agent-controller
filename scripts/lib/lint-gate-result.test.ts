@@ -1,7 +1,16 @@
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { checkLintGate, runLintGate } from "./lint-gate-result.js";
+import { checkLintGate, runLintGate, scanDirectives, settingsHashFailures } from "./lint-gate-result.js";
 
 const ROOT = "/repo";
+const REPO = fileURLToPath(new URL("../../", import.meta.url));
+/** The settings file on disk: the settings text of every case that does not give its own. */
+const SETTINGS = readFileSync(join(REPO, "lint/eslint.config.mjs"), "utf8");
+const SETTINGS_AT = `${ROOT}/lint/eslint.config.mjs`;
+const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 const GATE_RULES = {
   "@typescript-eslint/no-floating-promises": [2],
   "@typescript-eslint/no-misused-promises": [2],
@@ -29,14 +38,28 @@ function tree({ src = 899, tests = 500, scripts = 1 } = {}) {
   return out;
 }
 
+/**
+ * `texts` gives a result file's text by absolute path (null: it cannot be read; absent: empty text);
+ * `settings` gives the settings file's text (null: it cannot be read; absent: the file on disk).
+ */
 function gate(
-  over: { results?: unknown; resultText?: string | null; exitCode?: string; config?: unknown; configText?: string | null } = {},
+  over: {
+    results?: unknown;
+    resultText?: string | null;
+    exitCode?: string;
+    config?: unknown;
+    configText?: string | null;
+    texts?: Record<string, string | null>;
+    settings?: string | null;
+  } = {},
 ) {
+  const texts = over.texts ?? {};
   return checkLintGate({
     resultText: over.resultText !== undefined ? over.resultText : JSON.stringify(over.results ?? tree()),
     exitCode: over.exitCode ?? "0",
     configText: over.configText !== undefined ? over.configText : JSON.stringify(over.config ?? { rules: GATE_RULES }),
     root: ROOT,
+    read: (path) => (path === SETTINGS_AT ? (over.settings !== undefined ? over.settings : SETTINGS) : path in texts ? (texts[path] ?? null) : ""),
   });
 }
 
@@ -53,6 +76,16 @@ const exempt = (line: number, ...justifications: string[]): Suppressed => ({
   ...floatingAt(line),
   suppressions: justifications.map((justification) => ({ kind: "directive", justification })),
 });
+
+/** Directive words built from pieces, so this file's own text holds none. */
+const WORD = "eslint";
+const DISABLE = `${WORD}-` + "disable";
+const ENABLE = `${WORD}-` + "enable";
+const NEXT = `${DISABLE}-next-line`;
+const OPEN = "/" + "*";
+
+const refusedAt = (rel: string, line: number, column: number) =>
+  `${rel}:${line}:${column} - lint directive refused: only a line comment holding the next-line directive is accepted`;
 
 describe("checkLintGate", () => {
   it("passes a clean run at the file floors and says what it counted", () => {
@@ -269,6 +302,36 @@ describe("checkLintGate: exemptions by disable comment", () => {
     expect(r.summary).toMatch(/, 1 exempted with a reason$/);
   });
 
+  const reasoned = (n: number) => Array.from({ length: n }, (_, i) => exempt(i + 1, "kept on purpose: the caller owns it"));
+
+  it("seven exemptions with a reason, the ceiling, pass", () => {
+    const r = withSuppressed(...reasoned(7));
+    expect(r.failures).toEqual([]);
+    expect(r.summary).toMatch(/, 7 exempted with a reason$/);
+  });
+
+  it("eight exemptions with a reason fail, the line giving the count and the ceiling", () => {
+    const r = withSuppressed(...reasoned(8));
+    expect(r.failures).toEqual([
+      "8 exemptions with a reason, above the ceiling of 7: a new exemption needs the ceiling changed in this checker",
+    ]);
+    expect(r.findings).toEqual([]);
+    expect(r.summary).toMatch(/, 8 exempted with a reason$/);
+  });
+
+  it("the ceiling counts only the exemptions with a reason: seven of them and one without fail on the one without only", () => {
+    const r = withSuppressed(...reasoned(7), exempt(9, ""));
+    expect(r.failures).toEqual(["1 exemption(s) without a reason"]);
+    expect(r.findings).toEqual([refusedLine(9)]);
+    expect(r.summary).toMatch(/, 7 exempted with a reason$/);
+  });
+
+  it("no exemption at all passes under the ceiling", () => {
+    const r = withSuppressed();
+    expect(r.failures).toEqual([]);
+    expect(r.summary).toMatch(/, 0 exempted with a reason$/);
+  });
+
   it("a result without the suppressedMessages field passes with a count of 0", () => {
     const results: unknown[] = tree();
     results[0] = { filePath: `${ROOT}/src/m0.ts`, messages: [] };
@@ -291,10 +354,11 @@ describe("checkLintGate: exemptions by disable comment", () => {
 describe("runLintGate (the command-line entry)", () => {
   const CONFIG = JSON.stringify({ rules: GATE_RULES });
 
+  /** `files` by path; besides them the settings file reads as the one on disk, any other path under ROOT as empty text. */
   function run(args: string[], files: Record<string, string>) {
     const lines: string[] = [];
     const code = runLintGate(args, {
-      read: (path) => files[path] ?? null,
+      read: (path) => files[path] ?? (path === SETTINGS_AT ? SETTINGS : path.startsWith(`${ROOT}/`) ? "" : null),
       write: (line) => lines.push(line),
       root: ROOT,
     });
@@ -333,6 +397,20 @@ describe("runLintGate (the command-line entry)", () => {
     ]);
   });
 
+  it("returns 1 for a lint directive not in the one-line form, writing its finding before the failure", () => {
+    const r = run(["r.json", "0", "c.json"], {
+      "r.json": JSON.stringify(tree()),
+      "c.json": CONFIG,
+      [`${ROOT}/src/m3.ts`]: `x();\n${OPEN} ${DISABLE} */\n`,
+    });
+    expect(r.code).toBe(1);
+    expect(r.lines).toEqual([
+      refusedAt("src/m3.ts", 2, 1),
+      "lint gate: 1400 files (500 test files, 1 under scripts/), 0 errors, 0 parse failures, 0 exempted with a reason",
+      "lint gate FAILED: 1 lint directive(s) not in the one-line form",
+    ]);
+  });
+
   it("returns 1 when the result path cannot be read", () => {
     const r = run(["missing.json", "0", "c.json"], { "c.json": CONFIG });
     expect(r.code).toBe(1);
@@ -343,5 +421,178 @@ describe("runLintGate (the command-line entry)", () => {
     const r = run(["r.json"], { "r.json": JSON.stringify(tree()) });
     expect(r.code).toBe(1);
     expect(r.lines).toContain("lint gate FAILED: the linter exited with code (none), not 0 or 1: it crashed before finishing the run");
+  });
+});
+
+describe("checkLintGate: only the one-line form of a lint directive", () => {
+  const ONE_REFUSED = "1 lint directive(s) not in the one-line form";
+  const withText = (text: string) => {
+    const results = tree();
+    results[0] = file("src/m0.ts");
+    return gate({ results, texts: { [`${ROOT}/src/m0.ts`]: text } });
+  };
+
+  const refusedForms: Array<[string, string, number, number]> = [
+    ["a block comment that disables for the rest of the file", `${OPEN} ${DISABLE} */\nrun();\n`, 1, 1],
+    ["a block comment that sets a rule", `const a = 1;\n${OPEN} ${WORD} no-console: "off" */\n`, 2, 1],
+    ["the same-line form", `run(); // ${DISABLE}-line no-console\n`, 1, 11],
+    ["an enable comment", `// ${ENABLE} no-console\n`, 1, 4],
+    ["the one-line directive written as a block comment", `${OPEN} ${NEXT} no-console */\nrun();\n`, 1, 1],
+    ["a block comment with white space and a line break before the word", `x();\n  ${OPEN}\n   ${DISABLE} */\n`, 2, 3],
+    ["a directive word inside a string", `const s = "${DISABLE}";\n`, 1, 12],
+    ["a longer word that begins with the next-line directive", `// ${NEXT}s no-console\n`, 1, 4],
+    ["the next-line directive in a line comment after other comment text", `// note: ${NEXT} no-console\n`, 1, 10],
+    ["a block comment that sets a rule with a line break before the word", `x();\n${OPEN}\n${WORD} no-console: "off" */\n`, 2, 1],
+    ["a line comment whose first word is the linter's word", `run();\n// ${WORD} no-console: "off"\n`, 2, 1],
+    ["a doc comment opening on the linter's word", `${OPEN}* ${WORD} no-console: "off" */\n`, 1, 1],
+    ["the disable word in upper case", `// ${DISABLE.toUpperCase()} no-console\n`, 1, 4],
+    ["a block comment opening on the linter's word in upper case", `${OPEN} ${WORD.toUpperCase()} no-console: "off" */\n`, 1, 1],
+  ];
+  for (const [name, text, line, column] of refusedForms)
+    it(`refuses ${name}, with its finding line`, () => {
+      const r = withText(text);
+      expect(r.failures).toEqual([ONE_REFUSED]);
+      expect(r.findings).toEqual([refusedAt("src/m0.ts", line, column)]);
+    });
+
+  it("accepts the one-line form: alone, indented, with two rules, with and without a reason", () => {
+    const text = [
+      `// ${NEXT} no-console`,
+      "run();",
+      "function f() {",
+      `    // ${NEXT} @typescript-eslint/no-floating-promises -- the caller logs its own failure`,
+      "    run();",
+      "}",
+      `// ${NEXT} no-console, @typescript-eslint/no-floating-promises -- kept on purpose`,
+      `run(); // ${NEXT}`,
+      "",
+    ].join("\n");
+    expect(scanDirectives(text)).toEqual({ refused: [], accepted: 4 });
+    const r = withText(text);
+    expect(r.failures).toEqual([]);
+    expect(r.findings).toEqual([]);
+  });
+
+  it("a line comment is a directive place only when the linter's word, as a whole word, comes right after the opener", () => {
+    const text = `// the ${WORD} job runs in CI\n// ${WORD}rc was the old settings file\n`;
+    expect(scanDirectives(text)).toEqual({ refused: [], accepted: 0 });
+    const r = withText(text);
+    expect(r.failures).toEqual([]);
+    expect(r.findings).toEqual([]);
+  });
+
+  it("accepts the next-line directive that ends the text", () => {
+    expect(scanDirectives(`run();\n// ${NEXT}`)).toEqual({ refused: [], accepted: 1 });
+  });
+
+  it("refuses the next-line directive in upper case after a line comment: only the exact lower-case form is accepted", () => {
+    expect(scanDirectives(`x();\n// ${NEXT.toUpperCase()} no-console\n`)).toEqual({ refused: [{ line: 2, column: 4 }], accepted: 0 });
+  });
+
+  it("checks the files under scripts/ of the result like every other file", () => {
+    const r = gate({ texts: { [`${ROOT}/scripts/s0.ts`]: `run(); // ${DISABLE}-line\n` } });
+    expect(r.failures).toEqual([ONE_REFUSED]);
+    expect(r.findings).toEqual([refusedAt("scripts/s0.ts", 1, 11)]);
+  });
+
+  it("scans 200,000 characters of refused places, one per line, in under 500 ms", () => {
+    const place = `${OPEN} ${DISABLE} */\n`;
+    const n = Math.ceil(200_000 / place.length);
+    const start = performance.now();
+    const scan = scanDirectives(place.repeat(n));
+    const ms = performance.now() - start;
+    expect(scan.refused).toHaveLength(n);
+    expect(scan.refused[n - 1]).toEqual({ line: n, column: 1 });
+    expect(ms).toBeLessThan(500);
+  });
+
+  it("scans 200,000 characters of accepted forms on one line in under 500 ms", () => {
+    const place = `// ${NEXT} no-console `;
+    const n = Math.ceil(200_000 / place.length);
+    const start = performance.now();
+    const scan = scanDirectives(place.repeat(n));
+    const ms = performance.now() - start;
+    expect(scan).toEqual({ refused: [], accepted: n });
+    expect(ms).toBeLessThan(500);
+  });
+
+  it("two refused places in one file and one in another are counted 3, each with its line", () => {
+    const results = tree();
+    results[0] = file("src/m0.ts");
+    results[1] = file("src/m1.ts");
+    const r = gate({
+      results,
+      texts: {
+        [`${ROOT}/src/m0.ts`]: `${OPEN} ${DISABLE} */\nrun();\n// ${ENABLE}\n`,
+        [`${ROOT}/src/m1.ts`]: `run(); // ${DISABLE}-line\n`,
+      },
+    });
+    expect(r.failures).toEqual(["3 lint directive(s) not in the one-line form"]);
+    expect(r.findings).toEqual([refusedAt("src/m0.ts", 1, 1), refusedAt("src/m0.ts", 3, 4), refusedAt("src/m1.ts", 1, 11)]);
+  });
+
+  it("a file of the result that cannot be read is its own failure, and the other files are still checked", () => {
+    const results = tree();
+    results[0] = file("src/m0.ts");
+    results[1] = file("src/m1.ts");
+    const r = gate({ results, texts: { [`${ROOT}/src/m0.ts`]: null, [`${ROOT}/src/m1.ts`]: `// ${ENABLE}\n` } });
+    expect(r.failures).toEqual([
+      ONE_REFUSED,
+      "1 file(s) of the result could not be read to check their lint directives: src/m0.ts",
+    ]);
+    expect(r.findings).toEqual([refusedAt("src/m1.ts", 1, 4)]);
+  });
+
+  it("names the first three files that cannot be read and counts them all", () => {
+    const texts: Record<string, string | null> = {};
+    for (let i = 0; i < 5; i++) texts[`${ROOT}/src/m${i}.ts`] = null;
+    expect(gate({ texts }).failures).toEqual([
+      "5 file(s) of the result could not be read to check their lint directives: src/m0.ts, src/m1.ts, src/m2.ts, …",
+    ]);
+  });
+});
+
+describe("checkLintGate: the settings file is the reviewed one", () => {
+  it("passes the settings file whose sha256 is the pinned one", () => {
+    expect(gate().failures).toEqual([]);
+  });
+
+  it("refuses a settings file with one character changed, giving both hashes", () => {
+    const changed = (SETTINGS.startsWith("x") ? "y" : "x") + SETTINGS.slice(1);
+    expect(gate({ settings: changed }).failures).toEqual([
+      `lint/eslint.config.mjs has sha256 ${sha256(changed)}, not the reviewed ${sha256(SETTINGS)}: ` +
+        "a changed settings file needs the pinned hash in this checker changed in the same commit",
+    ]);
+  });
+
+  it("refuses a settings file that cannot be read", () => {
+    expect(gate({ settings: null }).failures).toEqual([
+      "lint/eslint.config.mjs cannot be read: the reviewed settings cannot be confirmed",
+    ]);
+  });
+
+  it("accepts only a hash equal in all 64 characters", () => {
+    const pinned = sha256(SETTINGS);
+    const last = pinned.slice(-1) === "0" ? "1" : "0";
+    expect(settingsHashFailures(pinned)).toEqual([]);
+    for (const near of [pinned.slice(0, 63), pinned.slice(0, 63) + last, `${pinned}0`, `0${pinned.slice(1)}`, ""])
+      expect(settingsHashFailures(near), near).toHaveLength(1);
+  });
+});
+
+describe("the repository's own tree", () => {
+  it("holds lint directives only in the one-line form under src and scripts, and the settings file has the pinned hash", () => {
+    const refused: string[] = [];
+    let accepted = 0;
+    for (const dir of ["src", "scripts"])
+      for (const name of readdirSync(join(REPO, dir), { recursive: true, encoding: "utf8" })) {
+        if (!name.endsWith(".ts")) continue;
+        const scan = scanDirectives(readFileSync(join(REPO, dir, name), "utf8"));
+        accepted += scan.accepted;
+        for (const p of scan.refused) refused.push(`${dir}/${name}:${p.line}:${p.column}`);
+      }
+    expect(refused).toEqual([]);
+    expect(accepted).toBeGreaterThanOrEqual(60);
+    expect(settingsHashFailures(sha256(SETTINGS))).toEqual([]);
   });
 });
