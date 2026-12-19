@@ -129,6 +129,13 @@ vi.mock("../messaging/confirmation-verbs.js", () => ({
   buildConfirmRegex: vi.fn(() => /confirma/i),
 }));
 
+// The heartbeat's bus: a stand-in that throws on use unless a case hands it
+// a bus (the real one is never initialised in tests).
+vi.mock("../lib/event-bus.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/event-bus.js")>()),
+  getEventBus: vi.fn(),
+}));
+
 import { fastRunner } from "./fast-runner.js";
 import {
   inferWithTools,
@@ -147,6 +154,16 @@ import {
 } from "../inference/execution-context.js";
 import { terminationFromExit } from "./termination.js";
 import { calculateCost } from "../budget/pricing.js";
+import { emitTraceEvent } from "../observability/task-trace.js";
+import { recordFastRetryOutcome } from "../observability/prometheus.js";
+import { getEventBus } from "../lib/event-bus.js";
+import { toolRegistry } from "../tools/registry.js";
+import { writeCheckpoint } from "./checkpoint.js";
+import {
+  HALLUCINATION_RETRY_HEADROOM,
+  MAX_ROUNDS_DEFAULT,
+  TOKEN_BUDGET_FAST,
+} from "../config/constants.js";
 
 const mockInfer = vi.mocked(inferWithTools);
 const mockSdk = vi.mocked(queryClaudeSdk);
@@ -577,5 +594,880 @@ describe("claude-sdk path: the parsed answer and the run's output", () => {
       // The SDK attempt's own dollars plus the loop's tokens at its model.
       actualCostUsd: 0.01 + calculateCost("test-model", 200, 20, 0, 0),
     });
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────
+// The recovery legs of the tool loop (automatic resume, auth retry, write
+// retry), the reply for a pending confirmation on the SDK path and the
+// liveness heartbeat: their calls, events, order and the values they change.
+// ────────────────────────────────────────────────────────────────────
+
+const mockLastline = vi.mocked(inferWithToolsLastline);
+const mockTrace = vi.mocked(emitTraceEvent);
+const mockRetryOutcome = vi.mocked(recordFastRetryOutcome);
+type TraceEvent = Parameters<typeof emitTraceEvent>[0];
+type LoopResult = Awaited<ReturnType<typeof inferWithTools>>;
+
+/** Every traced event with this name, in order. */
+const traced = (name: string): TraceEvent[] =>
+  mockTrace.mock.calls.map(([e]) => e).filter((e) => e.name === name);
+
+/** The global call order of the first call whose first argument matches. */
+function orderOf(
+  fn: { mock: { calls: unknown[][]; invocationCallOrder: number[] } },
+  match: (first: unknown) => boolean,
+): number {
+  const i = fn.mock.calls.findIndex((c) => match(c[0]));
+  expect(i).toBeGreaterThanOrEqual(0);
+  return fn.mock.invocationCallOrder[i];
+}
+const startsWith = (prefix: string) => (m: unknown) =>
+  String(m).startsWith(prefix);
+const named = (name: string) => (e: unknown) =>
+  (e as TraceEvent).name === name;
+
+function useSdkPath(): void {
+  mockGetConfig.mockReturnValue({
+    inferencePrimaryProvider: "claude-sdk",
+    inferencePrimaryUrl: "http://localhost:9999",
+    inferencePrimaryKey: "test-key",
+    inferencePrimaryModel: "test-model",
+    inferenceContextLimit: 200_000,
+    compressionThreshold: 0.85,
+    inferenceTimeoutMs: 30_000,
+    inferenceMaxTokens: 4096,
+    inferenceMaxRetries: 3,
+  } as ReturnType<typeof getConfig>);
+}
+
+/** The SDK leg ends on an unavailable-service error and the last line is armed. */
+function abandonSdkToLastline(): void {
+  useSdkPath();
+  mockSdk.mockResolvedValueOnce({
+    ...sdkResult({ text: "[error_zz] Servicio no disponible." }),
+    errorClass: "overloaded",
+  } as Awaited<ReturnType<typeof queryClaudeSdk>>);
+  vi.mocked(sdkLastline).mockReturnValueOnce({ model: "zz-fallback" });
+}
+
+describe("tool-loop path: the automatic resume of a capped leg", () => {
+  it("a capped leg is resumed once: journal line, leg trace, the second call, finished line; rounds and usage summed", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const ac = new AbortController();
+      const chunk = vi.fn();
+      const leg1Msgs: ChatMessage[] = [
+        { role: "user", content: "zz pedido" },
+        { role: "assistant", content: "zz parcial" },
+      ];
+      mockInfer.mockResolvedValueOnce(
+        inferResult({
+          content: "Parcial zz.",
+          messages: leg1Msgs,
+          exitReason: "max_rounds",
+          roundsCompleted: 7,
+        }),
+      );
+      mockInfer.mockResolvedValueOnce(
+        inferResult({
+          content: "Hecho.\n\nSTATUS: DONE",
+          exitReason: "done",
+          roundsCompleted: 2,
+          totalUsage: { prompt_tokens: 300, completion_tokens: 30 },
+        }),
+      );
+      const r = await run("task-zz-e1", {
+        onTextChunk: chunk,
+        signal: ac.signal,
+        modelTier: "flash",
+      });
+
+      expect(mockInfer).toHaveBeenCalledTimes(2);
+      const [first, second] = mockInfer.mock.calls;
+      const sent = second[0];
+      expect(sent).not.toBe(first[0]);
+      expect(sent).toHaveLength(leg1Msgs.length + 1);
+      expect(sent[0]).toBe(leg1Msgs[0]);
+      expect(sent[1]).toBe(leg1Msgs[1]);
+      expect(sent[2].role).toBe("user");
+      expect(sent[2].content).toEqual(expect.any(String));
+      expect(second[1]).toBe(first[1]);
+      expect(second[2]).toBe(first[2]);
+      expect(first[3]?.maxRounds).toBe(MAX_ROUNDS_DEFAULT);
+      expect(first[3]?.onTextChunk).toBe(chunk);
+      expect(second[3]).toEqual({
+        maxRounds: Math.max(4, Math.ceil(MAX_ROUNDS_DEFAULT / 2)),
+        providerName: "primary",
+        effort: "low",
+        tokenBudget: TOKEN_BUDGET_FAST,
+        signal: ac.signal,
+        taskId: "task-zz-e1",
+        costLedger: false,
+      });
+      expect(second[3]).not.toHaveProperty("onTextChunk");
+
+      const journal = orderOf(
+        log,
+        startsWith(
+          `[recovery] auto-resume after max_rounds round 7/${MAX_ROUNDS_DEFAULT} (task task-zz-e1)`,
+        ),
+      );
+      const legTrace = orderOf(mockTrace, named("recovery.leg_started"));
+      const secondCall = mockInfer.mock.invocationCallOrder[1];
+      const finished = orderOf(
+        log,
+        startsWith("[recovery] auto-resume finished: done (task task-zz-e1)"),
+      );
+      expect(journal).toBeLessThan(legTrace);
+      expect(legTrace).toBeLessThan(secondCall);
+      expect(secondCall).toBeLessThan(finished);
+      expect(traced("recovery.leg_started")).toEqual([
+        {
+          taskId: "task-zz-e1",
+          name: "recovery.leg_started",
+          attrs: { kind: "auto_resume", path: "openai", reason: "max_rounds" },
+        },
+      ]);
+      expect(traced("recovery.leg_failed")).toEqual([]);
+
+      const out = outputOf(r);
+      expect(out.text).toBe("Hecho.");
+      expect(out.exitReason).toBe("done");
+      expect(out.roundsCompleted).toBe(9);
+      expect(r.tokenUsage).toEqual({
+        promptTokens: 1300,
+        completionTokens: 130,
+        actualModel: "test-model",
+      });
+      expect(writeCheckpoint).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("a resume leg that throws: the leg-failed trace after the leg-started one, and the first leg's partial delivered", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockInfer.mockResolvedValueOnce(
+        inferResult({
+          content: "Parcial zz.",
+          exitReason: "token_budget",
+          roundsCompleted: 7,
+        }),
+      );
+      mockInfer.mockRejectedValueOnce(new Error("zz resume down"));
+      const r = await run("task-zz-e2");
+
+      expect(mockInfer).toHaveBeenCalledTimes(2);
+      expect(traced("recovery.leg_started")).toEqual([
+        {
+          taskId: "task-zz-e2",
+          name: "recovery.leg_started",
+          attrs: {
+            kind: "auto_resume",
+            path: "openai",
+            reason: "token_budget",
+          },
+        },
+      ]);
+      expect(traced("recovery.leg_failed")).toEqual([
+        {
+          taskId: "task-zz-e2",
+          name: "recovery.leg_failed",
+          attrs: { kind: "auto_resume", path: "openai" },
+        },
+      ]);
+      expect(orderOf(mockTrace, named("recovery.leg_started"))).toBeLessThan(
+        orderOf(mockTrace, named("recovery.leg_failed")),
+      );
+      expect(
+        warn.mock.calls.some(([m]) => String(m).includes("zz resume down")),
+      ).toBe(true);
+      const out = outputOf(r);
+      expect(out.text).toBe("Parcial zz.");
+      expect(out.exitReason).toBe("token_budget");
+      expect(out.roundsCompleted).toBe(7);
+      expect(r.tokenUsage).toEqual({
+        promptTokens: 1000,
+        completionTokens: 100,
+        actualModel: "test-model",
+      });
+      expect(writeCheckpoint).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("a capped conversational turn is not resumed: one call, no leg trace, the checkpoint written", async () => {
+    mockInfer.mockResolvedValueOnce(
+      inferResult({
+        content: "Parcial zz.",
+        exitReason: "max_rounds",
+        roundsCompleted: 7,
+      }),
+    );
+    const r = await run("task-zz-e3", {
+      conversationHistory: [{ role: "user", content: "gracias" }],
+    });
+    expect(mockInfer).toHaveBeenCalledTimes(1);
+    expect(traced("recovery.leg_started")).toEqual([]);
+    expect(outputOf(r).exitReason).toBe("max_rounds");
+    expect(outputOf(r).roundsCompleted).toBe(7);
+    expect(writeCheckpoint).toHaveBeenCalledTimes(1);
+  });
+
+  it("under the last line the resume leg runs on the fallback provider too", async () => {
+    abandonSdkToLastline();
+    mockLastline.mockResolvedValueOnce(
+      inferResult({ content: "Parcial zz.", exitReason: "max_rounds" }),
+    );
+    mockLastline.mockResolvedValueOnce(
+      inferResult({ content: "Hecho.\n\nSTATUS: DONE" }),
+    );
+    const r = await run("task-zz-e4");
+    expect(mockInfer).not.toHaveBeenCalled();
+    expect(mockLastline).toHaveBeenCalledTimes(2);
+    expect(outputOf(r).text).toBe("Hecho.");
+  });
+});
+
+describe("tool-loop path: the auth retry", () => {
+  it("an auth-class provider failure is retried once with the original messages; both legs' usage summed", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const ac = new AbortController();
+      const chunk = vi.fn();
+      mockInfer.mockResolvedValueOnce(
+        inferResult({
+          content: "zz 401 Unauthorized",
+          exitReason: "provider_failure",
+          roundsCompleted: 3,
+        }),
+      );
+      mockInfer.mockResolvedValueOnce(
+        inferResult({
+          content: "Hecho.\n\nSTATUS: DONE",
+          exitReason: "done",
+          roundsCompleted: 2,
+          totalUsage: { prompt_tokens: 200, completion_tokens: 20 },
+        }),
+      );
+      const r = await run("task-zz-f1", {
+        onTextChunk: chunk,
+        signal: ac.signal,
+        modelTier: "flash",
+      });
+
+      expect(mockInfer).toHaveBeenCalledTimes(2);
+      const [first, second] = mockInfer.mock.calls;
+      expect(second[0]).toBe(first[0]);
+      expect(second[1]).toBe(first[1]);
+      expect(second[2]).toBe(first[2]);
+      expect(second[3]).toEqual({
+        maxRounds: MAX_ROUNDS_DEFAULT,
+        providerName: "primary",
+        effort: "low",
+        tokenBudget: TOKEN_BUDGET_FAST,
+        onTextChunk: chunk,
+        signal: ac.signal,
+        taskId: "task-zz-f1",
+        costLedger: false,
+      });
+
+      const journal = orderOf(
+        log,
+        startsWith(
+          "[recovery] auth-class failure detected, retrying once (task task-zz-f1)",
+        ),
+      );
+      const legTrace = orderOf(mockTrace, named("recovery.leg_started"));
+      const secondCall = mockInfer.mock.invocationCallOrder[1];
+      const succeeded = orderOf(
+        log,
+        startsWith("[recovery] auth retry succeeded (task task-zz-f1)"),
+      );
+      expect(journal).toBeLessThan(legTrace);
+      expect(legTrace).toBeLessThan(secondCall);
+      expect(secondCall).toBeLessThan(succeeded);
+      expect(traced("recovery.leg_started")).toEqual([
+        {
+          taskId: "task-zz-f1",
+          name: "recovery.leg_started",
+          attrs: { kind: "auth_retry", path: "openai" },
+        },
+      ]);
+      expect(traced("answer.replaced")).toEqual([]);
+
+      const out = outputOf(r);
+      expect(out.text).toBe("Hecho.");
+      expect(out.exitReason).toBe("done");
+      expect(out.roundsCompleted).toBe(2);
+      expect(r.tokenUsage).toEqual({
+        promptTokens: 1200,
+        completionTokens: 120,
+        actualModel: "test-model",
+      });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("a retry still failing escalates: the raw texts are not delivered, the escalation trace, both legs' usage", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockInfer.mockResolvedValueOnce(
+        inferResult({
+          content: "zz 401 Unauthorized",
+          exitReason: "provider_failure",
+          roundsCompleted: 3,
+        }),
+      );
+      mockInfer.mockResolvedValueOnce(
+        inferResult({
+          content: "zz 401 again",
+          exitReason: "provider_failure",
+          totalUsage: { prompt_tokens: 200, completion_tokens: 20 },
+        }),
+      );
+      const r = await run("task-zz-f2");
+
+      expect(mockInfer).toHaveBeenCalledTimes(2);
+      expect(traced("answer.replaced")).toEqual([
+        {
+          taskId: "task-zz-f2",
+          name: "answer.replaced",
+          attrs: { kind: "auth_escalation", path: "openai" },
+        },
+      ]);
+      expect(orderOf(mockTrace, named("answer.replaced"))).toBeLessThan(
+        orderOf(
+          warn,
+          startsWith("[recovery] auth retry still failing — escalating (task task-zz-f2)"),
+        ),
+      );
+      const out = outputOf(r);
+      expect(out.text.length).toBeGreaterThan(0);
+      expect(out.text).not.toContain("zz");
+      expect(r.status).toBe("DONE_WITH_CONCERNS");
+      expect(out.exitReason).toBe("provider_failure");
+      expect(out.roundsCompleted).toBe(3);
+      expect(r.tokenUsage).toEqual({
+        promptTokens: 1200,
+        completionTokens: 120,
+        actualModel: "test-model",
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("a retry that throws: the leg-failed trace after the leg-started one, leg 1's answer and usage kept", async () => {
+    mockInfer.mockResolvedValueOnce(
+      inferResult({
+        content: "zz 401 Unauthorized",
+        exitReason: "provider_failure",
+      }),
+    );
+    mockInfer.mockRejectedValueOnce(new Error("zz auth down"));
+    const r = await run("task-zz-f3");
+
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+    expect(traced("recovery.leg_failed")).toEqual([
+      {
+        taskId: "task-zz-f3",
+        name: "recovery.leg_failed",
+        attrs: { kind: "auth_retry", path: "openai" },
+      },
+    ]);
+    expect(orderOf(mockTrace, named("recovery.leg_started"))).toBeLessThan(
+      orderOf(mockTrace, named("recovery.leg_failed")),
+    );
+    expect(traced("answer.replaced")).toEqual([]);
+    expect(outputOf(r).text).toContain("zz 401 Unauthorized");
+    expect(r.tokenUsage).toEqual({
+      promptTokens: 1000,
+      completionTokens: 100,
+      actualModel: "test-model",
+    });
+  });
+
+  it("no auth retry after an automatic resume, even when the resume leg ends on an auth failure", async () => {
+    mockInfer.mockResolvedValueOnce(
+      inferResult({ content: "Parcial zz.", exitReason: "max_rounds" }),
+    );
+    mockInfer.mockResolvedValueOnce(
+      inferResult({
+        content: "zz 401 Unauthorized",
+        exitReason: "provider_failure",
+      }),
+    );
+    await run("task-zz-f4");
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+    expect(
+      traced("recovery.leg_started").map((e) => e.attrs?.kind),
+    ).toEqual(["auto_resume"]);
+  });
+
+  it("an auth retry that ends on the round limit is not resumed afterwards", async () => {
+    mockInfer.mockResolvedValueOnce(
+      inferResult({
+        content: "zz 401 Unauthorized",
+        exitReason: "provider_failure",
+      }),
+    );
+    mockInfer.mockResolvedValueOnce(
+      inferResult({ content: "Parcial zz.", exitReason: "max_rounds" }),
+    );
+    const r = await run("task-zz-f5");
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+    expect(
+      traced("recovery.leg_started").map((e) => e.attrs?.kind),
+    ).toEqual(["auth_retry"]);
+    expect(outputOf(r).exitReason).toBe("max_rounds");
+  });
+
+  it("a 401 in an answer that ended normally is not retried", async () => {
+    mockInfer.mockResolvedValueOnce(
+      inferResult({ content: "Depuramos el 401 de zz.\n\nSTATUS: DONE" }),
+    );
+    const r = await run("task-zz-f6");
+    expect(mockInfer).toHaveBeenCalledTimes(1);
+    expect(traced("recovery.leg_started")).toEqual([]);
+    expect(outputOf(r).text).toContain("401");
+  });
+
+  it("under the last line the auth retry runs on the fallback provider too", async () => {
+    abandonSdkToLastline();
+    mockLastline.mockResolvedValueOnce(
+      inferResult({
+        content: "zz 401 Unauthorized",
+        exitReason: "provider_failure",
+      }),
+    );
+    mockLastline.mockResolvedValueOnce(
+      inferResult({ content: "Hecho.\n\nSTATUS: DONE" }),
+    );
+    const r = await run("task-zz-f7");
+    expect(mockInfer).not.toHaveBeenCalled();
+    expect(mockLastline).toHaveBeenCalledTimes(2);
+    expect(outputOf(r).text).toBe("Hecho.");
+  });
+});
+
+describe("tool-loop path: the write retry after a narrated write", () => {
+  const WRITE_ARGS = '{"path":"/tmp/zz.txt","content":"zz"}';
+  const DOC_ARGS = '{"document_id":"doc-12345678","text":"zz"}';
+  const OK = '{"ok":true}';
+  const FAIL = '{"error":"timeout after 30s"}';
+  const callOf = (id: string, name: string, args = WRITE_ARGS): ChatMessage => ({
+    role: "assistant",
+    content: null,
+    tool_calls: [{ id, type: "function", function: { name, arguments: args } }],
+  });
+  const resOf = (id: string, content: string): ChatMessage => ({
+    role: "tool",
+    content,
+    tool_call_id: id,
+  });
+  /** A successful read, then a write that failed. */
+  const readThenFailedWrite = (): ChatMessage[] => [
+    callOf("c0", "file_read", '{"path":"/tmp/zz.txt"}'),
+    resOf("c0", '{"ok":true,"content":"zz"}'),
+    callOf("c1", "file_write"),
+    resOf("c1", FAIL),
+  ];
+
+  /** Leg 1 claims success over `leg1`; the retry leg repeats leg 1's
+   *  messages as a prefix (as the tool loop returns them), then `retryNew`. */
+  function legs(
+    leg1: ChatMessage[],
+    retryNew: ChatMessage[],
+    retry: { content?: string; exitReason?: string } = {},
+  ): { first: LoopResult; second: LoopResult } {
+    const first = inferResult({
+      content: "✅ Escribí el archivo.",
+      messages: leg1,
+    });
+    const second = inferResult({
+      content: "✅ Archivo escrito de nuevo.\n\nSTATUS: DONE",
+      messages: [...leg1, { role: "user", content: "zz corrección" }, ...retryNew],
+      totalUsage: { prompt_tokens: 500, completion_tokens: 50 },
+      ...retry,
+    });
+    mockInfer.mockResolvedValueOnce(first);
+    mockInfer.mockResolvedValueOnce(second);
+    return { first, second };
+  }
+
+  it("a retry that completes the failed write: its call, the success outcome, the tool list replaced, usage summed into leg 1's own object", async () => {
+    const ac = new AbortController();
+    const chunk = vi.fn();
+    const leg1 = readThenFailedWrite();
+    const { first } = legs(leg1, [callOf("c2", "file_write"), resOf("c2", OK)]);
+    const r = await run("task-zz-g1", {
+      onTextChunk: chunk,
+      signal: ac.signal,
+      modelTier: "flash",
+    });
+
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+    const [c1, c2] = mockInfer.mock.calls;
+    expect(c2[0]).toHaveLength(leg1.length + 1);
+    expect(c2[0][0]).toBe(leg1[0]);
+    expect(c2[0][leg1.length].role).toBe("user");
+    expect(c2[1]).toBe(c1[1]);
+    expect(c2[2]).toBe(c1[2]);
+    expect(c2[3]).toEqual({
+      maxRounds: 5,
+      providerName: "primary",
+      effort: "low",
+      tokenBudget: TOKEN_BUDGET_FAST,
+      signal: ac.signal,
+      taskId: "task-zz-g1",
+      costLedger: false,
+    });
+    expect(c2[3]).not.toHaveProperty("onTextChunk");
+    expect(orderOf(mockTrace, named("recovery.leg_started"))).toBeLessThan(
+      mockInfer.mock.invocationCallOrder[1],
+    );
+    expect(mockInfer.mock.invocationCallOrder[1]).toBeLessThan(
+      orderOf(mockTrace, named("recovery.write_retry_outcome")),
+    );
+
+    expect(mockRetryOutcome.mock.calls).toEqual([["success"]]);
+    expect(mockRetryOutcome.mock.invocationCallOrder[0]).toBeLessThan(
+      orderOf(mockTrace, named("recovery.write_retry_outcome")),
+    );
+    expect(traced("recovery.leg_started")).toEqual([
+      {
+        taskId: "task-zz-g1",
+        name: "recovery.leg_started",
+        attrs: { kind: "write_retry", path: "openai", failedWrites: 1 },
+      },
+    ]);
+    expect(traced("recovery.write_retry_outcome")).toEqual([
+      {
+        taskId: "task-zz-g1",
+        name: "recovery.write_retry_outcome",
+        attrs: { outcome: "success", unresolved: 0, aborted: false },
+      },
+    ]);
+    expect(traced("answer.replaced")).toEqual([]);
+    expect(r.status).toBe("DONE");
+    expect(outputOf(r).text).toBe("✅ Archivo escrito de nuevo.");
+    expect(outputOf(r).toolCalls).toEqual(["file_read", "file_write"]);
+    expect(r.toolCalls).toEqual(["file_read", "file_write"]);
+    expect(first.totalUsage).toEqual({
+      prompt_tokens: 1500,
+      completion_tokens: 150,
+    });
+    expect(r.tokenUsage).toEqual({
+      promptTokens: 1500,
+      completionTokens: 150,
+      actualModel: "test-model",
+    });
+  });
+
+  it("a leg-1 write the retry completed with its marker raises no verification concern", async () => {
+    legs([callOf("c1", "gdocs_write", DOC_ARGS), resOf("c1", FAIL)], [
+      callOf("c2", "gdocs_write", DOC_ARGS),
+      resOf("c2", '{"document_id":"doc-12345678"}'),
+    ]);
+    const r = await run("task-zz-g2");
+    expect(r.status).toBe("DONE");
+    expect(r.concerns ?? []).toEqual([]);
+    expect(traced("write.verification_concern")).toEqual([]);
+  });
+
+  it("the retry leg's own write is checked for its marker", async () => {
+    legs([callOf("c1", "gdocs_write", DOC_ARGS), resOf("c1", FAIL)], [
+      callOf("c2", "gdocs_write", DOC_ARGS),
+      resOf("c2", OK),
+    ]);
+    const r = await run("task-zz-g3");
+    expect(r.status).toBe("DONE_WITH_CONCERNS");
+    expect(r.concerns).toHaveLength(1);
+    expect(r.concerns?.[0]).toContain("gdocs_write");
+    expect(traced("write.verification_concern")).toEqual([
+      {
+        taskId: "task-zz-g3",
+        name: "write.verification_concern",
+        attrs: { concerns: 1 },
+      },
+    ]);
+  });
+
+  it("a retry whose write fails again: the fail outcome before the replacement, usage still summed", async () => {
+    const { first } = legs([callOf("c1", "file_write"), resOf("c1", FAIL)], [
+      callOf("c2", "file_write"),
+      resOf("c2", FAIL),
+    ]);
+    const r = await run("task-zz-g4");
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+    expect(mockRetryOutcome.mock.calls).toEqual([["fail"]]);
+    expect(traced("recovery.write_retry_outcome")).toEqual([
+      {
+        taskId: "task-zz-g4",
+        name: "recovery.write_retry_outcome",
+        attrs: { outcome: "fail", unresolved: 1, aborted: false },
+      },
+    ]);
+    expect(traced("answer.replaced")).toEqual([
+      {
+        taskId: "task-zz-g4",
+        name: "answer.replaced",
+        attrs: { kind: "not_completed", path: "openai" },
+      },
+    ]);
+    expect(
+      orderOf(mockTrace, named("recovery.write_retry_outcome")),
+    ).toBeLessThan(orderOf(mockTrace, named("answer.replaced")));
+    expect(r.status).toBe("DONE_WITH_CONCERNS");
+    expect(r.concerns?.[0]).not.toContain("permanent");
+    expect(outputOf(r).text).toContain(FAIL);
+    expect(outputOf(r).text).not.toContain("✅");
+    expect(outputOf(r).toolCalls).toEqual([]);
+    expect(first.totalUsage).toEqual({
+      prompt_tokens: 1500,
+      completion_tokens: 150,
+    });
+  });
+
+  it("no token headroom: the retry is skipped, no leg trace, the answer replaced", async () => {
+    mockInfer.mockResolvedValueOnce(
+      inferResult({
+        content: "✅ Escribí el archivo.",
+        messages: [callOf("c1", "file_write"), resOf("c1", FAIL)],
+        totalUsage: {
+          prompt_tokens:
+            Math.ceil(TOKEN_BUDGET_FAST * HALLUCINATION_RETRY_HEADROOM) + 1000,
+          completion_tokens: 100,
+        },
+      }),
+    );
+    const r = await run("task-zz-g5");
+    expect(mockInfer).toHaveBeenCalledTimes(1);
+    expect(mockRetryOutcome.mock.calls).toEqual([["skipped"]]);
+    expect(traced("recovery.leg_started")).toEqual([]);
+    expect(traced("recovery.write_retry_outcome")).toEqual([]);
+    expect(traced("answer.replaced")).toEqual([
+      {
+        taskId: "task-zz-g5",
+        name: "answer.replaced",
+        attrs: { kind: "not_completed", path: "openai" },
+      },
+    ]);
+    expect(r.status).toBe("DONE_WITH_CONCERNS");
+    expect(r.concerns?.[0]).not.toContain("permanent");
+    expect(outputOf(r).text).toContain(FAIL);
+  });
+
+  it("a permanent write error: the retry is skipped and the concern names the permanent errors", async () => {
+    const NOT_FOUND = '{"error":"zz not found"}';
+    mockInfer.mockResolvedValueOnce(
+      inferResult({
+        content: "✅ Escribí el archivo.",
+        messages: [callOf("c1", "file_write"), resOf("c1", NOT_FOUND)],
+      }),
+    );
+    const r = await run("task-zz-g6");
+    expect(mockInfer).toHaveBeenCalledTimes(1);
+    expect(mockRetryOutcome.mock.calls).toEqual([["skipped"]]);
+    expect(r.concerns?.[0]).toContain("permanent");
+    expect(outputOf(r).text).toContain(NOT_FOUND);
+  });
+
+  it("an aborted retry is never the answer, resolves nothing and leaves the tool list as it was", async () => {
+    legs(
+      readThenFailedWrite(),
+      [callOf("c2", "file_write"), resOf("c2", OK)],
+      { content: "[aborted]", exitReason: "aborted" },
+    );
+    const r = await run("task-zz-g7");
+    expect(outputOf(r).text).not.toContain("[aborted]");
+    expect(r.status).toBe("DONE_WITH_CONCERNS");
+    expect(mockRetryOutcome.mock.calls).toEqual([["fail"]]);
+    expect(traced("recovery.write_retry_outcome")).toEqual([
+      {
+        taskId: "task-zz-g7",
+        name: "recovery.write_retry_outcome",
+        attrs: { outcome: "fail", unresolved: 1, aborted: true },
+      },
+    ]);
+    expect(outputOf(r).toolCalls).toEqual(["file_read"]);
+  });
+
+  it("a retry leg that throws reaches the run's error exit after its leg trace; no outcome recorded", async () => {
+    mockInfer.mockResolvedValueOnce(
+      inferResult({
+        content: "✅ Escribí el archivo.",
+        messages: [callOf("c1", "file_write"), resOf("c1", FAIL)],
+      }),
+    );
+    mockInfer.mockRejectedValueOnce(new Error("zz retry down"));
+    const r = await run("task-zz-g8");
+    expect(r.success).toBe(false);
+    expect(r.error).toBe("zz retry down");
+    expect(r.terminationReason).toBe("error");
+    expect(traced("recovery.leg_started")).toHaveLength(1);
+    expect(traced("recovery.write_retry_outcome")).toEqual([]);
+    expect(mockRetryOutcome).not.toHaveBeenCalled();
+  });
+
+  it("a vision turn skips the guard; the same turn without the image does not", async () => {
+    const history = (imageUrl?: string) => [
+      { role: "user", content: "zz", ...(imageUrl ? { imageUrl } : {}) },
+    ];
+    legs([callOf("c1", "file_write"), resOf("c1", FAIL)], [
+      callOf("c2", "file_write"),
+      resOf("c2", OK),
+    ]);
+    await run("task-zz-g9a", { conversationHistory: history() });
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+
+    mockInfer.mockClear();
+    mockInfer.mockResolvedValueOnce(
+      inferResult({
+        content: "✅ Escribí el archivo.",
+        messages: [callOf("c1", "file_write"), resOf("c1", FAIL)],
+      }),
+    );
+    const r = await run("task-zz-g9b", {
+      conversationHistory: history("data:image/png;base64,AAAA"),
+    });
+    expect(mockInfer).toHaveBeenCalledTimes(1);
+    expect(outputOf(r).text).toBe("✅ Escribí el archivo.");
+    expect(
+      traced("answer.replaced").filter((e) => e.taskId === "task-zz-g9b"),
+    ).toEqual([]);
+  });
+});
+
+describe("claude-sdk path: the reply for a pending confirmation", () => {
+  beforeEach(() => {
+    useSdkPath();
+  });
+
+  /** One SDK leg that leaves `names` queued on the confirmation card. */
+  function sdkWithPending(text: string, names: string[]): void {
+    mockSdk.mockImplementationOnce(async () => {
+      const ctx = currentExecutionContext()!;
+      ctx.setPendingConfirmation(names[0], { path: "/tmp/zz-0" });
+      names
+        .slice(1)
+        .forEach((n, i) =>
+          ctx.addPendingConfirmation(n, { path: `/tmp/zz-${i + 1}` }),
+        );
+      return sdkResult({ text });
+    });
+  }
+
+  it("an empty reply with one queued call gets the question naming it; one trace", async () => {
+    sdkWithPending("STATUS: DONE", ["file_write"]);
+    const r = await run("task-zz-c1");
+    const text = outputOf(r).text;
+    expect(text).toContain("file_write");
+    expect(text).not.toMatch(/\d/);
+    expect(r.status).toBe("DONE");
+    expect(traced("answer.replaced")).toEqual([
+      {
+        taskId: "task-zz-c1",
+        name: "answer.replaced",
+        attrs: { kind: "confirmation_prompt", path: "sdk" },
+      },
+    ]);
+  });
+
+  it("an empty BLOCKED reply with two queued calls: the concern and the question name both, in order", async () => {
+    sdkWithPending("STATUS: BLOCKED", ["file_write", "shell_exec"]);
+    const r = await run("task-zz-c2");
+    const text = outputOf(r).text;
+    expect(r.status).toBe("DONE_WITH_CONCERNS");
+    expect(r.concerns).toHaveLength(1);
+    expect(r.concerns?.[0]).toMatch(
+      /^Original status: BLOCKED\. .*file_write, shell_exec\.$/,
+    );
+    expect(text).toContain("file_write, shell_exec");
+    expect(text).toMatch(/\b2\b/);
+    expect(traced("answer.replaced")).toEqual([
+      {
+        taskId: "task-zz-c2",
+        name: "answer.replaced",
+        attrs: { kind: "confirmation_prompt", path: "sdk" },
+      },
+    ]);
+  });
+
+  it("a reply with text keeps its text and status: no trace", async () => {
+    sdkWithPending("¿Procedo con zz?\n\nSTATUS: DONE", ["file_write"]);
+    const r = await run("task-zz-c3");
+    expect(outputOf(r).text).toBe("¿Procedo con zz?");
+    expect(r.status).toBe("DONE");
+    expect(r.concerns ?? []).toEqual([]);
+    expect(traced("answer.replaced")).toEqual([]);
+  });
+});
+
+describe("liveness heartbeat", () => {
+  it("one progress event per interval while the model call is pending; the interval is cleared after the run", async () => {
+    const emitEvent = vi.fn();
+    vi.mocked(getEventBus).mockReturnValue({
+      emitEvent,
+    } as unknown as ReturnType<typeof getEventBus>);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      let release!: (v: LoopResult) => void;
+      let entered!: () => void;
+      const inCall = new Promise<void>((res) => {
+        entered = res;
+      });
+      mockInfer.mockImplementationOnce(() => {
+        entered();
+        return new Promise<LoopResult>((res) => {
+          release = res;
+        });
+      });
+      const pending = run("task-zz-a1");
+      await inCall;
+      expect(emitEvent).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(60_000);
+      expect(emitEvent).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(60_000);
+      expect(emitEvent).toHaveBeenCalledTimes(2);
+      for (const c of emitEvent.mock.calls) {
+        expect(c).toEqual([
+          "task.progress",
+          {
+            task_id: "task-zz-a1",
+            agent_id: "fast",
+            progress: Number.NaN,
+            phase: "execute",
+            message: expect.any(String),
+          },
+        ]);
+      }
+      release(inferResult());
+      const r = await pending;
+      expect(r.success).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(180_000);
+      expect(emitEvent).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the no-tools early return starts no heartbeat", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      vi.mocked(toolRegistry.getDefinitions).mockReturnValueOnce([]);
+      const r = await run("task-zz-a2");
+      expect(r.success).toBe(false);
+      expect(mockInfer).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

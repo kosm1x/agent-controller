@@ -1789,6 +1789,527 @@ function loopRunnerOutput({
   };
 }
 
+type RunInfer = typeof inferWithTools | typeof inferWithToolsLastline;
+type TaskExecutor = ReturnType<typeof taskContextAndExecutor>["taskExecutor"];
+type ProviderName = ReturnType<typeof inferenceSettings>["providerName"];
+
+type LoopAutoResumeArgs = {
+  input: RunnerInput;
+  result: LoopResult;
+  autoResumed: boolean;
+  skipAutoResume: boolean;
+  maxRounds: number;
+  runInfer: RunInfer;
+  definitions: ToolDefinitions;
+  taskExecutor: TaskExecutor;
+  providerName: ProviderName;
+  tokenBudget: number;
+};
+
+/** Resumes a capped tool-loop leg once; returns the result with both legs' rounds and usage, or leg 1's when the resume throws. */
+async function loopAutoResume({
+  input,
+  result,
+  autoResumed,
+  skipAutoResume,
+  maxRounds,
+  runInfer,
+  definitions,
+  taskExecutor,
+  providerName,
+  tokenBudget,
+}: LoopAutoResumeArgs) {
+  if (
+    (result.exitReason === "max_rounds" ||
+      result.exitReason === "token_budget") &&
+    !skipAutoResume
+  ) {
+    console.log(
+      `[recovery] auto-resume after ${result.exitReason} round ${result.roundsCompleted}/${maxRounds} (task ${input.taskId})`,
+    );
+    try {
+      emitTraceEvent({
+        taskId: input.taskId,
+        name: "recovery.leg_started",
+        attrs: {
+          kind: "auto_resume",
+          path: "openai",
+          reason: result.exitReason,
+        },
+      });
+      const resumeResult = await runInfer(
+        [
+          ...result.messages,
+          {
+            role: "user" as const,
+            content:
+              "CONTINÚA AUTOMÁTICO: la ejecución alcanzó su límite de rondas/presupuesto antes de terminar. NO repitas trabajo ya hecho (revisa las herramientas ya llamadas arriba). Retoma en el último paso pendiente y TERMINA la tarea. Si ya no falta nada, entrega el resultado final con su STATUS.",
+          },
+        ],
+        definitions,
+        taskExecutor,
+        {
+          // R1 audit W4: bounded — a full-size second leg can outlive
+          // the router's 660s abandon budget. Half the rounds finishes
+          // a nearly-done task; a task needing more re-caps into the
+          // checkpoint + ¿Sigo? path.
+          maxRounds: Math.max(4, Math.ceil(maxRounds / 2)),
+          providerName,
+          effort: tierToEffort(input.modelTier),
+          tokenBudget,
+          // No onTextChunk: leg-2 chunks would append onto leg-1's
+          // partial in the stream placeholder (R1 audit W4); the final
+          // text arrives whole at completion.
+          signal: input.signal,
+          taskId: input.taskId,
+          // Resume leg of the same dispatched run — same aggregate. (3.3)
+          costLedger: false,
+        },
+      );
+      autoResumed = true;
+      result = {
+        ...resumeResult,
+        roundsCompleted:
+          result.roundsCompleted + resumeResult.roundsCompleted,
+        totalUsage: sumLoopUsage(result.totalUsage, resumeResult.totalUsage),
+      };
+      console.log(
+        `[recovery] auto-resume finished: ${result.exitReason} (task ${input.taskId})`,
+      );
+    } catch (resumeErr) {
+      // The first leg's partial is still deliverable — never trade a
+      // partial for an error.
+      console.warn(
+        `[recovery] auto-resume failed, delivering first-leg partial: ${errMsg(resumeErr)}`,
+      );
+      emitTraceEvent({
+        taskId: input.taskId,
+        name: "recovery.leg_failed",
+        attrs: { kind: "auto_resume", path: "openai" },
+      });
+    }
+  }
+  return { result, autoResumed };
+}
+
+type LoopAuthRetryArgs = {
+  input: RunnerInput;
+  result: LoopResult;
+  autoResumed: boolean;
+  messages: ChatMessage[];
+  maxRounds: number;
+  runInfer: RunInfer;
+  definitions: ToolDefinitions;
+  taskExecutor: TaskExecutor;
+  providerName: ProviderName;
+  tokenBudget: number;
+};
+
+/** Retries a tool-loop leg that ended on an auth-class provider failure once, else escalates; returns the result. */
+async function loopAuthRetry({
+  input,
+  result,
+  autoResumed,
+  messages,
+  maxRounds,
+  runInfer,
+  definitions,
+  taskExecutor,
+  providerName,
+  tokenBudget,
+}: LoopAuthRetryArgs) {
+  if (
+    !autoResumed &&
+    (result.exitReason === "provider_failure" ||
+      result.exitReason === "wrapup_failed") &&
+    AUTH_ERROR_RE.test(result.content)
+  ) {
+    console.log(
+      `[recovery] auth-class failure detected, retrying once (task ${input.taskId})`,
+    );
+    try {
+      emitTraceEvent({
+        taskId: input.taskId,
+        name: "recovery.leg_started",
+        attrs: { kind: "auth_retry", path: "openai" },
+      });
+      const authRetry = await runInfer(
+        messages,
+        definitions,
+        taskExecutor,
+        {
+          maxRounds,
+          providerName,
+          effort: tierToEffort(input.modelTier),
+          tokenBudget,
+          onTextChunk: input.onTextChunk,
+          signal: input.signal,
+          taskId: input.taskId,
+          costLedger: false,
+        },
+      );
+      if (!AUTH_ERROR_RE.test(authRetry.content)) {
+        // R1 audit W6: sum both legs' usage — the first leg still
+        // consumed tokens the ledger must see.
+        result = {
+          ...authRetry,
+          totalUsage: sumLoopUsage(result.totalUsage, authRetry.totalUsage),
+        };
+        console.log(
+          `[recovery] auth retry succeeded (task ${input.taskId})`,
+        );
+      } else {
+        result = {
+          ...result,
+          totalUsage: sumLoopUsage(result.totalUsage, authRetry.totalUsage),
+          content:
+            "⚠️ Credenciales del proveedor de inferencia inválidas o revocadas (401). Reintenté una vez sin éxito — no reintentaré más. Necesitas rotar el token (operator).\n\nSTATUS: DONE_WITH_CONCERNS — fallo de autenticación, tarea no ejecutada.",
+        };
+        emitTraceEvent({
+          taskId: input.taskId,
+          name: "answer.replaced",
+          attrs: { kind: "auth_escalation", path: "openai" },
+        });
+        console.warn(
+          `[recovery] auth retry still failing — escalating (task ${input.taskId})`,
+        );
+      }
+    } catch (authErr) {
+      console.warn(`[recovery] auth retry threw: ${errMsg(authErr)}`);
+      emitTraceEvent({
+        taskId: input.taskId,
+        name: "recovery.leg_failed",
+        attrs: { kind: "auth_retry", path: "openai" },
+      });
+    }
+  }
+  return { result };
+}
+
+type WriteRetryLegArgs = {
+  input: RunnerInput;
+  result: LoopResult;
+  toolsCalled: string[];
+  parsed: ParsedStatus;
+  definitions: ToolDefinitions;
+  declaresNone: boolean;
+  hasToolErrors: boolean;
+  failedWriteTools: string[];
+  failedToolCalls: Map<string, string>;
+  lastPromptTokens: number;
+  tokenBudget: number;
+  runInfer: RunInfer;
+  taskExecutor: TaskExecutor;
+  resolvedLeg1CallIds: Set<string>;
+};
+
+/** Runs the write retry leg and adopts its answer when it wrote; adds its usage to leg 1's totals in place and returns its messages and the writes it left unresolved. */
+async function writeRetryLeg({
+  input,
+  result,
+  toolsCalled,
+  parsed,
+  definitions,
+  declaresNone,
+  hasToolErrors,
+  failedWriteTools,
+  failedToolCalls,
+  lastPromptTokens,
+  tokenBudget,
+  runInfer,
+  taskExecutor,
+  resolvedLeg1CallIds,
+}: WriteRetryLegArgs) {
+  let retryLegMessages: ChatMessage[];
+  let unresolvedWriteTools: string[];
+  let retryLegAborted: boolean;
+  console.log(
+    `[fast-runner] Hallucination detected (prompt=${lastPromptTokens}, budget=${tokenBudget}). Retrying with correction.`,
+  );
+  const { retryMessages } = writeRetryMessages({
+    result,
+    toolsCalled,
+    parsed,
+    definitions,
+    declaresNone,
+    hasToolErrors,
+    failedWriteTools,
+    failedToolCalls,
+  });
+
+  emitTraceEvent({
+    taskId: input.taskId,
+    name: "recovery.leg_started",
+    attrs: {
+      kind: "write_retry",
+      path: "openai",
+      failedWrites: failedWriteTools.length,
+    },
+  });
+  const retryResult = await runInfer(
+    retryMessages,
+    definitions,
+    taskExecutor,
+    {
+      maxRounds: 5,
+      providerName: tierToProvider(input.modelTier),
+      effort: tierToEffort(input.modelTier),
+      tokenBudget,
+      signal: input.signal,
+      taskId: input.taskId,
+      // Retry leg of the same dispatched run — same aggregate. (3.3)
+      costLedger: false,
+    },
+  );
+  const { retryParsed, retryToolsCalled } = retryLegCalls(retryResult);
+
+  // An aborted retry resolves nothing and is never the answer: its
+  // text is the abort placeholder or an unfinished partial.
+  const retryAborted = retryResult.exitReason === "aborted";
+  retryLegAborted = retryAborted;
+  ({ retryLegMessages, unresolvedWriteTools } = resolveRetryWrites(
+    retryAborted,
+    result,
+    retryResult,
+    failedWriteTools,
+    resolvedLeg1CallIds,
+  ));
+
+  const retryCalledWrite = retryToolsCalled.some((t) =>
+    WRITE_TOOLS.has(t),
+  );
+  if (retryCalledWrite && !retryAborted) {
+    // Retry succeeded — use its results
+    parsed = retryParsed;
+    toolsCalled.length = 0;
+    toolsCalled.push(...retryToolsCalled);
+  }
+  // If retry also failed, fall through to mechanical replacement afterwards
+
+  result.totalUsage.prompt_tokens +=
+    retryResult.totalUsage.prompt_tokens;
+  result.totalUsage.completion_tokens +=
+    retryResult.totalUsage.completion_tokens;
+  return { parsed, retryLegMessages, unresolvedWriteTools, retryLegAborted };
+}
+
+type WriteRetryVerdictArgs = {
+  input: RunnerInput;
+  parsed: ParsedStatus;
+  toolsCalled: string[];
+  lastUserMessage: string | undefined;
+  unresolvedWriteTools: string[];
+  shouldRetry: boolean;
+  retryLegAborted: boolean;
+  allPermanent: boolean;
+  hasToolErrors: boolean;
+  failedToolCalls: Map<string, string>;
+};
+
+/** Records a write retry that fixed the answer, else replaces the answer with the honest tool inventory. */
+function writeRetryVerdict({
+  input,
+  parsed,
+  toolsCalled,
+  lastUserMessage,
+  unresolvedWriteTools,
+  shouldRetry,
+  retryLegAborted,
+  allPermanent,
+  hasToolErrors,
+  failedToolCalls,
+}: WriteRetryVerdictArgs) {
+  if (
+    !detectsHallucinatedExecution(
+      parsed.cleanContent,
+      toolsCalled,
+      lastUserMessage,
+      unresolvedWriteTools,
+    )
+  ) {
+    // Retry fixed it — skip replacement.
+    // Sprint 1 R-1: record retry outcome counter for R-5's measurement.
+    // Only count "success" when we actually ran the retry (not when no
+    // hallucination existed in the first place — that path is excluded
+    // by the caller's `!hasVision && detectsHallucinatedExecution(...)` condition).
+    if (shouldRetry) {
+      recordFastRetryOutcome("success");
+      emitTraceEvent({
+        taskId: input.taskId,
+        name: "recovery.write_retry_outcome",
+        attrs: {
+          outcome: "success",
+          unresolved: unresolvedWriteTools.length,
+          aborted: retryLegAborted,
+        },
+      });
+    }
+  } else {
+    ({ parsed } = honestReplacement({
+      input,
+      shouldRetry,
+      unresolvedWriteTools,
+      retryLegAborted,
+      allPermanent,
+      toolsCalled,
+      parsed,
+      hasToolErrors,
+      failedToolCalls,
+    }));
+  }
+  return { parsed };
+}
+
+type WriteRetryRecoveryArgs = {
+  input: RunnerInput;
+  hasVision: boolean | undefined;
+  parsed: ParsedStatus;
+  toolsCalled: string[];
+  lastUserMessage: string | undefined;
+  failedWriteTools: string[];
+  failedToolCalls: Map<string, string>;
+  result: LoopResult;
+  tokenBudget: number;
+  definitions: ToolDefinitions;
+  declaresNone: boolean;
+  runInfer: RunInfer;
+  taskExecutor: TaskExecutor;
+  retryLegMessages: ChatMessage[];
+  resolvedLeg1CallIds: Set<string>;
+};
+
+/** Failed-write recovery: on a narrated write, retries once when it may and judges the outcome; returns the parsed status and the retry leg's messages. */
+async function writeRetryRecovery({
+  input,
+  hasVision,
+  parsed,
+  toolsCalled,
+  lastUserMessage,
+  failedWriteTools,
+  failedToolCalls,
+  result,
+  tokenBudget,
+  definitions,
+  declaresNone,
+  runInfer,
+  taskExecutor,
+  retryLegMessages,
+  resolvedLeg1CallIds,
+}: WriteRetryRecoveryArgs) {
+  if (
+    !hasVision &&
+    detectsHallucinatedExecution(
+      parsed.cleanContent,
+      toolsCalled,
+      lastUserMessage,
+      failedWriteTools,
+    )
+  ) {
+    const { lastPromptTokens, hasToolErrors, allPermanent, shouldRetry } =
+      retryDecision(result, tokenBudget, failedWriteTools, failedToolCalls);
+    // The failed writes the retry did not then complete; without a
+    // retry, every leg-1 failure.
+    let unresolvedWriteTools = failedWriteTools;
+    // Whether the retry leg ended aborted; read by its outcome event.
+    let retryLegAborted = false;
+
+    if (shouldRetry) {
+      ({ parsed, retryLegMessages, unresolvedWriteTools, retryLegAborted } =
+        await writeRetryLeg({
+          input,
+          result,
+          toolsCalled,
+          parsed,
+          definitions,
+          declaresNone,
+          hasToolErrors,
+          failedWriteTools,
+          failedToolCalls,
+          lastPromptTokens,
+          tokenBudget,
+          runInfer,
+          taskExecutor,
+          resolvedLeg1CallIds,
+        }));
+    }
+
+    // If no headroom or retry didn't call write tools — mechanical replacement
+    ({ parsed } = writeRetryVerdict({
+      input,
+      parsed,
+      toolsCalled,
+      lastUserMessage,
+      unresolvedWriteTools,
+      shouldRetry,
+      retryLegAborted,
+      allPermanent,
+      hasToolErrors,
+      failedToolCalls,
+    }));
+  }
+  return { parsed, retryLegMessages };
+}
+
+/** With a confirmation pending, turns a blocked status into a concern and fills an empty reply with the question; returns the parsed status. */
+function confirmationReply(
+  input: RunnerInput,
+  pendingConfirmation: ReturnType<RunnerTaskContext["getPendingConfirmation"]>,
+  parsed: ParsedStatus,
+) {
+  if (pendingConfirmation) {
+    // Queue 4l: the card may hold several gated calls (`items`).
+    const pendingNames = pendingConfirmation.items
+      .map((i) => i.toolName)
+      .join(", ");
+    if (
+      parsed.status === "BLOCKED" ||
+      parsed.status === "NEEDS_CONTEXT"
+    ) {
+      parsed = {
+        ...parsed,
+        status: "DONE_WITH_CONCERNS",
+        concerns: [
+          `Original status: ${parsed.status}. Awaiting operator confirmation for ${pendingNames}.`,
+        ],
+      };
+    }
+    if (parsed.cleanContent.trim() === "") {
+      parsed = {
+        ...parsed,
+        cleanContent:
+          pendingConfirmation.items.length > 1
+            ? `Estas ${pendingConfirmation.items.length} acciones requieren tu confirmación: ${pendingNames}. ¿Procedo?`
+            : `Esta acción requiere tu confirmación: ${pendingNames}. ¿Procedo?`,
+      };
+      emitTraceEvent({
+        taskId: input.taskId,
+        name: "answer.replaced",
+        attrs: { kind: "confirmation_prompt", path: "sdk" },
+      });
+    }
+  }
+  return { parsed };
+}
+
+/** Starts the run's 60 s progress heartbeat and returns its interval handle. */
+function startHeartbeat(input: RunnerInput) {
+  const heartbeat = setInterval(() => {
+    try {
+      getEventBus().emitEvent("task.progress", {
+        task_id: input.taskId,
+        agent_id: "fast",
+        progress: Number.NaN,
+        phase: "execute",
+        message: "Fast-runner heartbeat",
+      });
+    } catch {
+      // Best-effort — the bus may be uninitialised (tests).
+    }
+  }, 60_000);
+  heartbeat.unref();
+  return heartbeat;
+}
+
 // The branches (SDK, last line / OpenAI loop, thrown error). Callers go
 // through `fastRunner`, which applies the cancellation rule to every one.
 const fastRunnerBranches = {
@@ -1818,20 +2339,7 @@ const fastRunnerBranches = {
     // heartbeat in container.ts. Started right before the try so the
     // finally always clears it — earlier returns/throws leaked it (audit
     // 2026-09-22).
-    const heartbeat = setInterval(() => {
-      try {
-        getEventBus().emitEvent("task.progress", {
-          task_id: input.taskId,
-          agent_id: "fast",
-          progress: Number.NaN,
-          phase: "execute",
-          message: "Fast-runner heartbeat",
-        });
-      } catch {
-        // Best-effort — the bus may be uninitialised (tests).
-      }
-    }, 60_000);
-    heartbeat.unref();
+    const heartbeat = startHeartbeat(input);
 
     // The SDK attempt the last line abandons, if any: declared outside the
     // try so the error exit can still report its spend.
@@ -2103,38 +2611,7 @@ const fastRunnerBranches = {
         // the reply asks for it — a short BLOCKED reply would route to
         // handleTaskFailed, and an empty one would store nothing.
         const pendingConfirmation = taskContext.getPendingConfirmation();
-        if (pendingConfirmation) {
-          // Queue 4l: the card may hold several gated calls (`items`).
-          const pendingNames = pendingConfirmation.items
-            .map((i) => i.toolName)
-            .join(", ");
-          if (
-            parsed.status === "BLOCKED" ||
-            parsed.status === "NEEDS_CONTEXT"
-          ) {
-            parsed = {
-              ...parsed,
-              status: "DONE_WITH_CONCERNS",
-              concerns: [
-                `Original status: ${parsed.status}. Awaiting operator confirmation for ${pendingNames}.`,
-              ],
-            };
-          }
-          if (parsed.cleanContent.trim() === "") {
-            parsed = {
-              ...parsed,
-              cleanContent:
-                pendingConfirmation.items.length > 1
-                  ? `Estas ${pendingConfirmation.items.length} acciones requieren tu confirmación: ${pendingNames}. ¿Procedo?`
-                  : `Esta acción requiere tu confirmación: ${pendingNames}. ¿Procedo?`,
-            };
-            emitTraceEvent({
-              taskId: input.taskId,
-              name: "answer.replaced",
-              attrs: { kind: "confirmation_prompt", path: "sdk" },
-            });
-          }
-        }
+        ({ parsed } = confirmationReply(input, pendingConfirmation, parsed));
 
         return sdkRunnerOutput({
           input,
@@ -2172,76 +2649,18 @@ const fastRunnerBranches = {
       // judge: scheduled/background tasks have no history and must resume.
       const skipAutoResume = rawUserMsg.length > 0 && isConversational;
       let autoResumed = false;
-      if (
-        (result.exitReason === "max_rounds" ||
-          result.exitReason === "token_budget") &&
-        !skipAutoResume
-      ) {
-        console.log(
-          `[recovery] auto-resume after ${result.exitReason} round ${result.roundsCompleted}/${maxRounds} (task ${input.taskId})`,
-        );
-        try {
-          emitTraceEvent({
-            taskId: input.taskId,
-            name: "recovery.leg_started",
-            attrs: {
-              kind: "auto_resume",
-              path: "openai",
-              reason: result.exitReason,
-            },
-          });
-          const resumeResult = await runInfer(
-            [
-              ...result.messages,
-              {
-                role: "user" as const,
-                content:
-                  "CONTINÚA AUTOMÁTICO: la ejecución alcanzó su límite de rondas/presupuesto antes de terminar. NO repitas trabajo ya hecho (revisa las herramientas ya llamadas arriba). Retoma en el último paso pendiente y TERMINA la tarea. Si ya no falta nada, entrega el resultado final con su STATUS.",
-              },
-            ],
-            definitions,
-            taskExecutor,
-            {
-              // R1 audit W4: bounded — a full-size second leg can outlive
-              // the router's 660s abandon budget. Half the rounds finishes
-              // a nearly-done task; a task needing more re-caps into the
-              // checkpoint + ¿Sigo? path.
-              maxRounds: Math.max(4, Math.ceil(maxRounds / 2)),
-              providerName,
-              effort: tierToEffort(input.modelTier),
-              tokenBudget,
-              // No onTextChunk: leg-2 chunks would append onto leg-1's
-              // partial in the stream placeholder (R1 audit W4); the final
-              // text arrives whole at completion.
-              signal: input.signal,
-              taskId: input.taskId,
-              // Resume leg of the same dispatched run — same aggregate. (3.3)
-              costLedger: false,
-            },
-          );
-          autoResumed = true;
-          result = {
-            ...resumeResult,
-            roundsCompleted:
-              result.roundsCompleted + resumeResult.roundsCompleted,
-            totalUsage: sumLoopUsage(result.totalUsage, resumeResult.totalUsage),
-          };
-          console.log(
-            `[recovery] auto-resume finished: ${result.exitReason} (task ${input.taskId})`,
-          );
-        } catch (resumeErr) {
-          // The first leg's partial is still deliverable — never trade a
-          // partial for an error.
-          console.warn(
-            `[recovery] auto-resume failed, delivering first-leg partial: ${errMsg(resumeErr)}`,
-          );
-          emitTraceEvent({
-            taskId: input.taskId,
-            name: "recovery.leg_failed",
-            attrs: { kind: "auto_resume", path: "openai" },
-          });
-        }
-      }
+      ({ result, autoResumed } = await loopAutoResume({
+        input,
+        result,
+        autoResumed,
+        skipAutoResume,
+        maxRounds,
+        runInfer,
+        definitions,
+        taskExecutor,
+        providerName,
+        tokenBudget,
+      }));
 
       // Phase 4.3: auth-class failure (expired/revoked OAuth) — retry ONCE
       // (credentials are re-read per call, so an operator rotation mid-run
@@ -2251,71 +2670,18 @@ const fastRunnerBranches = {
       // R1 audit W5: gated on PROVIDER-error exits only — a task whose
       // ANSWER discusses a 401 (debugging someone's API) exits max_rounds/
       // natural and must never lose its content to the canned escalation.
-      if (
-        !autoResumed &&
-        (result.exitReason === "provider_failure" ||
-          result.exitReason === "wrapup_failed") &&
-        AUTH_ERROR_RE.test(result.content)
-      ) {
-        console.log(
-          `[recovery] auth-class failure detected, retrying once (task ${input.taskId})`,
-        );
-        try {
-          emitTraceEvent({
-            taskId: input.taskId,
-            name: "recovery.leg_started",
-            attrs: { kind: "auth_retry", path: "openai" },
-          });
-          const authRetry = await runInfer(
-            messages,
-            definitions,
-            taskExecutor,
-            {
-              maxRounds,
-              providerName,
-              effort: tierToEffort(input.modelTier),
-              tokenBudget,
-              onTextChunk: input.onTextChunk,
-              signal: input.signal,
-              taskId: input.taskId,
-              costLedger: false,
-            },
-          );
-          if (!AUTH_ERROR_RE.test(authRetry.content)) {
-            // R1 audit W6: sum both legs' usage — the first leg still
-            // consumed tokens the ledger must see.
-            result = {
-              ...authRetry,
-              totalUsage: sumLoopUsage(result.totalUsage, authRetry.totalUsage),
-            };
-            console.log(
-              `[recovery] auth retry succeeded (task ${input.taskId})`,
-            );
-          } else {
-            result = {
-              ...result,
-              totalUsage: sumLoopUsage(result.totalUsage, authRetry.totalUsage),
-              content:
-                "⚠️ Credenciales del proveedor de inferencia inválidas o revocadas (401). Reintenté una vez sin éxito — no reintentaré más. Necesitas rotar el token (operator).\n\nSTATUS: DONE_WITH_CONCERNS — fallo de autenticación, tarea no ejecutada.",
-            };
-            emitTraceEvent({
-              taskId: input.taskId,
-              name: "answer.replaced",
-              attrs: { kind: "auth_escalation", path: "openai" },
-            });
-            console.warn(
-              `[recovery] auth retry still failing — escalating (task ${input.taskId})`,
-            );
-          }
-        } catch (authErr) {
-          console.warn(`[recovery] auth retry threw: ${errMsg(authErr)}`);
-          emitTraceEvent({
-            taskId: input.taskId,
-            name: "recovery.leg_failed",
-            attrs: { kind: "auth_retry", path: "openai" },
-          });
-        }
-      }
+      ({ result } = await loopAuthRetry({
+        input,
+        result,
+        autoResumed,
+        messages,
+        maxRounds,
+        runInfer,
+        definitions,
+        taskExecutor,
+        providerName,
+        tokenBudget,
+      }));
 
       let { parsed } = parseLoopStatus(result, maxRounds);
 
@@ -2347,133 +2713,23 @@ const fastRunnerBranches = {
       // 4 steps: diagnose (extract error) → classify (transient vs permanent) →
       // targeted correction (retry with context OR skip) → respect sound strategy.
       // Max 1 hallucination retry per task. Permanent errors skip retry entirely.
-      if (
-        !hasVision &&
-        detectsHallucinatedExecution(
-          parsed.cleanContent,
-          toolsCalled,
-          lastUserMessage,
-          failedWriteTools,
-        )
-      ) {
-        const { lastPromptTokens, hasToolErrors, allPermanent, shouldRetry } =
-          retryDecision(result, tokenBudget, failedWriteTools, failedToolCalls);
-        // The failed writes the retry did not then complete; without a
-        // retry, every leg-1 failure.
-        let unresolvedWriteTools = failedWriteTools;
-        // Whether the retry leg ended aborted; read by its outcome event.
-        let retryLegAborted = false;
-
-        if (shouldRetry) {
-          console.log(
-            `[fast-runner] Hallucination detected (prompt=${lastPromptTokens}, budget=${tokenBudget}). Retrying with correction.`,
-          );
-          const { retryMessages } = writeRetryMessages({
-            result,
-            toolsCalled,
-            parsed,
-            definitions,
-            declaresNone,
-            hasToolErrors,
-            failedWriteTools,
-            failedToolCalls,
-          });
-
-          emitTraceEvent({
-            taskId: input.taskId,
-            name: "recovery.leg_started",
-            attrs: {
-              kind: "write_retry",
-              path: "openai",
-              failedWrites: failedWriteTools.length,
-            },
-          });
-          const retryResult = await runInfer(
-            retryMessages,
-            definitions,
-            taskExecutor,
-            {
-              maxRounds: 5,
-              providerName: tierToProvider(input.modelTier),
-              effort: tierToEffort(input.modelTier),
-              tokenBudget,
-              signal: input.signal,
-              taskId: input.taskId,
-              // Retry leg of the same dispatched run — same aggregate. (3.3)
-              costLedger: false,
-            },
-          );
-          const { retryParsed, retryToolsCalled } = retryLegCalls(retryResult);
-
-          // An aborted retry resolves nothing and is never the answer: its
-          // text is the abort placeholder or an unfinished partial.
-          const retryAborted = retryResult.exitReason === "aborted";
-          retryLegAborted = retryAborted;
-          ({ retryLegMessages, unresolvedWriteTools } = resolveRetryWrites(
-            retryAborted,
-            result,
-            retryResult,
-            failedWriteTools,
-            resolvedLeg1CallIds,
-          ));
-
-          const retryCalledWrite = retryToolsCalled.some((t) =>
-            WRITE_TOOLS.has(t),
-          );
-          if (retryCalledWrite && !retryAborted) {
-            // Retry succeeded — use its results
-            parsed = retryParsed;
-            toolsCalled.length = 0;
-            toolsCalled.push(...retryToolsCalled);
-          }
-          // If retry also failed, fall through to mechanical replacement below
-
-          result.totalUsage.prompt_tokens +=
-            retryResult.totalUsage.prompt_tokens;
-          result.totalUsage.completion_tokens +=
-            retryResult.totalUsage.completion_tokens;
-        }
-
-        // If no headroom or retry didn't call write tools — mechanical replacement
-        if (
-          !detectsHallucinatedExecution(
-            parsed.cleanContent,
-            toolsCalled,
-            lastUserMessage,
-            unresolvedWriteTools,
-          )
-        ) {
-          // Retry fixed it — skip replacement.
-          // Sprint 1 R-1: record retry outcome counter for R-5's measurement.
-          // Only count "success" when we actually ran the retry (not when no
-          // hallucination existed in the first place — that path is excluded
-          // by the outer `!hasVision && detectsHallucinatedExecution(...)` condition).
-          if (shouldRetry) {
-            recordFastRetryOutcome("success");
-            emitTraceEvent({
-              taskId: input.taskId,
-              name: "recovery.write_retry_outcome",
-              attrs: {
-                outcome: "success",
-                unresolved: unresolvedWriteTools.length,
-                aborted: retryLegAborted,
-              },
-            });
-          }
-        } else {
-          ({ parsed } = honestReplacement({
-            input,
-            shouldRetry,
-            unresolvedWriteTools,
-            retryLegAborted,
-            allPermanent,
-            toolsCalled,
-            parsed,
-            hasToolErrors,
-            failedToolCalls,
-          }));
-        }
-      }
+      ({ parsed, retryLegMessages } = await writeRetryRecovery({
+        input,
+        hasVision,
+        parsed,
+        toolsCalled,
+        lastUserMessage,
+        failedWriteTools,
+        failedToolCalls,
+        result,
+        tokenBudget,
+        definitions,
+        declaresNone,
+        runInfer,
+        taskExecutor,
+        retryLegMessages,
+        resolvedLeg1CallIds,
+      }));
 
       ({ parsed } = refusalFallback(input, parsed, toolsCalled, result));
 

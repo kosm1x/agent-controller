@@ -560,6 +560,88 @@ let threadAccessCount = 0;
 let _jmeOwnerIdWarnedOnce = false;
 const hydratedChannels = new Set<string>();
 
+/** Writes the user and Jarvis turns of an operator Telegram reply to the JME episodic store. */
+function writeJmeEpisodicTurns(
+  pending: PendingReply,
+  taskId: string,
+  resultText: string,
+): void {
+  if (!process.env.TELEGRAM_OWNER_CHAT_ID && !_jmeOwnerIdWarnedOnce) {
+    _jmeOwnerIdWarnedOnce = true;
+    console.warn(
+      "[router] TELEGRAM_OWNER_CHAT_ID is not set — JME episodic capture is dead. " +
+        "Set the env var to enable operator memory.",
+    );
+  }
+  if (
+    pending.channel === "telegram" &&
+    pending.to === (process.env.TELEGRAM_OWNER_CHAT_ID ?? "")
+  ) {
+    try {
+      import("../memory/jme.js")
+        .then(({ writeEpisodic }) => {
+          writeEpisodic({
+            taskId,
+            role: "user",
+            content: pending.originalText,
+            channel: pending.channel,
+          });
+          writeEpisodic({
+            taskId,
+            role: "jarvis",
+            content: resultText,
+            channel: pending.channel,
+          });
+        })
+        .catch((err) => {
+          console.warn("[router] JME writeEpisodic failed:", errMsg(err));
+        });
+
+      // JME Phase 2 consolidation is NIGHTLY (jme-consolidate cron in
+      // rituals/scheduler.ts), NOT per-completion: per-task wiring fired
+      // one Haiku call per operator message over a 2-turn window and
+      // deleted the turns immediately (audit C3, 2026-07-14). The router
+      // only WRITES the episodic turn (above); the batch consolidates it.
+    } catch {
+      // Non-fatal — JME must never break delivery
+    }
+  }
+}
+
+/** Records an inbound turn's implicit feedback signal against the prior turn's scope. */
+function recordImplicitFeedback(
+  tk: string,
+  msg: IncomingMessage,
+  feedbackTaskId: string | null,
+  baseGroups: string[],
+): void {
+  const prevGroups = previousScopeGroups.get(tk);
+  const prevMsg = previousMessages.get(tk);
+  if (prevGroups && prevMsg && feedbackTaskId) {
+    // Phase 1.1 (R1 audit W3): compare THIS turn's own classification, not
+    // the sticky union — the union always overlaps the prior and would make
+    // `implicit_positive` unreachable.
+    const implicitSignal = detectImplicitFeedback(
+      new Set(baseGroups),
+      prevGroups,
+      msg.text,
+      prevMsg,
+    );
+    if (implicitSignal !== "neutral") {
+      try {
+        linkFeedbackToScope(feedbackTaskId, `implicit_${implicitSignal}`);
+      } catch {
+        /* non-fatal */
+      }
+      // Bridge to task_outcomes so the classifier can see implicit signals
+      recordTaskFeedback(feedbackTaskId, `implicit_${implicitSignal}`);
+      console.log(
+        `[router] Implicit feedback for ${feedbackTaskId}: ${implicitSignal}`,
+      );
+    }
+  }
+}
+
 /**
  * Thread key: isolates conversation buffers per unique endpoint.
  * WhatsApp groups use group:sender so each person has their own thread.
@@ -2506,31 +2588,7 @@ export class MessageRouter {
     // Uses the feedbackTaskId param threaded from recordFeedbackWindowSignal
     // (checkFeedbackWindow is destructive — consumes the ID on first call, so
     // it can't be called again here).
-    const prevGroups = previousScopeGroups.get(tk);
-    const prevMsg = previousMessages.get(tk);
-    if (prevGroups && prevMsg && feedbackTaskId) {
-      // Phase 1.1 (R1 audit W3): compare THIS turn's own classification, not
-      // the sticky union — the union always overlaps the prior and would make
-      // `implicit_positive` unreachable.
-      const implicitSignal = detectImplicitFeedback(
-        new Set(baseGroups),
-        prevGroups,
-        msg.text,
-        prevMsg,
-      );
-      if (implicitSignal !== "neutral") {
-        try {
-          linkFeedbackToScope(feedbackTaskId, `implicit_${implicitSignal}`);
-        } catch {
-          /* non-fatal */
-        }
-        // Bridge to task_outcomes so the classifier can see implicit signals
-        recordTaskFeedback(feedbackTaskId, `implicit_${implicitSignal}`);
-        console.log(
-          `[router] Implicit feedback for ${feedbackTaskId}: ${implicitSignal}`,
-        );
-      }
-    }
+    recordImplicitFeedback(tk, msg, feedbackTaskId, baseGroups);
     // Phase 1.1: the prior carried into the next turn is this turn's BASE
     // classification (bounded), not the union (R1 audit W2: the union grew
     // 29 → 80 tools by turn 10 on the real telemetry).
@@ -3201,63 +3259,7 @@ export class MessageRouter {
     // Check if it's a ritual task → broadcast
     const ritualId = this.ritualWatches.get(taskId);
     if (ritualId) {
-      this.ritualWatches.delete(taskId);
-      const resultText = this.extractResultText(data.result);
-      if (resultText) {
-        // Phase 0.3 (operator ruling 2, 2026-08-22): evolution-log and
-        // day-narrative stay on disk; pm-daily-rebalance is change-only.
-        // Synchronous on purpose — the decision must not race the test or
-        // the shutdown path. A ledger failure falls back to DELIVER.
-        const decision = applyRitualDeliveryPolicy(
-          ritualId,
-          taskId,
-          resultText,
-        );
-        if (!decision.deliver) {
-          console.log(
-            `[router] ritual ${ritualId} not broadcast (${decision.reason})`,
-          );
-          emitTraceEvent({
-            taskId,
-            name: "reply.ritual_not_broadcast",
-            attrs: { reason: decision.reason },
-          });
-        } else {
-          // Phase 5: the seam may have filtered / capped / lead-lined the text.
-          this.withBroadcastTask(taskId, () =>
-            this.broadcastToAll(decision.text),
-          ).catch((err) => {
-            console.error(`[router] Ritual broadcast failed:`, err);
-          });
-        }
-      } else {
-        // No text to broadcast; the reason is the router's, not the policy's.
-        emitTraceEvent({
-          taskId,
-          name: "reply.ritual_not_broadcast",
-          attrs: { reason: "empty_output" },
-        });
-      }
-      // F9 audit C2: close the alert-budget loop for budget-aware rituals.
-      // Market-morning-scan + market-eod-scan consume from the daily cap; a
-      // runaway loop shuts down next-day retries. Swallow errors so this
-      // never breaks delivery above.
-      if (
-        ritualId === "market-morning-scan" ||
-        ritualId === "market-eod-scan"
-      ) {
-        // Dynamic import avoids a router↔rituals hard dep; rituals depend on
-        // the router interface for delivery. `import()` returns a Promise
-        // synchronously, so the inner `.catch` handles both import-time and
-        // runtime failures.
-        import("../rituals/alert-budget.js")
-          .then(({ recordRitualTokensForTask }) => {
-            recordRitualTokensForTask(ritualId, taskId);
-          })
-          .catch((err) => {
-            console.error(`[router] alert-budget consume failed:`, err);
-          });
-      }
+      this.deliverRitualResult(ritualId, taskId, data);
       return;
     }
 
@@ -3270,31 +3272,7 @@ export class MessageRouter {
 
     // Check if it's a scheduled task → verify delivery + broadcast
     if (isScheduledTask(taskId)) {
-      const resultText = this.extractResultText(data.result);
-      // Extract task status and tool calls from the DB for delivery verification
-      const task = getDatabase()
-        .prepare(
-          "SELECT t.status, r.output FROM tasks t LEFT JOIN runs r ON r.task_id = t.task_id WHERE t.task_id = ? ORDER BY r.created_at DESC LIMIT 1",
-        )
-        .get(taskId) as { status: string; output: string | null } | undefined;
-      let toolCalls: string[] | undefined;
-      if (task?.output) {
-        try {
-          const parsed = JSON.parse(task.output);
-          toolCalls = parsed.toolCalls;
-        } catch {
-          /* ignore */
-        }
-      }
-      // Its result broadcast (synchronous inside) carries this task id.
-      this.withBroadcastTask(taskId, () =>
-        handleScheduledTaskResult(
-          taskId,
-          resultText ?? "",
-          task?.status,
-          toolCalls,
-        ),
-      );
+      this.deliverScheduledResult(taskId, data);
       return;
     }
 
@@ -3591,46 +3569,7 @@ export class MessageRouter {
       // JME episodic store — write user + jarvis turns for operator telegram convos.
       // Scope: only canal telegram del operador (TELEGRAM_OWNER_CHAT_ID).
       // Fire-and-forget; never blocks delivery.
-      if (!process.env.TELEGRAM_OWNER_CHAT_ID && !_jmeOwnerIdWarnedOnce) {
-        _jmeOwnerIdWarnedOnce = true;
-        console.warn(
-          "[router] TELEGRAM_OWNER_CHAT_ID is not set — JME episodic capture is dead. " +
-            "Set the env var to enable operator memory.",
-        );
-      }
-      if (
-        pending.channel === "telegram" &&
-        pending.to === (process.env.TELEGRAM_OWNER_CHAT_ID ?? "")
-      ) {
-        try {
-          import("../memory/jme.js")
-            .then(({ writeEpisodic }) => {
-              writeEpisodic({
-                taskId,
-                role: "user",
-                content: pending.originalText,
-                channel: pending.channel,
-              });
-              writeEpisodic({
-                taskId,
-                role: "jarvis",
-                content: resultText,
-                channel: pending.channel,
-              });
-            })
-            .catch((err) => {
-              console.warn("[router] JME writeEpisodic failed:", errMsg(err));
-            });
-
-          // JME Phase 2 consolidation is NIGHTLY (jme-consolidate cron in
-          // rituals/scheduler.ts), NOT per-completion: per-task wiring fired
-          // one Haiku call per operator message over a 2-turn window and
-          // deleted the turns immediately (audit C3, 2026-07-14). The router
-          // only WRITES the episodic turn (above); the batch consolidates it.
-        } catch {
-          // Non-fatal — JME must never break delivery
-        }
-      }
+      writeJmeEpisodicTurns(pending, taskId, resultText);
 
       // Store pending confirmation for the next user message (pause/resume pattern)
       if (pending.tk && confirmItems.length > 0) {
@@ -3714,6 +3653,103 @@ export class MessageRouter {
         trackTaskOutcome(taskId, data.duration_ms, true, pending.channel);
       this.markTaskReply(pending, taskId);
     }
+  }
+
+  /** Delivers a completed ritual task's result through the ritual delivery policy. */
+  private deliverRitualResult(
+    ritualId: string,
+    taskId: string,
+    data: TaskCompletedPayload,
+  ): void {
+    this.ritualWatches.delete(taskId);
+    const resultText = this.extractResultText(data.result);
+    if (resultText) {
+      // Phase 0.3 (operator ruling 2, 2026-08-22): evolution-log and
+      // day-narrative stay on disk; pm-daily-rebalance is change-only.
+      // Synchronous on purpose — the decision must not race the test or
+      // the shutdown path. A ledger failure falls back to DELIVER.
+      const decision = applyRitualDeliveryPolicy(
+        ritualId,
+        taskId,
+        resultText,
+      );
+      if (!decision.deliver) {
+        console.log(
+          `[router] ritual ${ritualId} not broadcast (${decision.reason})`,
+        );
+        emitTraceEvent({
+          taskId,
+          name: "reply.ritual_not_broadcast",
+          attrs: { reason: decision.reason },
+        });
+      } else {
+        // Phase 5: the seam may have filtered / capped / lead-lined the text.
+        this.withBroadcastTask(taskId, () =>
+          this.broadcastToAll(decision.text),
+        ).catch((err) => {
+          console.error(`[router] Ritual broadcast failed:`, err);
+        });
+      }
+    } else {
+      // No text to broadcast; the reason is the router's, not the policy's.
+      emitTraceEvent({
+        taskId,
+        name: "reply.ritual_not_broadcast",
+        attrs: { reason: "empty_output" },
+      });
+    }
+    // F9 audit C2: close the alert-budget loop for budget-aware rituals.
+    // Market-morning-scan + market-eod-scan consume from the daily cap; a
+    // runaway loop shuts down next-day retries. Swallow errors so this
+    // never breaks delivery above.
+    if (
+      ritualId === "market-morning-scan" ||
+      ritualId === "market-eod-scan"
+    ) {
+      // Dynamic import avoids a router↔rituals hard dep; rituals depend on
+      // the router interface for delivery. `import()` returns a Promise
+      // synchronously, so the inner `.catch` handles both import-time and
+      // runtime failures.
+      import("../rituals/alert-budget.js")
+        .then(({ recordRitualTokensForTask }) => {
+          recordRitualTokensForTask(ritualId, taskId);
+        })
+        .catch((err) => {
+          console.error(`[router] alert-budget consume failed:`, err);
+        });
+    }
+  }
+
+  /** Hands a completed scheduled task's result, status and tool calls to its result handler. */
+  private deliverScheduledResult(
+    taskId: string,
+    data: TaskCompletedPayload,
+  ): void {
+    const resultText = this.extractResultText(data.result);
+    // Extract task status and tool calls from the DB for delivery verification
+    const task = getDatabase()
+      .prepare(
+        "SELECT t.status, r.output FROM tasks t LEFT JOIN runs r ON r.task_id = t.task_id WHERE t.task_id = ? ORDER BY r.created_at DESC LIMIT 1",
+      )
+      .get(taskId) as { status: string; output: string | null } | undefined;
+    let toolCalls: string[] | undefined;
+    if (task?.output) {
+      try {
+        const parsed = JSON.parse(task.output);
+        toolCalls = parsed.toolCalls;
+      } catch {
+        /* ignore */
+      }
+    }
+    // Its result broadcast (synchronous inside) carries this task id.
+    this.withBroadcastTask(taskId, () =>
+      handleScheduledTaskResult(
+        taskId,
+        resultText ?? "",
+        task?.status,
+        toolCalls,
+      ),
+    );
   }
 
   private handleTaskFailed(data: TaskFailedPayload): void {

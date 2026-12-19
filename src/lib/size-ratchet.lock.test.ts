@@ -63,7 +63,7 @@ type Counts = Record<Count, number>;
 const CEILING: Counts = {
   functionsOver100: 187,
   functionsOver200: 32,
-  functionsOver500: 4,
+  functionsOver500: 1,
   consoleCalls: 898,
   envReadsOutsideConfig: 202,
   unreferencedTypeExports: 13,
