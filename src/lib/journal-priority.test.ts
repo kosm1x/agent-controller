@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { format, inspect } from "util";
-import { installJournalPriority } from "./journal-priority.js";
+import pino from "pino";
+import { installJournalPriority, stdoutIsJournal } from "./journal-priority.js";
+import { logger } from "./logger.js";
 
 function fakeConsole() {
   return {
@@ -150,5 +152,63 @@ describe("installJournalPriority", () => {
     expect(origError.mock.calls[0]).toHaveLength(2);
     expect(origError.mock.calls[0]![0]).toBe("x");
     expect(origError.mock.calls[0]![1]).toBe(hostile);
+  });
+});
+
+describe("stdoutIsJournal", () => {
+  /** Matches JOURNAL_STREAM only for the descriptor asked about. */
+  const statFor = (matchFd: number) =>
+    vi.fn((fd: number) => (fd === matchFd ? { dev: 8n, ino: 12345n } : { dev: 8n, ino: 1n }));
+
+  it("is true when stdout's device:inode equals JOURNAL_STREAM, asking fstat about descriptor 1", () => {
+    const fstat = statFor(1);
+    expect(stdoutIsJournal({ env: MATCH_ENV, fstat })).toBe(true);
+    expect(fstat).toHaveBeenCalledWith(1, { bigint: true });
+  });
+
+  it("is false when only stderr's device:inode equals JOURNAL_STREAM", () => {
+    expect(stdoutIsJournal({ env: MATCH_ENV, fstat: statFor(2) })).toBe(false);
+  });
+
+  it("is false when stdout's device:inode differs from JOURNAL_STREAM", () => {
+    expect(stdoutIsJournal({ env: MATCH_ENV, fstat: () => ({ dev: 9n, ino: 12345n }) })).toBe(false);
+  });
+
+  it("is false when JOURNAL_STREAM is unset, without asking fstat", () => {
+    const fstat = vi.fn(matchStat);
+    expect(stdoutIsJournal({ env: {}, fstat })).toBe(false);
+    expect(fstat).not.toHaveBeenCalled();
+  });
+
+  it("is false on a malformed JOURNAL_STREAM", () => {
+    expect(stdoutIsJournal({ env: { JOURNAL_STREAM: "8-12345" }, fstat: matchStat })).toBe(false);
+  });
+
+  it("is false (and does not throw) when fstat throws", () => {
+    const fstat = () => {
+      throw new Error("EBADF");
+    };
+    expect(() => stdoutIsJournal({ env: MATCH_ENV, fstat })).not.toThrow();
+    expect(stdoutIsJournal({ env: MATCH_ENV, fstat })).toBe(false);
+  });
+
+  it("under the test runner stdout is not the journal and the module logger writes to pino's default destination", () => {
+    expect(stdoutIsJournal()).toBe(false);
+    const stream = (logger as unknown as Record<symbol, { fd?: number }>)[pino.symbols.streamSym]!;
+    expect(Object.getPrototypeOf(stream)).not.toBe(Object.prototype);
+    expect(stream === (process.stdout as unknown) || stream.fd === 1).toBe(true);
+  });
+
+  it("reads JOURNAL_STREAM from the process environment when no env is given", () => {
+    vi.stubEnv("JOURNAL_STREAM", "8:12345");
+    try {
+      expect(stdoutIsJournal({ fstat: statFor(1) })).toBe(true);
+      const target = fakeConsole();
+      const { error } = target;
+      installJournalPriority({ fstat: statFor(2), target });
+      expect(target.error).not.toBe(error);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
