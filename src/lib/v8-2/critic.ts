@@ -673,6 +673,30 @@ function renderCriticPrompt(input: CriticInput): string {
 
 // ── single critic pass ────────────────────────────────────────────────────────
 
+/** Resolve the read-only connection the verification tools query, and whether the critic owns it. */
+function openCriticQueryDb(options: CriticOptions): {
+  queryDb: Database.Database;
+  ownConn: boolean;
+} {
+  // Read-only query connection: injected (tests) or a fresh readonly conn to
+  // the live mc.db. An in-memory main db can't be reopened readonly, so fall
+  // back to the singleton (the SQL guards still hold) rather than spawn an
+  // empty database.
+  let queryDb = options.queryDb;
+  let ownConn = false;
+  if (!queryDb) {
+    const main = getDatabase();
+    const path = main.name;
+    if (path && path !== ":memory:") {
+      queryDb = new Database(path, { readonly: true });
+      ownConn = true;
+    } else {
+      queryDb = main;
+    }
+  }
+  return { queryDb, ownConn };
+}
+
 /**
  * One forced-tool verification pass. Mirrors the S2 `runCritic`: closure sink,
  * abort-during-handler tolerance, NO free-text fallback. On a captured verdict
@@ -701,22 +725,7 @@ export async function runCritic(
     };
   }
 
-  // Read-only query connection: injected (tests) or a fresh readonly conn to
-  // the live mc.db. An in-memory main db can't be reopened readonly, so fall
-  // back to the singleton (the SQL guards still hold) rather than spawn an
-  // empty database.
-  let queryDb = options.queryDb;
-  let ownConn = false;
-  if (!queryDb) {
-    const main = getDatabase();
-    const path = main.name;
-    if (path && path !== ":memory:") {
-      queryDb = new Database(path, { readonly: true });
-      ownConn = true;
-    } else {
-      queryDb = main;
-    }
-  }
+  const { queryDb, ownConn } = openCriticQueryDb(options);
   const repoRoot = options.repoRoot ?? process.cwd();
 
   const ac = new AbortController();

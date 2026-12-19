@@ -183,60 +183,63 @@ export function validateManifest(manifest: VideoCompositionManifest): void {
   if (manifest.scenes.length > 120) {
     throw new Error(`validateManifest: scene count exceeds 120`);
   }
-  manifest.scenes.forEach((scene, i) => {
-    if (scene == null || typeof scene !== "object") {
-      throw new Error(`validateManifest: scene ${i} must be an object`);
-    }
-    if (scene.index !== i) {
-      throw new Error(`validateManifest: scene ${i} has index=${scene.index}`);
-    }
-    if (!Number.isFinite(scene.durationSec) || scene.durationSec <= 0) {
-      throw new Error(`validateManifest: scene ${i} invalid durationSec`);
-    }
-    if (scene.durationSec > 60) {
-      throw new Error(`validateManifest: scene ${i} duration exceeds 60s cap`);
-    }
-    if (typeof scene.text !== "string" || scene.text.length === 0) {
-      throw new Error(`validateManifest: scene ${i} missing text`);
-    }
-    if (scene.text.length > 2000) {
-      throw new Error(`validateManifest: scene ${i} text exceeds 2000 chars`);
-    }
-    if (scene.imageQuery !== undefined) {
-      if (
-        typeof scene.imageQuery !== "string" ||
-        scene.imageQuery.length > MAX_STRING_FIELD
-      ) {
-        throw new Error(
-          `validateManifest: scene ${i} imageQuery invalid or too long`,
-        );
-      }
-    }
-    if (scene.imagePath !== undefined && !isSafeImagePath(scene.imagePath)) {
+  manifest.scenes.forEach((scene, i) => validateScene(scene, i));
+}
+
+/** Validate one scene of a manifest; `i` is its position in the scene list. */
+function validateScene(scene: SceneSpec, i: number): void {
+  if (scene == null || typeof scene !== "object") {
+    throw new Error(`validateManifest: scene ${i} must be an object`);
+  }
+  if (scene.index !== i) {
+    throw new Error(`validateManifest: scene ${i} has index=${scene.index}`);
+  }
+  if (!Number.isFinite(scene.durationSec) || scene.durationSec <= 0) {
+    throw new Error(`validateManifest: scene ${i} invalid durationSec`);
+  }
+  if (scene.durationSec > 60) {
+    throw new Error(`validateManifest: scene ${i} duration exceeds 60s cap`);
+  }
+  if (typeof scene.text !== "string" || scene.text.length === 0) {
+    throw new Error(`validateManifest: scene ${i} missing text`);
+  }
+  if (scene.text.length > 2000) {
+    throw new Error(`validateManifest: scene ${i} text exceeds 2000 chars`);
+  }
+  if (scene.imageQuery !== undefined) {
+    if (
+      typeof scene.imageQuery !== "string" ||
+      scene.imageQuery.length > MAX_STRING_FIELD
+    ) {
       throw new Error(
-        `validateManifest: scene ${i} imagePath fails safety checks (must be absolute under /tmp/video-jobs|video-previews|video-backgrounds, no traversal or shell metachars)`,
+        `validateManifest: scene ${i} imageQuery invalid or too long`,
       );
     }
-    if (scene.transitionToNext !== undefined) {
-      if (
-        typeof scene.transitionToNext !== "string" ||
-        scene.transitionToNext.length > 40
-      ) {
-        throw new Error(
-          `validateManifest: scene ${i} transitionToNext invalid`,
-        );
-      }
+  }
+  if (scene.imagePath !== undefined && !isSafeImagePath(scene.imagePath)) {
+    throw new Error(
+      `validateManifest: scene ${i} imagePath fails safety checks (must be absolute under /tmp/video-jobs|video-previews|video-backgrounds, no traversal or shell metachars)`,
+    );
+  }
+  if (scene.transitionToNext !== undefined) {
+    if (
+      typeof scene.transitionToNext !== "string" ||
+      scene.transitionToNext.length > 40
+    ) {
+      throw new Error(
+        `validateManifest: scene ${i} transitionToNext invalid`,
+      );
     }
-    if (scene.transitionDurationSec !== undefined) {
-      if (
-        !Number.isFinite(scene.transitionDurationSec) ||
-        scene.transitionDurationSec <= 0 ||
-        scene.transitionDurationSec > 5
-      ) {
-        throw new Error(
-          `validateManifest: scene ${i} transitionDurationSec must be in (0, 5]`,
-        );
-      }
+  }
+  if (scene.transitionDurationSec !== undefined) {
+    if (
+      !Number.isFinite(scene.transitionDurationSec) ||
+      scene.transitionDurationSec <= 0 ||
+      scene.transitionDurationSec > 5
+    ) {
+      throw new Error(
+        `validateManifest: scene ${i} transitionDurationSec must be in (0, 5]`,
+      );
     }
-  });
+  }
 }

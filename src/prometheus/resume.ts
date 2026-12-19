@@ -102,21 +102,7 @@ export async function resumeFromGoal(
   }
 
   // Merge: kept prior results + newly executed results
-  const mergedGoalResults = {
-    ...keptResults,
-    ...execResult.goalResults,
-  };
-
-  const mergedExecResult: ExecutionResult = {
-    goalResults: mergedGoalResults,
-    summary: graph.summary(),
-    totalToolCalls: execResult.totalToolCalls,
-    totalToolNames: execResult.totalToolNames,
-    totalToolFailures: execResult.totalToolFailures,
-    tokenUsage: execResult.tokenUsage,
-    toolRepairs: execResult.toolRepairs,
-    provenanceRecords: execResult.provenanceRecords,
-  };
+  const mergedExecResult = mergeExecResults(keptResults, execResult, graph);
 
   // Reflect on merged results
   const { result: reflection, usage: reflectUsage } = await reflect(
@@ -149,24 +135,54 @@ export async function resumeFromGoal(
     ],
     traceId: randomUUID(),
     durationMs: Date.now() - start,
-    tokenUsage: (() => {
-      const cacheRead =
-        (execResult.tokenUsage.cacheReadTokens ?? 0) +
-        (reflectUsage.cacheReadTokens ?? 0);
-      const cacheCreation =
-        (execResult.tokenUsage.cacheCreationTokens ?? 0) +
-        (reflectUsage.cacheCreationTokens ?? 0);
-      return {
-        promptTokens:
-          execResult.tokenUsage.promptTokens + reflectUsage.promptTokens,
-        completionTokens:
-          execResult.tokenUsage.completionTokens +
-          reflectUsage.completionTokens,
-        ...(cacheRead > 0 && { cacheReadTokens: cacheRead }),
-        ...(cacheCreation > 0 && { cacheCreationTokens: cacheCreation }),
-      };
-    })(),
+    tokenUsage: mergeResumeTokenUsage(execResult, reflectUsage),
     iterationsUsed: budget.consumed,
+  };
+}
+
+/** Builds the execution record from the kept prior results and the newly executed ones. */
+function mergeExecResults(
+  keptResults: Record<string, GoalResult>,
+  execResult: ExecutionResult,
+  graph: GoalGraph,
+): ExecutionResult {
+  const mergedGoalResults = {
+    ...keptResults,
+    ...execResult.goalResults,
+  };
+
+  const mergedExecResult: ExecutionResult = {
+    goalResults: mergedGoalResults,
+    summary: graph.summary(),
+    totalToolCalls: execResult.totalToolCalls,
+    totalToolNames: execResult.totalToolNames,
+    totalToolFailures: execResult.totalToolFailures,
+    tokenUsage: execResult.tokenUsage,
+    toolRepairs: execResult.toolRepairs,
+    provenanceRecords: execResult.provenanceRecords,
+  };
+  return mergedExecResult;
+}
+
+/** Sums the executor's and the reflector's token usage; cache fields only when above zero. */
+function mergeResumeTokenUsage(
+  execResult: ExecutionResult,
+  reflectUsage: ExecutionResult["tokenUsage"],
+) {
+  const cacheRead =
+    (execResult.tokenUsage.cacheReadTokens ?? 0) +
+    (reflectUsage.cacheReadTokens ?? 0);
+  const cacheCreation =
+    (execResult.tokenUsage.cacheCreationTokens ?? 0) +
+    (reflectUsage.cacheCreationTokens ?? 0);
+  return {
+    promptTokens:
+      execResult.tokenUsage.promptTokens + reflectUsage.promptTokens,
+    completionTokens:
+      execResult.tokenUsage.completionTokens +
+      reflectUsage.completionTokens,
+    ...(cacheRead > 0 && { cacheReadTokens: cacheRead }),
+    ...(cacheCreation > 0 && { cacheCreationTokens: cacheCreation }),
   };
 }
 

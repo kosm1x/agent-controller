@@ -80,28 +80,10 @@ export function convertMessages(messages: ChatMessage[]): {
       msg.tool_calls &&
       msg.tool_calls.length > 0
     ) {
-      const blocks: AnthropicContentBlock[] = [];
-      if (
-        msg.content &&
-        typeof msg.content === "string" &&
-        msg.content.trim()
-      ) {
-        blocks.push({ type: "text", text: msg.content });
-      }
-      for (const tc of msg.tool_calls) {
-        let input: unknown;
-        try {
-          input = JSON.parse(tc.function.arguments);
-        } catch {
-          input = {};
-        }
-        blocks.push({
-          type: "tool_use",
-          id: tc.id,
-          name: tc.function.name,
-          input,
-        });
-      }
+      const blocks = toolCallTurnBlocks({
+        content: msg.content,
+        tool_calls: msg.tool_calls,
+      });
       out.push({ role: "assistant", content: blocks });
       continue;
     }
@@ -159,6 +141,36 @@ export function convertMessages(messages: ChatMessage[]): {
 
   // Anthropic requires alternating user/assistant. Merge consecutive same-role.
   return { system, messages: mergeConsecutive(out) };
+}
+
+/** Build an assistant tool-call turn's blocks: its text if any, then one tool_use block per call. */
+function toolCallTurnBlocks(msg: {
+  content: ChatMessage["content"];
+  tool_calls: ToolCall[];
+}): AnthropicContentBlock[] {
+  const blocks: AnthropicContentBlock[] = [];
+  if (
+    msg.content &&
+    typeof msg.content === "string" &&
+    msg.content.trim()
+  ) {
+    blocks.push({ type: "text", text: msg.content });
+  }
+  for (const tc of msg.tool_calls) {
+    let input: unknown;
+    try {
+      input = JSON.parse(tc.function.arguments);
+    } catch {
+      input = {};
+    }
+    blocks.push({
+      type: "tool_use",
+      id: tc.id,
+      name: tc.function.name,
+      input,
+    });
+  }
+  return blocks;
 }
 
 /**

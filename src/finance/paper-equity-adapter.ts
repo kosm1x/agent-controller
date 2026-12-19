@@ -169,6 +169,37 @@ export class PaperEquityAdapter implements VenueAdapter {
       }
     }
 
+    const fillId = this.commitFill(
+      order,
+      fillPrice,
+      grossNotional,
+      commission,
+      nowIso,
+    );
+
+    const fill: Fill = {
+      fillId,
+      clientOrderId: order.clientOrderId,
+      symbol: order.symbol,
+      side: order.side,
+      quantity: order.quantity,
+      price: fillPrice,
+      grossNotional,
+      commission,
+      slippageBps: this.slippageBps,
+      filledAt: nowIso,
+    };
+    return fill;
+  }
+
+  /** Write the position, the cash and the fill row of one order in one transaction; returns the fill id. */
+  private commitFill(
+    order: Order,
+    fillPrice: number,
+    grossNotional: number,
+    commission: number,
+    nowIso: string,
+  ): string {
     const fillId = randomUUID();
     const db = getDatabase();
     let realizedPnl: number | null = null;
@@ -215,20 +246,7 @@ export class PaperEquityAdapter implements VenueAdapter {
       });
     });
     tx();
-
-    const fill: Fill = {
-      fillId,
-      clientOrderId: order.clientOrderId,
-      symbol: order.symbol,
-      side: order.side,
-      quantity: order.quantity,
-      price: fillPrice,
-      grossNotional,
-      commission,
-      slippageBps: this.slippageBps,
-      filledAt: nowIso,
-    };
-    return fill;
+    return fillId;
   }
 
   async getPositions(): Promise<Position[]> {

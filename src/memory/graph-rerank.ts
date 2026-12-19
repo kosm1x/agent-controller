@@ -89,6 +89,43 @@ function extractEntityBag(content: string): Set<string> {
   return bag;
 }
 
+/** Pick the score-sorted items greedily by connectivity-boosted score; returns indices in pick order. */
+function selectGreedy(
+  sorted: RerankableItem[],
+  isAdjacent: (i: number, j: number) => boolean,
+  bonus: number,
+  maxBonus: number,
+): number[] {
+  // Greedy selection. Seed with the highest-scoring item (index 0 post-sort).
+  const selected: number[] = [0];
+  const remaining = new Set<number>();
+  for (let i = 1; i < sorted.length; i++) remaining.add(i);
+
+  while (remaining.size > 0) {
+    let bestIdx = -1;
+    let bestCombined = -Infinity;
+
+    for (const cand of remaining) {
+      const base = sorted[cand]._score;
+      let connCount = 0;
+      for (const sel of selected) {
+        if (isAdjacent(cand, sel)) connCount++;
+      }
+      const bonusApplied = Math.min(connCount * bonus, maxBonus);
+      const combined = base * (1 + bonusApplied);
+      if (combined > bestCombined) {
+        bestCombined = combined;
+        bestIdx = cand;
+      }
+    }
+
+    if (bestIdx === -1) break; // defensive — should not happen
+    selected.push(bestIdx);
+    remaining.delete(bestIdx);
+  }
+  return selected;
+}
+
 /**
  * Rerank retrieval results by graph coherence. Performs a 30 s-cached sync
  * projects-registry read via the extractor; never throws.
@@ -150,33 +187,7 @@ export function rerankByCoherence<T extends RerankableItem>(
     }
   }
 
-  // Greedy selection. Seed with the highest-scoring item (index 0 post-sort).
-  const selected: number[] = [0];
-  const remaining = new Set<number>();
-  for (let i = 1; i < sorted.length; i++) remaining.add(i);
-
-  while (remaining.size > 0) {
-    let bestIdx = -1;
-    let bestCombined = -Infinity;
-
-    for (const cand of remaining) {
-      const base = sorted[cand]._score;
-      let connCount = 0;
-      for (const sel of selected) {
-        if (isAdjacent(cand, sel)) connCount++;
-      }
-      const bonusApplied = Math.min(connCount * bonus, maxBonus);
-      const combined = base * (1 + bonusApplied);
-      if (combined > bestCombined) {
-        bestCombined = combined;
-        bestIdx = cand;
-      }
-    }
-
-    if (bestIdx === -1) break; // defensive — should not happen
-    selected.push(bestIdx);
-    remaining.delete(bestIdx);
-  }
+  const selected = selectGreedy(sorted, isAdjacent, bonus, maxBonus);
 
   // Build the output array as shallow copies so we can clamp scores
   // without mutating the caller's items.

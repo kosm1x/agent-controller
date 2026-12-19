@@ -86,47 +86,11 @@ export interface DetectRecurringBlockersOptions {
   minTasks?: number;
 }
 
-/**
- * Detect recurring blockers (spec §8). Clusters failed tasks in the window,
- * upserts every ≥`minTasks` cluster into `recurring_blockers`, and returns a
- * signal per surfaced cluster.
- */
-export function detectRecurringBlockers(
-  opts: DetectRecurringBlockersOptions = {},
-): RecurringBlockerSignal[] {
-  const windowDays = opts.windowDays ?? WINDOW_DAYS;
-  const minTasks = opts.minTasks ?? MIN_TASKS;
-  const db = getDatabase();
-
-  const rows = db
-    .prepare(RECURRING_BLOCKERS_FAILED_SQL)
-    .all(`-${windowDays} days`, MAX_FAILED_TASKS) as FailedRow[];
-
-  // Cluster by signature. `updated_at ASC` ordering means the first row of a
-  // cluster is its earliest occurrence and the last is its most recent.
-  const clusters = new Map<string, Cluster>();
-  for (const r of rows) {
-    const signature = signatureOf(r.error);
-    const existing = clusters.get(signature);
-    if (existing) {
-      // Distinct tasks only — the Set drops a repeated task_id.
-      existing.taskIds.add(r.task_id);
-      existing.lastSeen = r.updated_at;
-    } else {
-      clusters.set(signature, {
-        signature,
-        sampleText: r.error,
-        taskIds: new Set([r.task_id]),
-        firstSeen: r.updated_at,
-        lastSeen: r.updated_at,
-      });
-    }
-  }
-
-  const meetingMinTasks = [...clusters.values()].filter(
-    (c) => c.taskIds.size >= minTasks,
-  );
-
+/** Persist the clusters: upsert each one, then auto-resolve stale detection-owned rows, in one transaction. */
+function persistClusters(
+  db: ReturnType<typeof getDatabase>,
+  meetingMinTasks: Cluster[],
+): void {
   writeWithRetry(() => {
     const upsert = db.prepare(
       `INSERT INTO recurring_blockers
@@ -173,6 +137,50 @@ export function detectRecurringBlockers(
     });
     tx(meetingMinTasks);
   });
+}
+
+/**
+ * Detect recurring blockers (spec §8). Clusters failed tasks in the window,
+ * upserts every ≥`minTasks` cluster into `recurring_blockers`, and returns a
+ * signal per surfaced cluster.
+ */
+export function detectRecurringBlockers(
+  opts: DetectRecurringBlockersOptions = {},
+): RecurringBlockerSignal[] {
+  const windowDays = opts.windowDays ?? WINDOW_DAYS;
+  const minTasks = opts.minTasks ?? MIN_TASKS;
+  const db = getDatabase();
+
+  const rows = db
+    .prepare(RECURRING_BLOCKERS_FAILED_SQL)
+    .all(`-${windowDays} days`, MAX_FAILED_TASKS) as FailedRow[];
+
+  // Cluster by signature. `updated_at ASC` ordering means the first row of a
+  // cluster is its earliest occurrence and the last is its most recent.
+  const clusters = new Map<string, Cluster>();
+  for (const r of rows) {
+    const signature = signatureOf(r.error);
+    const existing = clusters.get(signature);
+    if (existing) {
+      // Distinct tasks only — the Set drops a repeated task_id.
+      existing.taskIds.add(r.task_id);
+      existing.lastSeen = r.updated_at;
+    } else {
+      clusters.set(signature, {
+        signature,
+        sampleText: r.error,
+        taskIds: new Set([r.task_id]),
+        firstSeen: r.updated_at,
+        lastSeen: r.updated_at,
+      });
+    }
+  }
+
+  const meetingMinTasks = [...clusters.values()].filter(
+    (c) => c.taskIds.size >= minTasks,
+  );
+
+  persistClusters(db, meetingMinTasks);
 
   // Read first_seen_at + resolved_at back from the rows. first_seen_at: on
   // an upsert CONFLICT the column is intentionally NOT updated, so a

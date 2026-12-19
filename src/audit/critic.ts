@@ -39,6 +39,7 @@ import { z } from "zod";
 import {
   queryClaudeSdk,
   SONNET_MODEL_ID,
+  type ClaudeSdkResult,
   type InlineSdkTool,
 } from "../inference/claude-sdk.js";
 import { tool as sdkTool } from "@anthropic-ai/claude-agent-sdk";
@@ -161,6 +162,46 @@ function buildSubmitVerdictTool(sink: {
   ) as unknown as InlineSdkTool;
 }
 
+/** Map a completed critic SDK reply and the verdict sink to the critic result. */
+function criticResultFromReply(
+  result: ClaudeSdkResult,
+  sink: {
+    captured: { verdict: "pass" | "fail"; critique: string } | null;
+  },
+  t0: number,
+): CriticResult {
+  const latencyMs = Date.now() - t0;
+  const costUsd = result.costAuthoritative ? result.costUsd : undefined;
+
+  // Happy path: model called submit_verdict; closure captured the verdict.
+  if (sink.captured) {
+    return {
+      verdict: sink.captured.verdict,
+      critique: sink.captured.critique,
+      latencyMs,
+      costUsd,
+      error: false,
+    };
+  }
+
+  // Audit-C1: no fallback to free-text JSON parsing. The pre-2026-05-27
+  // critic relied on `parseCriticVerdict()` over the response text, and
+  // that's exactly the path the Sonnet chain-of-thought preamble
+  // ("I need to verify this report...") exploited to never produce JSON.
+  // If the model fails to call submit_verdict under this contract, that's
+  // an audit failure — full stop. Reopening the free-text parser as a
+  // fallback re-introduces the exact bug class this refactor was built
+  // to close.
+  return {
+    verdict: "fail",
+    critique:
+      "critic did not call submit_verdict — likely model output was free text without a tool call",
+    latencyMs,
+    costUsd,
+    error: true,
+  };
+}
+
 /**
  * Run the critic against a draft (or an in-progress Report).
  *
@@ -223,36 +264,7 @@ export async function runCritic(
       costLedger: { agentType: "audit:critic" },
     });
 
-    const latencyMs = Date.now() - t0;
-    const costUsd = result.costAuthoritative ? result.costUsd : undefined;
-
-    // Happy path: model called submit_verdict; closure captured the verdict.
-    if (sink.captured) {
-      return {
-        verdict: sink.captured.verdict,
-        critique: sink.captured.critique,
-        latencyMs,
-        costUsd,
-        error: false,
-      };
-    }
-
-    // Audit-C1: no fallback to free-text JSON parsing. The pre-2026-05-27
-    // critic relied on `parseCriticVerdict()` over the response text, and
-    // that's exactly the path the Sonnet chain-of-thought preamble
-    // ("I need to verify this report...") exploited to never produce JSON.
-    // If the model fails to call submit_verdict under this contract, that's
-    // an audit failure — full stop. Reopening the free-text parser as a
-    // fallback re-introduces the exact bug class this refactor was built
-    // to close.
-    return {
-      verdict: "fail",
-      critique:
-        "critic did not call submit_verdict — likely model output was free text without a tool call",
-      latencyMs,
-      costUsd,
-      error: true,
-    };
+    return criticResultFromReply(result, sink, t0);
   } catch (e) {
     // Audit-C2: the abort may fire DURING the tool handler. If the handler
     // already ran (sink.captured set), the verdict is valid even though

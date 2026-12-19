@@ -169,6 +169,41 @@ export interface GatedExecutionCtx {
   db?: Database.Database;
 }
 
+/** Build the decision trigger the pipeline records for one gated tool execution. */
+function buildGatedTrigger(
+  toolName: string,
+  capability: string,
+  args: Record<string, unknown>,
+  ctx: GatedExecutionCtx,
+): DecisionTrigger {
+  const trigger: DecisionTrigger = {
+    capability,
+    payload: args,
+    context: { tool: toolName, source: ctx.source },
+    threadId: ctx.threadId,
+    priorToolNames: ctx.priorToolNames,
+    // `creation` (delete_inverse template) only for creation tools; other
+    // capabilities land audit-only rows (`reversal: null`), same shape
+    // `jarvis_file_delete` has had since v1. No `sqlMutation` at this seam —
+    // a sql_inverse capability (task_edit) declares it at ITS own seam.
+    creation: CREATION_BY_TOOL[toolName],
+    //
+    // No `externalContent` (Phase 5 §8): this seam is OBSERVABILITY-ONLY and must
+    // never block. WIRING CONTRACT — before any caller sets `externalContent`
+    // here, recordGatedExecution MUST handle a `status:"interrupted"` result: the pipeline
+    // RETURNS (does not throw) on an injection hit, so the `execute` callback
+    // never runs and `output` stays undefined → `return output ?? ""` would hand
+    // back a SILENT empty string. An interrupted decision must be surfaced, not
+    // swallowed as success.
+    //
+    // No `judgmentId` / L≥3 path: recordGatedExecution only ever produces L1-L2
+    // decisions (every seeded capability sits at L1; §7/§12 demote anything
+    // higher that lacks its gates). See the fail-OPEN invariant in the module
+    // doc before wiring any autonomous caller through here.
+  };
+  return trigger;
+}
+
 /**
  * Run `executeThunk` through the V8.3 decision pipeline, recording a
  * `decisions`/`decision_events` ledger row. ALWAYS returns the tool's own
@@ -190,31 +225,7 @@ export async function recordGatedExecution(
   let output: string | undefined;
   let thunkThrew = false;
   let thunkError: unknown;
-  const trigger: DecisionTrigger = {
-    capability,
-    payload: args,
-    context: { tool: toolName, source: ctx.source },
-    threadId: ctx.threadId,
-    priorToolNames: ctx.priorToolNames,
-    // `creation` (delete_inverse template) only for creation tools; other
-    // capabilities land audit-only rows (`reversal: null`), same shape
-    // `jarvis_file_delete` has had since v1. No `sqlMutation` at this seam —
-    // a sql_inverse capability (task_edit) declares it at ITS own seam.
-    creation: CREATION_BY_TOOL[toolName],
-    //
-    // No `externalContent` (Phase 5 §8): this seam is OBSERVABILITY-ONLY and must
-    // never block. WIRING CONTRACT — before any caller sets `externalContent`
-    // here, this wrapper MUST handle a `status:"interrupted"` result: the pipeline
-    // RETURNS (does not throw) on an injection hit, so the `execute` callback
-    // never runs and `output` stays undefined → `return output ?? ""` would hand
-    // back a SILENT empty string. An interrupted decision must be surfaced, not
-    // swallowed as success.
-    //
-    // No `judgmentId` / L≥3 path: this wrapper only ever produces L1-L2
-    // decisions (every seeded capability sits at L1; §7/§12 demote anything
-    // higher that lacks its gates). See the fail-OPEN invariant in the module
-    // doc before wiring any autonomous caller through here.
-  };
+  const trigger = buildGatedTrigger(toolName, capability, args, ctx);
 
   try {
     const result = await runDecisionPipeline(trigger, {

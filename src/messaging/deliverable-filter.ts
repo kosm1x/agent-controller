@@ -176,6 +176,47 @@ function outsideCode(text: string, fn: (seg: string) => string): string {
   return parts.join("");
 }
 
+/** Drops a ritual run-log preamble glued before the first markdown block. */
+function dropRunLogPreamble(
+  text: string,
+  stripped: string[],
+  contentLength: (s: string) => number,
+): string {
+  const m = REPORT_START_RE.exec(text);
+  if (m && m.index > 0 && m.index <= MAX_PREAMBLE) {
+    const pre = text.slice(0, m.index);
+    // A preamble carrying a bold headline or its own paragraphs is content
+    // (corpus replay ce948187: "✅ **KB de Pulso Aura actualizado**" before
+    // the "## Delta" block) — never dropped.
+    const isRunLog = RUN_LOG_RE.test(pre) && !/\*\*|\n\n/.test(pre.trim());
+    if (isRunLog && contentLength(text.slice(m.index)) >= 80) {
+      text = text.slice(m.index).replace(/^\s*---[ \t]*\n/, "");
+      stripped.push("preamble");
+    }
+  }
+  return text;
+}
+
+/** Peels short leading process-narration sentences while enough content remains. */
+function peelLeadingNarration(
+  text: string,
+  stripped: string[],
+  contentLength: (s: string) => number,
+): string {
+  let peeled = 0;
+  for (;;) {
+    if (peeled >= MAX_NARRATION_SENTENCES) break;
+    const m = NARRATION_SENTENCE_RE.exec(text);
+    if (!m) break;
+    const rest = text.slice(m[0].length);
+    if (contentLength(rest) < 80) break;
+    text = rest;
+    peeled++;
+  }
+  if (peeled > 0) stripped.push(`narration:${peeled}`);
+  return text;
+}
+
 // ---------------------------------------------------------------------------
 
 export function sanitizeDeliverable(raw: string): SanitizeResult {
@@ -248,33 +289,10 @@ export function sanitizeDeliverable(raw: string): SanitizeResult {
   };
 
   // Ritual run-log preamble before the first markdown block.
-  {
-    const m = REPORT_START_RE.exec(text);
-    if (m && m.index > 0 && m.index <= MAX_PREAMBLE) {
-      const pre = text.slice(0, m.index);
-      // A preamble carrying a bold headline or its own paragraphs is content
-      // (corpus replay ce948187: "✅ **KB de Pulso Aura actualizado**" before
-      // the "## Delta" block) — never dropped.
-      const isRunLog = RUN_LOG_RE.test(pre) && !/\*\*|\n\n/.test(pre.trim());
-      if (isRunLog && contentLength(text.slice(m.index)) >= 80) {
-        text = text.slice(m.index).replace(/^\s*---[ \t]*\n/, "");
-        stripped.push("preamble");
-      }
-    }
-  }
+  text = dropRunLogPreamble(text, stripped, contentLength);
 
   // Leading narration: peel short process sentences while real content remains.
-  let peeled = 0;
-  for (;;) {
-    if (peeled >= MAX_NARRATION_SENTENCES) break;
-    const m = NARRATION_SENTENCE_RE.exec(text);
-    if (!m) break;
-    const rest = text.slice(m[0].length);
-    if (contentLength(rest) < 80) break;
-    text = rest;
-    peeled++;
-  }
-  if (peeled > 0) stripped.push(`narration:${peeled}`);
+  text = peelLeadingNarration(text, stripped, contentLength);
 
   // Collapse the whitespace holes the cuts leave behind.
   text = text

@@ -114,21 +114,7 @@ export function simulatePnL(opts: {
     }
   }
 
-  // Index returns by timestamp for O(1) lookup.
-  const returnsByTs = new Map<string, Map<string, number>>();
-  for (const row of bars) {
-    if (!Number.isFinite(row.ret)) {
-      throw new Error(
-        `simulatePnL: non-finite return at ${row.timestamp} ${row.symbol}`,
-      );
-    }
-    let inner = returnsByTs.get(row.timestamp);
-    if (!inner) {
-      inner = new Map();
-      returnsByTs.set(row.timestamp, inner);
-    }
-    inner.set(row.symbol, row.ret);
-  }
+  const returnsByTs = indexReturnsByTimestamp(bars);
 
   const costFraction = costBps / BPS_DIVISOR;
   const steps: PnLStep[] = [];
@@ -187,4 +173,26 @@ export function simulatePnL(opts: {
     cumReturn: equity / initialEquity - 1,
     totalTrades,
   };
+}
+
+/** Validate the return rows and index them by timestamp, then by symbol. */
+function indexReturnsByTimestamp(
+  bars: BarReturnRow[],
+): Map<string, Map<string, number>> {
+  // Index returns by timestamp for O(1) lookup.
+  const returnsByTs = new Map<string, Map<string, number>>();
+  for (const row of bars) {
+    if (!Number.isFinite(row.ret)) {
+      throw new Error(
+        `simulatePnL: non-finite return at ${row.timestamp} ${row.symbol}`,
+      );
+    }
+    let inner = returnsByTs.get(row.timestamp);
+    if (!inner) {
+      inner = new Map();
+      returnsByTs.set(row.timestamp, inner);
+    }
+    inner.set(row.symbol, row.ret);
+  }
+  return returnsByTs;
 }

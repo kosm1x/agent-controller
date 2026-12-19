@@ -320,22 +320,8 @@ const table = (head: string[], rows: string[][]): string[] =>
 const shareLines = (xs: Array<[string, Figure]>, absent: string): string[] =>
   xs.length === 0 ? [`- ${absent}`] : xs.map(([k, f]) => `- ${k}: ${formatFigure(f)}`);
 
-export function renderMarkdown(m: ReportModel): string {
-  const out: string[] = [];
-  out.push(`# ${m.title}`, "");
-  out.push(`- window: ${m.window.days} d (created_at ≥ ${m.window.since} UTC), generated ${m.window.generatedAt}`);
-  out.push(
-    `- rows: ${m.rows.live} live tasks (live retention ${m.rows.liveDays} d (${m.rows.liveDaysSource}), TASKS_RETENTION_DAYS); ${
-      m.rows.archiveRead
-        ? `archive read (window > ${m.rows.liveDays} d): ${m.rows.archiveFiles} files read, ${m.rows.archiveSkippedFiles} skipped, ${m.rows.archiveBadLines} bad lines; ${m.rows.archiveRowsInWindow} archived rows in window, ${m.rows.archiveMerged} merged after dedupe by task_id`
-        : `archive not read (window ≤ ${m.rows.liveDays} d)`
-    }`,
-  );
-  out.push(`- ${m.labelsLine}`);
-  out.push(`- ${m.traceWindow}`);
-  for (const d of m.definitions) out.push(`- ${d}`);
-  out.push("");
-
+/** Appends the per side × agent_type section: the side table and the orphan-cost line. */
+function renderSidesSection(out: string[], m: ReportModel): void {
   out.push("## Per side × agent_type (Q2: operator vs delegated)", "");
   out.push(
     ...table(
@@ -354,6 +340,25 @@ export function renderMarkdown(m: ReportModel): string {
     ),
   );
   out.push("", `- ${m.orphanCost}`, "");
+}
+
+export function renderMarkdown(m: ReportModel): string {
+  const out: string[] = [];
+  out.push(`# ${m.title}`, "");
+  out.push(`- window: ${m.window.days} d (created_at ≥ ${m.window.since} UTC), generated ${m.window.generatedAt}`);
+  out.push(
+    `- rows: ${m.rows.live} live tasks (live retention ${m.rows.liveDays} d (${m.rows.liveDaysSource}), TASKS_RETENTION_DAYS); ${
+      m.rows.archiveRead
+        ? `archive read (window > ${m.rows.liveDays} d): ${m.rows.archiveFiles} files read, ${m.rows.archiveSkippedFiles} skipped, ${m.rows.archiveBadLines} bad lines; ${m.rows.archiveRowsInWindow} archived rows in window, ${m.rows.archiveMerged} merged after dedupe by task_id`
+        : `archive not read (window ≤ ${m.rows.liveDays} d)`
+    }`,
+  );
+  out.push(`- ${m.labelsLine}`);
+  out.push(`- ${m.traceWindow}`);
+  for (const d of m.definitions) out.push(`- ${d}`);
+  out.push("");
+
+  renderSidesSection(out, m);
 
   out.push(
     "## Ledger per gate source (all rows incl. manual, grade rows excluded — see W1; task-level: failed > abandoned > all met; the finished verdict uses runnable rows only)",
@@ -420,6 +425,15 @@ export function renderMarkdown(m: ReportModel): string {
   out.push("ritual gates (task_gates.source = 'ritual') by state:", ...shareLines(m.q4.ritualGates, "task_gates: table absent"));
   out.push(`- tasks blocked: ${m.q4.blocked} · needs_context: ${m.q4.needsContext}`, "");
 
+  renderQ1Q3Section(out, m);
+
+  out.push("## Dead / empty tables (reported, never pruned)", "");
+  for (const t of m.deadTables) out.push(`- ${t.name}: ${t.rows === null ? "table absent" : `${t.rows} rows`}`);
+  return out.join("\n") + "\n";
+}
+
+/** Appends the Q1 / Q3 populations section: link line, judgment counts and tables, feedback, outcomes, day-log reach. */
+function renderQ1Q3Section(out: string[], m: ReportModel): void {
   out.push("## Q1 / Q3 populations (counts and labels only)", "");
   out.push(`- ${m.q1q3.linkLine}`);
   out.push(`- decisions with a judgment_id: ${m.q1q3.decisionsWithJudgment ?? "table absent"}; judgments with concession_kind: ${m.q1q3.judgmentsWithConcession ?? "table absent"}`);
@@ -440,10 +454,6 @@ export function renderMarkdown(m: ReportModel): string {
     `- day-log reach (logs/day-logs/YYYY-MM-DD.md dated in window): ${m.q1q3.dayLogs === null ? "jarvis_files: table absent" : `${m.q1q3.dayLogs.files} files, ${m.q1q3.dayLogs.lines} lines`}`,
     "",
   );
-
-  out.push("## Dead / empty tables (reported, never pruned)", "");
-  for (const t of m.deadTables) out.push(`- ${t.name}: ${t.rows === null ? "table absent" : `${t.rows} rows`}`);
-  return out.join("\n") + "\n";
 }
 
 export function renderJson(m: ReportModel): string {

@@ -455,6 +455,46 @@ export interface RevertOutcome {
   reason?: string;
 }
 
+/** Replay a committed decision's delete_inverse op, verify the row is gone, and mark it reverted. */
+function revertDeleteInverse(
+  decisionId: number,
+  db: Database.Database,
+  op: Parameters<typeof verifyDeleted>[1],
+  nowIso: string,
+): RevertOutcome {
+  // Blast radius is inherently the one row the tool created; a null pk (never
+  // completed) refuses inside applyReversal.
+  const applied = applyReversal(db, op);
+  if (!applied.ok) {
+    return {
+      ok: false,
+      status: "unchanged",
+      restored: false,
+      reason: applied.reason,
+    };
+  }
+  if (!verifyDeleted(db, op)) {
+    return {
+      ok: false,
+      status: "unchanged",
+      restored: false,
+      reason: "reversal_failed_state_not_restored",
+    };
+  }
+  appendDecisionEvent(
+    {
+      decisionId,
+      sequenceNo: nextSequenceNo(decisionId, db),
+      eventKind: "reverted",
+      payload: { reason: "operator_revert", restored: true },
+      occurredAt: nowIso,
+    },
+    db,
+  );
+  markReverted(decisionId, nowIso, db);
+  return { ok: true, status: "reverted", restored: true };
+}
+
 /**
  * Revert a committed decision: load its inverse, validate blast-radius, replay,
  * verify, and on success append a `reverted` event + mark the decision reverted.
@@ -509,37 +549,7 @@ export function revertDecision(
   }
 
   if (op.kind === "delete_inverse") {
-    // Blast radius is inherently the one row the tool created; a null pk (never
-    // completed) refuses inside applyReversal.
-    const applied = applyReversal(db, op);
-    if (!applied.ok) {
-      return {
-        ok: false,
-        status: "unchanged",
-        restored: false,
-        reason: applied.reason,
-      };
-    }
-    if (!verifyDeleted(db, op)) {
-      return {
-        ok: false,
-        status: "unchanged",
-        restored: false,
-        reason: "reversal_failed_state_not_restored",
-      };
-    }
-    appendDecisionEvent(
-      {
-        decisionId,
-        sequenceNo: nextSequenceNo(decisionId, db),
-        eventKind: "reverted",
-        payload: { reason: "operator_revert", restored: true },
-        occurredAt: nowIso,
-      },
-      db,
-    );
-    markReverted(decisionId, nowIso, db);
-    return { ok: true, status: "reverted", restored: true };
+    return revertDeleteInverse(decisionId, db, op, nowIso);
   }
 
   // sql_inverse

@@ -114,6 +114,28 @@ const DEFAULT_DOMINANCE_SHARE = 0.7;
 const DEFAULT_MIN_DIVERGENCE_PCT = 0.1;
 const DEFAULT_BASELINE_DIVERGENCE_REL = 0.5;
 
+/** Group bucketed samples into per-bucket totals and means, largest bucket first. */
+function stratifySamples(samples: readonly Sample[]): StratificationBucket[] {
+  // Stratify if any sample carries a bucket
+  const buckets = new Map<string, { sum: number; n: number }>();
+  for (const s of samples) {
+    if (s.bucket === undefined) continue;
+    const cur = buckets.get(s.bucket) ?? { sum: 0, n: 0 };
+    cur.sum += s.value;
+    cur.n += 1;
+    buckets.set(s.bucket, cur);
+  }
+  const stratification: StratificationBucket[] = [...buckets.entries()]
+    .map(([bucket, agg]) => ({
+      bucket,
+      n: agg.n,
+      sum: agg.sum,
+      mean: agg.n > 0 ? agg.sum / agg.n : 0,
+    }))
+    .sort((a, b) => b.n - a.n);
+  return stratification;
+}
+
 export function auditAggregate(
   samples: readonly Sample[],
   opts: AuditOptions,
@@ -140,23 +162,7 @@ export function auditAggregate(
   const warnings: AuditWarning[] = [];
   const notes: string[] = [];
 
-  // Stratify if any sample carries a bucket
-  const buckets = new Map<string, { sum: number; n: number }>();
-  for (const s of samples) {
-    if (s.bucket === undefined) continue;
-    const cur = buckets.get(s.bucket) ?? { sum: 0, n: 0 };
-    cur.sum += s.value;
-    cur.n += 1;
-    buckets.set(s.bucket, cur);
-  }
-  const stratification: StratificationBucket[] = [...buckets.entries()]
-    .map(([bucket, agg]) => ({
-      bucket,
-      n: agg.n,
-      sum: agg.sum,
-      mean: agg.n > 0 ? agg.sum / agg.n : 0,
-    }))
-    .sort((a, b) => b.n - a.n);
+  const stratification = stratifySamples(samples);
 
   // --- Warning: small-n ---
   if (n < cfg.minN) {
@@ -183,25 +189,7 @@ export function auditAggregate(
     }
   }
 
-  // --- Warning: stratification-divergence ---
-  // Any qualifying bucket (n >= minBucketN) diverges ≥ minDivergencePct
-  // from the aggregate. Catches the inverse pattern of dominance: a
-  // small-but-real bucket (e.g., mc-jarvis at 7%) hidden under a large
-  // healthy bucket (e.g., mc-operational at 88%) that doesn't dominate.
-  if (stratification.length >= 2 && n > 0) {
-    for (const b of stratification) {
-      if (b.n < cfg.minBucketN) continue;
-      const delta = Math.abs(b.mean - mean);
-      if (delta >= cfg.minDivergencePct) {
-        if (!warnings.includes("stratification-divergence")) {
-          warnings.push("stratification-divergence");
-        }
-        notes.push(
-          `Bucket '${b.bucket}' (n=${b.n}) diverges ${formatRate(delta)} from aggregate (${formatRate(b.mean)} vs ${formatRate(mean)}). Bank-stratified verdict differs from headline.`,
-        );
-      }
-    }
-  }
+  pushStratificationDivergence(stratification, n, mean, cfg, warnings, notes);
 
   // --- Warning: baseline-divergence ---
   let baselineDelta: number | undefined;
@@ -238,6 +226,36 @@ export function auditAggregate(
     notes,
     baselineDelta,
   };
+}
+
+/** Flag every qualifying bucket whose mean diverges from the aggregate mean. */
+function pushStratificationDivergence(
+  stratification: StratificationBucket[],
+  n: number,
+  mean: number,
+  cfg: { minBucketN: number; minDivergencePct: number },
+  warnings: AuditWarning[],
+  notes: string[],
+): void {
+  // --- Warning: stratification-divergence ---
+  // Any qualifying bucket (n >= minBucketN) diverges ≥ minDivergencePct
+  // from the aggregate. Catches the inverse pattern of dominance: a
+  // small-but-real bucket (e.g., mc-jarvis at 7%) hidden under a large
+  // healthy bucket (e.g., mc-operational at 88%) that doesn't dominate.
+  if (stratification.length >= 2 && n > 0) {
+    for (const b of stratification) {
+      if (b.n < cfg.minBucketN) continue;
+      const delta = Math.abs(b.mean - mean);
+      if (delta >= cfg.minDivergencePct) {
+        if (!warnings.includes("stratification-divergence")) {
+          warnings.push("stratification-divergence");
+        }
+        notes.push(
+          `Bucket '${b.bucket}' (n=${b.n}) diverges ${formatRate(delta)} from aggregate (${formatRate(b.mean)} vs ${formatRate(mean)}). Bank-stratified verdict differs from headline.`,
+        );
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
