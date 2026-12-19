@@ -60,6 +60,21 @@ Tests: `src/**/*.test.ts` (vitest, colocated with source).
 - Mock `getDatabase` when testing components that touch SQLite
 - Every new type field must have assertions in existing tests (cascading type changes break silently)
 
+**Lock tests.** `src/lib/*.lock.test.ts` (with `vi-mock-targets.test.ts` and `source-nul-bytes.test.ts`) scan the tree on every run and fail on a change that makes a count worse. They are part of the done-check for any new module, not only for the file a change set out to touch:
+
+| Lock | What it holds |
+| --- | --- |
+| `size-ratchet.lock` | Functions over 100 / 200 / 500 lines, console calls, `process.env` reads outside config, unreferenced exports under `src/` and `scripts/`. The json must EQUAL the tree; a commit that lowers a number lowers the test's ceiling to the same value, and a ceiling is never raised. A temporary non-test file under `src/` changes the numbers. |
+| `catch-hygiene.lock` | Catch blocks that neither log nor rethrow. A new one carries `// best-effort: <reason>` (lowercase, at the start of the comment line) or handles the error. |
+| `import-cycles.lock` | The import-cycle baseline. A new cycle is removed (pass the decision as data, move the shared piece down), never added to the baseline. |
+| `conventions.lock` | Repo conventions with a single allowed home, e.g. no direct scheduler call outside `src/lib/cron.ts`. |
+| `db-open-calls.lock`, `cron-start-minute.lock`, `comment-citations.lock` | Opening the database does schema only, and each program that needs the seed calls after the open is pinned by source text; the service's own scheduled jobs start off minute 0 and minute 30 of the hour; a comment cites a file with the symbol it means, never a line number. |
+| `operator-gate.lock` | Every non-test `.ts`/`.mjs` file directly under `scripts/` that writes the database or the KB calls the operator gate. Test-support modules go in `scripts/lib/`. |
+
+Logging: new code uses `createLogger("<module>")` from `src/lib/logger.ts`; when the output stream is the journal, warn and error lines (structured logger and console alike) carry a journal priority, so a priority filter (`journalctl -p warning`) finds them. The existing console calls stay (operator ruling 2026-12-18); the lock only stops new ones.
+
+Tests that read source as text: several tests open a source file and require a literal line or call shape (the service entry point's stop registrations, the router, the scheduler, the deploy scripts and their ignore files). A reflow or a wrap of such a line fails the commit check in a file the change never named — search the test tree for the name of every file a marking or rewording pass touches, and keep a pinned line intact (an exemption comment above it does not change it).
+
 ## Agent Design Principles
 
 Source: [Building Effective Agents](https://www.anthropic.com/engineering/building-effective-agents) (Anthropic, 2025)

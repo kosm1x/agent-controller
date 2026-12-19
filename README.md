@@ -325,7 +325,7 @@ confirmation rules as a scheduled task.
 
 Testing rules:
 
-- Run scoped tests (one file, or the narrowest directory). The whole suite, about 680 test files,
+- Run scoped tests (one file, or the narrowest directory). The whole suite, about 800 test files,
   can run out of memory on a small machine. CI (`.github/workflows/ci.yml`) runs it in 3 shards.
 - Tests never call a real LLM. Mock `infer`/`inferWithTools` with
   `vi.mock("../inference/adapter.js")`.
