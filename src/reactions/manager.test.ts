@@ -178,7 +178,7 @@ describe("ReactionManager", () => {
   ): Promise<void> {
     const handler = capturedHandlers.get("task.failed");
     expect(handler).toBeDefined();
-    await handler!({
+    await Promise.resolve(handler!({
       id: "evt-1",
       type: "task.failed",
       category: "task",
@@ -186,7 +186,7 @@ describe("ReactionManager", () => {
       workspace_id: "default",
       correlation_id: "corr-1",
       data: { task_id: taskId, error },
-    });
+    }));
   }
 
   it("retries on transient error (timeout)", async () => {

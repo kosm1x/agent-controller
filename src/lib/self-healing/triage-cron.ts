@@ -80,7 +80,7 @@ export function registerTriageCron(log: TriageTickLog = NOOP_LOG): boolean {
 export function stopTriageCron(): void {
   if (scheduledJob) {
     try {
-      scheduledJob.stop();
+      void scheduledJob.stop();
     } catch {
       /* node-cron stop is best-effort */
     }

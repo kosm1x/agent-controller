@@ -478,7 +478,9 @@ async function main(): Promise<void> {
     reactionManager,
     sourceManager,
   });
+  // eslint-disable-next-line @typescript-eslint/no-misused-promises -- kept as registered: the emitter ignores the returned promise; a rejection reaches the process-wide handler as before
   process.on("SIGTERM", shutdown);
+  // eslint-disable-next-line @typescript-eslint/no-misused-promises -- kept as registered: the emitter ignores the returned promise; a rejection reaches the process-wide handler as before
   process.on("SIGINT", shutdown);
 
   // Global error handlers — prevent silent crashes

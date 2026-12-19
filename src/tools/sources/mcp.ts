@@ -12,6 +12,10 @@ import { McpManager } from "../../mcp/manager.js";
 import { loadMcpConfig } from "../../mcp/config.js";
 import type { McpConfig } from "../../mcp/types.js";
 import { registerRecordMcpRuleOfTwo } from "../rule-of-two.js";
+import { createLogger } from "../../lib/logger.js";
+import { errMsg } from "../../lib/err-msg.js";
+
+const log = createLogger("mcp-source");
 
 export class McpToolSource implements ToolSource {
   readonly manifest: ToolSourceManifest = {
@@ -22,7 +26,7 @@ export class McpToolSource implements ToolSource {
 
   private manager: McpManager | null = null;
   private config: McpConfig | null = null;
-  private alertFn: ((msg: string) => void) | null = null;
+  private alertFn: ((msg: string) => unknown) | null = null;
   /** S6 WS3: refused record servers, delivered once an alert channel exists. */
   private configAlerts: string[] = [];
 
@@ -32,7 +36,9 @@ export class McpToolSource implements ToolSource {
     this.configAlerts = [];
     for (const msg of pending) {
       try {
-        this.alertFn(msg);
+        Promise.resolve(this.alertFn(msg)).catch((err) => {
+          log.warn(`[mcp] alert could not be delivered: ${errMsg(err)}`);
+        });
       } catch {
         /* non-fatal */
       }
@@ -46,7 +52,7 @@ export class McpToolSource implements ToolSource {
    * wiring through it was a permanent no-op (alerts fell back to
    * console.warn only). Safe to call before or after registerTools.
    */
-  setAlertFn(fn: (msg: string) => void): void {
+  setAlertFn(fn: (msg: string) => unknown): void {
     this.alertFn = fn;
     this.manager?.setAlertFn(fn);
     this.deliverConfigAlerts();

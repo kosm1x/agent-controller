@@ -1813,7 +1813,7 @@ Returns a job_id to track with video_status.`,
     );
 
     // Fire-and-forget render. Errors surface via DB row.
-    (async () => {
+    void (async () => {
       try {
         const result = await renderHtmlComposition(composition, jobId, {
           fps,

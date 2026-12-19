@@ -576,7 +576,7 @@ describe("POST /api/jarvis-pull — fallback answer passes the reply check", () 
       const held = [postFrom(QUERY), postFrom(QUERY), postFrom(QUERY)];
       await vi.waitFor(() => expect(mocks.submitTask).toHaveBeenCalledTimes(3));
       const busy = (await (await postFrom(query)).json()) as { response: string };
-      await Promise.all(held);
+      await Promise.all(held.map((r) => Promise.resolve(r)));
       return busy.response;
     }
     return ((await (await postFrom(query)).json()) as { response: string }).response;

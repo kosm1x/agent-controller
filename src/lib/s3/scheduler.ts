@@ -98,7 +98,7 @@ export function registerS3CronJobs(): number {
 export function stopS3CronJobs(): void {
   for (const job of scheduledJobs) {
     try {
-      job.stop();
+      void job.stop();
     } catch {
       /* node-cron stop is best-effort */
     }

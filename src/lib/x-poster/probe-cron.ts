@@ -122,7 +122,7 @@ export function registerXProbeCron(log: XProbeLog = NOOP_LOG): boolean {
 
 export function stopXProbeCron(): void {
   if (scheduledJob) {
-    scheduledJob.stop();
+    void scheduledJob.stop();
     scheduledJob = null;
   }
 }

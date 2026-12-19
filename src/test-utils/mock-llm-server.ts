@@ -69,6 +69,7 @@ export class MockLLMServer {
   async start(): Promise<void> {
     return new Promise((resolve) => {
       this.server = createServer(
+        // eslint-disable-next-line @typescript-eslint/no-misused-promises -- test-only server, a rejection fails the test run
         async (req: IncomingMessage, res: ServerResponse) => {
           // Collect body
           const chunks: Buffer[] = [];

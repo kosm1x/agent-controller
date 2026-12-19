@@ -71,7 +71,7 @@ export function registerSycophancyProbeCron(
 export function stopSycophancyProbeCron(): void {
   if (scheduledJob) {
     try {
-      scheduledJob.stop();
+      void scheduledJob.stop();
     } catch {
       /* node-cron stop is best-effort */
     }

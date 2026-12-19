@@ -74,7 +74,7 @@ export function startProactiveScheduler(router: MessageRouter): void {
  */
 export function stopProactiveScheduler(): void {
   if (job) {
-    job.stop();
+    void job.stop();
     job = null;
   }
   stopSessionEndWriter();

@@ -146,7 +146,7 @@ export function startIntelCollectors(): void {
   // Daily signal pruning (30-day retention). Wall-clock cron, not a 24 h
   // setInterval: that one was boot-relative and restarts land more often than
   // daily, so it rarely fired (audit 2026-09-22).
-  pruneJob?.stop();
+  void pruneJob?.stop();
   pruneJob = scheduleCron(
     "intel-signal-prune",
     "15 4 * * *",
@@ -172,7 +172,7 @@ export function stopIntelCollectors(): void {
     log.info(`[intel] Stopped collector: ${source}`);
   }
   timers.clear();
-  pruneJob?.stop();
+  void pruneJob?.stop();
   pruneJob = null;
 }
 

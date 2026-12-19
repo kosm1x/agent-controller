@@ -49,6 +49,21 @@ vi.mock("../../observability/prometheus.js", () => ({
   recordTelegramPollSuccess: vi.fn(),
   recordTelegramPollFailure: vi.fn(),
 }));
+// The real module loggers, kept by module name so a case can spy on one.
+const moduleLogs = vi.hoisted(
+  () => new Map<string, ReturnType<typeof import("../../lib/logger.js").createLogger>>(),
+);
+vi.mock("../../lib/logger.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/logger.js")>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const child = actual.createLogger(module);
+      moduleLogs.set(module, child);
+      return child;
+    },
+  };
+});
 
 import { Bot } from "grammy";
 import {
@@ -935,5 +950,66 @@ describe("getUpdates observer: poll failures are counted and warned (queue 4ar)"
     [new Error("boom"), "other"],
   ])("classifyPollError(%#) -> %s", (err, kind) => {
     expect(classifyPollError(err)).toBe(kind);
+  });
+});
+
+describe("stop() waits for the bot's stop", () => {
+  type Internals = { bot: unknown; shuttingDown: boolean; pollingActive: boolean };
+  function adapterWithStop(stop: () => Promise<void>) {
+    const adapter = new TelegramAdapter();
+    const inner = adapter as unknown as Internals;
+    inner.pollingActive = true;
+    const seen: { shuttingDown?: boolean; pollingActive?: boolean } = {};
+    inner.bot = {
+      stop: vi.fn(() => {
+        seen.shuttingDown = inner.shuttingDown;
+        seen.pollingActive = inner.pollingActive;
+        return stop();
+      }),
+    };
+    return { adapter, inner, seen };
+  }
+
+  it("resolves only after the bot's stop resolves; flags first, bot field cleared", async () => {
+    let release!: () => void;
+    const { adapter, inner, seen } = adapterWithStop(
+      () => new Promise<void>((r) => (release = r)),
+    );
+    let done = false;
+    const p = adapter.stop().then(() => {
+      done = true;
+    });
+    await new Promise((r) => setImmediate(r));
+    expect(done).toBe(false);
+    expect(seen).toEqual({ shuttingDown: true, pollingActive: false });
+    expect(inner.bot).toBeNull();
+    release();
+    await p;
+    expect(done).toBe(true);
+  });
+
+  it("a rejection from the bot's stop is logged once and does not reject stop()", async () => {
+    const warn = vi.spyOn(moduleLogs.get("telegram")!, "warn").mockImplementation(() => {});
+    try {
+      const { adapter, inner } = adapterWithStop(async () => {
+        throw new Error("stop refused");
+      });
+      await expect(adapter.stop()).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]![0])).toContain("[telegram] Bot stop failed");
+      expect(String(warn.mock.calls[0]![0])).toContain("stop refused");
+      expect(inner.bot).toBeNull();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("stop() with no bot resolves; a second stop() does not call the bot's stop again", async () => {
+    await expect(new TelegramAdapter().stop()).resolves.toBeUndefined();
+    const { adapter, inner } = adapterWithStop(async () => {});
+    const botStop = (inner.bot as { stop: ReturnType<typeof vi.fn> }).stop;
+    await expect(adapter.stop()).resolves.toBeUndefined();
+    await expect(adapter.stop()).resolves.toBeUndefined();
+    expect(botStop).toHaveBeenCalledTimes(1);
   });
 });

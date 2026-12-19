@@ -3493,7 +3493,7 @@ export class MessageRouter {
         // output); route through the gate like a direct LLM reply.
         // `interceptBackgroundAgentSpawn` starts no background agent on a
         // non-owner channel, so on this path the write-gate is a backstop.
-        this.sendLLMReplyToChannel(pending.channel, pending.to, notification);
+        void this.sendLLMReplyToChannel(pending.channel, pending.to, notification);
         appendDayLog(
           "JARVIS",
           // The day-log copy is built from the withheld body and tail (store
@@ -3509,7 +3509,7 @@ export class MessageRouter {
         if (pending.streamController) {
           pending.streamController.finalize(resultText).catch((err) => {
             console.error("[router] Stream finalize failed:", err);
-            this.sendLLMReplyToChannel(
+            void this.sendLLMReplyToChannel(
               pending.channel,
               pending.to,
               resultText,
@@ -3517,7 +3517,7 @@ export class MessageRouter {
             );
           });
         } else {
-          this.sendLLMReplyToChannel(pending.channel, pending.to, resultText);
+          void this.sendLLMReplyToChannel(pending.channel, pending.to, resultText);
         }
       }
 
@@ -3924,7 +3924,7 @@ export class MessageRouter {
     // line stays on the direct sender: router-authored, safe by construction.
     const sendFresh = () => {
       if (deliveredRunnerText) {
-        this.sendLLMReplyToChannel(pending.channel, pending.to, failMsg);
+        void this.sendLLMReplyToChannel(pending.channel, pending.to, failMsg);
       } else {
         this.sendToChannel(pending.channel, pending.to, failMsg);
       }
@@ -4907,7 +4907,7 @@ export class MessageRouter {
     })();
 
     this.gateInflight.add(inflight);
-    inflight.finally(() => this.gateInflight.delete(inflight));
+    void inflight.finally(() => this.gateInflight.delete(inflight));
     return inflight;
   }
 

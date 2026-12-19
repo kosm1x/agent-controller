@@ -517,5 +517,5 @@ async function main(): Promise<number> {
 if (isMainModule(import.meta.url)) {
   // Audit R1 C1 / R2: an operator login session with a terminal, no override.
   requireOperatorTerminal("project-record-export");
-  main().then((code) => process.exit(code));
+  void main().then((code) => process.exit(code));
 }

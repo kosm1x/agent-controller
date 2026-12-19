@@ -87,7 +87,7 @@ export function startTriggers(): void {
 /** Stop all cron-scheduled triggers. The N-turn subscription persists with
  *  the event bus (process-lifetime). */
 export function stopTriggers(): void {
-  for (const job of jobs) job.stop();
+  for (const job of jobs) void job.stop();
   jobs.length = 0;
   log.info("[triggers] all cron jobs stopped");
 }

@@ -24,6 +24,9 @@ import { applyDeferredHeadRule } from "../projects/scope-groups.js";
 import { ENV_NAME_RE, isDeniedEnvName, noStoredLoginEnv } from "./env-deny.js";
 import { ENV_VALUE_FORBIDDEN_RE } from "./record-env.js";
 import { cachedProjectStatus } from "../lib/project-status-cache.js";
+import { createLogger } from "../lib/logger.js";
+
+const log = createLogger("mcp");
 
 /**
  * S6 WS3 (names-only env, queue 3a): the child's environment is the SDK's
@@ -166,7 +169,7 @@ export class McpManager {
   private deathTimes = new Map<string, number[]>();
   /** Servers the reconnect loop gave up on (dead until service restart). */
   private abandonedServers = new Set<string>();
-  private alertFn: ((msg: string) => void) | null = null;
+  private alertFn: ((msg: string) => unknown) | null = null;
   /** Boot DEGRADED alert raised before any alertFn was wired (delivered on setAlertFn). */
   private pendingBootAlert: string | null = null;
   private isShutdown = false;
@@ -183,7 +186,7 @@ export class McpManager {
   }
 
   /** Set alert callback for degradation/recovery notifications. */
-  setAlertFn(fn: (msg: string) => void): void {
+  setAlertFn(fn: (msg: string) => unknown): void {
     this.alertFn = fn;
     // init() runs before messaging is up, so the boot alert would otherwise
     // reach the journal only. Deliver it once, now that there is a channel.
@@ -195,7 +198,9 @@ export class McpManager {
   private deliver(msg: string): void {
     if (!this.alertFn) return;
     try {
-      this.alertFn(msg);
+      Promise.resolve(this.alertFn(msg)).catch((err) => {
+        log.warn(`[mcp] alert could not be delivered: ${errMsg(err)}`);
+      });
     } catch {
       /* non-fatal */
     }
@@ -660,6 +665,7 @@ export class McpManager {
     if (this.reconnectTimer) return; // already running
     if (this.failedServers.size === 0) return; // nothing to retry
 
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises -- the tick catches its connect and status errors itself
     this.reconnectTimer = setInterval(async () => {
       if (this.reconnectInFlight) return; // previous tick still connecting
       if (this.failedServers.size === 0 || !this.registry) {

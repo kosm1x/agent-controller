@@ -1054,7 +1054,7 @@ function scheduleModelLoginWatch(): void {
 
 export function stopRitualScheduler(): void {
   for (const job of scheduledJobs) {
-    job.stop();
+    void job.stop();
   }
   scheduledJobs.length = 0;
   for (const timer of retryTimers) clearTimeout(timer);

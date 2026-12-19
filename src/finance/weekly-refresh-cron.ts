@@ -51,7 +51,7 @@ export function registerWeeklyRefreshCron(
 
 export function stopWeeklyRefreshCron(): void {
   if (scheduledJob) {
-    scheduledJob.stop();
+    void scheduledJob.stop();
     scheduledJob = null;
   }
 }

@@ -201,8 +201,10 @@ export class WhatsAppAdapter implements ChannelAdapter {
       }
     });
 
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises -- kept as before, the emitter discards the returned promise
     this.sock.ev.on("creds.update", saveCreds);
 
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises -- kept as before, the emitter discards the returned promise
     this.sock.ev.on("messages.upsert", async ({ messages }) => {
       if (!this.messageHandler) return;
 

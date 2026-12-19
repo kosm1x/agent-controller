@@ -534,7 +534,7 @@ export function startDynamicScheduler(): void {
 
 export function stopDynamicScheduler(): void {
   if (pollingJob) {
-    pollingJob.stop();
+    void pollingJob.stop();
     pollingJob = null;
   }
 }

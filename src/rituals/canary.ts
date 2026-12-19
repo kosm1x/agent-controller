@@ -217,7 +217,7 @@ export function scheduleCanary(): void {
 /** Stop the canary cron job. */
 export function stopCanary(): void {
   if (canaryJob) {
-    canaryJob.stop();
+    void canaryJob.stop();
     canaryJob = null;
   }
 }

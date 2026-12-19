@@ -21,6 +21,7 @@ import {
   transcribeBuffer,
 } from "../../inference/transcription.js";
 import { errMsg } from "../../lib/err-msg.js";
+import { createLogger } from "../../lib/logger.js";
 import { EXTRACTED_FILE_MARKER } from "../extracted-file.js";
 import {
   recordTelegramInboundLag,
@@ -28,6 +29,7 @@ import {
   recordTelegramPollSuccess,
 } from "../../observability/prometheus.js";
 
+const log = createLogger("telegram");
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const OWNER_CHAT_ID = process.env.TELEGRAM_OWNER_CHAT_ID;
 const MAX_FILE_CONTENT = 15_000; // chars
@@ -526,6 +528,7 @@ export class TelegramAdapter implements ChannelAdapter {
         `[telegram] Restarting polling in ${delay}ms (attempt ${this.restartAttempts}/${TelegramAdapter.MAX_RESTART_ATTEMPTS})`,
       );
     }
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises -- the callback catches its own errors
     setTimeout(async () => {
       this.restartScheduled = false;
       if (!this.bot) return; // Shutdown happened during delay — abort restart
@@ -638,12 +641,12 @@ export class TelegramAdapter implements ChannelAdapter {
     // bot must get silence, not a liveness oracle.
     this.bot.command("ping", (ctx) => {
       if (String(ctx.chat.id) !== OWNER_CHAT_ID) return;
-      ctx.reply("Mission Control online.");
+      void ctx.reply("Mission Control online.");
     });
 
     this.bot.command("chatid", (ctx) => {
       if (String(ctx.chat.id) !== OWNER_CHAT_ID) return;
-      ctx.reply(`Chat ID: ${ctx.chat.id}`);
+      void ctx.reply(`Chat ID: ${ctx.chat.id}`);
     });
 
     this.bot.on("message:text", (ctx) => {
@@ -937,8 +940,13 @@ export class TelegramAdapter implements ChannelAdapter {
     this.shuttingDown = true;
     this.pollingActive = false;
     if (this.bot) {
-      this.bot.stop();
+      const stopping = this.bot.stop();
       this.bot = null;
+      try {
+        await stopping;
+      } catch (err) {
+        log.warn(`[telegram] Bot stop failed (non-fatal): ${errMsg(err)}`);
+      }
     }
   }
 }
