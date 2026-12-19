@@ -120,6 +120,22 @@ function execResult(over: Partial<ExecutionResult> = {}): ExecutionResult {
   };
 }
 
+/**
+ * One executeGraph pass that paid `exec.tokenUsage`: like the real executor it
+ * feeds that spend to the run's meter (8th argument) as its replies arrive,
+ * and returns the pass's own roll-up. `during` acts on the graph first.
+ */
+function resolvesPaying(
+  exec: ExecutionResult,
+  during?: (graph: GoalGraph) => void,
+): void {
+  mockExecuteGraph.mockImplementationOnce(async (...args) => {
+    during?.(args[0]);
+    args[7]?.add(exec.tokenUsage);
+    return exec;
+  });
+}
+
 function reflection(over: Partial<ReflectionResult> = {}): ReflectionResult {
   return { success: true, score: 0.9, learnings: [], summary: "zz", ...over };
 }
@@ -172,11 +188,13 @@ describe("resumed run", () => {
   it("restores graph, totals, budget and trace; interrupted goals run as pending; clears the snapshot", async () => {
     const graph = twoGoals(GoalStatus.IN_PROGRESS);
     const statusAtExecute: string[] = [];
-    mockExecuteGraph.mockImplementationOnce(async (g) => {
-      statusAtExecute.push(g.getGoal("g-2").status);
-      g.updateStatus("g-2", GoalStatus.COMPLETED);
-      return execResult({ tokenUsage: { promptTokens: 10, completionTokens: 5 } });
-    });
+    resolvesPaying(
+      execResult({ tokenUsage: { promptTokens: 10, completionTokens: 5 } }),
+      (g) => {
+        statusAtExecute.push(g.getGoal("g-2").status);
+        g.updateStatus("g-2", GoalStatus.COMPLETED);
+      },
+    );
     mockReflect.mockResolvedValueOnce({
       result: reflection(),
       usage: { promptTokens: 1, completionTokens: 1 },
@@ -221,7 +239,7 @@ describe("resumed run", () => {
 
   it("a resumed run that exits early saves the restored replan count, budget and totals", async () => {
     const graph = twoGoals(GoalStatus.PENDING);
-    mockExecuteGraph.mockResolvedValueOnce(
+    resolvesPaying(
       execResult({
         goalResults: {},
         summary: { completed: 1, failed: 0, pending: 1, blocked: 0, in_progress: 0, total: 2 },
@@ -277,7 +295,7 @@ describe("fresh run with an early exit", () => {
       graph: twoGoals(GoalStatus.PENDING),
       usage: { promptTokens: 100, completionTokens: 50, cacheReadTokens: 4 },
     });
-    mockExecuteGraph.mockResolvedValueOnce(
+    resolvesPaying(
       execResult({
         goalResults: {},
         summary: { completed: 1, failed: 0, pending: 1, blocked: 0, in_progress: 0, total: 2 },

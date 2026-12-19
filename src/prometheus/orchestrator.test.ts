@@ -81,6 +81,7 @@ import { reflect } from "./reflector.js";
 import { getEventBus, eventBus } from "../lib/event-bus.js";
 import { abandonPlanGatesForGoals } from "../lib/v8-4/gates.js";
 import type { IterationBudget } from "./budget.js";
+import { SpendMeter } from "./spend.js";
 
 const mockPlan = vi.mocked(plan);
 const mockReplan = vi.mocked(replan);
@@ -152,6 +153,18 @@ function makeExecResult(): ExecutionResult {
   };
 }
 
+/**
+ * One executeGraph pass that paid `exec.tokenUsage`: like the real executor it
+ * feeds that spend to the run's meter (8th argument) as its replies arrive,
+ * and returns the pass's own roll-up.
+ */
+function resolvesPaying(exec: ExecutionResult): void {
+  mockExecuteGraph.mockImplementationOnce(async (...args) => {
+    args[7]?.add(exec.tokenUsage);
+    return exec;
+  });
+}
+
 function makeReflection(): ReflectionResult {
   return {
     success: true,
@@ -217,8 +230,10 @@ describe("orchestrate", () => {
       await orchestrate("t-1", "Test task", config);
 
       expect(mockExecuteGraph).toHaveBeenCalledTimes(1);
-      expect(mockExecuteGraph.mock.calls[0]).toHaveLength(7);
+      expect(mockExecuteGraph.mock.calls[0]).toHaveLength(8);
       expect(mockExecuteGraph.mock.calls[0][6]).toStrictEqual(expected);
+      // The run's meter, fed by the goals as their replies arrive.
+      expect(mockExecuteGraph.mock.calls[0][7]).toBeInstanceOf(SpendMeter);
     },
   );
 
@@ -1096,6 +1111,8 @@ describe("orchestrate", () => {
     // Trace should include resumed_from_snapshot event
     const traceTypes = result.trace.map((e) => e.type);
     expect(traceTypes).toContain("resumed_from_snapshot");
+    // The snapshot's totals are the baseline (this pass and reflect paid nothing).
+    expect(result.tokenUsage).toEqual({ promptTokens: 200, completionTokens: 100 });
   });
 
   it("does not save snapshot on normal completion", async () => {
@@ -1330,7 +1347,7 @@ describe("orchestrate books a paid planning reply that did not parse, once", () 
     };
     exec.summary = { ...exec.summary, completed: 1, failed: 1 };
     exec.tokenUsage = { promptTokens: 1000, completionTokens: 100 };
-    mockExecuteGraph.mockResolvedValueOnce(exec);
+    resolvesPaying(exec);
     mockReplan.mockRejectedValueOnce(
       await paidParseError({
         promptTokens: 40000,
@@ -1350,6 +1367,67 @@ describe("orchestrate books a paid planning reply that did not parse, once", () 
     expect(result.tokenUsage.promptTokens).toBe(41027);
     expect(result.tokenUsage.completionTokens).toBe(4505);
     expect(result.tokenUsage.actualCostUsd).toBeCloseTo(0.4, 10);
+  });
+});
+
+describe("the run reports the goals' model, never the plan, replan or reflect model", () => {
+  it("goals paid with model-zz-g, then a replan, a model-less pass and the reflect carry other models: the run reports model-zz-g", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal 1", status: GoalStatus.COMPLETED });
+    graph.addGoal({ id: "g-2", description: "Goal 2", status: GoalStatus.FAILED });
+    mockPlan.mockResolvedValueOnce({
+      graph,
+      usage: { promptTokens: 7, completionTokens: 3, actualModel: "model-zz-plan" },
+    });
+    const first = makeExecResult();
+    first.goalResults["g-2"] = {
+      ...first.goalResults["g-2"]!,
+      ok: false,
+      error: "Goal g-2 timed out after 120000ms",
+    };
+    first.summary = { ...first.summary, completed: 1, failed: 1 };
+    first.tokenUsage = { promptTokens: 1000, completionTokens: 100, actualModel: "model-zz-g" };
+    resolvesPaying(first);
+    mockReplan.mockResolvedValueOnce({
+      graph: makeGraph(),
+      usage: { promptTokens: 40000, completionTokens: 4400, actualModel: "model-zz-replan" },
+    });
+    const second = makeExecResult();
+    second.tokenUsage = { promptTokens: 500, completionTokens: 50 };
+    resolvesPaying(second);
+    mockReflect.mockResolvedValueOnce({
+      result: makeReflection(),
+      usage: { promptTokens: 20, completionTokens: 2, actualModel: "model-zz-reflect" },
+    });
+
+    const result = await orchestrate("task-zz-model-1", "Model task");
+
+    expect(mockReplan).toHaveBeenCalledTimes(1);
+    expect(mockExecuteGraph).toHaveBeenCalledTimes(2);
+    expect(result.tokenUsage).toEqual({
+      promptTokens: 41527,
+      completionTokens: 4555,
+      actualModel: "model-zz-g",
+    });
+  });
+
+  it("goals that report no model: the plan's and the reflect's models are not reported either", async () => {
+    mockPlan.mockResolvedValueOnce({
+      graph: makeGraph(),
+      usage: { promptTokens: 7, completionTokens: 3, actualModel: "model-zz-plan" },
+    });
+    const exec = makeExecResult();
+    exec.tokenUsage = { promptTokens: 500, completionTokens: 50 };
+    resolvesPaying(exec);
+    mockReflect.mockResolvedValueOnce({
+      result: makeReflection(),
+      usage: { promptTokens: 20, completionTokens: 2, actualModel: "model-zz-reflect" },
+    });
+
+    const result = await orchestrate("task-zz-model-2", "Model task");
+
+    expect(result.tokenUsage).toEqual({ promptTokens: 527, completionTokens: 55 });
+    expect("actualModel" in result.tokenUsage).toBe(false);
   });
 });
 
@@ -1390,7 +1468,7 @@ describe("a throw out of orchestrate carries every paid reply counted so far, on
     exec.totalToolCalls = 4;
     exec.totalToolFailures = 3;
     exec.tokenUsage = goalSpend;
-    mockExecuteGraph.mockResolvedValueOnce(exec);
+    resolvesPaying(exec);
   }
 
   it("plan P, one executed pass G, then an undressed throw in the loop: the error carries exactly P+G and its own text", async () => {
@@ -1430,7 +1508,7 @@ describe("a throw out of orchestrate carries every paid reply counted so far, on
     };
     exec.summary = { ...exec.summary, completed: 1, failed: 1 };
     exec.tokenUsage = goalSpend;
-    mockExecuteGraph.mockResolvedValueOnce(exec);
+    resolvesPaying(exec);
     mockReplan.mockRejectedValueOnce(
       Object.assign(new Error("Replan: LLM returned unparseable JSON"), {
         planningUsage: {
@@ -1455,6 +1533,50 @@ describe("a throw out of orchestrate carries every paid reply counted so far, on
       actualModel: "model-zz-g",
       actualCostUsd: 0.875,
     });
+  });
+
+  it("a pass that throws after its first goal paid G1: the error carries exactly P+G1", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal 1", status: GoalStatus.PENDING });
+    graph.addGoal({ id: "g-2", description: "Goal 2", status: GoalStatus.PENDING });
+    mockPlan.mockResolvedValueOnce({ graph, usage: planSpend });
+    mockExecuteGraph.mockImplementationOnce(async (...args) => {
+      args[7]?.add(goalSpend);
+      throw new Error("pass exploded after g-1 zz");
+    });
+
+    const caught = (await thrownBy(orchestrate("task-zz-15", "Mid-pass throw"))) as Carrier;
+
+    expect(caught.message).toBe("pass exploded after g-1 zz");
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 21000,
+      completionTokens: 2100,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 7,
+      actualModel: "model-zz-g",
+      actualCostUsd: 0.75,
+    });
+  });
+
+  it("the global timer is cleared on a throw and on a normal finish", async () => {
+    vi.useFakeTimers();
+    try {
+      planThenOnePass();
+      mockExecuteGraph.mockRejectedValueOnce(new Error("executor exploded zz"));
+      await thrownBy(orchestrate("task-zz-16", "Timer on throw"));
+      expect(vi.getTimerCount()).toBe(0);
+
+      mockPlan.mockResolvedValueOnce({ graph: makeGraph(), usage: planSpend });
+      mockExecuteGraph.mockResolvedValueOnce(makeExecResult());
+      mockReflect.mockResolvedValueOnce({
+        result: makeReflection(),
+        usage: { promptTokens: 0, completionTokens: 0 },
+      });
+      await orchestrate("task-zz-17", "Timer on finish");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a non-object throw (a string, null) reaches the caller as it was thrown", async () => {

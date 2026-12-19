@@ -2368,6 +2368,88 @@ describe("dispatchTask confirmation-gate context", () => {
     expect(await attemptCount()).toBe(before + 1);
   });
 
+  it("the failed attempt's cost row books its cache tokens", async () => {
+    vi.mocked(classify).mockReturnValueOnce({
+      agentType: "nanoclaw",
+      score: 5,
+      reason: "coding",
+      explicit: false,
+      modelTier: "standard",
+    } as unknown as ReturnType<typeof classify>);
+    registerRunner({
+      type: "nanoclaw",
+      // A no-op sandbox failure that spent tokens, cache reads and writes included.
+      execute: async () =>
+        ({
+          success: false,
+          tokenUsage: {
+            promptTokens: 10,
+            completionTokens: 5,
+            cacheReadTokens: 700,
+            cacheCreationTokens: 40,
+          },
+        }) as RunnerOutput,
+    });
+    await runAll([
+      {
+        title: "misrouted-chat-cache",
+        description: "d",
+        threadId: "telegram:42",
+        replyTracked: true,
+        tags: ["messaging", "telegram"],
+      },
+    ]);
+    // The first cost row is the attempt's (the fast fallback reports no usage).
+    expect(vi.mocked(recordCost).mock.calls[0][0]).toMatchObject({
+      agentType: "nanoclaw",
+      promptTokens: 10,
+      completionTokens: 5,
+      cacheReadTokens: 700,
+      cacheCreationTokens: 40,
+    });
+    expect(seen.has("misrouted-chat-cache")).toBe(true); // the fast fallback ran
+  });
+
+  it("the attempt row zz names the model and the cost its reply reported", async () => {
+    vi.mocked(classify).mockReturnValueOnce({
+      agentType: "nanoclaw",
+      score: 5,
+      reason: "coding",
+      explicit: false,
+      modelTier: "standard",
+    } as unknown as ReturnType<typeof classify>);
+    registerRunner({
+      type: "nanoclaw",
+      // A no-op sandbox failure whose reply reported the model that ran and its cost.
+      execute: async () =>
+        ({
+          success: false,
+          tokenUsage: {
+            promptTokens: 10,
+            completionTokens: 5,
+            actualModel: "model-zz-attempt",
+            actualCostUsd: 0.0625,
+          },
+        }) as RunnerOutput,
+    });
+    await runAll([
+      {
+        title: "misrouted-chat-model",
+        description: "d",
+        threadId: "telegram:42",
+        replyTracked: true,
+        tags: ["messaging", "telegram"],
+      },
+    ]);
+    // The first cost row is the attempt's (the fast fallback reports no usage).
+    expect(vi.mocked(recordCost).mock.calls[0][0]).toMatchObject({
+      agentType: "nanoclaw",
+      model: "model-zz-attempt",
+      costUsdOverride: 0.0625,
+    });
+    expect(seen.has("misrouted-chat-model")).toBe(true); // the fast fallback ran
+  });
+
   it("a sub-task inherits interactive=false and chat origin from the submitting run, never routerRoot", async () => {
     spawn = async (title) => {
       if (title === "ritual-parent") {

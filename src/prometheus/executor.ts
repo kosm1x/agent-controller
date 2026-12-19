@@ -27,6 +27,7 @@ import { GoalGraph } from "./goal-graph.js";
 import { IterationBudget } from "./budget.js";
 import { GoalStatus, ErrorStrategy, parseLLMJson } from "./types.js";
 import type { Goal, GoalResult, ExecutionResult, TokenUsage } from "./types.js";
+import { SpendMeter } from "./spend.js";
 import { getMemoryService } from "../memory/index.js";
 import { buildKnowledgeBaseSections } from "../messaging/kb-injection.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
@@ -811,6 +812,31 @@ async function waitBeforeRetry(
   await new Promise((r) => setTimeout(r, delay));
 }
 
+/** A tool-loop reply's usage in the `TokenUsage` shape: its tokens, the model that ran and the cost it reported. */
+function replySpend(reply: {
+  totalUsage: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    cache_read_tokens?: number;
+    cache_creation_tokens?: number;
+  };
+  model?: string;
+  costUsd?: number;
+}): TokenUsage {
+  return {
+    promptTokens: reply.totalUsage.prompt_tokens,
+    completionTokens: reply.totalUsage.completion_tokens,
+    ...(reply.totalUsage.cache_read_tokens !== undefined && {
+      cacheReadTokens: reply.totalUsage.cache_read_tokens,
+    }),
+    ...(reply.totalUsage.cache_creation_tokens !== undefined && {
+      cacheCreationTokens: reply.totalUsage.cache_creation_tokens,
+    }),
+    ...(reply.model !== undefined && { actualModel: reply.model }),
+    ...(reply.costUsd !== undefined && { actualCostUsd: reply.costUsd }),
+  };
+}
+
 /**
  * Execute a single goal using LLM + tools with retry logic.
  */
@@ -825,26 +851,20 @@ export async function executeGoal(
   // Task correlation for the SDK legs' `tool.called` / `turn.completed` rows
   // (queue 3p readout 2026-10-23). Unset = options carry no `trace` key.
   trace?: { taskId: string; runId?: string },
+  // The run's meter: each paid reply is fed to it too, the moment it returns.
+  meter?: SpendMeter,
 ): Promise<GoalResult> {
   const start = Date.now();
 
   // The goal's spend across all attempts: each paid reply is added once, when
   // it returns, and every return below carries the sum, so a throw or a retry
   // after a paid reply does not drop it.
-  let totalPrompt = 0;
-  let totalCompletion = 0;
-  let totalCacheRead = 0;
-  let totalCacheCreation = 0;
-  let actualModel: string | undefined;
-  let totalCostUsd: number | undefined;
-  const spentSoFar = (): TokenUsage => ({
-    promptTokens: totalPrompt,
-    completionTokens: totalCompletion,
-    ...(totalCacheRead > 0 && { cacheReadTokens: totalCacheRead }),
-    ...(totalCacheCreation > 0 && { cacheCreationTokens: totalCacheCreation }),
-    ...(actualModel !== undefined && { actualModel }),
-    ...(totalCostUsd !== undefined && { actualCostUsd: totalCostUsd }),
-  });
+  const goalSpend = new SpendMeter();
+  const pay = (usage: TokenUsage): void => {
+    goalSpend.add(usage);
+    meter?.add(usage);
+  };
+  const spentSoFar = (): TokenUsage => goalSpend.read();
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     const stopped = stopBeforeAttempt(goal, start, budget, signal, spentSoFar);
@@ -880,6 +900,11 @@ export async function executeGoal(
         goalTimeoutMs,
         inferPromise,
       );
+      // Paid the moment it returns, before anything below can throw. The
+      // model is the SDK-reported one (last reply wins, so a Sonnet fallback
+      // is attributed); the openai path reports no model and no cost, so the
+      // dispatcher falls back to calculateCost.
+      pay(replySpend(result));
 
       // Collect tool repairs from inference
       const allRepairs = [...result.toolRepairs];
@@ -892,23 +917,6 @@ export async function executeGoal(
       let finalContent = result.content;
       let currentMessages = result.messages;
       let selfAssessRounds = 0;
-      totalPrompt += result.totalUsage.prompt_tokens;
-      totalCompletion += result.totalUsage.completion_tokens;
-      // v8 S4 phase 2: cache breakdown accumulator. Producers nullish-coalesce
-      // since the openai path returns undefined for cache fields.
-      totalCacheRead += result.totalUsage.cache_read_tokens ?? 0;
-      totalCacheCreation += result.totalUsage.cache_creation_tokens ?? 0;
-      // 2026-05-10 cutover round-2 C1: capture SDK-reported model so cost_ledger
-      // attributes Opus correctly when wrapper picks Opus, or Sonnet correctly
-      // when the wrapper falls back. last-write-wins across self-assess + retry
-      // rounds — sufficient because dispatcher rolls up per-task. Only the
-      // claude-sdk path returns this; openai path leaves it undefined.
-      if (result.model !== undefined) actualModel = result.model;
-      // SDK-reported cost accumulator. Stays undefined if no SDK call ever
-      // reported one (openai path) so dispatcher falls back to calculateCost.
-      if (result.costUsd !== undefined) {
-        totalCostUsd = (totalCostUsd ?? 0) + result.costUsd;
-      }
 
       // criteriaMet tracks the loop's verdict. Stays null (= "not assessed")
       // until selfAssess yields a verdict. When the loop exhausts MAX_SELF_ASSESS
@@ -922,18 +930,9 @@ export async function executeGoal(
           tcAudit,
           useOpus,
         );
-        totalPrompt += assessUsage.promptTokens;
-        totalCompletion += assessUsage.completionTokens;
-        totalCacheRead += assessUsage.cacheReadTokens ?? 0;
-        totalCacheCreation += assessUsage.cacheCreationTokens ?? 0;
-        // 2026-05-13 R3-1 W2: roll selfAssess's model into goal-level
-        // actualModel so a Sonnet fallback inside selfAssess (Opus→Sonnet
-        // wrapper) updates attribution; otherwise the local main-call model
-        // shadows it and cost_ledger under-counts Sonnet usage.
-        if (assessUsage.actualModel) actualModel = assessUsage.actualModel;
-        if (assessUsage.actualCostUsd !== undefined) {
-          totalCostUsd = (totalCostUsd ?? 0) + assessUsage.actualCostUsd;
-        }
+        // selfAssess's model counts too, so a Sonnet fallback inside it
+        // (Opus→Sonnet wrapper) updates the goal's attribution.
+        pay(assessUsage);
         // null = no criteria to check (leave criteriaMet undefined so the
         // reflector treats it as "not assessed", not "verified met" — only
         // explicit met=true should claim verification). met = passed.
@@ -964,16 +963,9 @@ export async function executeGoal(
           loopOptions,
         );
 
+        pay(replySpend(retryResult));
         finalContent = retryResult.content;
         currentMessages = retryResult.messages;
-        totalPrompt += retryResult.totalUsage.prompt_tokens;
-        totalCompletion += retryResult.totalUsage.completion_tokens;
-        totalCacheRead += retryResult.totalUsage.cache_read_tokens ?? 0;
-        totalCacheCreation += retryResult.totalUsage.cache_creation_tokens ?? 0;
-        if (retryResult.model) actualModel = retryResult.model;
-        if (retryResult.costUsd !== undefined) {
-          totalCostUsd = (totalCostUsd ?? 0) + retryResult.costUsd;
-        }
         allRepairs.push(...retryResult.toolRepairs);
 
         appendRetryToolCalls(retryResult, selfAssessRounds, tcNames, tcAudit);
@@ -984,16 +976,7 @@ export async function executeGoal(
       // --- Provenance extraction (S5c) ---
       const { provenanceRecords, provenanceSummary, condensed } =
         await extractGoalProvenance(goal, currentMessages, finalContent);
-      if (condensed) {
-        totalPrompt += condensed.usage.promptTokens;
-        totalCompletion += condensed.usage.completionTokens;
-        totalCacheRead += condensed.usage.cacheReadTokens ?? 0;
-        totalCacheCreation += condensed.usage.cacheCreationTokens ?? 0;
-        if (condensed.usage.actualCostUsd !== undefined) {
-          totalCostUsd =
-            (totalCostUsd ?? 0) + condensed.usage.actualCostUsd;
-        }
-      }
+      if (condensed) pay(condensed.usage);
 
       return {
         goalId: goal.id,
@@ -1053,10 +1036,6 @@ export async function executeGoal(
 // ---------------------------------------------------------------------------
 
 /**
- * Execute all goals in dependency order.
- * Ready goals run concurrently via Promise.allSettled.
- */
-/**
  * A not-ok result that is not a verdict on the work: the run was aborted
  * (global timeout) or starved of iteration budget before/while the goal ran.
  */
@@ -1075,6 +1054,7 @@ function settledGoalResult(
   goal: Goal,
   outcome: PromiseSettledResult<GoalResult>,
 ): GoalResult {
+  // Rejected: zero in the pass roll-up, while the run meter holds what it paid.
   const goalResult: GoalResult =
     outcome.status === "fulfilled"
       ? outcome.value
@@ -1130,6 +1110,10 @@ function markGoalStatus(
   }
 }
 
+/**
+ * Execute all goals in dependency order.
+ * Ready goals run concurrently via Promise.allSettled.
+ */
 export async function executeGraph(
   graph: GoalGraph,
   toolNames?: string[],
@@ -1138,6 +1122,9 @@ export async function executeGraph(
   signal?: AbortSignal,
   useOpus = true,
   trace?: { taskId: string; runId?: string },
+  // The run's meter, handed to every goal: each paid reply is fed to it as
+  // it returns. The returned `tokenUsage` roll-up is this pass's own figure.
+  meter?: SpendMeter,
 ): Promise<ExecutionResult> {
   const results: Record<string, GoalResult> = {};
   let totalToolCalls = 0;
@@ -1147,17 +1134,11 @@ export async function executeGraph(
   const allProvenanceRecords: NonNullable<
     ExecutionResult["provenanceRecords"]
   > = [];
-  let totalPromptTokens = 0;
-  let totalCompletionTokens = 0;
-  let totalCacheReadTokens = 0;
-  let totalCacheCreationTokens = 0;
-  // 2026-05-10 cutover round-2 C1: aggregate the SDK-reported model across
-  // goals. Last-write-wins — within a parallel batch this is array-index
-  // order (see R3-2 note at the assignment site below), not wall-clock time.
-  // This is fine for cost_ledger because dispatcher records cost per-task,
-  // not per-goal.
-  let aggregatedActualModel: string | undefined;
-  let aggregatedActualCostUsd: number | undefined;
+  // The pass roll-up (`ExecutionResult.tokenUsage`) only: the goals' results
+  // summed, model last-write-wins in array-index order within a parallel
+  // batch. The run's own figure is the meter's, whose model is the last paid
+  // goal reply to arrive.
+  const graphSpend = new SpendMeter();
   const maxIterations = graph.size * 4 + 1;
 
   for (let i = 0; i < maxIterations; i++) {
@@ -1191,6 +1172,7 @@ export async function executeGraph(
           signal,
           useOpus,
           trace,
+          meter,
         ),
       ),
     );
@@ -1205,22 +1187,7 @@ export async function executeGraph(
       totalToolCalls += goalResult.toolCalls;
       allToolNames.push(...goalResult.toolNames);
       totalToolFailures += goalResult.toolFailures;
-      totalPromptTokens += goalResult.tokenUsage.promptTokens;
-      totalCompletionTokens += goalResult.tokenUsage.completionTokens;
-      totalCacheReadTokens += goalResult.tokenUsage.cacheReadTokens ?? 0;
-      totalCacheCreationTokens +=
-        goalResult.tokenUsage.cacheCreationTokens ?? 0;
-      // 2026-05-13 R3-2: LWW is array-index order (settled[j] iteration on a
-      // single Promise.allSettled batch), not wall-clock time. Per-task rollup
-      // is approximate by design — within a parallel iteration, the last
-      // non-empty model in array order wins, not the goal that finished last.
-      if (goalResult.tokenUsage.actualModel) {
-        aggregatedActualModel = goalResult.tokenUsage.actualModel;
-      }
-      if (goalResult.tokenUsage.actualCostUsd !== undefined) {
-        aggregatedActualCostUsd =
-          (aggregatedActualCostUsd ?? 0) + goalResult.tokenUsage.actualCostUsd;
-      }
+      graphSpend.add(goalResult.tokenUsage);
       if (goalResult.toolRepairs)
         allToolRepairs.push(...goalResult.toolRepairs);
       appendGoalProvenance(allProvenanceRecords, goal, goalResult);
@@ -1235,22 +1202,7 @@ export async function executeGraph(
     totalToolCalls,
     totalToolNames: allToolNames,
     totalToolFailures,
-    tokenUsage: {
-      promptTokens: totalPromptTokens,
-      completionTokens: totalCompletionTokens,
-      ...(totalCacheReadTokens > 0 && {
-        cacheReadTokens: totalCacheReadTokens,
-      }),
-      ...(totalCacheCreationTokens > 0 && {
-        cacheCreationTokens: totalCacheCreationTokens,
-      }),
-      ...(aggregatedActualModel !== undefined && {
-        actualModel: aggregatedActualModel,
-      }),
-      ...(aggregatedActualCostUsd !== undefined && {
-        actualCostUsd: aggregatedActualCostUsd,
-      }),
-    },
+    tokenUsage: graphSpend.read(),
     toolRepairs: allToolRepairs,
     provenanceRecords:
       allProvenanceRecords.length > 0 ? allProvenanceRecords : undefined,

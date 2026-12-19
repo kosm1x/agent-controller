@@ -1431,6 +1431,43 @@ function closeCancelledRun(
   announceCancelUnlessRecorded();
 }
 
+/**
+ * W1: records the failed nanoclaw attempt's own token spend before `result`
+ * is overwritten, so it isn't dropped from the cost ledger. Same phantom-
+ * zero guard and cache breakdown as the main cost block (skip
+ * aborted/zero-usage rows).
+ */
+function recordSandboxAttemptCost(
+  result: RunnerOutput,
+  runId: string,
+  taskId: string,
+): void {
+  if (result.tokenUsage && !isPhantomZeroCostRow(result)) {
+    try {
+      recordCost({
+        runId,
+        taskId,
+        agentType: "nanoclaw",
+        model: result.tokenUsage.actualModel ?? getModelFromTask(taskId),
+        promptTokens: result.tokenUsage.promptTokens,
+        completionTokens: result.tokenUsage.completionTokens,
+        ...(result.tokenUsage.actualCostUsd !== undefined && {
+          costUsdOverride: result.tokenUsage.actualCostUsd,
+        }),
+        ...(result.tokenUsage.cacheReadTokens !== undefined && {
+          cacheReadTokens: result.tokenUsage.cacheReadTokens,
+        }),
+        ...(result.tokenUsage.cacheCreationTokens !== undefined && {
+          cacheCreationTokens: result.tokenUsage.cacheCreationTokens,
+        }),
+      });
+    } catch (err) {
+      // Cost recording must never block completion
+      noteWriteFailure("cost_attempt", err);
+    }
+  }
+}
+
 /** Re-runs a no-op nanoclaw chat once on the fast runner; returns the re-run and the result and agent type the run goes on with. */
 async function runFastFallback({
   fastRunner,
@@ -1471,27 +1508,7 @@ async function runFastFallback({
   // free the scarce container slot before the container-less fast re-run so
   // other queued nanoclaw tasks aren't blocked by the extra round-trip.
   releaseSlot();
-  // W1: record the failed nanoclaw attempt's own token spend before `result`
-  // is overwritten, so it isn't dropped from the cost ledger. Same phantom-
-  // zero guard as the main cost block (skip aborted/zero-usage rows).
-  if (result.tokenUsage && !isPhantomZeroCostRow(result)) {
-    try {
-      recordCost({
-        runId,
-        taskId,
-        agentType: "nanoclaw",
-        model: result.tokenUsage.actualModel ?? getModelFromTask(taskId),
-        promptTokens: result.tokenUsage.promptTokens,
-        completionTokens: result.tokenUsage.completionTokens,
-        ...(result.tokenUsage.actualCostUsd !== undefined && {
-          costUsdOverride: result.tokenUsage.actualCostUsd,
-        }),
-      });
-    } catch (err) {
-      // Cost recording must never block completion
-      noteWriteFailure("cost_attempt", err);
-    }
-  }
+  recordSandboxAttemptCost(result, runId, taskId);
   // Restart the stuck-task clock for the fallback attempt: the watchdog
   // fails any running task whose liveness stamp (updated_at, refreshed
   // by task.progress) is older than 15 min, and the

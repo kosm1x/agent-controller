@@ -1962,6 +1962,118 @@ describe("a swarm whose plan reply did not parse still reports that reply's usag
   });
 });
 
+describe("a swarm that throws after planning still reports the parent's spend so far", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+    mockPlan.mockReset();
+    mockReflect.mockReset();
+    mockSubmitTask.mockReset();
+  });
+  const input = {
+    taskId: "task-zz-after",
+    runId: "run-zz-after",
+    title: "fan-out",
+    description: "process items A and B independently",
+  };
+  const planSpend = {
+    promptTokens: 1000,
+    completionTokens: 200,
+    cacheReadTokens: 300,
+    actualModel: "model-zz-plan",
+    actualCostUsd: 0.125,
+  };
+
+  function parallelGraph(): GoalGraph {
+    const g = new GoalGraph();
+    g.addGoal({ id: "c-1", description: "item A" });
+    g.addGoal({ id: "c-2", description: "item B" });
+    return g;
+  }
+
+  /** A failed submission whose FAILED mark throws: the throw leaves the goal-submission step. */
+  function submissionThrows(g: GoalGraph): void {
+    mockSubmitTask.mockRejectedValue(new Error("no capacity"));
+    const updateStatus = g.updateStatus.bind(g);
+    vi.spyOn(g, "updateStatus").mockImplementation((id, status) => {
+      if (status === GoalStatus.FAILED) throw new Error("graph store down zz");
+      return updateStatus(id, status);
+    });
+  }
+
+  it("a throw while submitting goals after a paid plan → a failed result carrying the plan's spend", async () => {
+    const g = parallelGraph();
+    mockPlan.mockResolvedValueOnce({ graph: g, usage: planSpend } as never);
+    submissionThrows(g);
+
+    const result = await executeWithFakePolls(input);
+
+    expect(mockReflect).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("Swarm failed after planning: graph store down zz");
+    expect(result.tokenUsage).toEqual(planSpend);
+  }, 15_000);
+
+  it("a throw after a paid reflection → plan + reflection", async () => {
+    const g = parallelGraph();
+    mockPlan.mockResolvedValueOnce({ graph: g, usage: planSpend } as never);
+    mockReflect.mockResolvedValueOnce({
+      result: { success: false, score: 0, learnings: [], summary: "x" },
+      usage: {
+        promptTokens: 500,
+        completionTokens: 100,
+        cacheCreationTokens: 50,
+        actualModel: "model-zz-reflect",
+        actualCostUsd: 0.25,
+      },
+    } as never);
+    mockSubmitTask.mockRejectedValue(new Error("no capacity"));
+    vi.spyOn(g, "toJSON").mockImplementation(() => {
+      throw new Error("graph serialise zz");
+    });
+
+    const result = await executeWithFakePolls(input);
+
+    expect(mockReflect).toHaveBeenCalledTimes(1);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("Swarm failed after planning: graph serialise zz");
+    expect(result.tokenUsage).toEqual({
+      promptTokens: 1500,
+      completionTokens: 300,
+      cacheReadTokens: 300,
+      cacheCreationTokens: 50,
+      actualModel: "model-zz-reflect",
+      actualCostUsd: 0.375,
+    });
+  }, 15_000);
+
+  it("a throw after a plan that paid nothing → a failed result with no tokenUsage", async () => {
+    const g = parallelGraph();
+    mockPlan.mockResolvedValueOnce({
+      graph: g,
+      usage: { promptTokens: 0, completionTokens: 0 },
+    } as never);
+    submissionThrows(g);
+
+    const result = await executeWithFakePolls(input);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toBe("Swarm failed after planning: graph store down zz");
+    expect(result).not.toHaveProperty("tokenUsage");
+  }, 15_000);
+
+  it("a throw before planning (the depth read fails) → execute rejects with that same error, nothing planned", async () => {
+    const readFailure = new Error("task store down zz");
+    mockGetTask.mockImplementationOnce(() => {
+      throw readFailure;
+    });
+
+    await expect(
+      swarmRunner.execute({ ...input, parentTaskId: "task-zz-parent" }),
+    ).rejects.toBe(readFailure);
+    expect(mockPlan).not.toHaveBeenCalled();
+  });
+});
+
 describe("queue 4s-1 (c): ungated swarm children are visible at completion", () => {
   afterEach(() => {
     vi.clearAllMocks();

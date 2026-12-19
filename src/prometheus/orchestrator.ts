@@ -21,6 +21,7 @@ import type {
 import { plan, replan } from "./planner.js";
 import type { PlanningSpend } from "./planner.js";
 import { executeGraph } from "./executor.js";
+import { SpendMeter, sumSpend } from "./spend.js";
 import { reflect } from "./reflector.js";
 import { resolveUseOpus } from "./model-tier.js";
 import { getEventBus } from "../lib/event-bus.js";
@@ -46,9 +47,11 @@ const log = createLogger("orchestrator");
 // ---------------------------------------------------------------------------
 
 /**
- * Run the full Plan-Execute-Reflect loop for a task. A throw out of the loop
- * carries the spend counted up to it (`PlanningSpend`), so the runner that
- * catches it books the paid replies its result would have reported.
+ * Run the full Plan-Execute-Reflect loop for a task. The run's ONE spend meter
+ * is fed where each paid reply arrives, so a throw out of the loop carries
+ * every reply paid up to it (`PlanningSpend`) and the runner that catches it
+ * books what its result would have reported. The global timer is cleared on
+ * every exit.
  */
 export async function orchestrate(
   taskId: string,
@@ -57,7 +60,8 @@ export async function orchestrate(
   toolNames?: string[],
   snapshot?: PrometheusSnapshot,
 ): Promise<OrchestratorResult> {
-  const totals: { read?: () => TokenUsage } = {};
+  const meter = new SpendMeter();
+  const exit: { clearTimer?: () => void } = {};
   try {
     return await runOrchestration(
       taskId,
@@ -65,23 +69,27 @@ export async function orchestrate(
       config,
       toolNames,
       snapshot,
-      (read) => {
-        totals.read = read;
+      meter,
+      (clearTimer) => {
+        exit.clearTimer = clearTimer;
       },
     );
   } catch (err) {
-    throw withCountedSpend(err, totals.read?.());
+    throw withCountedSpend(err, meter.counted());
+  } finally {
+    exit.clearTimer?.();
   }
 }
 
-/** The loop of `orchestrate`; `countSpend` registers the reader of its running totals. */
+/** The loop of `orchestrate`: feeds `meter` once per paid reply; `onExit` registers the clean-up its caller runs on every exit. */
 async function runOrchestration(
   taskId: string,
   taskDescription: string,
   config: Partial<OrchestratorConfig> | undefined,
   toolNames: string[] | undefined,
   snapshot: PrometheusSnapshot | undefined,
-  countSpend: (read: () => TokenUsage) => void,
+  meter: SpendMeter,
+  onExit: (cleanup: () => void) => void,
 ): Promise<OrchestratorResult> {
   const cfg = defaultConfig(config);
   const trace = createTrace();
@@ -99,28 +107,12 @@ async function runOrchestration(
   );
 
   let replanCount = 0;
-  let totalPromptTokens = 0;
-  let totalCompletionTokens = 0;
-  let totalCacheReadTokens = 0;
-  let totalCacheCreationTokens = 0;
-  // 2026-05-10 cutover round-2 C1: surface SDK-reported model so dispatcher
-  // attributes Opus/Haiku in cost_ledger correctly. Last-write-wins across
-  // execute/replan/reflect cycles.
-  let totalActualModel: string | undefined;
-  // SDK-reported cost summed across plan + executeGraph + replan + reflect.
-  // Surfaced as OrchestratorResult.tokenUsage.actualCostUsd so heavy/swarm
-  // runners write real cost into cost_ledger instead of $0 (the
-  // calculateCost() fallback returns $0 for Claude models).
-  let totalActualCostUsd: number | undefined;
-  // Read live when a throw leaves `orchestrate` (resumed totals included).
-  countSpend(() => ({
-    promptTokens: totalPromptTokens,
-    completionTokens: totalCompletionTokens,
-    cacheReadTokens: totalCacheReadTokens,
-    cacheCreationTokens: totalCacheCreationTokens,
-    actualModel: totalActualModel,
-    actualCostUsd: totalActualCostUsd,
-  }));
+  // The run's spend lives in `meter` (resumed totals included): tokens and
+  // SDK-reported cost of plan, every goal reply, replan and reflect, so
+  // heavy/swarm runners write real cost into cost_ledger. The model is the
+  // goals' (last reply wins); plan, replan and reflect replies are fed
+  // without theirs (`withoutModel`).
+
   // Autoreason Phase 1: k=2 stability rule for soft replan signals.
   // Counter increments on each consecutive soft vote from checkReplan; the
   // replan only fires when the counter reaches 2. Any iteration with no
@@ -134,6 +126,7 @@ async function runOrchestration(
     () => timeoutController.abort(),
     cfg.timeoutMs,
   );
+  onExit(() => clearTimeout(globalTimer));
 
   let graph: GoalGraph;
   let executionResults: ExecutionResult;
@@ -142,13 +135,14 @@ async function runOrchestration(
     // --- RESUME PATH: restore state from snapshot ---
     graph = restoreGraphFromSnapshot(snapshot);
     replanCount = snapshot.executionState.replanCount;
-    totalPromptTokens = snapshot.executionState.tokenUsage.promptTokens;
-    totalCacheReadTokens =
-      snapshot.executionState.tokenUsage.cacheReadTokens ?? 0;
-    totalCacheCreationTokens =
-      snapshot.executionState.tokenUsage.cacheCreationTokens ?? 0;
-    totalCompletionTokens =
-      snapshot.executionState.tokenUsage.completionTokens;
+    // The snapshot's totals, as it saves them: tokens only.
+    const restored = snapshot.executionState.tokenUsage;
+    meter.add({
+      promptTokens: restored.promptTokens,
+      completionTokens: restored.completionTokens,
+      cacheReadTokens: restored.cacheReadTokens ?? 0,
+      cacheCreationTokens: restored.cacheCreationTokens ?? 0,
+    });
     executionResults = replayResumedState(
       taskId,
       snapshot,
@@ -166,22 +160,16 @@ async function runOrchestration(
     // "Planning failed: LLM returned unparseable JSON" delivered on the
     // first bad parse wasted the whole task. Any other planning error
     // (and a second bad parse) still fails immediately.
-    // A failed attempt's paid reply is held here and booked once: with the
-    // successful attempt's usage, or on the planning failure the task throws.
+    // A failed attempt's paid reply is held here and fed to the meter once:
+    // with the successful attempt's usage (without the model, like every
+    // plan reply), or whole, model included, just before the planning
+    // failure is thrown — `orchestrate` attaches the meter to that error.
     let failedPlanSpend: TokenUsage | undefined;
     for (let planAttempt = 1; ; planAttempt++) {
       try {
         const { graph: g, usage } = await plan(taskDescription, useOpus);
         graph = g;
-        const planUsage = sumSpend(failedPlanSpend, usage);
-        totalPromptTokens += planUsage.promptTokens;
-        totalCompletionTokens += planUsage.completionTokens;
-        totalCacheReadTokens += planUsage.cacheReadTokens ?? 0;
-        totalCacheCreationTokens += planUsage.cacheCreationTokens ?? 0;
-        if (planUsage.actualCostUsd !== undefined) {
-          totalActualCostUsd =
-            (totalActualCostUsd ?? 0) + planUsage.actualCostUsd;
-        }
+        meter.add(withoutModel(sumSpend(failedPlanSpend, usage)));
         break;
       } catch (err) {
         const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
@@ -201,10 +189,8 @@ async function runOrchestration(
           phase: Phase.PLAN,
           error: String(err),
         });
-        const failure = new Error(`Planning failed: ${errMsg(err)}`);
-        if (!failedPlanSpend) throw failure;
-        const spend: PlanningSpend = { planningUsage: failedPlanSpend };
-        throw Object.assign(failure, spend);
+        if (failedPlanSpend) meter.add(failedPlanSpend);
+        throw new Error(`Planning failed: ${errMsg(err)}`);
       }
     }
 
@@ -243,6 +229,9 @@ async function runOrchestration(
       useOpus,
       // Goal legs emit per-tool trace rows (queue 3p readout 2026-10-23).
       { taskId, runId: cfg.runId },
+      // Each goal reply is fed here as it arrives; the pass's own
+      // `tokenUsage` roll-up is not added again.
+      meter,
     );
     // Merge: keep prior snapshot results + add newly executed results
     executionResults = {
@@ -254,18 +243,6 @@ async function runOrchestration(
     };
     trace.totalToolCalls += newExecResults.totalToolCalls;
     trace.totalToolFailures += newExecResults.totalToolFailures;
-    totalPromptTokens += executionResults.tokenUsage.promptTokens;
-    totalCompletionTokens += executionResults.tokenUsage.completionTokens;
-    totalCacheReadTokens += executionResults.tokenUsage.cacheReadTokens ?? 0;
-    totalCacheCreationTokens +=
-      executionResults.tokenUsage.cacheCreationTokens ?? 0;
-    if (executionResults.tokenUsage.actualModel) {
-      totalActualModel = executionResults.tokenUsage.actualModel;
-    }
-    if (executionResults.tokenUsage.actualCostUsd !== undefined) {
-      totalActualCostUsd =
-        (totalActualCostUsd ?? 0) + executionResults.tokenUsage.actualCostUsd;
-    }
 
     await recordPassRecords(taskId, executionResults);
 
@@ -325,27 +302,11 @@ async function runOrchestration(
           taskDescription,
           replanCount,
         );
-        totalPromptTokens += replanUsage.promptTokens;
-        totalCompletionTokens += replanUsage.completionTokens;
-        totalCacheReadTokens += replanUsage.cacheReadTokens ?? 0;
-        totalCacheCreationTokens += replanUsage.cacheCreationTokens ?? 0;
-        if (replanUsage.actualCostUsd !== undefined) {
-          totalActualCostUsd =
-            (totalActualCostUsd ?? 0) + replanUsage.actualCostUsd;
-        }
+        meter.add(withoutModel(replanUsage));
       } catch (err) {
         // A replan reply that did not parse was still paid for: book it.
         const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
-        if (spent) {
-          totalPromptTokens += spent.promptTokens;
-          totalCompletionTokens += spent.completionTokens;
-          totalCacheReadTokens += spent.cacheReadTokens ?? 0;
-          totalCacheCreationTokens += spent.cacheCreationTokens ?? 0;
-          if (spent.actualCostUsd !== undefined) {
-            totalActualCostUsd =
-              (totalActualCostUsd ?? 0) + spent.actualCostUsd;
-          }
-        }
+        if (spent) meter.add(withoutModel(spent));
         console.warn(`[orchestrator] Replan failed: ${errMsg(err)}`);
         break;
       }
@@ -362,16 +323,17 @@ async function runOrchestration(
   );
   if (exitReason) {
     surrenderUnfinishedGoals(taskId, gradePlan, unfinishedGoals, exitReason);
+    const spentSoFar = meter.read();
     await saveExitSnapshot({
       taskId,
       graph,
       executionResults,
       budget,
       replanCount,
-      totalPromptTokens,
-      totalCompletionTokens,
-      totalCacheReadTokens,
-      totalCacheCreationTokens,
+      totalPromptTokens: spentSoFar.promptTokens,
+      totalCompletionTokens: spentSoFar.completionTokens,
+      totalCacheReadTokens: spentSoFar.cacheReadTokens ?? 0,
+      totalCacheCreationTokens: spentSoFar.cacheCreationTokens ?? 0,
       trace,
       taskDescription,
       toolNames,
@@ -392,14 +354,7 @@ async function runOrchestration(
     taskId,
     useOpus,
   );
-  totalPromptTokens += reflectUsage.promptTokens;
-  totalCompletionTokens += reflectUsage.completionTokens;
-  totalCacheReadTokens += reflectUsage.cacheReadTokens ?? 0;
-  totalCacheCreationTokens += reflectUsage.cacheCreationTokens ?? 0;
-  if (reflectUsage.actualCostUsd !== undefined) {
-    totalActualCostUsd =
-      (totalActualCostUsd ?? 0) + reflectUsage.actualCostUsd;
-  }
+  meter.add(withoutModel(reflectUsage));
 
   traceRecord(trace, "phase_end", {
     phase: Phase.REFLECT,
@@ -410,7 +365,6 @@ async function runOrchestration(
   await recordDrift(taskDescription, reflection, trace);
 
   trace.endTime = Date.now();
-  clearTimeout(globalTimer);
   emitProgress(taskId, Phase.REFLECT, 100, "Complete");
 
   await clearResumedSnapshot(snapshot);
@@ -421,8 +375,9 @@ async function runOrchestration(
     exitReason,
   );
 
+  const spent = meter.read();
   log.info(
-    `[orchestrator] Task ${taskId}: complete — success=${reflection.success} score=${reflection.score.toFixed(2)} tokens=${totalPromptTokens + totalCompletionTokens} iterations=${budget.consumed}` +
+    `[orchestrator] Task ${taskId}: complete — success=${reflection.success} score=${reflection.score.toFixed(2)} tokens=${spent.promptTokens + spent.completionTokens} iterations=${budget.consumed}` +
       (exitReason
         ? ` (${exitReason}: ${unfinishedGoals.join(", ")} unfinished)`
         : "") +
@@ -439,22 +394,7 @@ async function runOrchestration(
     trace: trace.events,
     traceId: trace.traceId,
     durationMs: trace.endTime - trace.startTime,
-    tokenUsage: {
-      promptTokens: totalPromptTokens,
-      completionTokens: totalCompletionTokens,
-      ...(totalCacheReadTokens > 0 && {
-        cacheReadTokens: totalCacheReadTokens,
-      }),
-      ...(totalCacheCreationTokens > 0 && {
-        cacheCreationTokens: totalCacheCreationTokens,
-      }),
-      ...(totalActualModel !== undefined && {
-        actualModel: totalActualModel,
-      }),
-      ...(totalActualCostUsd !== undefined && {
-        actualCostUsd: totalActualCostUsd,
-      }),
-    },
+    tokenUsage: spent,
     iterationsUsed: budget.consumed,
   };
 }
@@ -964,70 +904,30 @@ function traceRecord(
   trace.events.push({ type, timestamp: Date.now(), ...data });
 }
 
-/**
- * `b` added to `a` field by field (`a` absent ⇒ `b` unchanged). Cache fields
- * and cost appear only when a side carries them; the model is `b`'s, else `a`'s.
- */
-function sumSpend(a: TokenUsage | undefined, b: TokenUsage): TokenUsage {
-  if (!a) return b;
-  const cacheRead =
-    a.cacheReadTokens === undefined && b.cacheReadTokens === undefined
-      ? undefined
-      : (a.cacheReadTokens ?? 0) + (b.cacheReadTokens ?? 0);
-  const cacheCreation =
-    a.cacheCreationTokens === undefined && b.cacheCreationTokens === undefined
-      ? undefined
-      : (a.cacheCreationTokens ?? 0) + (b.cacheCreationTokens ?? 0);
-  const cost =
-    a.actualCostUsd === undefined && b.actualCostUsd === undefined
-      ? undefined
-      : (a.actualCostUsd ?? 0) + (b.actualCostUsd ?? 0);
-  const model = b.actualModel ?? a.actualModel;
-  return {
-    promptTokens: a.promptTokens + b.promptTokens,
-    completionTokens: a.completionTokens + b.completionTokens,
-    ...(cacheRead !== undefined && { cacheReadTokens: cacheRead }),
-    ...(cacheCreation !== undefined && { cacheCreationTokens: cacheCreation }),
-    ...(model !== undefined && { actualModel: model }),
-    ...(cost !== undefined && { actualCostUsd: cost }),
-  };
+/** A plan, replan or reflect reply's usage without its model: the run reports the goals' model. */
+function withoutModel(usage: TokenUsage): TokenUsage {
+  return { ...usage, actualModel: undefined };
 }
 
 /**
- * `err` with the running totals attached as its `planningUsage`, for the
+ * `err` with the meter's total attached as its `planningUsage`, for the
  * runner's catch to book. A spend the error already carries is not in the
- * totals (the planning failure holds its attempts apart; the replan catch
- * books its spend and does not rethrow), so the two are summed. Zero totals
- * add nothing; with nothing to carry the error stays as it is. A non-object
- * throw cannot carry a field and is returned unchanged; `Reflect.set` on a
- * frozen error fails without throwing, so the original failure always goes on.
+ * meter (the planning failure feeds its attempts to the meter and throws
+ * none; the replan catch feeds its spend and does not rethrow), so the two
+ * are summed. Nothing counted adds nothing; with nothing to carry the error
+ * stays as it is. A non-object throw cannot carry a field and is returned
+ * unchanged; `Reflect.set` on a frozen error fails without throwing, so the
+ * original failure always goes on.
  */
 function withCountedSpend(
   err: unknown,
-  totals: TokenUsage | undefined,
+  counted: TokenUsage | undefined,
 ): unknown {
   if (typeof err !== "object" || err === null) return err;
-  const counted = totals && spendCounted(totals);
   const carried = (err as Partial<PlanningSpend>).planningUsage;
   const spend = carried ? sumSpend(counted, carried) : counted;
   if (spend) Reflect.set(err, "planningUsage", spend);
   return err;
-}
-
-/** The running totals in the result's `tokenUsage` shape; `undefined` when nothing was counted. */
-function spendCounted(t: TokenUsage): TokenUsage | undefined {
-  const cacheRead = t.cacheReadTokens ?? 0;
-  const cacheCreation = t.cacheCreationTokens ?? 0;
-  const tokens = t.promptTokens + t.completionTokens + cacheRead + cacheCreation;
-  if (tokens === 0 && t.actualCostUsd === undefined) return undefined;
-  return {
-    promptTokens: t.promptTokens,
-    completionTokens: t.completionTokens,
-    ...(cacheRead > 0 && { cacheReadTokens: cacheRead }),
-    ...(cacheCreation > 0 && { cacheCreationTokens: cacheCreation }),
-    ...(t.actualModel !== undefined && { actualModel: t.actualModel }),
-    ...(t.actualCostUsd !== undefined && { actualCostUsd: t.actualCostUsd }),
-  };
 }
 
 // ---------------------------------------------------------------------------

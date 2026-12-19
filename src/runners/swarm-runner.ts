@@ -18,6 +18,7 @@ import { getEventBus } from "../lib/event-bus.js";
 import { plan } from "../prometheus/planner.js";
 import type { PlanningSpend } from "../prometheus/planner.js";
 import { reflect } from "../prometheus/reflector.js";
+import { spendCounted, sumSpend } from "../prometheus/spend.js";
 import { resolveUseOpus } from "../prometheus/model-tier.js";
 import { GoalGraph } from "../prometheus/goal-graph.js";
 import { GoalStatus } from "../prometheus/types.js";
@@ -708,20 +709,18 @@ export function maxParallelWidth(
 // Runner
 // ---------------------------------------------------------------------------
 
-/** Sum two TokenUsage records; cost stays undefined unless a side reports it. */
-function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
-  const cost =
-    a.actualCostUsd === undefined && b.actualCostUsd === undefined
-      ? undefined
-      : (a.actualCostUsd ?? 0) + (b.actualCostUsd ?? 0);
+/** A failed swarm result: `prefix` and the error's message, with the spend already paid when there is one. */
+function swarmFailure(
+  prefix: string,
+  err: unknown,
+  start: number,
+  spent: TokenUsage | undefined,
+): RunnerOutput {
   return {
-    promptTokens: a.promptTokens + b.promptTokens,
-    completionTokens: a.completionTokens + b.completionTokens,
-    cacheReadTokens: (a.cacheReadTokens ?? 0) + (b.cacheReadTokens ?? 0),
-    cacheCreationTokens:
-      (a.cacheCreationTokens ?? 0) + (b.cacheCreationTokens ?? 0),
-    actualModel: b.actualModel || a.actualModel,
-    actualCostUsd: cost,
+    success: false,
+    error: `${prefix}: ${errMsg(err)}`,
+    durationMs: Date.now() - start,
+    ...(spent && { tokenUsage: spent }),
   };
 }
 
@@ -731,12 +730,7 @@ function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
  */
 function planningFailure(err: unknown, start: number): RunnerOutput {
   const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
-  return {
-    success: false,
-    error: `Swarm planning failed: ${errMsg(err)}`,
-    durationMs: Date.now() - start,
-    ...(spent && { tokenUsage: spent }),
-  };
+  return swarmFailure("Swarm planning failed", err, start, spent);
 }
 
 /** Count the swarm runners among a task's ancestors (the walk stops one past the limit). */
@@ -1124,7 +1118,7 @@ async function reflectOnSwarm(
       useOpus,
     );
     reflectionResult = result;
-    parentUsage = addUsage(parentUsage, usage);
+    parentUsage = sumSpend(parentUsage, usage);
   } catch (err) {
     console.warn(
       `[swarm] Task ${input.taskId}: reflection failed: ${errMsg(err)}`,
@@ -1257,8 +1251,34 @@ function swarmStructuredOutput(
 export const swarmRunner: Runner = {
   type: "swarm",
 
+  /**
+   * The swarm run. A throw after planning still returns a failed result
+   * carrying the parent's spend so far (plan, and reflection once paid);
+   * a throw before the plan returned is rethrown as it is.
+   */
   async execute(input: RunnerInput): Promise<RunnerOutput> {
     const start = Date.now();
+    const paid: { usage?: TokenUsage } = {};
+    try {
+      return await swarmRun(input, start, paid);
+    } catch (err) {
+      if (!paid.usage) throw err;
+      return swarmFailure(
+        "Swarm failed after planning",
+        err,
+        start,
+        spendCounted(paid.usage),
+      );
+    }
+  },
+};
+
+/** The body of `swarmRunner.execute`; `paid.usage` holds the parent's spend from the plan on. */
+async function swarmRun(
+  input: RunnerInput,
+  start: number,
+  paid: { usage?: TokenUsage },
+): Promise<RunnerOutput> {
     // v8 S1: strip cache-break marker — swarm uses description as a single
     // blob fed to plan() and as text for sub-task descriptions.
     // 2026-07-12 (task 7416 class): chat-routed swarm tasks (isFanOutTask)
@@ -1294,6 +1314,7 @@ export const swarmRunner: Runner = {
     } catch (err) {
       return planningFailure(err, start);
     }
+    paid.usage = parentUsage;
 
     // Empty graph — nothing to do
     if (graph.size === 0) {
@@ -1426,6 +1447,7 @@ export const swarmRunner: Runner = {
       parentUsage,
     );
     parentUsage = reflected.parentUsage;
+    paid.usage = parentUsage;
 
     return buildSwarmResult(
       input,
@@ -1437,8 +1459,7 @@ export const swarmRunner: Runner = {
       parentUsage,
       start,
     );
-  },
-};
+}
 
 // Auto-register on import
 registerRunner(swarmRunner);

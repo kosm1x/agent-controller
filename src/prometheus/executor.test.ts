@@ -94,6 +94,7 @@ describe("classifyError (logic audit F8)", () => {
   });
 });
 import { IterationBudget } from "./budget.js";
+import { SpendMeter } from "./spend.js";
 import { infer, inferWithTools } from "../inference/adapter.js";
 
 const mockInfer = vi.mocked(infer);
@@ -1041,6 +1042,236 @@ describe("executeGoal books every paid reply of the goal once, across attempts",
     expect(result.tokenUsage).toEqual({
       promptTokens: 4044,
       completionTokens: 404,
+    });
+  });
+
+  it("main reply, self-assessment and retry paid, then the goal rejects: the run meter holds P+R+S+T", async () => {
+    // The retry leg's reply comes back without its repairs list, so the
+    // attempt throws just after it was paid; the next attempt's budget check
+    // throws, and executeGoal rejects instead of returning a result.
+    mockInferWithTools
+      .mockResolvedValueOnce(paidRun(1000, 100))
+      .mockResolvedValueOnce({ ...paidRun(50000, 5000), toolRepairs: undefined } as unknown as ReturnType<typeof paidRun>);
+    mockInfer.mockResolvedValueOnce(verdict(false, 333, 33));
+    const budget = {
+      consume: vi
+        .fn()
+        .mockReturnValueOnce(true)
+        .mockImplementationOnce(() => {
+          throw new Error("budget store down zz");
+        }),
+    } as unknown as IterationBudget;
+    const meter = new SpendMeter();
+    meter.add({ promptTokens: 7, completionTokens: 3 });
+
+    const outcome = await withFakeTime(2_000, () =>
+      executeGoal(makeGoal(), "", undefined, budget, undefined, undefined, true, undefined, meter).then(
+        () => "resolved",
+        (err: unknown) => (err as Error).message,
+      ),
+    );
+    expect(outcome).toBe("budget store down zz");
+    expect(mockInferWithTools).toHaveBeenCalledTimes(2);
+    expect(meter.read()).toEqual({ promptTokens: 51340, completionTokens: 5136 });
+  });
+
+  it("the condensing call over three searches is paid into the run meter, which equals the goal's tokenUsage", async () => {
+    const searches = ["zz one", "zz two", "zz three"];
+    const history = searches.flatMap((query, i) => [
+      {
+        role: "assistant" as const,
+        content: "",
+        tool_calls: [
+          {
+            id: `call-zz-${i}`,
+            type: "function" as const,
+            function: { name: "web_search", arguments: JSON.stringify({ query }) },
+          },
+        ],
+      },
+      {
+        role: "tool" as const,
+        tool_call_id: `call-zz-${i}`,
+        content: JSON.stringify({
+          results: [{ url: `https://zz.example/${i}`, description: `found ${i}` }],
+        }),
+      },
+    ]);
+    mockInferWithTools.mockResolvedValueOnce({
+      ...paidRun(1000, 100),
+      messages: [...history, { role: "assistant" as const, content: "Output zz" }],
+    } as unknown as ReturnType<typeof paidRun>);
+    // No criteria, so the only infer call is the condensing one: usage U.
+    mockInfer.mockResolvedValueOnce({
+      content: "condensed zz",
+      usage: {
+        prompt_tokens: 600,
+        completion_tokens: 60,
+        total_tokens: 660,
+        cache_read_tokens: 6,
+        cost_usd: 0.03125,
+      },
+      provider: "mock",
+      latency_ms: 0,
+    });
+    const meter = new SpendMeter();
+
+    const result = await executeGoal(
+      makeGoal({ completionCriteria: [] }),
+      "",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      meter,
+    );
+
+    expect(mockInfer).toHaveBeenCalledTimes(1);
+    expect(result.provenanceSummary).toBe("condensed zz");
+    const expected = {
+      promptTokens: 1600,
+      completionTokens: 160,
+      cacheReadTokens: 6,
+      actualCostUsd: 0.03125,
+    };
+    expect(result.tokenUsage).toEqual(expected);
+    expect(meter.read()).toEqual(expected);
+  });
+});
+
+describe("executeGraph feeds the run meter once per paid reply", () => {
+  function fullRun(prompt: number, completion: number) {
+    return {
+      content: "Output zz",
+      messages: [{ role: "assistant" as const, content: "Output zz" }],
+      toolRepairs: [],
+      exitReason: "natural" as const,
+      roundsCompleted: 1,
+      contextPressure: 0,
+      totalUsage: {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        cache_read_tokens: 10,
+        cache_creation_tokens: 1,
+      },
+      costUsd: 0.5,
+      model: "model-zz-x",
+    };
+  }
+  function twoGoals(dependent: boolean): GoalGraph {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal A" });
+    graph.addGoal({
+      id: "g-2",
+      description: "Goal B",
+      ...(dependent && { dependsOn: ["g-1"] }),
+    });
+    return graph;
+  }
+
+  it("with and without a meter the pass returns the same exact figures; the meter holds them once", async () => {
+    mockInferWithTools.mockImplementation(async () => fullRun(1000, 100));
+    const expected = {
+      promptTokens: 2000,
+      completionTokens: 200,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 2,
+      actualModel: "model-zz-x",
+      actualCostUsd: 1,
+    };
+
+    const without = await executeGraph(twoGoals(false));
+    const meter = new SpendMeter();
+    const withMeter = await executeGraph(
+      twoGoals(false),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      meter,
+    );
+
+    expect(without.tokenUsage).toEqual(expected);
+    expect(withMeter.tokenUsage).toEqual(expected);
+    expect(meter.read()).toEqual(expected);
+  });
+
+  it("a pass that throws after g-1 was paid: the meter holds exactly g-1's reply", async () => {
+    mockInferWithTools.mockImplementation(async () => fullRun(1000, 100));
+    const graph = twoGoals(true);
+    const updateStatus = graph.updateStatus.bind(graph);
+    vi.spyOn(graph, "updateStatus").mockImplementation((id, status) => {
+      if (id === "g-2" && status === GoalStatus.IN_PROGRESS) {
+        throw new Error("graph store down zz");
+      }
+      return updateStatus(id, status);
+    });
+    const meter = new SpendMeter();
+
+    await expect(
+      executeGraph(graph, undefined, undefined, undefined, undefined, true, undefined, meter),
+    ).rejects.toThrow("graph store down zz");
+    expect(meter.read()).toEqual({
+      promptTokens: 1000,
+      completionTokens: 100,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 1,
+      actualModel: "model-zz-x",
+      actualCostUsd: 0.5,
+    });
+  });
+
+  it("g-1 paid R and then rejected while g-2 paid S: the meter holds R+S, the pass roll-up S only", async () => {
+    // g-1's reply comes back without its repairs list, so its attempt throws
+    // just after R was paid; its next attempt's budget check throws, and its
+    // promise rejects. g-2 runs beside it and succeeds.
+    mockInferWithTools.mockImplementation(async (messages) =>
+      JSON.stringify(messages).includes("Goal A")
+        ? ({
+            ...fullRun(1000, 100),
+            toolRepairs: undefined,
+            model: "model-zz-r",
+          } as unknown as ReturnType<typeof fullRun>)
+        : { ...fullRun(50000, 5000), model: "model-zz-s" },
+    );
+    const budget = {
+      consume: vi
+        .fn()
+        .mockReturnValueOnce(true)
+        .mockReturnValueOnce(true)
+        .mockImplementationOnce(() => {
+          throw new Error("budget store down zz");
+        }),
+    } as unknown as IterationBudget;
+    const meter = new SpendMeter();
+
+    const pass = await withFakeTime(2_000, () =>
+      executeGraph(twoGoals(false), undefined, budget, undefined, undefined, true, undefined, meter),
+    );
+
+    expect(mockInferWithTools).toHaveBeenCalledTimes(2);
+    expect(pass.goalResults["g-1"].ok).toBe(false);
+    expect(pass.goalResults["g-1"].error).toContain("budget store down zz");
+    expect(pass.goalResults["g-2"].ok).toBe(true);
+    expect(meter.read()).toEqual({
+      promptTokens: 51000,
+      completionTokens: 5100,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 2,
+      actualModel: "model-zz-s",
+      actualCostUsd: 1,
+    });
+    expect(pass.tokenUsage).toEqual({
+      promptTokens: 50000,
+      completionTokens: 5000,
+      cacheReadTokens: 10,
+      cacheCreationTokens: 1,
+      actualModel: "model-zz-s",
+      actualCostUsd: 0.5,
     });
   });
 });

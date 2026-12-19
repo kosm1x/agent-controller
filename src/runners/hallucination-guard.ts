@@ -547,10 +547,19 @@ function detectCompletionClaim(
 /**
  * Detect hallucinated tool execution — LLM narrates actions without calling tools.
  *
- * Three detection layers:
- * 1. Full hallucination: success marker + write claim + zero tools
- * 2. Partial hallucination: claims write success but no write tool was called
- * 3. Narration patterns (processing steps, FTP claims, etc.)
+ * Five detection layers (0-4, with sub-layers 1b, 3b and 4b), checked in
+ * this order; the first verdict wins:
+ * - Layer 0: a write tool failed and the reply still shows a success marker
+ * - Layer 1: full hallucination, no tool ran and the reply shows a success
+ *   marker with a write claim or a concrete claim
+ * - Layer 1b: no tool ran and the reply claims a read and states a
+ *   verification result
+ * - Layer 2: partial hallucination, claims a write but no write tool was
+ *   called (first-person claims, then action claims)
+ * - Layer 3: narration patterns (processing steps, FTP claims, etc.)
+ * - Layer 4: a git claim with no git tool; 4b: a directive-cooldown claim
+ *   with no directive tool
+ * - Layer 3b: a just-completed action claim with no write tool
  *
  * Returns true if the response looks like it's simulating execution.
  */
