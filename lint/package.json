@@ -1,0 +1,9 @@
+{
+  "name": "mission-control-lint",
+  "private": true,
+  "description": "The CI lint gate's packages, kept out of the root package.json so the host that runs the service never installs them.",
+  "devDependencies": {
+    "eslint": "10.17.0",
+    "typescript-eslint": "8.75.0"
+  }
+}

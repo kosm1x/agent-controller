@@ -85,3 +85,41 @@ jobs:
           --exclude "src/video/overlay-e2e.test.ts"
         env:
           CI: "true"
+
+  lint:
+    # Three typed rules against forgotten waits: no-floating-promises,
+    # no-misused-promises and await-thenable (settings: lint/eslint.config.mjs).
+    # The linter's packages live in lint/ with their own lockfile, so nothing is
+    # added to the root package.json and the host that runs the service never
+    # installs them. lint/.npmrc skips peer installs, so the linter uses the
+    # root TypeScript, the same compiler the typecheck job uses.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            lint/package-lock.json
+      # The root install gives the linter the repository's types and TypeScript.
+      - run: npm ci
+      - run: npm ci --ignore-scripts
+        working-directory: lint
+      - name: eslint (no-floating-promises, no-misused-promises, await-thenable)
+        # The linter's exit code does not decide the step by itself: it is kept
+        # and handed to the checker with the json result and the config the
+        # linter prints for one source file. The checker prints every finding and
+        # fails on a finding at error level, a file that could not be parsed, a
+        # crash (exit code other than 0 or 1), a run that looked at too few files
+        # (fewer than 1,400, fewer than 500 test files, or none under scripts/),
+        # or a gate rule that is missing or not at error level.
+        run: |
+          out=$(mktemp -d)
+          code=0
+          lint/node_modules/.bin/eslint --config lint/eslint.config.mjs --format json --output-file "$out/result.json" src scripts || code=$?
+          lint/node_modules/.bin/eslint --config lint/eslint.config.mjs --print-config src/index.ts > "$out/config.json"
+          npx tsx scripts/lib/lint-gate-result.ts "$out/result.json" "$code" "$out/config.json"
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
