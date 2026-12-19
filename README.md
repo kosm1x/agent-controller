@@ -326,7 +326,8 @@ confirmation rules as a scheduled task.
 Testing rules:
 
 - Run scoped tests (one file, or the narrowest directory). The whole suite, about 800 test files,
-  can run out of memory on a small machine. CI (`.github/workflows/ci.yml`) runs it in 3 shards.
+  can run out of memory on a small machine. CI (`.github/workflows/ci.yml`) runs it in 3 shards, next to the typecheck and a `lint` job with three
+  promise rules (its packages live in `lint/` and are not part of the root `npm ci`).
 - Tests never call a real LLM. Mock `infer`/`inferWithTools` with
   `vi.mock("../inference/adapter.js")`.
 - The test setup (`vitest.setup-env.ts`) backs this up: a test that reaches a real model, or opens a

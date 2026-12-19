@@ -34,6 +34,7 @@ npm run eval:gate -- --run # model-swap gate: score vs per-case references (~$6,
 ```
 
 - Always run `typecheck` + `test` after changes before reporting completion.
+- **Lint gate (CI only, operator ruling 2026-12-19)**: the `lint` job runs three typed rules against forgotten waits (`no-floating-promises`, `no-misused-promises`, `await-thenable`) over `src` and `scripts`, with no baseline — one finding fails the run. Mark a deliberate fire-and-forget with `void`; an exemption is one `eslint-disable-next-line <rule> -- <reason>` (no reason = the run fails). The linter's two packages live in `lint/` with their own lockfile and are NEVER installed on this host (`lint/node_modules` must not exist in the checkout). The full rule set is not adopted. `lint/eslint.config.mjs` is placed by the operator: an agent session hands over the new text and does not write the file. → §Development
 - Jarvis's `git_commit` / `jarvis_dev action=pr` commit with `--no-verify` on `jarvis/*` branches by design — do not "fix" this back; CI gates.
 - **Before ANY model-id, system-prompt, or tool-description change**, run `npm run eval:gate -- --run` and do not ship on a FAIL (exit 1).
 
