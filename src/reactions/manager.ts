@@ -13,7 +13,11 @@ import { toolRegistry } from "../tools/registry.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
 import { getLatestGoalSnapshot } from "../db/reflector-gap.js";
 import type { Subscription } from "../lib/events/types.js";
-import type { ReactionContext } from "./types.js";
+import type {
+  ReactionContext,
+  ReactionDecision,
+  ReactionRule,
+} from "./types.js";
 import { DEFAULT_RULES, evaluateRules } from "./rules.js";
 import {
   ensureReactionsTable,
@@ -250,6 +254,60 @@ export class ReactionManager {
       if (elapsed < COOLDOWN_MS) return;
     }
 
+    const ctx = this.buildReactionContext(taskId, task, error);
+
+    // Evaluate rules
+    const match = evaluateRules(DEFAULT_RULES, ctx);
+    if (!match) {
+      log.info(
+        `[reactions] Task ${taskId}: no rule matched (attempts=${ctx.previousAttempts})`,
+      );
+      return;
+    }
+
+    const { rule } = match;
+    const { decision, dedupReason } = this.dedupDecision(taskId, task, match);
+    console.log(
+      `[reactions] Task ${taskId}: rule "${rule.name}" → ${decision.action} (${decision.reason})`,
+    );
+
+    // Execute the reaction
+    try {
+      switch (decision.action) {
+        case "retry": {
+          await this.retryReaction(taskId, ctx, rule, decision);
+          break;
+        }
+
+        case "retry_adjusted": {
+          await this.adjustedRetryReaction(taskId, ctx, rule, decision);
+          break;
+        }
+
+        case "suppress": {
+          this.suppressReaction(taskId, ctx, rule, decision);
+          break;
+        }
+
+        case "escalate": {
+          this.escalateReaction(taskId, ctx, rule, decision, dedupReason);
+          break;
+        }
+      }
+    } catch (err) {
+      console.error(
+        `[reactions] Failed to execute ${decision.action} for task ${taskId}:`,
+        err,
+      );
+    }
+  }
+
+  /** Build the rule-evaluation context for a failed task from the store. */
+  private buildReactionContext(
+    taskId: string,
+    task: ReactionContext["task"],
+    error: string,
+  ): ReactionContext {
     // Build reaction context. previousAttempts is the length of the retry
     // CHAIN walking backward from this task — not just reactions keyed to
     // this task's UUID. Each retry spawns a fresh task UUID, so without
@@ -282,17 +340,15 @@ export class ReactionManager {
       goalsTotal: snapshot?.goalsTotal ?? null,
       goalsFailed: snapshot?.goalsFailed ?? null,
     };
+    return ctx;
+  }
 
-    // Evaluate rules
-    const match = evaluateRules(DEFAULT_RULES, ctx);
-    if (!match) {
-      log.info(
-        `[reactions] Task ${taskId}: no rule matched (attempts=${ctx.previousAttempts})`,
-      );
-      return;
-    }
-
-    const { rule } = match;
+  /** Escalate a non-interactive retry whose failed attempt already made a high-risk call. */
+  private dedupDecision(
+    taskId: string,
+    task: ReactionContext["task"],
+    match: { rule: ReactionRule; decision: ReactionDecision },
+  ): { decision: ReactionDecision; dedupReason: string | null } {
     let { decision } = match;
     let dedupReason: string | null = null;
     // A non-interactive retry runs without the confirm gate, so a send the
@@ -307,155 +363,168 @@ export class ReactionManager {
         decision = { action: "escalate", reason: dedupReason };
       }
     }
-    console.log(
-      `[reactions] Task ${taskId}: rule "${rule.name}" → ${decision.action} (${decision.reason})`,
-    );
+    return { decision, dedupReason };
+  }
 
-    // Execute the reaction
+  /** Record and announce a suppressed reaction (no task is submitted). */
+  private suppressReaction(
+    taskId: string,
+    ctx: ReactionContext,
+    rule: ReactionRule,
+    decision: ReactionDecision,
+  ): void {
+    const { error, previousAttempts, classificationFailures24h } = ctx;
+    const reactionId = recordReaction(this.db, {
+      trigger: "repeated_failure",
+      sourceTaskId: taskId,
+      action: "suppress",
+      attempt: previousAttempts + 1,
+      metadata: {
+        error,
+        rule: rule.name,
+        classificationFailures24h,
+      },
+    });
+    updateReactionStatus(this.db, reactionId, "suppressed");
+    this.emitReactionEvent("reaction.suppressed", {
+      reaction_id: reactionId,
+      trigger: "repeated_failure",
+      source_task_id: taskId,
+      spawned_task_id: null,
+      action: "suppress",
+      attempt: previousAttempts + 1,
+      reason: decision.reason,
+    });
+  }
+
+  /** Record and announce an escalation, then send the operator notification. */
+  private escalateReaction(
+    taskId: string,
+    ctx: ReactionContext,
+    rule: ReactionRule,
+    decision: ReactionDecision,
+    dedupReason: string | null,
+  ): void {
+    const { task, error, previousAttempts } = ctx;
+    const reactionId = recordReaction(this.db, {
+      trigger: "task_failed",
+      sourceTaskId: taskId,
+      action: "escalate",
+      attempt: previousAttempts + 1,
+      metadata: { error, rule: rule.name, reason: decision.reason },
+    });
+    updateReactionStatus(this.db, reactionId, "completed");
+    this.emitReactionEvent("reaction.escalated", {
+      reaction_id: reactionId,
+      trigger: "task_failed",
+      source_task_id: taskId,
+      spawned_task_id: null,
+      action: "escalate",
+      attempt: previousAttempts + 1,
+      reason: decision.reason,
+    });
+    // Emit notification for Telegram/proactive system
     try {
-      switch (decision.action) {
-        case "retry": {
-          const meta = parseTaskMeta(taskId, task.metadata);
-          const result = await submitTask({
-            title: task.title,
-            description: task.description,
-            priority: task.priority as "critical" | "high" | "medium" | "low",
-            tags: meta.tags,
-            tools: meta.tools,
-            agentType: task.agent_type ?? undefined,
-            ritualId: meta.ritualId,
-            threadId: meta.threadId, // V8.3 seam origin survives the retry (qa W4)
-            ...(isNonInteractiveMeta(meta) && { interactive: false }),
-            // Same DENUE-guard text as executeRitual: a ritual's description
-            // embeds the day's log, not user words (2026-10-03).
-            ...(meta.ritualId && { detectionText: task.title }),
-          });
-          const reactionId = recordReaction(this.db, {
-            trigger: "task_failed",
-            sourceTaskId: taskId,
-            spawnedTaskId: result.taskId,
-            action: "retry",
-            attempt: previousAttempts + 1,
-            metadata: { error, rule: rule.name },
-          });
-          updateReactionStatus(this.db, reactionId, "completed");
-          this.emitReactionEvent("reaction.triggered", {
-            reaction_id: reactionId,
-            trigger: "task_failed",
-            source_task_id: taskId,
-            spawned_task_id: result.taskId,
-            action: "retry",
-            attempt: previousAttempts + 1,
-            reason: decision.reason,
-          });
-          break;
-        }
-
-        case "retry_adjusted": {
-          const meta = parseTaskMeta(taskId, task.metadata);
-          const adjustedDesc = `[Auto-retry] Previous attempt failed: ${error}\nAdjust your approach.\n\n${task.description}`;
-          const result = await submitTask({
-            title: task.title,
-            description: adjustedDesc,
-            priority: task.priority as "critical" | "high" | "medium" | "low",
-            tags: meta.tags,
-            tools: meta.tools,
-            agentType: task.agent_type ?? undefined,
-            ritualId: meta.ritualId,
-            threadId: meta.threadId, // V8.3 seam origin survives the retry (qa W4)
-            ...(isNonInteractiveMeta(meta) && { interactive: false }),
-            // Same DENUE-guard text as executeRitual: a ritual's description
-            // embeds the day's log, not user words (2026-10-03).
-            ...(meta.ritualId && { detectionText: task.title }),
-          });
-          const reactionId = recordReaction(this.db, {
-            trigger: "task_failed",
-            sourceTaskId: taskId,
-            spawnedTaskId: result.taskId,
-            action: "retry_adjusted",
-            attempt: previousAttempts + 1,
-            metadata: { error, rule: rule.name },
-          });
-          updateReactionStatus(this.db, reactionId, "completed");
-          this.emitReactionEvent("reaction.triggered", {
-            reaction_id: reactionId,
-            trigger: "task_failed",
-            source_task_id: taskId,
-            spawned_task_id: result.taskId,
-            action: "retry_adjusted",
-            attempt: previousAttempts + 1,
-            reason: decision.reason,
-          });
-          break;
-        }
-
-        case "suppress": {
-          const reactionId = recordReaction(this.db, {
-            trigger: "repeated_failure",
-            sourceTaskId: taskId,
-            action: "suppress",
-            attempt: previousAttempts + 1,
-            metadata: {
-              error,
-              rule: rule.name,
-              classificationFailures24h,
-            },
-          });
-          updateReactionStatus(this.db, reactionId, "suppressed");
-          this.emitReactionEvent("reaction.suppressed", {
-            reaction_id: reactionId,
-            trigger: "repeated_failure",
-            source_task_id: taskId,
-            spawned_task_id: null,
-            action: "suppress",
-            attempt: previousAttempts + 1,
-            reason: decision.reason,
-          });
-          break;
-        }
-
-        case "escalate": {
-          const reactionId = recordReaction(this.db, {
-            trigger: "task_failed",
-            sourceTaskId: taskId,
-            action: "escalate",
-            attempt: previousAttempts + 1,
-            metadata: { error, rule: rule.name, reason: decision.reason },
-          });
-          updateReactionStatus(this.db, reactionId, "completed");
-          this.emitReactionEvent("reaction.escalated", {
-            reaction_id: reactionId,
-            trigger: "task_failed",
-            source_task_id: taskId,
-            spawned_task_id: null,
-            action: "escalate",
-            attempt: previousAttempts + 1,
-            reason: decision.reason,
-          });
-          // Emit notification for Telegram/proactive system
-          try {
-            getEventBus().emitEvent("notification.warning", {
-              title: "Task escalated",
-              message:
-                `Task "${task.title}" failed after ${previousAttempts} retries: ${error}` +
-                (dedupReason
-                  ? ` — ${dedupReason}; re-running it by hand would repeat it`
-                  : ""),
-              source: "reaction-engine",
-              context: { taskId, error, ...(dedupReason && { reason: dedupReason }) },
-            });
-          } catch {
-            // Best effort
-          }
-          break;
-        }
-      }
-    } catch (err) {
-      console.error(
-        `[reactions] Failed to execute ${decision.action} for task ${taskId}:`,
-        err,
-      );
+      getEventBus().emitEvent("notification.warning", {
+        title: "Task escalated",
+        message:
+          `Task "${task.title}" failed after ${previousAttempts} retries: ${error}` +
+          (dedupReason
+            ? ` — ${dedupReason}; re-running it by hand would repeat it`
+            : ""),
+        source: "reaction-engine",
+        context: { taskId, error, ...(dedupReason && { reason: dedupReason }) },
+      });
+    } catch {
+      // Best effort
     }
+  }
+
+  /** Resubmit the failed task unchanged, then record and announce the retry. */
+  private async retryReaction(
+    taskId: string,
+    ctx: ReactionContext,
+    rule: ReactionRule,
+    decision: ReactionDecision,
+  ): Promise<void> {
+    const { task, error, previousAttempts } = ctx;
+    const meta = parseTaskMeta(taskId, task.metadata);
+    const result = await submitTask({
+      title: task.title,
+      description: task.description,
+      priority: task.priority as "critical" | "high" | "medium" | "low",
+      tags: meta.tags,
+      tools: meta.tools,
+      agentType: task.agent_type ?? undefined,
+      ritualId: meta.ritualId,
+      threadId: meta.threadId, // V8.3 seam origin survives the retry (qa W4)
+      ...(isNonInteractiveMeta(meta) && { interactive: false }),
+      // Same DENUE-guard text as executeRitual: a ritual's description
+      // embeds the day's log, not user words (2026-10-03).
+      ...(meta.ritualId && { detectionText: task.title }),
+    });
+    const reactionId = recordReaction(this.db, {
+      trigger: "task_failed",
+      sourceTaskId: taskId,
+      spawnedTaskId: result.taskId,
+      action: "retry",
+      attempt: previousAttempts + 1,
+      metadata: { error, rule: rule.name },
+    });
+    updateReactionStatus(this.db, reactionId, "completed");
+    this.emitReactionEvent("reaction.triggered", {
+      reaction_id: reactionId,
+      trigger: "task_failed",
+      source_task_id: taskId,
+      spawned_task_id: result.taskId,
+      action: "retry",
+      attempt: previousAttempts + 1,
+      reason: decision.reason,
+    });
+  }
+
+  /** Resubmit the failed task with its error prepended, then record and announce it. */
+  private async adjustedRetryReaction(
+    taskId: string,
+    ctx: ReactionContext,
+    rule: ReactionRule,
+    decision: ReactionDecision,
+  ): Promise<void> {
+    const { task, error, previousAttempts } = ctx;
+    const meta = parseTaskMeta(taskId, task.metadata);
+    const adjustedDesc = `[Auto-retry] Previous attempt failed: ${error}\nAdjust your approach.\n\n${task.description}`;
+    const result = await submitTask({
+      title: task.title,
+      description: adjustedDesc,
+      priority: task.priority as "critical" | "high" | "medium" | "low",
+      tags: meta.tags,
+      tools: meta.tools,
+      agentType: task.agent_type ?? undefined,
+      ritualId: meta.ritualId,
+      threadId: meta.threadId, // V8.3 seam origin survives the retry (qa W4)
+      ...(isNonInteractiveMeta(meta) && { interactive: false }),
+      // Same DENUE-guard text as executeRitual: a ritual's description
+      // embeds the day's log, not user words (2026-10-03).
+      ...(meta.ritualId && { detectionText: task.title }),
+    });
+    const reactionId = recordReaction(this.db, {
+      trigger: "task_failed",
+      sourceTaskId: taskId,
+      spawnedTaskId: result.taskId,
+      action: "retry_adjusted",
+      attempt: previousAttempts + 1,
+      metadata: { error, rule: rule.name },
+    });
+    updateReactionStatus(this.db, reactionId, "completed");
+    this.emitReactionEvent("reaction.triggered", {
+      reaction_id: reactionId,
+      trigger: "task_failed",
+      source_task_id: taskId,
+      spawned_task_id: result.taskId,
+      action: "retry_adjusted",
+      attempt: previousAttempts + 1,
+      reason: decision.reason,
+    });
   }
 
   /** Persist a runner's progress report as the task's liveness stamp. */

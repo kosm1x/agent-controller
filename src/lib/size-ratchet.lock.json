@@ -1,6 +1,6 @@
 {
-  "functionsOver100": 206,
-  "functionsOver200": 36,
+  "functionsOver100": 201,
+  "functionsOver200": 32,
   "functionsOver500": 4,
   "consoleCalls": 898,
   "envReadsOutsideConfig": 202,

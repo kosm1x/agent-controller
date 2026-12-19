@@ -175,31 +175,11 @@ interface RuleMatch {
   required: number; // total conditions
 }
 
-/**
- * Main entrypoint. Consumers pass in the whole bundle; missing series
- * are tolerated (reasons do not name them; the macro_regime reply does).
- */
-export function classifyRegime(series: MacroSeriesBundle): MacroRegime {
-  const t10 = latestMacroValue(series.treasury10y);
-  const t2 = latestMacroValue(series.treasury2y);
-  const yieldCurve = t10 !== null && t2 !== null ? t10 - t2 : null;
-
-  const fedRate = latestMacroValue(series.fedFunds);
-  const vix = latestMacroValue(series.vixcls);
-  const unemployment = latestMacroValue(series.unemployment);
-  const inflationYoY = yoyChange(series.cpi);
-  const m2GrowthYoY = yoyChange(series.m2);
-  const initialClaims = latestMacroValue(series.icsa);
-
-  const unemploymentTrend = classifyTrend(series.unemployment);
-  const fedTrend = classifyTrend(series.fedFunds);
-  const m2Trend = classifyTrend(series.m2);
-  const yieldCurveTrend =
-    yieldCurve === null ? "flat" : classifyYieldCurve(series);
-
-  const reasons: string[] = [];
-  const staleness: string[] = [];
-
+/** Append to `staleness` every series whose latest point is more than 60 days old. */
+function collectStaleness(
+  series: MacroSeriesBundle,
+  staleness: string[],
+): void {
   // Staleness check
   for (const [name, s] of Object.entries(series) as [
     keyof MacroSeriesBundle,
@@ -210,143 +190,165 @@ export function classifyRegime(series: MacroSeriesBundle): MacroRegime {
       staleness.push(`${name}:${days}d`);
     }
   }
+}
 
-  const rules: RuleMatch[] = [];
-
+/** Push the hard or soft recession_risk match, if any, onto `rules`. */
+function matchRecessionRisk(
+  yieldCurve: number | null,
+  unemploymentTrend: Trend,
+  rules: RuleMatch[],
+): void {
   // Rule 1: recession_risk — yield curve inverted AND unemployment rising
-  {
-    let matched = 0;
-    const required = 2;
-    const why: string[] = [];
-    if (yieldCurve !== null && yieldCurve < 0) {
-      matched++;
-      why.push(`yield curve inverted (${yieldCurve.toFixed(2)})`);
-    }
-    if (unemploymentTrend === "rising") {
-      matched++;
-      why.push("unemployment rising");
-    }
-    if (matched === required) {
-      rules.push({
-        regime: "recession_risk",
-        confidence: 0.85,
-        reasons: why,
-        matched,
-        required,
-      });
-    } else if (matched === 1) {
-      rules.push({
-        regime: "recession_risk",
-        confidence: 0.55,
-        reasons: why,
-        matched,
-        required,
-      });
-    }
+  let matched = 0;
+  const required = 2;
+  const why: string[] = [];
+  if (yieldCurve !== null && yieldCurve < 0) {
+    matched++;
+    why.push(`yield curve inverted (${yieldCurve.toFixed(2)})`);
   }
+  if (unemploymentTrend === "rising") {
+    matched++;
+    why.push("unemployment rising");
+  }
+  if (matched === required) {
+    rules.push({
+      regime: "recession_risk",
+      confidence: 0.85,
+      reasons: why,
+      matched,
+      required,
+    });
+  } else if (matched === 1) {
+    rules.push({
+      regime: "recession_risk",
+      confidence: 0.55,
+      reasons: why,
+      matched,
+      required,
+    });
+  }
+}
 
+/** Push the hard or soft tightening match, if any, onto `rules`. */
+function matchTightening(
+  fedTrend: Trend,
+  m2Trend: Trend,
+  rules: RuleMatch[],
+): void {
   // Rule 2: tightening — fed rate rising AND M2 falling
-  {
-    let matched = 0;
-    const required = 2;
-    const why: string[] = [];
-    if (fedTrend === "rising") {
-      matched++;
-      why.push("fed funds rising");
-    }
-    if (m2Trend === "falling") {
-      matched++;
-      why.push("M2 contracting");
-    }
-    if (matched === required) {
-      rules.push({
-        regime: "tightening",
-        confidence: 0.85,
-        reasons: why,
-        matched,
-        required,
-      });
-    } else if (matched === 1) {
-      rules.push({
-        regime: "tightening",
-        confidence: 0.55,
-        reasons: why,
-        matched,
-        required,
-      });
-    }
+  let matched = 0;
+  const required = 2;
+  const why: string[] = [];
+  if (fedTrend === "rising") {
+    matched++;
+    why.push("fed funds rising");
   }
+  if (m2Trend === "falling") {
+    matched++;
+    why.push("M2 contracting");
+  }
+  if (matched === required) {
+    rules.push({
+      regime: "tightening",
+      confidence: 0.85,
+      reasons: why,
+      matched,
+      required,
+    });
+  } else if (matched === 1) {
+    rules.push({
+      regime: "tightening",
+      confidence: 0.55,
+      reasons: why,
+      matched,
+      required,
+    });
+  }
+}
 
+/** Push the hard (3 of 3) or soft (2 of 3) expansion match, if any, onto `rules`. */
+function matchExpansion(
+  yieldCurve: number | null,
+  unemploymentTrend: Trend,
+  vix: number | null,
+  rules: RuleMatch[],
+): void {
   // Rule 3: expansion — yield curve positive > 0.5 AND unemployment falling AND VIX < 20
-  {
-    let matched = 0;
-    const required = 3;
-    const why: string[] = [];
-    if (yieldCurve !== null && yieldCurve > 0.5) {
-      matched++;
-      why.push(`yield curve positive (+${yieldCurve.toFixed(2)})`);
-    }
-    if (unemploymentTrend === "falling") {
-      matched++;
-      why.push("unemployment falling");
-    }
-    if (vix !== null && vix < 20) {
-      matched++;
-      why.push(`VIX low (${vix.toFixed(1)})`);
-    }
-    if (matched === required) {
-      rules.push({
-        regime: "expansion",
-        confidence: 0.85,
-        reasons: why,
-        matched,
-        required,
-      });
-    } else if (matched === required - 1) {
-      rules.push({
-        regime: "expansion",
-        confidence: 0.55,
-        reasons: why,
-        matched,
-        required,
-      });
-    }
+  let matched = 0;
+  const required = 3;
+  const why: string[] = [];
+  if (yieldCurve !== null && yieldCurve > 0.5) {
+    matched++;
+    why.push(`yield curve positive (+${yieldCurve.toFixed(2)})`);
   }
+  if (unemploymentTrend === "falling") {
+    matched++;
+    why.push("unemployment falling");
+  }
+  if (vix !== null && vix < 20) {
+    matched++;
+    why.push(`VIX low (${vix.toFixed(1)})`);
+  }
+  if (matched === required) {
+    rules.push({
+      regime: "expansion",
+      confidence: 0.85,
+      reasons: why,
+      matched,
+      required,
+    });
+  } else if (matched === required - 1) {
+    rules.push({
+      regime: "expansion",
+      confidence: 0.55,
+      reasons: why,
+      matched,
+      required,
+    });
+  }
+}
 
+/** Push the hard or soft recovery match, if any, onto `rules`. */
+function matchRecovery(
+  yieldCurveTrend: Trend,
+  unemploymentTrend: Trend,
+  rules: RuleMatch[],
+): void {
   // Rule 4: recovery — yield curve normalizing AND unemployment normalizing.
   // Requires explicit normalizing sign-change on both sides. A bare "flat"
   // series doesn't count — it fires spuriously when the data is missing.
-  {
-    let matched = 0;
-    const required = 2;
-    const why: string[] = [];
-    if (yieldCurveTrend === "normalizing") {
-      matched++;
-      why.push("yield curve normalizing");
-    }
-    if (unemploymentTrend === "normalizing") {
-      matched++;
-      why.push("unemployment normalizing");
-    }
-    if (matched === required) {
-      rules.push({
-        regime: "recovery",
-        confidence: 0.85,
-        reasons: why,
-        matched,
-        required,
-      });
-    } else if (matched === 1) {
-      rules.push({
-        regime: "recovery",
-        confidence: 0.55,
-        reasons: why,
-        matched,
-        required,
-      });
-    }
+  let matched = 0;
+  const required = 2;
+  const why: string[] = [];
+  if (yieldCurveTrend === "normalizing") {
+    matched++;
+    why.push("yield curve normalizing");
   }
+  if (unemploymentTrend === "normalizing") {
+    matched++;
+    why.push("unemployment normalizing");
+  }
+  if (matched === required) {
+    rules.push({
+      regime: "recovery",
+      confidence: 0.85,
+      reasons: why,
+      matched,
+      required,
+    });
+  } else if (matched === 1) {
+    rules.push({
+      regime: "recovery",
+      confidence: 0.55,
+      reasons: why,
+      matched,
+      required,
+    });
+  }
+}
 
+/** Pick the winning rule: the most severe hard match, else the best soft match, else mixed. */
+function resolveRuleConflict(rules: RuleMatch[]): RuleMatch {
   // Conflict resolution. Audit W3: when multiple hard rules fire, order by
   // downside-asymmetry severity (recession_risk > tightening > expansion >
   // recovery) — classic pattern like "fed hiking into a yield-curve inversion"
@@ -390,6 +392,47 @@ export function classifyRegime(series: MacroSeriesBundle): MacroRegime {
       };
     }
   }
+  return chosen;
+}
+
+/**
+ * Main entrypoint. Consumers pass in the whole bundle; missing series
+ * are tolerated (reasons do not name them; the macro_regime reply does).
+ */
+export function classifyRegime(series: MacroSeriesBundle): MacroRegime {
+  const t10 = latestMacroValue(series.treasury10y);
+  const t2 = latestMacroValue(series.treasury2y);
+  const yieldCurve = t10 !== null && t2 !== null ? t10 - t2 : null;
+
+  const fedRate = latestMacroValue(series.fedFunds);
+  const vix = latestMacroValue(series.vixcls);
+  const unemployment = latestMacroValue(series.unemployment);
+  const inflationYoY = yoyChange(series.cpi);
+  const m2GrowthYoY = yoyChange(series.m2);
+  const initialClaims = latestMacroValue(series.icsa);
+
+  const unemploymentTrend = classifyTrend(series.unemployment);
+  const fedTrend = classifyTrend(series.fedFunds);
+  const m2Trend = classifyTrend(series.m2);
+  const yieldCurveTrend =
+    yieldCurve === null ? "flat" : classifyYieldCurve(series);
+
+  const reasons: string[] = [];
+  const staleness: string[] = [];
+
+  collectStaleness(series, staleness);
+
+  const rules: RuleMatch[] = [];
+
+  matchRecessionRisk(yieldCurve, unemploymentTrend, rules);
+
+  matchTightening(fedTrend, m2Trend, rules);
+
+  matchExpansion(yieldCurve, unemploymentTrend, vix, rules);
+
+  matchRecovery(yieldCurveTrend, unemploymentTrend, rules);
+
+  const chosen = resolveRuleConflict(rules);
 
   reasons.push(...chosen.reasons);
   if (staleness.length > 0) {

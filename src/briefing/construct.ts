@@ -26,18 +26,22 @@
 import { createHash, randomUUID } from "node:crypto";
 import { getDatabase } from "../db/index.js";
 import { toIsoUtc } from "../lib/timezone.js";
-import { getCohort } from "../cohort/self-defining.js";
+import { getCohort, type CohortMember } from "../cohort/self-defining.js";
 import { buildReflectionScope } from "../reflection/scope.js";
 import type { ReflectionCursorName } from "../reflection/cursors.js";
 import type { ReflectionTrigger } from "../reflection/scope.js";
-import { runDetection } from "../detection/index.js";
+import { runDetection, type DetectionSignal } from "../detection/index.js";
 import { retrieveForBriefing } from "../events/retrieval.js";
 import { infer } from "../inference/adapter.js";
 import { SONNET_MODEL_ID } from "../inference/claude-sdk.js";
 import { recordReflectionCost } from "../budget/service.js";
 import { submitReport } from "../audit/submit-report.js";
 import type { DataSourceCitation } from "../audit/report-schema.js";
-import { renderJudgmentPrompt } from "./judgment-prompt.js";
+import {
+  renderJudgmentPrompt,
+  type GeneralEventContext,
+  type ObjectiveContext,
+} from "./judgment-prompt.js";
 import {
   BriefingSchema,
   validateBriefingInvariants,
@@ -90,6 +94,56 @@ function parseJudgmentJson(raw: string | null): unknown {
   const end = text.lastIndexOf("}");
   if (start < 0 || end <= start) throw new Error("no JSON object in response");
   return JSON.parse(text.slice(start, end + 1));
+}
+
+/** One evidence citation per data source, parallel to the prompt's labels. */
+function citeEvidenceSources(
+  wallEnd: string,
+  signals: DetectionSignal[],
+  objectives: ObjectiveContext[],
+  generalEvents: GeneralEventContext[],
+  cohort: CohortMember[],
+) {
+  // Evidence sources: one citation per data source, indices aligned with the
+  // numbered EVIDENCE SOURCES list the prompt shows the LLM.
+  const queriedAt = wallEnd;
+  const verifiedAgainst: DataSourceCitation[] = [
+    {
+      type: "sqlite",
+      table: "jarvis_files",
+      query_sha: querySha("detection:day-logs"),
+      row_count: signals.length,
+      queried_at: queriedAt,
+    },
+    {
+      type: "sqlite",
+      table: "projects",
+      query_sha: querySha("active-projects"),
+      row_count: objectives.length,
+      queried_at: queriedAt,
+    },
+    {
+      type: "sqlite",
+      table: "general_events",
+      query_sha: querySha("retrieveForBriefing"),
+      row_count: generalEvents.length,
+      queried_at: queriedAt,
+    },
+    {
+      type: "sqlite",
+      table: "self_defining_cohort",
+      query_sha: querySha("cohort"),
+      row_count: cohort.length,
+      queried_at: queriedAt,
+    },
+  ];
+  const evidenceSources = [
+    "day-log — stalled-project detection",
+    "active projects",
+    "general_events — bounded-diff retrieval",
+    "self-defining cohort",
+  ];
+  return { verifiedAgainst, evidenceSources };
 }
 
 /**
@@ -150,45 +204,13 @@ async function assembleBriefingInputs(
     text: s.episodic.snippet ?? s.episodic.title ?? "(no content)",
   }));
 
-  // Evidence sources: one citation per data source, indices aligned with the
-  // numbered EVIDENCE SOURCES list the prompt shows the LLM.
-  const queriedAt = wallEnd;
-  const verifiedAgainst: DataSourceCitation[] = [
-    {
-      type: "sqlite",
-      table: "jarvis_files",
-      query_sha: querySha("detection:day-logs"),
-      row_count: signals.length,
-      queried_at: queriedAt,
-    },
-    {
-      type: "sqlite",
-      table: "projects",
-      query_sha: querySha("active-projects"),
-      row_count: objectives.length,
-      queried_at: queriedAt,
-    },
-    {
-      type: "sqlite",
-      table: "general_events",
-      query_sha: querySha("retrieveForBriefing"),
-      row_count: generalEvents.length,
-      queried_at: queriedAt,
-    },
-    {
-      type: "sqlite",
-      table: "self_defining_cohort",
-      query_sha: querySha("cohort"),
-      row_count: cohort.length,
-      queried_at: queriedAt,
-    },
-  ];
-  const evidenceSources = [
-    "day-log — stalled-project detection",
-    "active projects",
-    "general_events — bounded-diff retrieval",
-    "self-defining cohort",
-  ];
+  const { verifiedAgainst, evidenceSources } = citeEvidenceSources(
+    wallEnd,
+    signals,
+    objectives,
+    generalEvents,
+    cohort,
+  );
 
   return {
     scope,
@@ -204,46 +226,22 @@ async function assembleBriefingInputs(
   };
 }
 
-/**
- * Construct one briefing end-to-end. Returns the persisted Briefing, or a
- * typed failure naming the stage that failed (assembly, inference, the LLM
- * produced bad JSON, the schema rejected it, an invariant broke, or S2).
- */
-export async function constructBriefing(
-  options: ConstructBriefingOptions = {},
-): Promise<ConstructBriefingResult> {
-  const surface = options.surface ?? "morning";
-  const cursorName = options.cursorName ?? "morning_brief";
-  const trigger = options.trigger ?? "cron-morning";
-  const startedAt = new Date();
+/** The assembled inputs one briefing is built from. */
+type BriefingInputs = Awaited<ReturnType<typeof assembleBriefingInputs>>;
 
-  // --- 1+2. Bounded-diff scope + input assembly ----------------------------
-  let inputs: Awaited<ReturnType<typeof assembleBriefingInputs>>;
-  try {
-    inputs = await assembleBriefingInputs(cursorName, trigger, startedAt);
-  } catch (err) {
-    return {
-      ok: false,
-      stage: "assembly",
-      detail: errMsg(err),
-    };
-  }
+/** Render the §10 judgment prompt, reading recently discarded subjects. */
+function renderBriefingPrompt(
+  surface: Briefing["surface"],
+  inputs: BriefingInputs,
+) {
   const {
-    scope,
-    wallStart,
-    wallEnd,
     objectives,
     cohort,
-    signals,
     generalEvents,
     episodicSamples,
-    verifiedAgainst,
+    signals,
     evidenceSources,
   } = inputs;
-
-  // --- 3. Render + infer the judgments -------------------------------------
-  // Ruling 3c (audit round 4 S2): the day-log detection signals, events and
-  // episodic snippets are scrubbed as one rendered string.
   const rendered = renderJudgmentPrompt({
     surface,
     activeObjectives: objectives,
@@ -256,32 +254,32 @@ export async function constructBriefing(
     recentlyDiscarded: getRecentlyDiscardedSubjects(),
     evidenceSources,
   });
+  return rendered;
+}
 
+/** Send the scrubbed judgment prompt to the model with the briefing settings. */
+async function inferJudgments(rendered: string) {
   let response;
-  try {
-    const prompt = scrubSecrets(rendered);
-    response = await infer({
-      messages: [
-        { role: "system", content: SYSTEM_PROMPT },
-        { role: "user", content: prompt },
-      ],
-      temperature: 0.3,
-      max_tokens: 4000,
-      effort: "high",
-      // Metered below via recordReflectionCost — seam opt-out. (3.3)
-      costLedger: false,
-    });
-  } catch (err) {
-    // The adapter fails over across providers but ultimately throws — map it
-    // to a typed failure so a Phase-7 cron trigger gets a result, not a
-    // rejection (audit C1).
-    return {
-      ok: false,
-      stage: "inference",
-      detail: errMsg(err),
-    };
-  }
+  const prompt = scrubSecrets(rendered);
+  response = await infer({
+    messages: [
+      { role: "system", content: SYSTEM_PROMPT },
+      { role: "user", content: prompt },
+    ],
+    temperature: 0.3,
+    max_tokens: 4000,
+    effort: "high",
+    // Metered below via recordReflectionCost — seam opt-out. (3.3)
+    costLedger: false,
+  });
+  return response;
+}
 
+/** Record the briefing's inference cost under its surface (best-effort). */
+function recordBriefingCost(
+  surface: Briefing["surface"],
+  response: Awaited<ReturnType<typeof infer>>,
+) {
   // §13 instrumentation: tag this briefing's inference cost as
   // `reflection:<surface>` so the activation gate (cache-read ratio) is
   // measurable. Best-effort — never blocks briefing construction.
@@ -295,20 +293,10 @@ export async function constructBriefing(
     cacheReadTokens: response.usage.cache_read_tokens,
     cacheCreationTokens: response.usage.cache_creation_tokens,
   });
+}
 
-  let judgmentPayload: { judgments?: unknown };
-  try {
-    judgmentPayload = parseJudgmentJson(
-      response.content,
-    ) as typeof judgmentPayload;
-  } catch (err) {
-    return {
-      ok: false,
-      stage: "parse",
-      detail: errMsg(err),
-    };
-  }
-
+/** Give each judgment a fresh UUID and derive the highest-leverage pick. */
+function assignJudgmentIdentity(judgmentPayload: { judgments?: unknown }) {
   // The LLM no longer emits `signal_id` / `highest_leverage_pick`: it cannot
   // reliably generate UUIDs, and a DetectionSignal carries no id to cite, so
   // an LLM-invented signal_id failed `z.uuid()` for every judgment (the
@@ -325,18 +313,26 @@ export async function constructBriefing(
   const highestLeveragePick = judgments.find(
     (j) => j.posture === "highest_leverage",
   )?.signal_id as string | undefined;
+  return { judgments, highestLeveragePick };
+}
 
-  // --- 4. Validate the briefing BEFORE the S2 pass -------------------------
-  // Order matters (audit C2/C3): schema + invariants run first, so a
-  // malformed judgment or an out-of-range evidence_index surfaces as
-  // 'schema'/'invariants' — not masked as an 's2' failure — and the S2 draft
-  // below is built from validated judgments. critic_verdict/concerns are
-  // placeholders here; the real values come from the S2 report.
-  // The `Math.max(1, …)` floor is load-bearing: BriefingSchema.sample_n is
-  // `nonnegative` but the S2 ReportDraftSchema.sample_n is `positive`, so a
-  // zero would pass schema then fail S2 with a misleading stage label.
-  const sampleN = Math.max(1, signals.length + generalEvents.length);
-  const reportId = randomUUID();
+/** Build the unvalidated briefing candidate with placeholder S2 fields. */
+function buildBriefingCandidate(
+  inputs: BriefingInputs,
+  surface: Briefing["surface"],
+  judgments: Record<string, unknown>[],
+  highestLeveragePick: string | undefined,
+  sampleN: number,
+) {
+  const {
+    scope,
+    wallStart,
+    wallEnd,
+    objectives,
+    cohort,
+    generalEvents,
+    verifiedAgainst,
+  } = inputs;
   const candidate = {
     briefing_id: randomUUID(),
     surface,
@@ -357,27 +353,25 @@ export async function constructBriefing(
     concerns: [],
     critic_verdict: "skipped_allowlist",
   };
+  return candidate;
+}
 
-  const parsed = BriefingSchema.safeParse(candidate);
-  if (!parsed.success) {
-    return {
-      ok: false,
-      stage: "schema",
-      detail: parsed.error.issues
-        .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
-        .join("; "),
-    };
-  }
-  const invariantIssues = validateBriefingInvariants(parsed.data);
-  if (invariantIssues.length > 0) {
-    return {
-      ok: false,
-      stage: "invariants",
-      detail: invariantIssues.join("; "),
-    };
-  }
-
-  // --- 5. S2 critic pass (spec §11) — claims built from VALIDATED judgments -
+/** Run the S2 critic over the validated judgments, with producer concerns. */
+async function runS2Critic(
+  inputs: BriefingInputs,
+  reportId: string,
+  startedAt: Date,
+  sampleN: number,
+  parsed: { data: Briefing },
+) {
+  const {
+    wallStart,
+    wallEnd,
+    objectives,
+    signals,
+    generalEvents,
+    verifiedAgainst,
+  } = inputs;
   // Producer-side concerns flag thin evidence up front (audit W4) — the
   // critic sees them and may add its own.
   const producerConcerns: { type: string; detail: string }[] = [];
@@ -412,6 +406,44 @@ export async function constructBriefing(
     })),
     concerns: producerConcerns,
   });
+  return s2Result;
+}
+
+/** Validate the candidate, run the S2 pass, then attach its verdict and persist. */
+async function finishBriefing(
+  inputs: BriefingInputs,
+  candidate: ReturnType<typeof buildBriefingCandidate>,
+  reportId: string,
+  startedAt: Date,
+  sampleN: number,
+): Promise<ConstructBriefingResult> {
+  const parsed = BriefingSchema.safeParse(candidate);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      stage: "schema",
+      detail: parsed.error.issues
+        .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
+        .join("; "),
+    };
+  }
+  const invariantIssues = validateBriefingInvariants(parsed.data);
+  if (invariantIssues.length > 0) {
+    return {
+      ok: false,
+      stage: "invariants",
+      detail: invariantIssues.join("; "),
+    };
+  }
+
+  // --- 5. S2 critic pass (spec §11) — claims built from VALIDATED judgments -
+  const s2Result = await runS2Critic(
+    inputs,
+    reportId,
+    startedAt,
+    sampleN,
+    parsed,
+  );
   if (!s2Result.ok) {
     return {
       ok: false,
@@ -428,4 +460,89 @@ export async function constructBriefing(
   };
   insertProposedBriefing(briefing, { s2ReportId: reportId });
   return { ok: true, briefing };
+}
+
+/**
+ * Construct one briefing end-to-end. Returns the persisted Briefing, or a
+ * typed failure naming the stage that failed (assembly, inference, the LLM
+ * produced bad JSON, the schema rejected it, an invariant broke, or S2).
+ */
+export async function constructBriefing(
+  options: ConstructBriefingOptions = {},
+): Promise<ConstructBriefingResult> {
+  const surface = options.surface ?? "morning";
+  const cursorName = options.cursorName ?? "morning_brief";
+  const trigger = options.trigger ?? "cron-morning";
+  const startedAt = new Date();
+
+  // --- 1+2. Bounded-diff scope + input assembly ----------------------------
+  let inputs: Awaited<ReturnType<typeof assembleBriefingInputs>>;
+  try {
+    inputs = await assembleBriefingInputs(cursorName, trigger, startedAt);
+  } catch (err) {
+    return {
+      ok: false,
+      stage: "assembly",
+      detail: errMsg(err),
+    };
+  }
+  const { signals, generalEvents } = inputs;
+
+  // --- 3. Render + infer the judgments -------------------------------------
+  // Ruling 3c (audit round 4 S2): the day-log detection signals, events and
+  // episodic snippets are scrubbed as one rendered string.
+  const rendered = renderBriefingPrompt(surface, inputs);
+
+  let response;
+  try {
+    response = await inferJudgments(rendered);
+  } catch (err) {
+    // The adapter fails over across providers but ultimately throws — map it
+    // to a typed failure so a Phase-7 cron trigger gets a result, not a
+    // rejection (audit C1).
+    return {
+      ok: false,
+      stage: "inference",
+      detail: errMsg(err),
+    };
+  }
+
+  recordBriefingCost(surface, response);
+
+  let judgmentPayload: { judgments?: unknown };
+  try {
+    judgmentPayload = parseJudgmentJson(
+      response.content,
+    ) as typeof judgmentPayload;
+  } catch (err) {
+    return {
+      ok: false,
+      stage: "parse",
+      detail: errMsg(err),
+    };
+  }
+
+  const { judgments, highestLeveragePick } =
+    assignJudgmentIdentity(judgmentPayload);
+
+  // --- 4. Validate the briefing BEFORE the S2 pass -------------------------
+  // Order matters (audit C2/C3): schema + invariants run first, so a
+  // malformed judgment or an out-of-range evidence_index surfaces as
+  // 'schema'/'invariants' — not masked as an 's2' failure — and the S2 draft
+  // below is built from validated judgments. critic_verdict/concerns are
+  // placeholders here; the real values come from the S2 report.
+  // The `Math.max(1, …)` floor is load-bearing: BriefingSchema.sample_n is
+  // `nonnegative` but the S2 ReportDraftSchema.sample_n is `positive`, so a
+  // zero would pass schema then fail S2 with a misleading stage label.
+  const sampleN = Math.max(1, signals.length + generalEvents.length);
+  const reportId = randomUUID();
+  const candidate = buildBriefingCandidate(
+    inputs,
+    surface,
+    judgments,
+    highestLeveragePick,
+    sampleN,
+  );
+
+  return finishBriefing(inputs, candidate, reportId, startedAt, sampleN);
 }

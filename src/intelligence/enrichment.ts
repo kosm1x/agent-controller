@@ -28,50 +28,14 @@ export interface EnrichmentResult {
   confidence: "high" | "medium" | "low";
 }
 
-/**
- * Enrich the task context with adaptive intelligence.
- * Returns a context block to inject into the prompt, tool usage hints,
- * matched skill IDs for tracking, and a confidence level.
- * Never throws — returns empty result on any failure.
- */
-export async function enrichContext(
+/** Starts the user-context recall for the channel; appends its section when rows come back. */
+function pushUserContextRecall(
+  recallPromises: Promise<void>[],
+  memory: ReturnType<typeof getMemoryService>,
   messageText: string,
   channel: string,
-): Promise<EnrichmentResult> {
-  const sections: string[] = [];
-  const toolHints: string[] = [];
-  const matchedSkillIds: string[] = [];
-  let confidence: "high" | "medium" | "low" = "low";
-
-  // Recall context + tool hints IN PARALLEL (saves 100-300ms)
-  const memory = getMemoryService();
-  const recallPromises: Promise<void>[] = [];
-
-  // Agent-memory 5-layer plan P1, SHADOW: precedent lookup over past task
-  // records is computed + logged to recall_audit (bank `precedents`) and NOT
-  // injected. Scheduled via setImmediate inside — nothing here awaits it, so
-  // the turn's latency is unchanged. `MEMORY_PRECEDENTS_MODE=off` disables.
-  if (precedentsMode() !== "off") shadowLogPrecedents(messageText);
-
-  // Skill matching works on SQLite — no Hindsight required. Joined to the
-  // parallel batch below: its embed round-trip was previously awaited to
-  // completion before any recall started, serializing two network calls.
-  // The block is captured separately (not pushed inline) so it keeps its
-  // first-section priority under the MAX_ENRICHMENT_CHARS truncation
-  // regardless of which parallel promise settles first.
-  let skillBlock: string | null = null;
-  recallPromises.push(
-    getMatchingSkills(messageText)
-      .then((skillResult) => {
-        if (skillResult.block) {
-          skillBlock = skillResult.block;
-          matchedSkillIds.push(...skillResult.skillIds);
-          confidence = skillResult.confidence;
-        }
-      })
-      .catch(() => {}),
-  );
-
+  sections: string[],
+): void {
   // User context recall (async)
   recallPromises.push(
     memory
@@ -93,7 +57,15 @@ export async function enrichContext(
       })
       .catch(() => {}),
   );
+}
 
+/** Starts the operational-learnings recall; appends its section when rows come back. */
+function pushOperationalRecall(
+  recallPromises: Promise<void>[],
+  memory: ReturnType<typeof getMemoryService>,
+  messageText: string,
+  sections: string[],
+): void {
   // Operational learnings recall (async). Used to be gated on the Hindsight
   // backend, which has been demoted since 2026-05-15 — the branch never ran
   // on a chat turn (design audit D8). SQLite serves mc-operational fine.
@@ -116,7 +88,39 @@ export async function enrichContext(
         })
         .catch(() => {}),
   );
+}
 
+/** Keeps the relevant pgvector hits, best first, and appends their section. */
+function appendPgvectorSection(
+  allResults: { combined_score: number; title: string; content: string; stale: boolean }[],
+  sections: string[],
+): void {
+  // Minimal sufficiency: filter low-relevance results, sort, take top 5
+  const PG_MIN_RELEVANCE = 0.15;
+  allResults.sort((a, b) => b.combined_score - a.combined_score);
+  const topResults = allResults
+    .filter((r) => r.combined_score >= PG_MIN_RELEVANCE)
+    .slice(0, 5);
+
+  if (topResults.length > 0) {
+    const lines: string[] = [];
+    for (const r of topResults) {
+      let line = `- [${r.combined_score.toFixed(2)}] **${r.title}**: ${r.content.slice(0, 200)}`;
+      if (r.stale) line += " ⚠ STALE";
+      lines.push(line);
+    }
+    sections.push(
+      `## Contexto semántico (pgvector)\n${lines.join("\n")}`,
+    );
+  }
+}
+
+/** Starts the pgvector search raced against its timeout; appends its section when it wins in time. */
+function pushPgvectorRecall(
+  recallPromises: Promise<void>[],
+  messageText: string,
+  sections: string[],
+): void {
   // v6.2 M0.5: pgvector semantic search on the raw message, IN PARALLEL with
   // the Hindsight recalls. The v6.4 G1.5 LLM query expansion is gone: the leg
   // awaited it (~3.5 s p50 via the SDK) inside a 4 s race, so every enriched
@@ -173,24 +177,7 @@ export async function enrichContext(
             `[enrichment] pgvector: ${results.length} hits in ${Date.now() - pgStart} ms`,
           );
 
-          // Minimal sufficiency: filter low-relevance results, sort, take top 5
-          const PG_MIN_RELEVANCE = 0.15;
-          allResults.sort((a, b) => b.combined_score - a.combined_score);
-          const topResults = allResults
-            .filter((r) => r.combined_score >= PG_MIN_RELEVANCE)
-            .slice(0, 5);
-
-          if (topResults.length > 0) {
-            const lines: string[] = [];
-            for (const r of topResults) {
-              let line = `- [${r.combined_score.toFixed(2)}] **${r.title}**: ${r.content.slice(0, 200)}`;
-              if (r.stale) line += " ⚠ STALE";
-              lines.push(line);
-            }
-            sections.push(
-              `## Contexto semántico (pgvector)\n${lines.join("\n")}`,
-            );
-          }
+          appendPgvectorSection(allResults, sections);
         } catch {
           // Non-fatal — pgvector search is best-effort
         } finally {
@@ -213,6 +200,57 @@ export async function enrichContext(
       }),
     ]),
   );
+}
+
+/**
+ * Enrich the task context with adaptive intelligence.
+ * Returns a context block to inject into the prompt, tool usage hints,
+ * matched skill IDs for tracking, and a confidence level.
+ * Never throws — returns empty result on any failure.
+ */
+export async function enrichContext(
+  messageText: string,
+  channel: string,
+): Promise<EnrichmentResult> {
+  const sections: string[] = [];
+  const toolHints: string[] = [];
+  const matchedSkillIds: string[] = [];
+  let confidence: "high" | "medium" | "low" = "low";
+
+  // Recall context + tool hints IN PARALLEL (saves 100-300ms)
+  const memory = getMemoryService();
+  const recallPromises: Promise<void>[] = [];
+
+  // Agent-memory 5-layer plan P1, SHADOW: precedent lookup over past task
+  // records is computed + logged to recall_audit (bank `precedents`) and NOT
+  // injected. Scheduled via setImmediate inside — nothing here awaits it, so
+  // the turn's latency is unchanged. `MEMORY_PRECEDENTS_MODE=off` disables.
+  if (precedentsMode() !== "off") shadowLogPrecedents(messageText);
+
+  // Skill matching works on SQLite — no Hindsight required. Joined to the
+  // parallel batch below: its embed round-trip was previously awaited to
+  // completion before any recall started, serializing two network calls.
+  // The block is captured separately (not pushed inline) so it keeps its
+  // first-section priority under the MAX_ENRICHMENT_CHARS truncation
+  // regardless of which parallel promise settles first.
+  let skillBlock: string | null = null;
+  recallPromises.push(
+    getMatchingSkills(messageText)
+      .then((skillResult) => {
+        if (skillResult.block) {
+          skillBlock = skillResult.block;
+          matchedSkillIds.push(...skillResult.skillIds);
+          confidence = skillResult.confidence;
+        }
+      })
+      .catch(() => {}),
+  );
+
+  pushUserContextRecall(recallPromises, memory, messageText, channel, sections);
+
+  pushOperationalRecall(recallPromises, memory, messageText, sections);
+
+  pushPgvectorRecall(recallPromises, messageText, sections);
 
   // Wait for ALL recalls (Hindsight + pgvector) to complete in parallel
   await Promise.all(recallPromises);
@@ -223,6 +261,28 @@ export async function enrichContext(
     sections.unshift(skillBlock);
   }
 
+  await flagDriftedPaths(sections);
+
+  appendToolHints(sections, toolHints);
+
+  // Tool-first guard: inject mandatory tool reminder for data queries
+  const toolFirstReminder = getToolFirstReminder(messageText);
+  if (toolFirstReminder) {
+    sections.unshift(toolFirstReminder);
+  }
+
+  const { contextBlock } = capContextBlock(sections);
+
+  return {
+    contextBlock,
+    toolHints,
+    matchedSkillIds,
+    confidence,
+  };
+}
+
+/** Appends a stale-path note to each section that names a path missing on disk. */
+async function flagDriftedPaths(sections: string[]): Promise<void> {
   // Memory drift verification (OpenClaude pattern): recalled memories that
   // name specific file paths may be stale. Verify referenced paths exist
   // and flag stale entries so the LLM doesn't act on outdated claims.
@@ -246,7 +306,10 @@ export async function enrichContext(
   } catch {
     // Non-fatal
   }
+}
 
+/** Appends the tool-effectiveness section and collects the most-used tools. */
+function appendToolHints(sections: string[], toolHints: string[]): void {
   // Tool effectiveness from SQLite outcomes (sync, single query for both)
   try {
     const { hints, topTools: top } = getToolHintsAndTopTools();
@@ -259,13 +322,10 @@ export async function enrichContext(
   } catch {
     // Non-fatal
   }
+}
 
-  // Tool-first guard: inject mandatory tool reminder for data queries
-  const toolFirstReminder = getToolFirstReminder(messageText);
-  if (toolFirstReminder) {
-    sections.unshift(toolFirstReminder);
-  }
-
+/** Joins the sections into the context block, cut to the enrichment cap. */
+function capContextBlock(sections: string[]): { contextBlock: string } {
   // Cap total enrichment to prevent prompt bloat — each recalled memory can be
   // 1-2K chars, and with 10 recalls + skills + tool hints, this can hit 10K+.
   // The DashScope ceiling is ~30K tokens total; we need headroom for the actual
@@ -280,13 +340,7 @@ export async function enrichContext(
       closeOpenFence(contextBlock.slice(0, MAX_ENRICHMENT_CHARS)) +
       "\n...(contexto adicional omitido para conservar espacio)";
   }
-
-  return {
-    contextBlock,
-    toolHints,
-    matchedSkillIds,
-    confidence,
-  };
+  return { contextBlock };
 }
 
 // ---------------------------------------------------------------------------
