@@ -89,6 +89,7 @@ export const IMMUTABLE_FILES: string[] = [
   "scripts/lib/code-paths.sh", // dirty-tree path list sourced by the deploy
   // Files run or read by the deploy, mc-ctl, the scheduler or the test gate: editing one changes what those run.
   "scripts/lib/operator-gate.sh", // operator-only gate sourced by deploy.sh and mc-ctl
+  "scripts/lib/lint-gate-result.ts", // reads the linter's result and decides the CI lint job
   "scripts/build-info.sh", // build provenance record
   "scripts/build-mc-image.sh", // sandbox image rebuild
   "scripts/validate-migration-runner.ts", // migration preflight
@@ -138,6 +139,7 @@ export const IMMUTABLE_PREFIXES: string[] = [
   "src/tools/builtin/pm-shim/",
   ".github/", // CI workflows (the merge gate)
   "scripts/git-hooks/", // pre-commit gate
+  "lint/", // CI lint job: linter settings, packages and lockfile
 ];
 
 /**

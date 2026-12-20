@@ -49,6 +49,7 @@
     "scripts/lib/deploy-checks.sh",
     "scripts/lib/code-paths.sh",
     "scripts/lib/operator-gate.sh",
+    "scripts/lib/lint-gate-result.ts",
     "scripts/build-info.sh",
     "scripts/build-mc-image.sh",
     "scripts/validate-migration-runner.ts",
@@ -87,6 +88,7 @@
     "src/api/",
     "src/tools/builtin/pm-shim/",
     ".github/",
-    "scripts/git-hooks/"
+    "scripts/git-hooks/",
+    "lint/"
   ]
 }

@@ -77,6 +77,7 @@ describe("isImmutableCorePath", () => {
       "scripts/lib/deploy-checks.sh",
       "scripts/lib/code-paths.sh",
       "scripts/lib/operator-gate.sh",
+      "scripts/lib/lint-gate-result.ts",
       "scripts/build-info.sh",
       "scripts/build-mc-image.sh",
       "scripts/validate-migration-runner.ts",
@@ -156,6 +157,11 @@ describe("isImmutableCorePath", () => {
       ["src/tools/builtin/pm-shim/", "src/tools/builtin/pm-shim/pm-shim.sh"],
       [".github/", ".github/workflows/ci.yml"],
       ["scripts/git-hooks/", "scripts/git-hooks/pre-commit"],
+      ["lint/", "lint/eslint.config.mjs"],
+      ["lint/", "lint/package.json"],
+      ["lint/", "lint/package-lock.json"],
+      ["lint/", "lint/.npmrc"],
+      ["lint/", "lint/zz-other.mjs"], // a file the folder does not hold yet
     ];
     for (const root of [MC, WT, CT]) {
       for (const [prefix, file] of prefixes) {
@@ -178,6 +184,11 @@ describe("isImmutableCorePath", () => {
         expect(isImmutableCorePath(`${root}src/tools/registry.test.ts`).immutable).toBe(false);
         expect(isImmutableCorePath(`${root}src/mcp/bridge.ts`).immutable).toBe(false);
         expect(isImmutableCorePath(`${root}package-lock.json.bak`).immutable).toBe(false);
+      });
+
+      it(`${root}lint-notes/x.ts and ${root}src/lint/x.ts are not immutable`, () => {
+        expect(isImmutableCorePath(`${root}lint-notes/x.ts`).immutable).toBe(false);
+        expect(isImmutableCorePath(`${root}src/lint/x.ts`).immutable).toBe(false);
       });
     }
 
