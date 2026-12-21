@@ -21,7 +21,6 @@ export const evolutionGetDataTool: Tool = {
   destructiveHint: false,
   idempotentHint: true,
   openWorldHint: true,
-  deferred: true,
   definition: {
     type: "function",
     function: {
@@ -87,7 +86,6 @@ export const evolutionDeactivateSkillTool: Tool = {
   destructiveHint: true,
   idempotentHint: false,
   openWorldHint: true,
-  deferred: true,
   definition: {
     type: "function",
     function: {

@@ -64,6 +64,7 @@ vi.mock("../tools/registry.js", () => ({
   toolRegistry: {
     get: () => undefined,
     execute: async () => "",
+    list: () => [] as string[],
   },
 }));
 
@@ -4836,6 +4837,144 @@ describe("queryClaudeSdk task-trace emission (V8.5 Phase 6)", () => {
       } finally {
         closeDatabase();
       }
+    });
+  });
+
+  // 2026-12-21: a ToolSearch row says which REGISTERED tools its query named
+  // (whole words, registry order, at most 5) and how many of them are loaded;
+  // the query text itself never enters attrs.
+  describe("tool.called lookup attrs", () => {
+    const REGISTERED: Array<[string, boolean]> = [
+      ["zz_loaded_a", false],
+      ["zz_deferred_b", true],
+      ["zz_loaded_c", false],
+      ["zz_loaded_d", false],
+      ["zz_loaded_e", false],
+      ["zz_deferred_f", true],
+    ];
+    const spies: Array<{ mockRestore: () => void }> = [];
+    beforeEach(async () => {
+      const { toolRegistry } = await import("../tools/registry.js");
+      const deferredOf = new Map(REGISTERED);
+      spies.push(
+        vi
+          .spyOn(toolRegistry, "list")
+          .mockImplementation(() => REGISTERED.map(([n]) => n)),
+        vi.spyOn(toolRegistry, "get").mockImplementation((n: string) =>
+          deferredOf.has(n)
+            ? ({ name: n, deferred: deferredOf.get(n) || undefined } as never)
+            : undefined,
+        ),
+      );
+    });
+    afterEach(() => {
+      for (const s of spies.splice(0)) s.mockRestore();
+    });
+    const lookup = async (input: unknown) => {
+      const [ev] = await toolCalledEvents([{ name: "ToolSearch", input }]);
+      expect(ev.tool).toBe("ToolSearch");
+      return ev.attrs as Record<string, unknown>;
+    };
+
+    it("(a) names one loaded and one deferred tool → named both, named_loaded 1, query_len", async () => {
+      const query = "select:zz_deferred_b,zz_loaded_a zzquerycanary";
+      const attrs = await lookup({ query, max_results: 5 });
+      expect(attrs).toEqual({
+        arg_keys: ["query", "max_results"],
+        query_len: query.length,
+        named: ["zz_loaded_a", "zz_deferred_b"],
+        named_loaded: 1,
+      });
+      expect(JSON.stringify(attrs)).not.toContain("zzquerycanary");
+      expect(JSON.stringify(attrs)).not.toContain("select:");
+    });
+
+    it("(b) a keyword query naming no tool → query_len only", async () => {
+      const attrs = await lookup({ query: "calendar event zzkeyword" });
+      expect(attrs).toEqual({
+        arg_keys: ["query"],
+        query_len: "calendar event zzkeyword".length,
+      });
+    });
+
+    it("(c) a name inside a longer word does not count", async () => {
+      const query = "xzz_loaded_a zz_loaded_ax zz_deferred_b2 my-zz_loaded_c";
+      const attrs = await lookup({ query });
+      expect(attrs).toEqual({ arg_keys: ["query"], query_len: query.length });
+    });
+
+    it("(d) six named tools → the first five in registry order kept", async () => {
+      const query =
+        "zz_deferred_f zz_loaded_e zz_loaded_d zz_loaded_c zz_deferred_b zz_loaded_a";
+      const attrs = await lookup({ query });
+      expect(attrs.named).toEqual([
+        "zz_loaded_a",
+        "zz_deferred_b",
+        "zz_loaded_c",
+        "zz_loaded_d",
+        "zz_loaded_e",
+      ]);
+      expect(attrs.named_loaded).toBe(4);
+      expect(attrs.query_len).toBe(query.length);
+    });
+
+    it("(e) a non-lookup tool's attrs are exactly what they were", async () => {
+      const evs = await toolCalledEvents([
+        { name: "mcp__jarvis__web_search", input: { query: "zz_loaded_a" } },
+        { name: "mcp__jarvis__toolsearch", input: { query: "zz_loaded_a" } },
+      ]);
+      expect(evs.map((e) => e.attrs)).toEqual([
+        { arg_keys: ["query"] },
+        { arg_keys: ["query"] },
+      ]);
+    });
+
+    it("(f) no string query → nothing added and nothing thrown", async () => {
+      const evs = await toolCalledEvents([
+        { name: "ToolSearch", input: { query: 42 } },
+        { name: "ToolSearch", input: { query: null } },
+        { name: "ToolSearch", input: { query: ["zz_loaded_a"] } },
+        { name: "ToolSearch", input: {} },
+        { name: "ToolSearch", input: "zz_loaded_a" },
+      ]);
+      expect(evs.map((e) => e.attrs)).toEqual([
+        { arg_keys: ["query"] },
+        { arg_keys: ["query"] },
+        { arg_keys: ["query"] },
+        { arg_keys: [] },
+        undefined,
+      ]);
+    });
+
+    it("(g) names written with the server prefix → bare names counted", async () => {
+      const query = "select:mcp__jarvis__zz_deferred_b,mcp__jarvis__zz_loaded_a";
+      const attrs = await lookup({ query });
+      expect(attrs).toEqual({
+        arg_keys: ["query"],
+        query_len: query.length,
+        named: ["zz_loaded_a", "zz_deferred_b"],
+        named_loaded: 1,
+      });
+    });
+
+    it("(h) a tool name that only starts with the lookup name adds nothing", async () => {
+      const [ev] = await toolCalledEvents([
+        { name: "ToolSearchX", input: { query: "select:zz_loaded_a" } },
+      ]);
+      expect(ev.attrs).toEqual({ arg_keys: ["query"] });
+    });
+
+    it("(i) query_len is the length of the query as given, spaces included", async () => {
+      const query = "  zz_loaded_a  ";
+      const attrs = await lookup({ query });
+      expect(attrs.query_len).toBe(15);
+      expect(attrs.named).toEqual(["zz_loaded_a"]);
+    });
+
+    it("(j) a name in another letter case is not a match", async () => {
+      const query = "select:ZZ_LOADED_A";
+      const attrs = await lookup({ query });
+      expect(attrs).toEqual({ arg_keys: ["query"], query_len: query.length });
     });
   });
 

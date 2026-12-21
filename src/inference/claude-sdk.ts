@@ -234,17 +234,57 @@ function toolArgKeysAttrs(
     : { arg_keys: argKeys };
 }
 
+/** The SDK's deferred-tool lookup, as its `tool.called` row names it. */
+const LOOKUP_TOOL_NAME = "ToolSearch";
+const LOOKUP_NAMED_MAX = 5;
+/** Splits a lookup query into whole words of tool-name characters. */
+const LOOKUP_WORD_SPLIT_RE = /[^A-Za-z0-9_-]+/;
+
+/**
+ * What a ToolSearch lookup asked for, by tool NAME only (2026-12-21): the
+ * query TEXT never leaves this function. `query_len` = the query's length;
+ * `named` = the registered tool names that occur in it as a whole word,
+ * the `mcp__jarvis__` prefix stripped as for the row's own name (registry
+ * order, at most LOOKUP_NAMED_MAX), left out when none;
+ * `named_loaded` = how many of those are not deferred. No string `query` →
+ * nothing added.
+ */
+function lookupQueryAttrs(
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const query = args.query;
+  if (typeof query !== "string") return {};
+  const words = new Set(
+    query
+      .split(LOOKUP_WORD_SPLIT_RE)
+      .map((w) => w.replace(/^mcp__jarvis__/, "")),
+  );
+  const named = toolRegistry
+    .list()
+    .filter((n) => words.has(n))
+    .slice(0, LOOKUP_NAMED_MAX);
+  if (named.length === 0) return { query_len: query.length };
+  const namedLoaded = named.filter(
+    (n) => toolRegistry.get(n)?.deferred !== true,
+  ).length;
+  return { query_len: query.length, named, named_loaded: namedLoaded };
+}
+
 /**
  * `tool.called` attrs = `toolArgKeysAttrs(input)` plus, for a `file_read`
  * whose path (`path ?? file_path ?? filepath`, file_read's own chain) is
  * inside the evicted-tool-results dir, `evicted_spill: true` (queue 4ce,
- * ruling 2026-11-09): a boolean only, the path never enters attrs.
+ * ruling 2026-11-09): a boolean only, the path never enters attrs. A
+ * ToolSearch row adds `lookupQueryAttrs`.
  */
 function toolCalledAttrs(
   toolName: string | undefined,
   input: unknown,
 ): Record<string, unknown> | undefined {
   const attrs = toolArgKeysAttrs(input);
+  if (attrs && toolName === LOOKUP_TOOL_NAME) {
+    return { ...attrs, ...lookupQueryAttrs(input as Record<string, unknown>) };
+  }
   if (!attrs || toolName !== "file_read") return attrs;
   const args = input as Record<string, unknown>;
   const path = args.path ?? args.file_path ?? args.filepath;

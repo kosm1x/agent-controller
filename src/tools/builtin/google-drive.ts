@@ -294,7 +294,6 @@ export const gdriveCreateTool: Tool = {
   destructiveHint: true,
   idempotentHint: false,
   openWorldHint: true,
-  deferred: true,
   definition: {
     type: "function",
     function: {
@@ -823,7 +822,6 @@ export const gdriveDownloadTool: Tool = {
   destructiveHint: false,
   idempotentHint: true,
   openWorldHint: true,
-  deferred: true,
   definition: {
     type: "function",
     function: {

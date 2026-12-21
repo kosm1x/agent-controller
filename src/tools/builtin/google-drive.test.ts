@@ -106,8 +106,8 @@ describe("gdrive_download — schema", () => {
     ]);
   });
 
-  it("is deferred to preserve prompt budget", () => {
-    expect(gdriveDownloadTool.deferred).toBe(true);
+  it("is loaded up front since 2026-12-21: reached through a lookup in live use", () => {
+    expect(gdriveDownloadTool.deferred).toBeFalsy();
   });
 
   it("teaches LLM the URL → file_id extraction", () => {
