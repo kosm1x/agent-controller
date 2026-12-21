@@ -1,5 +1,5 @@
 #!/bin/bash
-# Health check → Telegram alert on failure + auto-restart
+# Health check → Telegram alert + auto-restart after two failed checks, 10 s apart
 # Cron: */5 * * * * . /root/claude/mission-control/.env && /root/claude/mission-control/scripts/healthcheck.sh >> /var/log/mc-healthcheck.log 2>&1
 #
 # Requires: TELEGRAM_BOT_TOKEN and TELEGRAM_OWNER_CHAT_ID from .env
@@ -49,9 +49,20 @@ kb_janitor_running() {
   return 1
 }
 
+# 2026-12-21: restart only after two failed checks, 10 s apart (same rule as
+# watchdog.sh Check 2): a short stall alone can fail one check. From here on
+# RESP holds the second check's answer.
 RESP=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$HC_URL" 2>/dev/null)
 
 if [ "$RESP" = "200" ]; then
+  exit 0
+fi
+
+echo "[$(date)] healthcheck: check 1 HTTP $RESP — checking again in 10s before restart"
+sleep 10
+RESP=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$HC_URL" 2>/dev/null)
+if [ "$RESP" = "200" ]; then
+  echo "[$(date)] healthcheck: check 2 HTTP 200 — transient blip, NO restart"
   exit 0
 fi
 
