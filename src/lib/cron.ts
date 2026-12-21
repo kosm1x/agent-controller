@@ -21,6 +21,11 @@
  * - a job function that throws or rejects is recorded the same way (phase
  *   "execute"). A job function returns its promise (`() => job()`), never
  *   `() => void job()`: a detached promise's rejection never reaches node-cron.
+ * - every run is timed: a run whose synchronous part takes 50ms or more, that
+ *   takes 1s or more until its promise settles, or that fails writes one
+ *   `cron.completed` trace row (task id `cron:<id>`) with both times, so a
+ *   stalled event loop can be laid at one job's door. The job's result,
+ *   rejection or throw reaches node-cron unchanged.
  */
 
 import cron, {
@@ -30,8 +35,77 @@ import cron, {
 } from "node-cron";
 import { getEventBus } from "./event-bus.js";
 import { errMsg } from "./err-msg.js";
+import { emitTraceEvent } from "../observability/task-trace.js";
 
 export const MISSED_EXECUTION_TOLERANCE_MS = 60_000;
+
+/**
+ * A run writes a trace row only when it is worth one: its synchronous part
+ * (the part that blocks the event loop) took CRON_SLOW_SYNC_MS or more, it
+ * took CRON_SLOW_TOTAL_MS or more until its promise settled, or it failed.
+ * Several readers scan the trace table by event name, and a row for every fire
+ * of the every-minute job would multiply the table about six times with rows
+ * that say nothing.
+ */
+export const CRON_SLOW_SYNC_MS = 50;
+export const CRON_SLOW_TOTAL_MS = 1_000;
+
+/** Writes the run's trace row when it is worth one; never throws. */
+function recordRun(
+  id: string,
+  syncMs: number,
+  totalMs: number,
+  outcome: "ok" | "failed",
+): void {
+  try {
+    if (
+      outcome === "ok" &&
+      syncMs < CRON_SLOW_SYNC_MS &&
+      totalMs < CRON_SLOW_TOTAL_MS
+    ) {
+      return;
+    }
+    emitTraceEvent({
+      taskId: `cron:${id}`,
+      name: "cron.completed",
+      latencyMs: Math.round(totalMs),
+      attrs: { sync_ms: Math.round(syncMs), outcome },
+    });
+  } catch {
+    // best-effort: the row must never change the job's outcome, and emitTraceEvent logs its own failures
+  }
+}
+
+/**
+ * `fn` timed on the monotonic clock. Returns exactly what `fn` returns (the
+ * same promise, so a rejection still reaches node-cron) and rethrows its
+ * synchronous throw; the row is written once the returned promise settles
+ * (a native Promise only: a job returning another kind of thenable is timed
+ * as synchronous).
+ */
+function timed(id: string, fn: TaskFn): TaskFn {
+  return (ctx) => {
+    const start = performance.now();
+    let result: unknown;
+    try {
+      result = fn(ctx);
+    } catch (err) {
+      const syncMs = performance.now() - start;
+      recordRun(id, syncMs, syncMs, "failed");
+      throw err;
+    }
+    const syncMs = performance.now() - start;
+    if (result instanceof Promise) {
+      void result.then(
+        () => recordRun(id, syncMs, performance.now() - start, "ok"),
+        () => recordRun(id, syncMs, performance.now() - start, "failed"),
+      );
+    } else {
+      recordRun(id, syncMs, syncMs, "ok");
+    }
+    return result;
+  };
+}
 
 /**
  * Drop-in replacement for `cron.schedule` with a stable job id (used as the
@@ -44,7 +118,7 @@ export function scheduleCron(
   fn: TaskFn,
   options?: TaskOptions,
 ): ScheduledTask {
-  const task = cron.schedule(expression, fn, {
+  const task = cron.schedule(expression, timed(id, fn), {
     name: id,
     missedExecutionTolerance: MISSED_EXECUTION_TOLERANCE_MS,
     ...options,

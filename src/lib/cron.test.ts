@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   schedule: vi.fn(),
   emitEvent: vi.fn(),
   busError: null as Error | null,
+  emitTraceEvent: vi.fn(),
 }));
 
 vi.mock("node-cron", () => ({
@@ -18,8 +19,16 @@ vi.mock("./event-bus.js", () => ({
     return { emitEvent: mocks.emitEvent };
   },
 }));
+vi.mock("../observability/task-trace.js", () => ({
+  emitTraceEvent: mocks.emitTraceEvent,
+}));
 
-import { scheduleCron, MISSED_EXECUTION_TOLERANCE_MS } from "./cron.js";
+import {
+  scheduleCron,
+  MISSED_EXECUTION_TOLERANCE_MS,
+  CRON_SLOW_SYNC_MS,
+  CRON_SLOW_TOTAL_MS,
+} from "./cron.js";
 
 type MissedHandler = (ctx: { dateLocalIso: string }) => void;
 
@@ -38,7 +47,7 @@ describe("scheduleCron", () => {
     scheduleCron("my-job", "0 6 * * *", fn, {
       timezone: "America/Mexico_City",
     });
-    expect(mocks.schedule).toHaveBeenCalledWith("0 6 * * *", fn, {
+    expect(mocks.schedule).toHaveBeenCalledWith("0 6 * * *", expect.any(Function), {
       name: "my-job",
       missedExecutionTolerance: MISSED_EXECUTION_TOLERANCE_MS,
       timezone: "America/Mexico_City",
@@ -211,6 +220,221 @@ describe("scheduleCron — a failed execution is recorded", () => {
       "execution:missed",
       "execution:failed",
     ]);
+  });
+});
+
+describe("scheduleCron — each run is timed; a slow or failed run writes one trace row", () => {
+  // The monotonic clock is a variable the job functions move forward.
+  let clock = 0;
+
+  beforeEach(() => {
+    mocks.emitTraceEvent.mockReset();
+    clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** The function scheduleCron handed to the library for the job `fn`. */
+  function scheduled(id: string, fn: (ctx: unknown) => unknown) {
+    mocks.schedule.mockReturnValue(makeTask());
+    scheduleCron(id, "* * * * *", fn);
+    return mocks.schedule.mock.calls.at(-1)?.[1] as (ctx: unknown) => unknown;
+  }
+
+  /** A promise the test settles by hand. */
+  function deferred() {
+    let resolve!: (v: unknown) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  /** Lets every pending promise callback run. */
+  const settle = () => new Promise<void>((r) => setImmediate(r));
+
+  /** A job whose synchronous part takes `ms` and that returns `value`. */
+  const syncJob = (ms: number, value?: unknown) => () => {
+    clock += ms;
+    return value;
+  };
+
+  const row = (id: string, latencyMs: number, sync_ms: number, outcome: "ok" | "failed") => [
+    { taskId: `cron:${id}`, name: "cron.completed", latencyMs, attrs: { sync_ms, outcome } },
+  ];
+
+  it("the limits are 50 ms of synchronous work and 1 s until the promise settles", () => {
+    expect(CRON_SLOW_SYNC_MS).toBe(50);
+    expect(CRON_SLOW_TOTAL_MS).toBe(1_000);
+  });
+
+  it("(a) a job below both limits writes no row: sync 49 / settled at 999, and a quick plain return", async () => {
+    const d = deferred();
+    const run = scheduled("quiet", () => {
+      clock += 49;
+      return d.promise;
+    });
+    const returned = run({});
+    clock += 950;
+    d.resolve("done");
+    await expect(returned).resolves.toBe("done");
+    scheduled("quiet-sync", syncJob(3, 1))({});
+    await settle();
+    expect(mocks.emitTraceEvent).not.toHaveBeenCalled();
+  });
+
+  it("(b) a synchronous part of 50 writes one row (sync_ms 50, latencyMs 50, ok); 49 writes none", async () => {
+    scheduled("blocker", syncJob(49))({});
+    await settle();
+    expect(mocks.emitTraceEvent).not.toHaveBeenCalled();
+
+    scheduled("blocker", syncJob(50))({});
+    await settle();
+    expect(mocks.emitTraceEvent.mock.calls).toEqual([row("blocker", 50, 50, "ok")]);
+  });
+
+  it("(c) a job that returns at once and settles after 1000 writes one row once it settles (latencyMs 1000, sync_ms 2); 999 writes none", async () => {
+    const slow = deferred();
+    const returned = scheduled("slow", () => {
+      clock += 2;
+      return slow.promise;
+    })({});
+    clock += 998;
+    await settle();
+    // Not yet settled: no row, even though 1000 ms have passed.
+    expect(mocks.emitTraceEvent).not.toHaveBeenCalled();
+    slow.resolve(undefined);
+    await returned;
+    await settle();
+    expect(mocks.emitTraceEvent.mock.calls).toEqual([row("slow", 1000, 2, "ok")]);
+
+    mocks.emitTraceEvent.mockReset();
+    const almost = deferred();
+    const start = clock;
+    const returned2 = scheduled("slow", () => {
+      clock += 2;
+      return almost.promise;
+    })({});
+    clock = start + 999;
+    almost.resolve(undefined);
+    await returned2;
+    await settle();
+    expect(mocks.emitTraceEvent).not.toHaveBeenCalled();
+  });
+
+  it("(d) a promise that rejects writes one failed row, and the library gets the same promise rejecting with the same error", async () => {
+    const err = new Error("job broke");
+    const d = deferred();
+    const returned = scheduled("rejecter", () => {
+      clock += 4;
+      return d.promise;
+    })({});
+    expect(returned).toBe(d.promise);
+    clock += 6;
+    d.reject(err);
+    await expect(returned).rejects.toBe(err);
+    await settle();
+    expect(mocks.emitTraceEvent.mock.calls).toEqual([row("rejecter", 10, 4, "failed")]);
+  });
+
+  it("(e) a synchronous throw writes one failed row, and the same error propagates", () => {
+    const err = new Error("sync broke");
+    const run = scheduled("thrower", () => {
+      clock += 7;
+      throw err;
+    });
+    let caught: unknown;
+    try {
+      run({});
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBe(err);
+    expect(mocks.emitTraceEvent.mock.calls).toEqual([row("thrower", 7, 7, "failed")]);
+  });
+
+  it("(f) a trace writer that throws changes nothing: return value, resolution, rejection and throw are the job's own", async () => {
+    mocks.emitTraceEvent.mockImplementation(() => {
+      throw new Error("trace store down");
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const value = { v: 1 };
+      expect(scheduled("f-sync", syncJob(60, value))({})).toBe(value);
+
+      const ok = deferred();
+      const resolved = scheduled("f-ok", () => ok.promise)({});
+      clock += 2000;
+      ok.resolve("fine");
+      await expect(resolved).resolves.toBe("fine");
+
+      const err = new Error("job broke");
+      const bad = deferred();
+      const rejected = scheduled("f-bad", () => bad.promise)({});
+      bad.reject(err);
+      await expect(rejected).rejects.toBe(err);
+
+      const thrown = new Error("sync broke");
+      let caught: unknown;
+      try {
+        scheduled("f-throw", () => {
+          throw thrown;
+        })({});
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBe(thrown);
+
+      await settle();
+      await settle();
+      // The writer was reached (and threw) on every one of the four runs.
+      expect(mocks.emitTraceEvent).toHaveBeenCalledTimes(4);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("(g) the library gets a wrapper, not the job; it calls the job once with the library's argument and returns a plain value unchanged", () => {
+    const value = { result: 42 };
+    const fn = vi.fn((_ctx: unknown) => value);
+    const run = scheduled("g", fn);
+    expect(run).not.toBe(fn);
+    const ctx = { dateLocalIso: "2026-12-21T06:00:00", triggeredAt: new Date(0) };
+    expect(run(ctx)).toBe(value);
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(fn.mock.calls[0]).toHaveLength(1);
+    expect(fn.mock.calls[0][0]).toBe(ctx);
+    expect(scheduled("g-undef", syncJob(1))({})).toBeUndefined();
+  });
+
+  it("(h) the row's taskId carries the job id", () => {
+    scheduled("minute-heartbeat", syncJob(80))({});
+    expect(mocks.emitTraceEvent).toHaveBeenCalledTimes(1);
+    expect(mocks.emitTraceEvent.mock.calls[0][0]).toMatchObject({
+      taskId: "cron:minute-heartbeat",
+      name: "cron.completed",
+    });
+  });
+
+  it("(i) the row rounds both times to whole ms: sync 50.4, settled at 1000.6 → latencyMs 1001, sync_ms 50", async () => {
+    const d = deferred();
+    const returned = scheduled("fractional", () => {
+      clock += 50.4;
+      return d.promise;
+    })({});
+    clock = 1000.6;
+    d.resolve(undefined);
+    await returned;
+    await settle();
+    expect(mocks.emitTraceEvent.mock.calls).toEqual([row("fractional", 1001, 50, "ok")]);
   });
 });
 

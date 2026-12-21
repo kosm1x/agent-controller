@@ -63,6 +63,8 @@ export type TraceEventName =
   // a cancelled run (never task.completed or task.failed)
   | "task.cancelled"
   | "task.watchdog_failed"
+  // A scheduled job run that was slow or failed (2026-12-21): {sync_ms, outcome}, taskId cron:<id>
+  | "cron.completed"
   // V8.1 gate (ruling 2026-10-06): explicit operator feedback on a task,
   // emitted whether or not the task has a task_outcomes row
   | "feedback.explicit"
