@@ -83,6 +83,7 @@ import {
 } from "./confirmations.js";
 import { sanitizeToolResult } from "../inference/guards.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
+import { startIntakeClock } from "./intake-clock.js";
 import {
   formatOpenWorkBlock,
   formatOpenWorkNote,
@@ -346,11 +347,14 @@ const INBOUND_STAGE_EFFECTIVE_DEADLINE_MS = Math.max(
  * 2026-10-04: an unsettled stage left a turn at "⏳" with no task and no log.
  * withTimeout's race keeps a handler on the late promise — no unhandled
  * rejection after the deadline wins.
+ * `onSettled` (2026-12-21) gets the stage's whole ms once it is over, on every
+ * path; a throwing callback does not change what is returned.
  */
 async function boundedInboundStage<T>(
   label: string,
   stage: Promise<T>,
   fallback: T,
+  onSettled?: (ms: number) => void,
 ): Promise<T> {
   const started = Date.now();
   let stageRejected = false;
@@ -375,6 +379,12 @@ async function boundedInboundStage<T>(
       );
     }
     return fallback;
+  } finally {
+    try {
+      onSettled?.(Date.now() - started);
+    } catch {
+      // best-effort: a timing callback must not change the stage's result
+    }
   }
 }
 
@@ -2412,6 +2422,7 @@ export class MessageRouter {
     feedbackTaskId: string | null,
     lastChannelActivityMs?: number,
   ): Promise<void> {
+    const clock = startIntakeClock();
     // Phase 4.1/Phase 3 hoists: the channel adapter and the env-flag reads
     // were each fetched/built multiple times across this tail — resolve once.
     const chan = this.channels.get(msg.channel);
@@ -2450,6 +2461,7 @@ export class MessageRouter {
         "Recibido, trabajando en ello...",
       );
     }
+    clock.mark("ack_ms");
 
     // Ruling 3c (audit R3 S3): the task title and description are stored
     // (tasks table) — stored credential values scrubbed before the cut.
@@ -2503,6 +2515,7 @@ export class MessageRouter {
             "enrichment",
             enrichContext(msg.text, msg.channel),
             noEnrichment,
+            clock.stage("enrich_ms"),
           ),
       boundedInboundStage(
         "scope classifier",
@@ -2512,8 +2525,10 @@ export class MessageRouter {
           recentTurns.map((t) => t.content),
         ),
         null,
+        clock.stage("classify_ms"),
       ),
     ]);
+    clock.mark("staged_ms");
 
     // User profile facts + projects — injected on every turn that is not a
     // non-owner turn. Profile + projects never read the message (stable,
@@ -2744,6 +2759,7 @@ export class MessageRouter {
           : turn,
     );
 
+    clock.mark("presubmit_ms");
     const result = await submitTask({
       title: `Chat: ${titleText}`,
       description: taskDescription,
@@ -2775,6 +2791,7 @@ export class MessageRouter {
         : undefined,
       abortController: taskAbort,
     });
+    clock.emit(result.taskId, msg.timestamp);
 
     if (openWork && openWork.reason !== "active") {
       // Counts only — never the note text.

@@ -65,6 +65,11 @@ export type TraceEventName =
   | "task.watchdog_failed"
   // A scheduled job run that was slow or failed (2026-12-21): {sync_ms, outcome}, taskId cron:<id>
   | "cron.completed"
+  // Wait from the start of the full inbound pipeline (`submitInboundTask`) to
+  // the task's creation; attr `since_sent_ms` is the end-to-end wait (2026-12-21)
+  | "task.intake"
+  // One finished SDK run: its model time without tools, its call count (2026-12-21)
+  | "inference.completed"
   // V8.1 gate (ruling 2026-10-06): explicit operator feedback on a task,
   // emitted whether or not the task has a task_outcomes row
   | "feedback.explicit"
