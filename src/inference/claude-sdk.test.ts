@@ -2042,7 +2042,7 @@ describe("queryClaudeSdk circuit breaker (Dim-4 R2 fix)", () => {
 
 describe("model selection threading (2026-05-10 cutover)", () => {
   it("exports distinct model IDs for Sonnet, Haiku, and Opus", () => {
-    expect(SONNET_MODEL_ID).toBe("claude-sonnet-4-6");
+    expect(SONNET_MODEL_ID).toBe("claude-sonnet-5-6");
     expect(HAIKU_MODEL_ID).toBe("claude-haiku-4-5-20251001");
     expect(OPUS_MODEL_ID).toBe("claude-opus-4-8");
     // No two ids should collide — drift guard for future model bumps.
@@ -3739,11 +3739,11 @@ describe("effort wiring (V8.5 Phase 2.3)", () => {
 
   // Opus-tier benchmark seam (2026-09-15): production shape is pinned here so
   // the override's default branch can never drift.
-  it("queryClaudeSdk sends thinking disabled by default (benchmark override unset)", async () => {
+  it("queryClaudeSdk sends thinking adaptive by default (benchmark override unset)", async () => {
     mockMessages.value = successResult();
     await queryClaudeSdk({ prompt: "p", systemPrompt: "sys", toolNames: [] });
     const opts = lastQueryArgs.value?.options as { thinking?: unknown };
-    expect(opts.thinking).toEqual({ type: "disabled" });
+    expect(opts.thinking).toEqual({ type: "adaptive" });
   });
 
   it("benchmark override routes thinking/effort into SDK options and taps the result; reset restores defaults", async () => {
@@ -3753,7 +3753,7 @@ describe("effort wiring (V8.5 Phase 2.3)", () => {
       const { setOpusTierBenchmarkOverride } = await import("./claude-sdk.js");
       const tapped: unknown[] = [];
       setOpusTierBenchmarkOverride({
-        thinking: { type: "adaptive" },
+        thinking: { type: "disabled" },
         effort: "medium",
         tap: (r) => tapped.push(r),
       });
@@ -3761,7 +3761,7 @@ describe("effort wiring (V8.5 Phase 2.3)", () => {
         mockMessages.value = successResult();
         const result = await queryClaudeSdk({ prompt: "p", systemPrompt: "sys", toolNames: [] });
         const opts = lastQueryArgs.value?.options as { thinking?: unknown; effort?: string };
-        expect(opts.thinking).toEqual({ type: "adaptive" });
+        expect(opts.thinking).toEqual({ type: "disabled" });
         expect(opts.effort).toBe("medium");
         expect(tapped).toEqual([result]);
         // caller-supplied effort still wins over the override
@@ -3774,7 +3774,7 @@ describe("effort wiring (V8.5 Phase 2.3)", () => {
       mockMessages.value = successResult();
       await queryClaudeSdk({ prompt: "p", systemPrompt: "sys", toolNames: [] });
       const opts = lastQueryArgs.value?.options as Record<string, unknown>;
-      expect(opts.thinking).toEqual({ type: "disabled" });
+      expect(opts.thinking).toEqual({ type: "adaptive" });
       expect("effort" in opts).toBe(false);
       expect(tapped).toHaveLength(2); // both override-time calls tapped; the post-reset call did not
     } finally {

@@ -85,6 +85,7 @@ const DEFAULT_PRICING: Record<string, ModelPricing> = {
     cacheWriteCostPer1k: 0.005,
   },
   "claude-opus-5": { promptCostPer1k: 0.005, completionCostPer1k: 0.025 },
+  "claude-sonnet-5-6": { promptCostPer1k: 0.002, completionCostPer1k: 0.01 },
   "claude-sonnet-5-5": { promptCostPer1k: 0.002, completionCostPer1k: 0.01 },
   "claude-sonnet-5": { promptCostPer1k: 0.002, completionCostPer1k: 0.01 },
   "claude-sonnet-4-6": { promptCostPer1k: 0.003, completionCostPer1k: 0.015 },

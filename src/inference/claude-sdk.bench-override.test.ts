@@ -140,8 +140,8 @@ describe("defaultModel (Sonnet-tier benchmark seam)", () => {
   });
 });
 
-// 2026-09-29: Sonnet 5.5 fast-path evaluation — model, thinking and effort
-// env-driven on the production path; unset env ⇒ today's request shape.
+// Model, thinking and effort are env-driven on the production path; unset env
+// ⇒ the default id, thinking adaptive and no effort key.
 describe("SONNET_MODEL_ID / SONNET_EFFORT env (production path)", () => {
   const call = (extra: Record<string, unknown> = {}) =>
     queryClaudeSdk({
@@ -162,12 +162,20 @@ describe("SONNET_MODEL_ID / SONNET_EFFORT env (production path)", () => {
     return (await import("./claude-sdk.js")).SONNET_MODEL_ID;
   };
 
-  it("unset env: claude-sonnet-4-6, thinking disabled, no effort key", async () => {
-    expect(SONNET_MODEL_ID).toBe("claude-sonnet-4-6");
+  it("unset env: claude-sonnet-5-6, thinking adaptive, no effort key", async () => {
+    expect(SONNET_MODEL_ID).toBe("claude-sonnet-5-6");
     await call();
-    expect(sent().model).toBe("claude-sonnet-4-6");
-    expect(sent().thinking).toEqual({ type: "disabled" });
+    expect(sent().model).toBe("claude-sonnet-5-6");
+    expect(sent().thinking).toEqual({ type: "adaptive" });
     expect("effort" in sent()).toBe(false);
+  });
+
+  it("unset model id + SONNET_EFFORT=low: claude-sonnet-5-6, thinking adaptive, effort low", async () => {
+    vi.stubEnv("SONNET_EFFORT", "low");
+    await call();
+    expect(sent().model).toBe("claude-sonnet-5-6");
+    expect(sent().thinking).toEqual({ type: "adaptive" });
+    expect(sent().effort).toBe("low");
   });
 
   it("valid SONNET_MODEL_ID is honoured at module load (trimmed, logged once)", async () => {
@@ -181,10 +189,21 @@ describe("SONNET_MODEL_ID / SONNET_EFFORT env (production path)", () => {
     expect(lines).toHaveLength(1);
   });
 
-  it("invalid SONNET_MODEL_ID falls back to claude-sonnet-4-6", async () => {
+  it("dated 5.6 id is honoured at module load (unchanged, logged once)", async () => {
+    vi.stubEnv("SONNET_MODEL_ID", "claude-sonnet-5-6-20261201");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await freshModelId()).toBe("claude-sonnet-5-6-20261201");
+    const lines = log.mock.calls.filter((c) =>
+      String(c[0]).includes("SONNET_MODEL_ID override"),
+    );
+    log.mockRestore();
+    expect(lines).toHaveLength(1);
+  });
+
+  it("invalid SONNET_MODEL_ID falls back to claude-sonnet-5-6", async () => {
     for (const bad of ["claude-opus-5", "sonnet-5-5", "claude-sonnet-x", ""]) {
       vi.stubEnv("SONNET_MODEL_ID", bad);
-      expect(await freshModelId()).toBe("claude-sonnet-4-6");
+      expect(await freshModelId()).toBe("claude-sonnet-5-6");
     }
   });
 
@@ -216,6 +235,8 @@ describe("SONNET_MODEL_ID / SONNET_EFFORT env (production path)", () => {
     await call({ model: HAIKU_MODEL_ID });
     expect("effort" in sent()).toBe(false);
     await call({ model: OPUS_MODEL_ID });
+    expect("effort" in sent()).toBe(false);
+    await call({ model: "claude-sonnet-4-6" });
     expect("effort" in sent()).toBe(false);
   });
 

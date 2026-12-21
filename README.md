@@ -191,7 +191,7 @@ maintained template for that file (`env.example`, without the dot, is an older c
 | Variable | Default | Controls |
 | --- | --- | --- |
 | `INFERENCE_PRIMARY_PROVIDER` | `openai` | `claude-sdk` routes inference through the Claude Agent SDK (production setting). Any other value means `openai`. |
-| `SONNET_MODEL_ID` / `SONNET_EFFORT` | `claude-sonnet-4-6` / unset | Model used by the main `claude-sdk` path, and the effort setting for it. An ID must match `claude-sonnet-<n>…`. |
+| `SONNET_MODEL_ID` / `SONNET_EFFORT` | `claude-sonnet-5-6` / unset | Model used by the main `claude-sdk` path, and the effort setting for it. An ID must match `claude-sonnet-<n>…`. |
 | `INFERENCE_FALLBACK_URL` / `_KEY` / `_MODEL` | unset | Second OpenAI-compatible provider, tried after the primary fails. |
 | `INFERENCE_TERTIARY_URL` / `_KEY` / `_MODEL` | unset | Third provider. |
 | `INFERENCE_SDK_LASTLINE_ENABLED` | `false` | `true` runs the fallback provider after both Claude SDK attempts fail. Each such call is logged. |

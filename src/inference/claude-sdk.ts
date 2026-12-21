@@ -821,15 +821,18 @@ export function buildMcpServer(
  * 2026-09-29: env-driven for the Sonnet 5.5 fast-path evaluation
  * (docs/planning/sonnet-tier-benchmark-2026-09-29.md §10 step 1).
  * SONNET_MODEL_ID (trimmed, must match /^claude-sonnet-\d/) replaces the
- * literal; unset or invalid ⇒ claude-sonnet-4-6, unchanged. A 5.x model gets
+ * literal; unset or invalid ⇒ claude-sonnet-5-6. A 5.x model gets
  * adaptive thinking (defaultThinkingFor) and SONNET_EFFORT applies to this
  * leg only (queryClaudeSdk options builder).
+ * 2026-12-21: default literal moved to claude-sonnet-5-6 (operator request).
+ * The live service has set the id through SONNET_MODEL_ID since 2026-10-07, so
+ * the literal only decides what an unset environment runs.
  */
 const SONNET_MODEL_ENV = process.env.SONNET_MODEL_ID?.trim();
 export const SONNET_MODEL_ID =
   SONNET_MODEL_ENV && /^claude-sonnet-\d/.test(SONNET_MODEL_ENV)
     ? SONNET_MODEL_ENV
-    : "claude-sonnet-4-6";
+    : "claude-sonnet-5-6";
 if (SONNET_MODEL_ID === SONNET_MODEL_ENV) {
   console.log(`[claude-sdk] SONNET_MODEL_ID override: ${SONNET_MODEL_ID}`);
 }

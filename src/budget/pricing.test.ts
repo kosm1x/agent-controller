@@ -24,6 +24,7 @@ describe("pricing", () => {
     const cases: Array<[string, number, number, number, number]> = [
       ["claude-opus-5-5", 4, 20, 0.2, 5],
       ["claude-opus-5", 5, 25, 0.5, 6.25],
+      ["claude-sonnet-5-6", 2, 10, 0.2, 2.5],
       ["claude-sonnet-5-5", 2, 10, 0.2, 2.5],
     ];
     for (const [model, inp, out, read, write] of cases) {
