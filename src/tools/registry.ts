@@ -30,7 +30,10 @@ import {
   scrubSecrets,
   scrubJsonText,
 } from "../lib/secret-refs.js";
-import { traceSecretRefRefused } from "../lib/secret-ref-trace.js";
+import {
+  traceSecretRefRefused,
+  traceToolCompleted,
+} from "../lib/secret-ref-trace.js";
 import { errMsg } from "../lib/err-msg.js";
 import { isToolOfferedToCurrentRun } from "../projects/capabilities.js";
 import { createLogger } from "../lib/logger.js";
@@ -624,12 +627,15 @@ export class ToolRegistry {
       if (namesReadOnlyFileSystem(result)) {
         log.warn({ tool: name }, "tool result names a read-only file system");
       }
-      toolMetrics.record(name, Date.now() - start, true);
+      const elapsed = Date.now() - start;
+      toolMetrics.record(name, elapsed, true);
       // A non-string result (the contract allows only text, scrubResult lets
       // one through) is not an error here.
-      recordToolExecution(
-        typeof result === "string" && isErrorResult(result) ? "error" : "ok",
-      );
+      const outcome =
+        typeof result === "string" && isErrorResult(result) ? "error" : "ok";
+      recordToolExecution(outcome);
+      const chars = typeof result === "string" ? result.length : undefined;
+      traceToolCompleted(name, elapsed, outcome, chars);
       // Mailbox passwords (mailbox-passwords.ts): on the result the model
       // receives, independent of the evidence rules below — a run that wrote
       // a file must not lose a real login result. Never throws.
@@ -686,8 +692,10 @@ export class ToolRegistry {
       }
       return result;
     } catch (err) {
-      toolMetrics.record(name, Date.now() - start, false);
+      const elapsed = Date.now() - start;
+      toolMetrics.record(name, elapsed, false);
       recordToolExecution("thrown");
+      traceToolCompleted(name, elapsed, "thrown");
       const scrubbed = scrubThrown(err);
       // A THROWN write is a failed write too: recorded from the scrubbed
       // value (an Error's message, or `thrownText` for any other value).

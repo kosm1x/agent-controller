@@ -70,6 +70,17 @@ vi.mock("../lib/secret-refs.js", async (importOriginal) => {
     scrubJsonText: vi.fn(actual.scrubJsonText),
   };
 });
+// The trace emitter is a spy that writes nothing, so a test reads the rows a
+// call would write; every other export of the module is the real one.
+vi.mock("../observability/task-trace.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../observability/task-trace.js")>();
+  return { ...actual, emitTraceEvent: vi.fn() };
+});
+import { emitTraceEvent, type TraceEvent } from "../observability/task-trace.js";
+import { toolMetrics as pf8Metrics } from "../observability/tool-metrics.js";
+import { enterRunToolContext as inRun, currentRunTaskId as pf8RunTaskId } from "./rule-of-two.js";
+import { shouldRecordGatedExecution } from "../lib/v8-3/gated-execution.js";
+import { TaskExecutionContext, runWithExecutionContext } from "../inference/execution-context.js";
 // Chat scope universe — for the deferred-tool reachability invariant.
 import { getAllAvailableTools } from "../messaging/scope.js";
 import { CLASSIFIER_SYSTEM_PROMPT } from "../messaging/scope-classifier.js";
@@ -1808,5 +1819,184 @@ describe("tool execution outcome counter", () => {
       error: 0,
       thrown: 1,
     });
+  });
+});
+
+describe("tool.completed trace row (PF8)", () => {
+  const ADVANCE_MS = 1234;
+
+  /** The rows the calls in `fn` emitted, every name, in order. */
+  async function rowsOf(fn: () => Promise<unknown>): Promise<TraceEvent[]> {
+    vi.mocked(emitTraceEvent).mockClear();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await fn();
+    } finally {
+      vi.useRealTimers();
+    }
+    return vi.mocked(emitTraceEvent).mock.calls.map(([ev]) => ev);
+  }
+  const completed = (rows: TraceEvent[]) => rows.filter((r) => r.name === "tool.completed");
+
+  /** A registry holding one tool that takes ADVANCE_MS on the fake clock, then runs `body`. */
+  function registryWith(name: string, body: (a: Record<string, unknown>) => unknown): ToolRegistry {
+    const reg = new ToolRegistry();
+    const t = makeTool(name);
+    t.execute = async (a) => {
+      vi.advanceTimersByTime(ADVANCE_MS);
+      return body(a) as string;
+    };
+    reg.register(t);
+    return reg;
+  }
+
+  it("a: inside a run, one row with the bare name, the elapsed time the metrics got, ok and the result's length", async () => {
+    const result = "four score and seven";
+    const reg = registryWith("zz_pf8_ok", () => result);
+    const rows = await rowsOf(() => inRun("t-pf8-a", () => reg.execute("zz_pf8_ok", {})));
+    expect(rows).toEqual([
+      {
+        taskId: "t-pf8-a",
+        name: "tool.completed",
+        tool: "zz_pf8_ok",
+        latencyMs: ADVANCE_MS,
+        attrs: { outcome: "ok", result_chars: result.length },
+      },
+    ]);
+    expect(pf8Metrics.getStats("zz_pf8_ok")?.avgLatencyMs).toBe(ADVANCE_MS);
+  });
+
+  it("b: a result the registry classifies as an error gets outcome error", async () => {
+    const result = '{"error":"nope"}';
+    const reg = registryWith("zz_pf8_err", () => result);
+    const rows = await rowsOf(() => inRun("t-pf8-b", () => reg.execute("zz_pf8_err", {})));
+    expect(completed(rows)).toEqual([
+      {
+        taskId: "t-pf8-b",
+        name: "tool.completed",
+        tool: "zz_pf8_err",
+        latencyMs: ADVANCE_MS,
+        attrs: { outcome: "error", result_chars: result.length },
+      },
+    ]);
+  });
+
+  it("c: a throwing tool gets exactly one thrown row without a size or the error text, and the caller still sees that failure", async () => {
+    const failure = new Error("PF8_ERROR_SENTINEL_c3");
+    const reg = registryWith("zz_pf8_throw", () => {
+      throw failure;
+    });
+    let call: Promise<string> | undefined;
+    const rows = await rowsOf(async () => {
+      call = inRun("t-pf8-c", () => reg.execute("zz_pf8_throw", {}));
+      await call.catch(() => undefined);
+    });
+    await expect(call).rejects.toBe(failure);
+    const got = completed(rows);
+    expect(got).toEqual([
+      { taskId: "t-pf8-c", name: "tool.completed", tool: "zz_pf8_throw", latencyMs: ADVANCE_MS, attrs: { outcome: "thrown" } },
+    ]);
+    expect(Object.keys(got[0].attrs!)).toEqual(["outcome"]);
+    expect(JSON.stringify(got)).not.toContain("PF8_ERROR_SENTINEL_c3");
+    expect(pf8Metrics.getStats("zz_pf8_throw")?.avgLatencyMs).toBe(ADVANCE_MS);
+  });
+
+  it("d: no row outside a run, none for an unknown tool, and no tool.completed row for a secret-reference refusal", async () => {
+    let ran = 0;
+    const reg = registryWith("zz_pf8_d", () => (ran++, "ok"));
+    expect(await rowsOf(() => reg.execute("zz_pf8_d", {}))).toEqual([]);
+    expect(ran).toBe(1);
+    expect(await rowsOf(() => inRun("t-pf8-d1", () => reg.execute("zz_pf8_missing", {})))).toEqual([]);
+    vi.mocked(resolveSecretRefs).mockReturnValueOnce({
+      error: JSON.stringify({ error: "no stored secret SECRET_PF8_NOPE" }),
+      reason: "unknown_name",
+    });
+    const refused = await rowsOf(() => inRun("t-pf8-d2", () => reg.execute("zz_pf8_d", {})));
+    expect(refused.map((r) => r.name)).toEqual(["tool.secret_ref_refused"]);
+    expect(ran).toBe(1);
+  });
+
+  it("e: a non-string result gets a row without the result_chars key", async () => {
+    const reg = registryWith("zz_pf8_obj", () => ({ rows: 2 }));
+    const got = completed(await rowsOf(() => inRun("t-pf8-e", () => reg.execute("zz_pf8_obj", {}))));
+    expect(got).toHaveLength(1);
+    expect(got[0].attrs).toEqual({ outcome: "ok" });
+    expect(Object.keys(got[0].attrs!)).toEqual(["outcome"]);
+  });
+
+  it("f: the serialized row holds neither an argument value nor the result text", async () => {
+    const reg = registryWith("zz_pf8_f", () => "PF8_RESULT_SENTINEL_f2");
+    const rows = await rowsOf(() =>
+      inRun("t-pf8-f", () => reg.execute("zz_pf8_f", { input: "PF8_ARG_SENTINEL_f1" })),
+    );
+    const text = JSON.stringify(completed(rows));
+    expect(completed(rows)).toHaveLength(1);
+    expect(text).not.toContain("PF8_ARG_SENTINEL_f1");
+    expect(text).not.toContain("PF8_RESULT_SENTINEL_f2");
+  });
+
+  it("g: the caller gets the identical result with the row in place", async () => {
+    const obj = { rows: 2 };
+    const reg = registryWith("zz_pf8_g", () => obj);
+    let out: unknown;
+    const rows = await rowsOf(async () => {
+      out = await inRun("t-pf8-g", () => reg.execute("zz_pf8_g", {}));
+    });
+    expect(completed(rows)).toHaveLength(1);
+    expect(out).toBe(obj);
+  });
+
+  it("h: a call through the gated-recorder branch of execute gets exactly one row", async () => {
+    const prev = [process.env.V83_ENABLED, process.env.V83_GATED_CAPABILITIES];
+    process.env.V83_ENABLED = "true";
+    process.env.V83_GATED_CAPABILITIES = "gmail_send";
+    try {
+      expect(shouldRecordGatedExecution("gmail_send")).toBe(true);
+      let ran = 0;
+      const reg = registryWith("gmail_send", () => (ran++, "sent"));
+      let out: unknown;
+      const rows = await rowsOf(async () => {
+        out = await inRun("t-pf8-h", () => reg.execute("gmail_send", { to: "a@b.c" }));
+      });
+      expect({ out, ran, rows: completed(rows) }).toEqual({
+        out: "sent",
+        ran: 1,
+        rows: [
+          {
+            taskId: "t-pf8-h",
+            name: "tool.completed",
+            tool: "gmail_send",
+            latencyMs: ADVANCE_MS,
+            attrs: { outcome: "ok", result_chars: 4 },
+          },
+        ],
+      });
+    } finally {
+      for (const [key, value] of [["V83_ENABLED", prev[0]], ["V83_GATED_CAPABILITIES", prev[1]]] as const) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it("i: inside an execution context with no run-tool context, one row keyed to the context's task id", async () => {
+    const reg = registryWith("zz_pf8_i", () => "done");
+    let runTaskId: string | undefined = "unset";
+    const rows = await rowsOf(() =>
+      runWithExecutionContext(new TaskExecutionContext("t-pf8-i"), () => {
+        runTaskId = pf8RunTaskId();
+        return reg.execute("zz_pf8_i", {});
+      }),
+    );
+    expect(runTaskId).toBeUndefined();
+    expect(completed(rows)).toEqual([
+      {
+        taskId: "t-pf8-i",
+        name: "tool.completed",
+        tool: "zz_pf8_i",
+        latencyMs: ADVANCE_MS,
+        attrs: { outcome: "ok", result_chars: 4 },
+      },
+    ]);
   });
 });

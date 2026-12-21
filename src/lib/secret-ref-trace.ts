@@ -4,6 +4,7 @@
  * Every decision point emits a trace event visible in the dashboard SSE
  * stream: a tool call refused for a secret reference / rendered placeholder,
  * and a model request not sent because the outbound scrub could not run.
+ * Also the `tool.completed` row of every finished registry tool call.
  * Keyed by the run's task id (execution context first, then the run-tool
  * context); outside a run there is no timeline to write to, so nothing is
  * emitted. Best-effort: `emitTraceEvent` never throws.
@@ -40,6 +41,31 @@ export function traceSecretRefRefused(
     name: "tool.secret_ref_refused",
     tool,
     attrs: { tool, reason, stage },
+  });
+}
+
+/**
+ * One finished registry tool call: its duration and, for a text result, its
+ * length. Names, numbers and the outcome word only — never an argument value,
+ * the result text or an error text.
+ */
+export function traceToolCompleted(
+  tool: string,
+  latencyMs: number,
+  outcome: "ok" | "error" | "thrown",
+  resultChars?: number,
+): void {
+  const taskId = traceTaskId();
+  if (!taskId) return;
+  emitTraceEvent({
+    taskId,
+    name: "tool.completed",
+    tool,
+    latencyMs,
+    attrs: {
+      outcome,
+      ...(resultChars !== undefined && { result_chars: resultChars }),
+    },
   });
 }
 

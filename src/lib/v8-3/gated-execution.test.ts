@@ -16,6 +16,7 @@ import {
   enterRunToolContext,
   outsideRunToolContext,
 } from "../../tools/rule-of-two.js";
+import { getTrace } from "../../observability/task-trace.js";
 
 /** Seed one capability_autonomy row (mirrors trigger.test.ts). */
 function seedCapability(capability: string, level: number, gate: GateConfig) {
@@ -146,6 +147,22 @@ describe("ToolRegistry.execute — V8.3 background seam", () => {
     expect(rows[0].thread_id).toBe("telegram:123");
     expect(rows[0].status).toBe("committed");
     expect(proposedSources()).toEqual(["operator"]);
+  });
+
+  it("a gated call that commits inside a run writes exactly ONE tool.completed trace row, outcome ok (PF8)", async () => {
+    process.env.V83_ENABLED = "true";
+    process.env.V83_GATED_CAPABILITIES = "gmail_send";
+    registry.register(fakeTool("gmail_send", () => "sent", calls));
+    const out = await enterRunToolContext("task-pf8-commit", () =>
+      registry.execute("gmail_send", { to: "a@b.c" }),
+    );
+    expect(out).toBe("sent");
+    expect(calls).toEqual(["gmail_send"]);
+    expect(decisionRows().map((r) => r.status)).toEqual(["committed"]);
+    const done = getTrace("task-pf8-commit").filter((r) => r.name === "tool.completed");
+    expect(done).toHaveLength(1);
+    expect(done[0].tool).toBe("gmail_send");
+    expect(JSON.parse(done[0].attrs ?? "null")).toEqual({ outcome: "ok", result_chars: 4 });
   });
 
   it("a nested dispatch under an operator run INHERITS operator origin; a plain run and a queue-drained run stay background", async () => {

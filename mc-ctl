@@ -1991,12 +1991,12 @@ cmd_trace() {
   # Forensic one-liner: for a dead task, name the terminal round/tool.
   local terminal
   terminal=$(sql_raw "SELECT name FROM task_trace_events WHERE task_id='${id}' ORDER BY id DESC LIMIT 1;")
-  if [ "${terminal}" = "tool.called" ] || [ "${terminal}" = "turn.completed" ] || [ "${terminal}" = "task.watchdog_failed" ]; then
+  if [ "${terminal}" = "tool.called" ] || [ "${terminal}" = "tool.completed" ] || [ "${terminal}" = "turn.completed" ] || [ "${terminal}" = "task.watchdog_failed" ]; then
     echo ""
     sql_raw "SELECT '!! trace ends mid-flight at round ' || COALESCE(round,'?') ||
       COALESCE(' tool ' || tool, '') || ' (' || name || ' @ ' || ts || ')'
     FROM task_trace_events WHERE task_id='${id}'
-      AND name IN ('tool.called','turn.completed','task.watchdog_failed')
+      AND name IN ('tool.called','tool.completed','turn.completed','task.watchdog_failed')
     ORDER BY id DESC LIMIT 1;" | while read -r line; do echo -e "${RED}${line}${NC}"; done
   fi
 }
