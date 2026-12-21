@@ -1544,6 +1544,7 @@ export async function queryClaudeSdk(
     usage: metrics.usage,
     actualModel: metrics.actualModel,
   });
+  emitSdkRunTrace(opts, metrics, assistantTurns);
 
   // If the loop ended without a "result" success message but streaming text
   // exists (e.g. abort signaled externally), fall back to streamed text.
@@ -1949,6 +1950,36 @@ function emitSdkTurnTrace(
         : {}),
     });
   }
+}
+
+/**
+ * One `inference.completed` row per traced SDK run: the model time without
+ * tools (`latencyMs`, the SDK's API-call time), so a reply's time can be split
+ * into model time and the rest. A task may hold several runs; a reader sums
+ * their rows. A figure the run did not report is left out, never written as 0.
+ * A run refused before the stream starts (breaker open, budget, scrub, a start
+ * failure) writes no row. `model_calls` is the SDK's turn count, approximate:
+ * the fallback count can run high when one message arrives as several events.
+ */
+function emitSdkRunTrace(
+  opts: ClaudeSdkQueryOptions,
+  metrics: SdkRunMetrics,
+  assistantTurns: number,
+): void {
+  if (!opts.trace) return;
+  const terminal = metrics.costAuthoritative;
+  emitTraceEvent({
+    taskId: opts.trace.taskId,
+    runId: opts.trace.runId,
+    name: "inference.completed",
+    ...(terminal &&
+      metrics.apiDurationMs > 0 && { latencyMs: metrics.apiDurationMs }),
+    attrs: {
+      model_calls: metrics.numTurns || assistantTurns,
+      ...(metrics.durationMs > 0 && { run_ms: metrics.durationMs }),
+      terminal,
+    },
+  });
 }
 
 /** The run's turns, usage, cost, durations and attributed model; a terminal result overwrites them. */

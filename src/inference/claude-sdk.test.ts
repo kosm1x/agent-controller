@@ -4415,6 +4415,7 @@ describe("queryClaudeSdk task-trace emission (V8.5 Phase 6)", () => {
       "tool.called",
       "turn.completed",
       "turn.completed",
+      "inference.completed",
     ]);
     // Bare tool names (mcp__jarvis__ prefix stripped), correct round.
     expect(calls[0]).toMatchObject({
@@ -4447,6 +4448,123 @@ describe("queryClaudeSdk task-trace emission (V8.5 Phase 6)", () => {
       toolNames: [],
     });
     expect(emitTraceMock).not.toHaveBeenCalled();
+  });
+
+  // PF5 (2026-12-21): one inference.completed row per traced run, carrying
+  // the model time without tools and the model-call count.
+  const runRow = async (messages: MockMessage[]) => {
+    mockMessages.value = messages;
+    await queryClaudeSdk({
+      prompt: "test",
+      systemPrompt: "sys",
+      toolNames: [],
+      trace: { taskId: "task-pf5", runId: "run-pf5" },
+    });
+    const calls = emitTraceMock.mock.calls.map((c) => c[0]);
+    expect(
+      calls.filter((e) => e.name === "inference.completed"),
+    ).toHaveLength(1);
+    return calls[calls.length - 1];
+  };
+  const textTurn = (text: string): MockMessage => ({
+    type: "assistant",
+    message: {
+      usage: { input_tokens: 1, output_tokens: 1 },
+      content: [{ type: "text", text }],
+    },
+  });
+
+  it("inference.completed is the last row and carries the API time, model calls and run time", async () => {
+    const row = await runRow([
+      textTurn("a"),
+      {
+        type: "result",
+        subtype: "success",
+        result: "a",
+        num_turns: 2,
+        usage: { input_tokens: 1, output_tokens: 1 },
+        duration_ms: 500,
+        duration_api_ms: 321,
+      },
+    ]);
+    expect(row).toMatchObject({
+      name: "inference.completed",
+      taskId: "task-pf5",
+      runId: "run-pf5",
+      latencyMs: 321,
+    });
+    expect(row.attrs).toEqual({ model_calls: 2, run_ms: 500, terminal: true });
+  });
+
+  it("inference.completed leaves latencyMs out when the result has no duration_api_ms (never 0)", async () => {
+    const row = await runRow([
+      textTurn("a"),
+      {
+        type: "result",
+        subtype: "success",
+        result: "a",
+        num_turns: 1,
+        usage: { input_tokens: 1, output_tokens: 1 },
+        duration_ms: 400,
+      },
+    ]);
+    expect(row.name).toBe("inference.completed");
+    expect(row).not.toHaveProperty("latencyMs");
+    expect(row.attrs).toEqual({ model_calls: 1, run_ms: 400, terminal: true });
+  });
+
+  it("inference.completed carries the durations of an error-subtype result", async () => {
+    const row = await runRow([
+      textTurn("partial"),
+      {
+        type: "result",
+        subtype: "error_max_turns",
+        errors: ["turn limit"],
+        num_turns: 3,
+        usage: { input_tokens: 1, output_tokens: 1 },
+        duration_ms: 900,
+        duration_api_ms: 654,
+      },
+    ]);
+    expect(row.name).toBe("inference.completed");
+    expect(row.latencyMs).toBe(654);
+    expect(row.attrs).toEqual({ model_calls: 3, run_ms: 900, terminal: true });
+  });
+
+  it("inference.completed without a terminal result: terminal false, no times, model_calls = assistant messages seen", async () => {
+    const row = await runRow([textTurn("a"), textTurn("b"), textTurn("c")]);
+    expect(row.name).toBe("inference.completed");
+    expect(row).not.toHaveProperty("latencyMs");
+    expect(row.attrs).toEqual({ model_calls: 3, terminal: false });
+    expect(row.attrs).not.toHaveProperty("run_ms");
+  });
+
+  it("inference.completed on a terminal result reporting num_turns 0: terminal true, times kept, model_calls = assistant messages seen", async () => {
+    const row = await runRow([
+      textTurn("a"),
+      textTurn("b"),
+      {
+        type: "result",
+        subtype: "success",
+        result: "ab",
+        num_turns: 0,
+        usage: { input_tokens: 1, output_tokens: 1 },
+        duration_ms: 80,
+        duration_api_ms: 50,
+      },
+    ]);
+    expect(row.name).toBe("inference.completed");
+    expect(row.latencyMs).toBe(50);
+    expect(row.attrs).toEqual({ model_calls: 2, run_ms: 80, terminal: true });
+  });
+
+  it("inference.completed is still written when the stream throws after yielding: terminal false, no times", async () => {
+    mockThrowAfterYield.value = new Error("AbortError: signal aborted");
+    const row = await runRow([textTurn("a"), textTurn("b")]);
+    expect(row.name).toBe("inference.completed");
+    expect(row).not.toHaveProperty("latencyMs");
+    expect(row.attrs).toEqual({ model_calls: 2, terminal: false });
+    expect(row.attrs).not.toHaveProperty("run_ms");
   });
 
   // Queue 3p readout 2026-10-23: Prometheus goal legs reach the SDK through
