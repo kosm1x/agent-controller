@@ -15,13 +15,16 @@ import {
   chmodSync,
   constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -118,9 +121,9 @@ function transformed(script: string, values: Record<string, string>): string {
   return copy;
 }
 
-/** Runs the copy from a known umask of 022, so a missing or late umask line shows. */
-function run(copy: string): { status: number | null; out: string } {
-  const r = spawnSync(bash, ["-c", 'umask 022 && exec bash "$1"', "child", copy], {
+/** Runs the copy from a known umask of 022, so a missing or late umask line shows; `prelude` runs in the shell before it. */
+function run(copy: string, prelude = ""): { status: number | null; out: string } {
+  const r = spawnSync(bash, ["-c", `${prelude}\numask 022 && exec bash "$1"`, "child", copy], {
     cwd: join(root, "work"),
     env: { PATH: bin, HOME: join(root, "home"), TMPDIR: join(root, "tmp"), LC_ALL: "C" },
     encoding: "utf8",
@@ -220,8 +223,29 @@ describe("scripts/backup-state-bundle.sh", () => {
     const dest = join(root, "out");
     mkdirSync(dest);
     chmodSync(dest, 0o755);
-    const copy = transformed("backup-state-bundle.sh", { MC_DIR: mc, DEST_DIR: dest, VLCRM_DB: sibling });
+    // Absent unless a case calls makeWorkFolder().
+    const copy = transformed("backup-state-bundle.sh", { MC_DIR: mc, DEST_DIR: dest, VLCRM_DB: sibling, WORK_DIR: join(root, "session") });
     return { dest, copy };
+  }
+
+  /** A synthetic work folder, by default where the script's copy looks for it. */
+  function makeWorkFolder(folder = "session"): void {
+    const files: Array<[string, number]> = [
+      [".hidden", 0o640],
+      ["notes/deep/plan.md", 0o604],
+      ["notes/runs/kept.log", 0o640],
+      ["clones/repo/big.txt", 0o640],
+      ["runs/one/out.log", 0o640],
+      ["clones-old/a", 0o640],
+      ["runs.md", 0o640],
+    ];
+    for (const [name, fileMode] of files) {
+      const p = join(root, folder, name);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, `synthetic ${name}\n`);
+      chmodSync(p, fileMode);
+    }
+    chmodSync(join(root, folder, "notes", "deep"), 0o750);
   }
 
   /** Runs the copy, checks it succeeded quietly, and returns its output and the archive's path. */
@@ -261,6 +285,331 @@ describe("scripts/backup-state-bundle.sh", () => {
     const m = members(archive);
     expect(m.has("./EVOLUTION-LOG.md")).toBe(false);
     expect(m.get("./evolution-log-snapshots/EVOLUTION-LOG-2026-12-13.md"), "a weekly copy").toBe("-rw-------");
+  });
+
+  const OLD_WORK = "jarvis-v8-work-20200101.tar.gz";
+  const OLD_OTHER = "other-20200101.tar.gz";
+  const RECENT_WORK = "jarvis-v8-work-20200102.tar.gz";
+
+  /** Puts files of the given age in the destination folder. */
+  function addAgedFiles(dest: string, days: number, ...names: string[]): void {
+    const then = new Date(Date.now() - days * 24 * 3600 * 1000);
+    for (const name of names) {
+      writeFileSync(join(dest, name), "synthetic\n");
+      utimesSync(join(dest, name), then, then);
+    }
+  }
+  /** Older than the retention period. */
+  const addOldFiles = (dest: string, ...names: string[]): void => addAgedFiles(dest, 30, ...names);
+  const workNames = (dest: string): string[] => readdirSync(dest).filter((n) => n.startsWith("jarvis-v8-work-"));
+
+  /**
+   * Runs the copy with a work folder in place: exit 0, the last line reached,
+   * the primary archive whole. Returns the output, its alert lines, and the
+   * path of the new work archive (undefined when there is none).
+   */
+  function runWithWork(dest: string, copy: string, prelude = ""): { out: string; alerts: string[]; work: string | undefined } {
+    const r = run(copy, prelude);
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).not.toMatch(/command not found/);
+    expect(r.out.trimEnd().split("\n").at(-1)).toMatch(/^=== \S+ bundle done ===$/);
+    const names = readdirSync(dest);
+    const primary = names.filter((n) => /^mission-control-\d{8}\.tar\.gz$/.test(n));
+    expect(primary, "the primary archive").toHaveLength(1);
+    const m = members(join(dest, primary[0]));
+    expect(m.get("./mc.db"), "the primary snapshot").toBe("-rw-------");
+    expect([...m.keys()].filter((n) => n.includes("jarvis-v8-work")), "work entries in the primary archive").toEqual([]);
+    const work = names.filter((n) => /^jarvis-v8-work-\d{8}\.tar\.gz$/.test(n) && n !== OLD_WORK && n !== RECENT_WORK);
+    expect(work.length, "work archives").toBeLessThanOrEqual(1);
+    return { out: r.out, alerts: r.out.match(/^!! .*$/gm) ?? [], work: work[0] && join(dest, work[0]) };
+  }
+
+  /** As runWithWork, for a run that must end with a work archive and no alert. */
+  function workArchive(dest: string, copy: string): { out: string; work: string } {
+    const { out, alerts, work } = runWithWork(dest, copy);
+    expect(alerts, "alert lines").toEqual([]);
+    if (!work) throw new Error(`no work archive was written: ${out}`);
+    return { out, work };
+  }
+
+  /** Puts a script in place of one entry of the child's PATH folder. */
+  function replaceTool(name: string, body: string): void {
+    rmSync(join(bin, name)); // the folder entry itself; "wx" below refuses to write through a link
+    writeFileSync(join(bin, name), `#!${bash}\n${body}`, { flag: "wx" });
+    chmodSync(join(bin, name), 0o755);
+  }
+
+  /** Replaces the archive tool's wrapper: `body` runs when the work archive is created, any other call is real. */
+  function onWorkArchive(body: string): void {
+    replaceTool(
+      "tar",
+      `create=; work=
+for a in "$@"; do
+  case "$a" in -czf) create=1 ;; */jarvis-v8-work-*.tar.gz) work=$a ;; esac
+done
+if [ -n "$create" ] && [ -n "$work" ]; then
+${body}
+fi
+exec "${realTar}" "$@"
+`,
+    );
+  }
+
+  /** Makes a real tool exit 1, doing nothing, when an argument matches the shell pattern. */
+  function failTool(name: string, pattern: string): void {
+    const real = which(name);
+    replaceTool(name, `for a in "$@"; do case "$a" in ${pattern}) exit 1 ;; esac; done\nexec "${real}" "$@"\n`);
+  }
+
+  it("archives the work folder's nested and hidden files with their content and mode, in a 600 archive", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    const { out, work } = workArchive(dest, copy);
+    expect(out).toMatch(/^ {2}\+ jarvis-v8-work \S+$/m);
+    expect(mode(work), "the work archive").toBe("600");
+    const m = members(work);
+    expect(m.get("./notes/deep/plan.md"), "a file two levels deep").toBe("-rw----r--");
+    expect(m.get("./notes/deep/"), "its folder").toBe("drwxr-x---");
+    expect(m.get("./.hidden"), "a hidden top-level file").toBe("-rw-r-----");
+    expect(memberText(work, "./notes/deep/plan.md")).toBe("synthetic notes/deep/plan.md\n");
+    expect(memberText(work, "./.hidden")).toBe("synthetic .hidden\n");
+  });
+
+  it("leaves out only the work folder's top-level clones and runs", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    const names = [...members(workArchive(dest, copy).work).keys()];
+    expect(names).toEqual(expect.arrayContaining(["./notes/runs/kept.log", "./clones-old/a", "./runs.md"]));
+    expect(names.filter((n) => /^\.\/(clones|runs)(\/|$)/.test(n))).toEqual([]);
+  });
+
+  it("archives the work folder's links as links", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    symlinkSync("notes", join(root, "session", "top-link"));
+    symlinkSync("plan.md", join(root, "session", "notes", "deep", "deep-link"));
+    const { work } = workArchive(dest, copy);
+    const unpacked = join(root, "unpacked");
+    mkdirSync(unpacked);
+    const r = spawnSync(realTar, ["-xzf", work, "-C", unpacked], { env: { PATH: bin, LC_ALL: "C" }, encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    for (const [name, target] of [["top-link", "notes"], ["notes/deep/deep-link", "plan.md"]]) {
+      const p = join(unpacked, name);
+      expect(lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink(), `${name} is a link`).toBe(true);
+      expect(readlinkSync(p), name).toBe(target);
+    }
+  });
+
+  it("archives the content of a work folder that is itself a link", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder("session-real");
+    symlinkSync("session-real", join(root, "session"));
+    const names = [...members(workArchive(dest, copy).work).keys()];
+    expect(names).toContain("./notes/deep/plan.md");
+  });
+
+  it("with the work folder absent the bundle still succeeds, says so, writes only the primary archive, and keeps an old work archive", () => {
+    const { dest, copy } = prepareBundle("link");
+    addOldFiles(dest, OLD_WORK);
+    const { out, alerts } = runWithWork(dest, copy);
+    expect(alerts, "alert lines").toEqual([]);
+    expect(out).toContain("  - jarvis-v8-work missing, not bundled");
+    expect(out).not.toMatch(/^ {2}\+ jarvis-v8-work /m);
+    expect(readdirSync(dest).sort(), "files in the destination folder").toEqual([
+      OLD_WORK,
+      expect.stringMatching(/^mission-control-\d{8}\.tar\.gz$/),
+    ]);
+  });
+
+  it("alerts once, removes only the unreadable work archive and finishes when the work archive fails", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    addOldFiles(dest, OLD_WORK);
+    onWorkArchive(`echo 'not an archive' > "$work"; echo ran > "${root}/work-tar"; exit 2`);
+    const { out, alerts } = runWithWork(dest, copy);
+    expect(existsSync(join(root, "work-tar")), "the failing call ran").toBe(true);
+    expect(alerts).toEqual([expect.stringContaining("NOT in tonight's copy")]);
+    expect(out).not.toMatch(/^ {2}\+ jarvis-v8-work /m);
+    expect(readdirSync(dest).filter((n) => n.startsWith("jarvis-v8-work-")), "work archives left").toEqual([OLD_WORK]);
+  });
+
+  it("alerts once and keeps a work archive that lists, and the old one, when the archive tool fails", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    addOldFiles(dest, OLD_WORK);
+    onWorkArchive(`"${realTar}" "$@" || exit 99; exit 2`);
+    const { out, alerts, work } = runWithWork(dest, copy);
+    expect(alerts).toEqual([expect.stringContaining("INCOMPLETE (tar exit 2)")]);
+    expect(out).not.toMatch(/^ {2}\+ jarvis-v8-work /m);
+    expect(work && memberText(work, "./notes/deep/plan.md")).toBe("synthetic notes/deep/plan.md\n");
+    expect(readdirSync(dest), "the old work archive").toContain(OLD_WORK);
+  });
+
+  it("keeps the work archive, only logs it and prunes when files changed while they were read", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    addOldFiles(dest, OLD_WORK);
+    onWorkArchive(`"${realTar}" "$@" || exit 99; exit 1`);
+    const { out, work } = workArchive(dest, copy);
+    expect(out).toMatch(/^ {2}\+ jarvis-v8-work \S+ \(files changed during the copy\)$/m);
+    expect(memberText(work, "./notes/deep/plan.md")).toBe("synthetic notes/deep/plan.md\n");
+    expect(readdirSync(dest), "the old work archive").not.toContain(OLD_WORK);
+  });
+
+  it("deletes an old work archive after a good new one and leaves an old file of another name", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    addOldFiles(dest, OLD_WORK, OLD_OTHER);
+    addAgedFiles(dest, 3, RECENT_WORK);
+    workArchive(dest, copy);
+    const names = readdirSync(dest);
+    expect(names).toContain(OLD_OTHER);
+    expect(names).not.toContain(OLD_WORK);
+    expect(names, "a work archive three days old").toContain(RECENT_WORK);
+  });
+
+  it.each([
+    ["is empty", () => mkdirSync(join(root, "session"))],
+    [
+      "holds only top-level clones and runs",
+      () => {
+        for (const d of ["clones", "runs"]) {
+          mkdirSync(join(root, "session", d), { recursive: true });
+          writeFileSync(join(root, "session", d, "a"), "synthetic\n");
+        }
+      },
+    ],
+    [
+      "vanishes before it is read",
+      () => {
+        makeWorkFolder();
+        onWorkArchive(`rm -rf "${join(root, "session")}"; exec "${realTar}" "$@" 2>/dev/null`);
+      },
+    ],
+  ])("alerts once and keeps only the old work archive when the work folder %s", (_name, make) => {
+    const { dest, copy } = prepareBundle("link");
+    make();
+    addOldFiles(dest, OLD_WORK);
+    const { out, alerts } = runWithWork(dest, copy);
+    expect(alerts).toEqual([expect.stringContaining("jarvis-v8-work folder is EMPTY")]);
+    expect(out).not.toMatch(/^ {2}\+ jarvis-v8-work /m);
+    expect(workNames(dest), "work archives left").toEqual([OLD_WORK]);
+  });
+
+  it("counts a work folder holding one file as a good one", () => {
+    const { dest, copy } = prepareBundle("link");
+    mkdirSync(join(root, "session"));
+    writeFileSync(join(root, "session", "only.md"), "synthetic only\n");
+    const { work } = workArchive(dest, copy);
+    expect([...members(work).keys()].sort()).toEqual(["./", "./only.md"]);
+    expect(memberText(work, "./only.md")).toBe("synthetic only\n");
+  });
+
+  it.each([
+    ["an empty", "jarvis-v8-work folder is EMPTY", () => mkdirSync(join(root, "session"))],
+    [
+      "an unreadable",
+      "jarvis-v8-work archive FAILED",
+      () => {
+        makeWorkFolder();
+        onWorkArchive(`echo 'not an archive' > "$work"; exit 2`);
+      },
+    ],
+  ])("alerts once and finishes when %s work archive cannot be removed", (_name, alert, make) => {
+    const { dest, copy } = prepareBundle("link");
+    make();
+    // An exported function, not failTool: the PATH entry for `rm` stays as it is for every other removal.
+    const { alerts, work } = runWithWork(
+      dest,
+      copy,
+      `rm() {
+  for a in "$@"; do case "$a" in */jarvis-v8-work-*.tar.gz) return 1 ;; esac; done
+  command rm "$@"
+}
+export -f rm`,
+    );
+    expect(alerts).toEqual([expect.stringContaining(alert)]);
+    expect(work, "the archive whose removal failed").toBeDefined();
+  });
+
+  it("counts a work archive with a listing longer than a pipe holds as a good one", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    for (let i = 0; i < 2000; i++) writeFileSync(join(root, "session", "notes", `${"n".repeat(150)}-${i}`), "");
+    expect(members(workArchive(dest, copy).work).size).toBeGreaterThan(2000);
+  });
+
+  it("keeps the work archive and prunes when its size cannot be reported", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    addOldFiles(dest, OLD_WORK);
+    failTool("du", "*/jarvis-v8-work-*.tar.gz");
+    const { out } = workArchive(dest, copy);
+    expect(out, "the line without a size").toMatch(/^ {2}\+ jarvis-v8-work $/m);
+    expect(workNames(dest)).not.toContain(OLD_WORK);
+  });
+
+  it("finishes when the prune of old work archives fails", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    addOldFiles(dest, OLD_WORK);
+    failTool("find", '"jarvis-v8-work-*.tar.gz"');
+    workArchive(dest, copy);
+    expect(workNames(dest), "the prune did not run").toContain(OLD_WORK);
+  });
+
+  // The script's own `echo` is shadowed by an exported function that fails for
+  // the work folder's lines, as a write to a full disk does, and records which
+  // work archives exist when an alert line is written.
+  it.each<[string, () => void, string[], string[]]>([
+    ["good", () => makeWorkFolder(), ["new"], []],
+    ["missing", () => {}, ["old"], []],
+    ["empty", () => mkdirSync(join(root, "session")), ["old"], ["old"]],
+    [
+      "unreadable",
+      () => {
+        makeWorkFolder();
+        onWorkArchive(`echo 'not an archive' > "$work"; exit 2`);
+      },
+      ["old"],
+      ["old"],
+    ],
+    [
+      "incomplete",
+      () => {
+        makeWorkFolder();
+        onWorkArchive(`"${realTar}" "$@" || exit 99; exit 2`);
+      },
+      ["new", "old"],
+      ["new", "old"],
+    ],
+  ])("finishes when the log line of a %s work archive cannot be written, removing before it alerts", (_name, make, left, atAlert) => {
+    const { dest, copy } = prepareBundle("link");
+    make();
+    addOldFiles(dest, OLD_WORK);
+    const failed = join(root, "failed-lines");
+    const seen = join(root, "at-alert");
+    const { out } = runWithWork(
+      dest,
+      copy,
+      `echo() {
+  case "\${1:-}" in
+    "!! jarvis-v8-work"*) for f in "${dest}"/jarvis-v8-work-*; do builtin echo "\${f##*/}" >> "${seen}"; done ;;
+    "  + jarvis-v8-work"* | "  - jarvis-v8-work"*) ;;
+    *) builtin echo "$@"; return ;;
+  esac
+  builtin echo "$1" >> "${failed}"
+  return 1
+}
+export -f echo
+echo "  + jarvis-v8-work" && exit 97 # a stand-in that does not fail proves nothing
+: > "${failed}"`,
+    );
+    const kind = (names: string[]): string[] => names.map((n) => (n === OLD_WORK ? "old" : "new")).sort();
+    expect(readFileSync(failed, "utf8").split("\n").filter(Boolean), "log lines that failed").toHaveLength(1);
+    expect(out).not.toMatch(/^(!!| {2}[+-]) jarvis-v8-work/m);
+    expect(kind(workNames(dest)), "work archives left").toEqual(left);
+    expect(kind(existsSync(seen) ? readFileSync(seen, "utf8").trimEnd().split("\n") : []), "work archives at the alert").toEqual(atAlert);
   });
 
   it("writes the archive 600 with its new members 600, keeps a copied file's mode, and removes its staging folder", () => {

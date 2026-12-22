@@ -121,4 +121,35 @@ echo "  = archive verified (tar -tzf ok)"
 # Retention — keep last $RETAIN_DAYS days. Matches Supabase backup policy.
 find "$DEST_DIR" -maxdepth 1 -name "mission-control-*.tar.gz" -mtime "+${RETAIN_DAYS}" -delete
 
+# Work folder of the operator-session build loop (path in the variable below):
+# unfinished work with no other copy off the machine, in an archive of its own.
+# Its top-level `clones` and `runs` (repository clones and run logs) are left out.
+# SECONDARY: it runs after the primary archive is finished and every step is
+# guarded, so it cannot affect that archive. The folder may be in use, so files
+# that change while they are read (tar exit 1) are logged, not alerted. Old
+# copies are pruned only after a good new one, so a lost folder keeps its last ones;
+# an archive with no entries (a wiped folder) is not a good one.
+WORK_DIR="/root/jarvis-v8-work"
+WORK_ARCHIVE="${DEST_DIR}/jarvis-v8-work-${DATE}.tar.gz"
+if [ -d "$WORK_DIR" ]; then
+  work_rc=0
+  tar --anchored --exclude=./clones --exclude=./runs -czf "$WORK_ARCHIVE" -C "$WORK_DIR" . || work_rc=$?
+  if ! tar -tzf "$WORK_ARCHIVE" >/dev/null 2>&1; then
+    rm -f "$WORK_ARCHIVE" || true
+    alert "jarvis-v8-work archive FAILED (tar exit ${work_rc}) — work folder NOT in tonight's copy (mc.db bundle is done)" || true
+  elif [ "$(tar -tzf "$WORK_ARCHIVE" 2>/dev/null | grep -cvxF ./ || true)" -eq 0 ]; then
+    rm -f "$WORK_ARCHIVE" || true
+    alert "jarvis-v8-work folder is EMPTY (tar exit ${work_rc}) — not in tonight's copy, older copies kept (mc.db bundle is done)" || true
+  elif [ "$work_rc" -gt 1 ]; then
+    alert "jarvis-v8-work archive INCOMPLETE (tar exit ${work_rc}) — some files may be missing in tonight's copy (mc.db bundle is done)" || true
+  else
+    work_note=""
+    [ "$work_rc" -eq 0 ] || work_note=" (files changed during the copy)"
+    echo "  + jarvis-v8-work $(du -sh "$WORK_ARCHIVE" | cut -f1)${work_note}" || true
+    find "$DEST_DIR" -maxdepth 1 -name "jarvis-v8-work-*.tar.gz" -mtime "+${RETAIN_DAYS}" -delete || true
+  fi
+else
+  echo "  - jarvis-v8-work missing, not bundled" || true
+fi
+
 echo "=== $(date -u +%FT%TZ) bundle done ==="
