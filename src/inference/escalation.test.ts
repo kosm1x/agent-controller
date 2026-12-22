@@ -4,6 +4,7 @@ import {
   escalate,
   detectPhantomActions,
 } from "./escalation.js";
+import { WRITE_TOOLS } from "../runners/hallucination-guard.js";
 
 describe("Escalation ladder", () => {
   it("starts at level 1 (RETRY_DIFFERENT)", () => {
@@ -118,5 +119,74 @@ describe("Phantom action detection", () => {
       ["web_search"],
     );
     expect(phantoms.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Phantom action detection: tools that count as the action", () => {
+  const CLAIM = "I updated the team calendar with the new milestones.";
+  const CHANNEL_WRITERS = [
+    "wp_raw_api",
+    "wp_plugins",
+    "wp_settings",
+    "gdrive_delete",
+    "gdrive_move",
+    "gdrive_upload",
+    "gdocs_replace",
+    "google_workspace_cli",
+    "update_schedule",
+    "delete_schedule",
+  ];
+
+  it.each(CHANNEL_WRITERS)("does NOT fire when %s was called", (tool) => {
+    expect(detectPhantomActions(CLAIM, [tool])).toEqual([]);
+  });
+
+  it.each([
+    "web_read",
+    "web_search",
+    "calendar_list",
+    "gdrive_list",
+    "gdrive_download",
+  ])("fires on the same claim when only %s was called", (tool) => {
+    expect(detectPhantomActions(CLAIM, [tool])).toEqual([
+      { verb: "updated", channel: "calendar" },
+    ]);
+  });
+
+  it("covers every channel or schedule tool in WRITE_TOOLS except the read-only download", () => {
+    const readOnlyException = "gdrive_download";
+    // Can write to the channels, under names that no prefix below matches.
+    const namedExtras = ["google_workspace_cli", "shell_exec"];
+    const prefixes = [
+      "gmail_",
+      "wp_",
+      "gdrive_",
+      "gsheets_",
+      "gdocs_",
+      "gslides_",
+      "calendar_",
+      "gtasks_",
+    ];
+    const expected = [...WRITE_TOOLS].filter(
+      (name) =>
+        name !== readOnlyException &&
+        (namedExtras.includes(name) ||
+          prefixes.some((p) => name.startsWith(p)) ||
+          name.includes("schedule")),
+    );
+
+    // An empty or narrowed filter would make the check below prove nothing.
+    expect(expected).not.toHaveLength(0);
+    expect(expected).toEqual(expect.arrayContaining(CHANNEL_WRITERS));
+    expect(expected).toEqual(expect.arrayContaining(namedExtras));
+
+    const missing = expected.filter(
+      (name) => detectPhantomActions(CLAIM, [name]).length > 0,
+    );
+    expect(missing).toEqual([]);
+
+    expect(detectPhantomActions(CLAIM, [readOnlyException])).not.toHaveLength(
+      0,
+    );
   });
 });

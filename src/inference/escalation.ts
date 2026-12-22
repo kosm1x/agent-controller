@@ -123,22 +123,36 @@ const CHANNEL_REFS = [
   "drive",
 ];
 
-/** Tools that correspond to external delivery actions. */
+/**
+ * Tools that write to one of the channels above, or that create, change, run
+ * or delete a schedule. The general workspace command tool counts because it
+ * can write to those channels. A tool that only reads from a channel stays off.
+ */
 const DELIVERY_TOOLS = new Set([
   "gmail_send",
   "wp_publish",
   "wp_media_upload",
   "wp_delete",
+  "wp_raw_api",
+  "wp_plugins",
+  "wp_settings",
   "gdrive_create",
   "gdrive_share",
+  "gdrive_delete",
+  "gdrive_move",
+  "gdrive_upload",
   "gsheets_write",
   "gdocs_write",
+  "gdocs_replace",
   "gslides_create",
   "calendar_create",
   "calendar_update",
   "gtasks_create",
+  "google_workspace_cli",
   "schedule_task",
+  "update_schedule",
   "run_schedule",
+  "delete_schedule",
   "shell_exec",
 ]);
 
