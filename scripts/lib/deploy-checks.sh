@@ -320,11 +320,14 @@ deploy_check_host_deps() {
   fi
   _deploy_say "REFUSED — host node_modules does not match package-lock.json:"
   sed 's/^/[deploy]     /' <<<"$out"
-  _deploy_say "Fix (operator, one step at a time; step 2 needs the service STOPPED — never install under it):"
-  _deploy_say "  1. systemctl stop ${DEPLOY_SERVICE}"
-  _deploy_say "  2. cd $(pwd) && npm ci"
-  _deploy_say "  3. systemctl start ${DEPLOY_SERVICE}"
-  _deploy_say "  4. ./scripts/deploy.sh"
+  _deploy_say "Fix (operator, one step at a time; step 3 needs the service STOPPED — never install under it; the hold of step 1 lasts 30 minutes and keeps the outside probes from starting it meanwhile):"
+  _deploy_say "  1. echo 30 > /var/lib/mc-maintenance-hold"
+  _deploy_say "  2. systemctl stop ${DEPLOY_SERVICE}"
+  _deploy_say "  3. cd $(pwd) && npm_config_allow_git=all npm ci"
+  _deploy_say "  4. systemctl start ${DEPLOY_SERVICE}"
+  _deploy_say "  5. rm -f /var/lib/mc-maintenance-hold"
+  _deploy_say "  6. ./scripts/deploy.sh"
+  _deploy_say "  If step 3 fails: do not go on. Run step 1 again (30 more minutes), fix the cause, then run step 3 again."
   return 1
 }
 

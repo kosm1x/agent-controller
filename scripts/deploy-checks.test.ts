@@ -689,28 +689,75 @@ describe("host dependencies (R6)", () => {
     expect(r.out).toContain("matches package-lock.json");
   });
 
-  it("a version mismatch is refused with numbered operator steps, none chaining the stop with the deploy", () => {
+  const HOLD = "/var/lib/mc-maintenance-hold";
+
+  /** An install record whose package a is at another version than the lock file's. */
+  const mismatch = () =>
     write(
       join(repo, "node_modules/.package-lock.json"),
       JSON.stringify({ packages: { "node_modules/a": { version: "1.0.1" }, "node_modules/b": { version: "2.0.0" } } }),
     );
+
+  it("a version mismatch is refused with numbered operator steps, none chaining the stop with the deploy", () => {
+    mismatch();
     const r = deploy();
     expect(r.status).toBe(1);
     expect(r.out).toContain("a installed 1.0.1, lockfile 1.0.0");
-    expect(r.out).toContain("step 2 needs the service STOPPED");
-    const steps = ["1. systemctl stop mission-control", "&& npm ci", "3. systemctl start mission-control", "4. ./scripts/deploy.sh"];
-    let at = -1;
-    for (const step of steps) {
-      const next = r.out.indexOf(step, at + 1);
-      expect(next, step).toBeGreaterThan(at);
-      at = next;
-    }
+    const WORDS = ["systemctl stop", "npm ci", "systemctl start", "deploy.sh"];
     for (const line of r.out.split("\n")) {
-      const n = ["systemctl stop", "npm ci", "systemctl start", "deploy.sh"].filter((w) => line.includes(w)).length;
-      expect(n, line).toBeLessThanOrEqual(1);
+      const n = WORDS.filter((w) => line.includes(w)).length;
+      expect(n, line).toBeLessThanOrEqual(line.includes("mc-maintenance") ? 0 : 1);
     }
+    const lines = r.out.split("\n");
+    const from = lines.findIndex((l) => l.startsWith("[deploy] Fix ("));
+    const to = lines.findIndex((l) => l.startsWith("[deploy] provenance:"));
+    expect(lines.slice(from, to)).toEqual([
+      "[deploy] Fix (operator, one step at a time; step 3 needs the service STOPPED — never install under it; the hold of step 1 lasts 30 minutes and keeps the outside probes from starting it meanwhile):",
+      `[deploy]   1. echo 30 > ${HOLD}`,
+      "[deploy]   2. systemctl stop mission-control",
+      `[deploy]   3. cd ${repo} && npm_config_allow_git=all npm ci`,
+      "[deploy]   4. systemctl start mission-control",
+      `[deploy]   5. rm -f ${HOLD}`,
+      "[deploy]   6. ./scripts/deploy.sh",
+      "[deploy]   If step 3 fails: do not go on. Run step 1 again (30 more minutes), fix the cause, then run step 3 again.",
+    ]);
     expect(order()).toEqual([]);
     expect(syslog()[0]).toMatch(/verdict=REFUSED step=host-deps$/);
+  });
+
+  it("the hold is written before the stop, and removed after the start and before the deploy", () => {
+    mismatch();
+    const { out } = drive("deploy_check_host_deps");
+    const at = ["echo 30 > ", "systemctl stop", "systemctl start", "rm -f ", "./scripts/deploy.sh"].map((w) => out.indexOf(w));
+    expect(at, out).not.toContain(-1);
+    expect(at, out).toEqual([...at].sort((a, b) => a - b));
+  });
+
+  it("the install step carries the allow-git prefix directly in front of the install", () => {
+    mismatch();
+    const { out } = drive("deploy_check_host_deps");
+    const installs = out.split("\n").filter((l) => l.includes("npm ci"));
+    expect(installs, out).toHaveLength(1);
+    expect(installs[0]).toMatch(/ && npm_config_allow_git=all npm ci$/);
+  });
+
+  it("the hold file the steps name is the one both outside probes read", () => {
+    for (const probe of ["healthcheck.sh", "watchdog.sh"]) {
+      const text = readFileSync(resolve(HERE, probe), "utf8");
+      expect(text.split(`hold=${HOLD}`).length - 1, probe).toBe(1);
+    }
+    mismatch();
+    const { out } = drive("deploy_check_host_deps");
+    expect(out.match(/\/var\/lib\/\S*/g), out).toEqual([HOLD, HOLD]);
+  });
+
+  it("a matching install record prints none of the steps and does not name the hold file", () => {
+    const { status, out } = drive("deploy_check_host_deps");
+    expect(status, out).toBe(0);
+    expect(out).toContain("matches package-lock.json");
+    for (const w of ["Fix (operator", "echo 30", "systemctl stop", "npm ci", "systemctl start", "rm -f", "deploy.sh", "mc-maintenance"]) {
+      expect(out, w).not.toContain(w);
+    }
   });
 
   it("a missing package, an extraneous one and a missing install record are refused", () => {
