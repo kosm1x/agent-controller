@@ -844,6 +844,21 @@ describe("update_schedule — field checks (h)", () => {
   });
 });
 
+describe("update_schedule — a store write that fails", () => {
+  it("the handler returns {error} with the store's message instead of throwing; nothing is reported as changed, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    getDatabase().exec(
+      "CREATE TRIGGER refuse_update BEFORE UPDATE ON scheduled_tasks BEGIN SELECT RAISE(ABORT, 'store is read-only'); END",
+    );
+    const out = await updateInChat({ schedule_id: "s1", name: "Otro" });
+    expect(out).toEqual({
+      error: "No pude editar «Reporte Pharma»: store is read-only",
+    });
+    expect(row("s1")).toEqual(before);
+  });
+});
+
 describe("update_schedule — store rule (i)", () => {
   afterEach(() => _resetStoreWithhold());
   it("name, description and email subject hold the placeholder after an edit", async () => {

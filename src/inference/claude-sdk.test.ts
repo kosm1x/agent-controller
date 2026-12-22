@@ -3647,6 +3647,21 @@ describe("SDK 0.3 migration (V8.5 Phase 1)", () => {
     });
   });
 
+  it("names how the inline settings reach the CLI: settingsDelivery is argv", async () => {
+    mockMessages.value = [
+      {
+        type: "result",
+        subtype: "success",
+        result: "ok",
+        num_turns: 1,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    ];
+    await queryClaudeSdk({ prompt: "p", systemPrompt: "sys", toolNames: [] });
+    const opts = lastQueryArgs.value?.options as { settingsDelivery?: string };
+    expect(opts.settingsDelivery).toBe("argv");
+  });
+
   it("the model-SDK child env never carries the agent's GitHub token (only GitHub children get it)", async () => {
     mockMessages.value = [
       {

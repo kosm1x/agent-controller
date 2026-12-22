@@ -166,7 +166,7 @@ export interface InferenceResponse {
   provider: string;
   latency_ms: number;
   /**
-   * Actual model ID the inference layer invoked (e.g. "claude-sonnet-4-6",
+   * Actual model ID the inference layer invoked (e.g. the fast-tier model's,
    * "claude-haiku-4-5-20251001", "claude-opus-4-7"). 2026-05-10 cutover:
    * cost_ledger attribution must read this when present, otherwise SDK-mode
    * Opus/Haiku traffic gets mislabeled as Sonnet by getModelFromTask().

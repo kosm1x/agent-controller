@@ -436,6 +436,32 @@ describe("scheduleCron — each run is timed; a slow or failed run writes one tr
     await settle();
     expect(mocks.emitTraceEvent.mock.calls).toEqual([row("fractional", 1001, 50, "ok")]);
   });
+
+  it("(j) the limits are compared with the raw times: sync 49.6, settled at 999.6 writes no row though both round up to the limits", async () => {
+    const d = deferred();
+    const returned = scheduled("just-below", () => {
+      clock += 49.6;
+      return d.promise;
+    })({});
+    clock = 999.6;
+    d.resolve(undefined);
+    await returned;
+    await settle();
+    expect(mocks.emitTraceEvent).not.toHaveBeenCalled();
+  });
+
+  it("(k) a short synchronous part, settled at 1000.6 → one row, latencyMs 1001", async () => {
+    const d = deferred();
+    const returned = scheduled("slow-fraction", () => {
+      clock += 2.4;
+      return d.promise;
+    })({});
+    clock = 1000.6;
+    d.resolve(undefined);
+    await returned;
+    await settle();
+    expect(mocks.emitTraceEvent.mock.calls).toEqual([row("slow-fraction", 1001, 2, "ok")]);
+  });
 });
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");

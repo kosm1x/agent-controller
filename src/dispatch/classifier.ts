@@ -725,7 +725,8 @@ export function needsHeavyReasoning(text: string): boolean {
 //     puntos") stays on fast — "todos los" is deliberately NOT a quantifier here.
 // Analysis verbs (analiza/investiga/research) are excluded: they're read-leaning
 // and already escalate via needsHeavyReasoning, so they go to heavy, not a 10-agent
-// swarm. Title-only (messaging detection text). Bilingual EN/ES.
+// swarm. Runs on the full inbound message (`detectionText`), or on the title when
+// that is absent. Bilingual EN/ES.
 const FANOUT_PRODUCE_VERB =
   /\b(crea|crear|abre|abrir|genera|generar|escribe|escribir|guarda|guardar|haz|hacer|arma|armar|prepara|preparar|redacta|redactar|construye|construir|elabora|elaborar|create|open|generate|write|save|make|build|draft|compile|produce|prepare)\b/i;
 const FANOUT_QUANTIFIER =

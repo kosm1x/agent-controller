@@ -634,8 +634,6 @@ export class ToolRegistry {
       const outcome =
         typeof result === "string" && isErrorResult(result) ? "error" : "ok";
       recordToolExecution(outcome);
-      const chars = typeof result === "string" ? result.length : undefined;
-      traceToolCompleted(name, elapsed, outcome, chars);
       // Mailbox passwords (mailbox-passwords.ts): on the result the model
       // receives, independent of the evidence rules below — a run that wrote
       // a file must not lose a real login result. Never throws.
@@ -690,6 +688,8 @@ export class ToolRegistry {
           recordToolEvidence(runTaskId, result as string);
         }
       }
+      // Last: a throw above gets the catch's row, so a call never has two.
+      traceToolCompleted(name, elapsed, outcome, typeof result === "string" ? result.length : undefined);
       return result;
     } catch (err) {
       const elapsed = Date.now() - start;

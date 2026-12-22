@@ -165,6 +165,28 @@ describe("ToolRegistry.execute — V8.3 background seam", () => {
     expect(JSON.parse(done[0].attrs ?? "null")).toEqual({ outcome: "ok", result_chars: 4 });
   });
 
+  it("with a run context present, the confirmed (skip) path adds no second tool.completed trace row", async () => {
+    process.env.V83_ENABLED = "true";
+    process.env.V83_GATED_CAPABILITIES = "gmail_send";
+    registry.register(fakeTool("gmail_send", () => "sent", calls));
+    const args = { to: "a@b.c" };
+    const out = await enterRunToolContext("task-pf8-confirmed", () =>
+      recordGatedExecution(
+        "gmail_send",
+        args,
+        () => registry.execute("gmail_send", args, { v83: "skip" }),
+        { source: "interactive", threadId: "t1" },
+      ),
+    );
+    expect(out).toBe("sent");
+    expect(calls).toEqual(["gmail_send"]);
+    expect(decisionRows().map((r) => r.status)).toEqual(["committed"]);
+    const done = getTrace("task-pf8-confirmed").filter(
+      (r) => r.name === "tool.completed" && r.tool === "gmail_send",
+    );
+    expect(done).toHaveLength(1);
+  });
+
   it("a nested dispatch under an operator run INHERITS operator origin; a plain run and a queue-drained run stay background", async () => {
     process.env.V83_ENABLED = "true";
     process.env.V83_GATED_CAPABILITIES = "gmail_send";

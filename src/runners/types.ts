@@ -104,7 +104,7 @@ export interface RunnerOutput {
    * can be derived downstream. The openai-path leaves cache fields at 0.
    *
    * `actualModel` is the exact model ID the inference layer actually
-   * invoked (e.g. "claude-sonnet-4-6"). When set, the dispatcher prefers
+   * invoked (e.g. the fast-tier model's). When set, the dispatcher prefers
    * it over the config-derived label so cost_ledger attribution is correct
    * even when `cfg.inferencePrimaryModel` is stale from a prior provider.
    *

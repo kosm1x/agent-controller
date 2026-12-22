@@ -772,7 +772,12 @@ AFTER EDITING: tell the user which fields changed.`,
     if ("error" in plan) return refuse(plan.error);
     const { changes, changed, previous } = plan;
 
-    const stored = updateSchedule(scheduleId, changes);
+    let stored: ReturnType<typeof updateSchedule>;
+    try {
+      stored = updateSchedule(scheduleId, changes);
+    } catch (err) {
+      return refuse(`No pude editar «${schedule.name}»: ${errMsg(err)}`);
+    }
     if (!stored) {
       return refuse(
         `No existe el schedule ${scheduleId}. Usa list_schedules para obtener un schedule_id válido.`,

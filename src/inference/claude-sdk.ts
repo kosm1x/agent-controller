@@ -994,7 +994,7 @@ export interface ClaudeSdkResult {
     cacheReadTokens: number;
     cacheCreationTokens: number;
   };
-  /** Actual model ID reported by the SDK (e.g. "claude-sonnet-4-6"). */
+  /** Actual model ID reported by the SDK (e.g. the fast-tier model's). */
   model: string;
   costUsd: number;
   /**
@@ -1143,8 +1143,9 @@ interface ClaudeSdkQueryOptions {
    * tool_use block emits `tool.called` (round + bare tool name +
    * `attrs.arg_keys` = the input's key names, never values) to
    * task_trace_events. Unset (all non-task callers: chat fast-path,
-   * briefing, critics) = zero overhead. Emits are best-effort by contract —
-   * a trace failure never fails the query.
+   * briefing, critics) = no turn, run or `tool.called` rows from this path;
+   * `tool.completed` rows depend on the task context, not on this option.
+   * Emits are best-effort by contract — a trace failure never fails the query.
    */
   trace?: { taskId: string; runId?: string };
   /**
@@ -2574,6 +2575,11 @@ function sdkIsolationOptions() {
       syncClaudeAiPlugins: false,
       autoMemoryEnabled: false,
     },
+    // The three flags hold nothing secret, so the command line exposes nothing.
+    // "argv" is what an unset option does; naming it keeps that when the SDK's
+    // default changes. "initialize" makes the first prompt wait for the CLI to
+    // confirm the settings, and ends the session if it does not.
+    settingsDelivery: "argv" as const,
   };
 }
 

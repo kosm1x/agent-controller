@@ -2000,4 +2000,40 @@ describe("tool.completed trace row (PF8)", () => {
       },
     ]);
   });
+
+  it("j: a step after the tool returned that throws leaves exactly one row, thrown like the call itself", async () => {
+    // A write tool's object result is read as text for the write outcome; an
+    // object without a prototype has no text form, so that read throws.
+    const reg = registryWith("file_write", () => Object.create(null) as object);
+    let call: Promise<string> | undefined;
+    const rows = await rowsOf(async () => {
+      call = inRun("t-pf8-j", () => reg.execute("file_write", { path: "notes/pf8.md" }));
+      await call.catch(() => undefined);
+    });
+    await expect(call).rejects.toThrow(TypeError);
+    expect(completed(rows)).toEqual([
+      { taskId: "t-pf8-j", name: "tool.completed", tool: "file_write", latencyMs: ADVANCE_MS, attrs: { outcome: "thrown" } },
+    ]);
+  });
+
+  it("k: the row holds the tool's own time, not the time the registry's later steps take", async () => {
+    const reg = registryWith("zz_pf8_k", () => "done");
+    // The metrics step runs after the tool returned; here it takes 5 s.
+    const record = vi.spyOn(pf8Metrics, "record").mockImplementation(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    let took = 0;
+    try {
+      const rows = await rowsOf(async () => {
+        const start = Date.now();
+        await inRun("t-pf8-k", () => reg.execute("zz_pf8_k", {}));
+        took = Date.now() - start;
+      });
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(took).toBe(ADVANCE_MS + 5_000);
+      expect(completed(rows).map((r) => r.latencyMs)).toEqual([ADVANCE_MS]);
+    } finally {
+      record.mockRestore();
+    }
+  });
 });
