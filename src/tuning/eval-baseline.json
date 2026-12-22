@@ -3,7 +3,7 @@
   "scoringVersion": 5,
   "definitionKeyId": "3915888afa86b4d4",
   "epsilon": 4,
-  "capturedAt": "2026-12-22T05:47:25.007Z",
+  "capturedAt": "2026-12-22T09:33:38.665Z",
   "model": "INFERENCE_PRIMARY_PROVIDER=claude-sdk",
   "classifierPromptSha256": "c6dafa59ef488366ad0e18fd5a0299e239ab53a7438b5ac0528f648272f3c96b",
   "classifierJevEnabled": true,
@@ -311,7 +311,7 @@
         "at": "2026-12-17"
       },
       "0fe850af7fd2a290": {
-        "score": 0,
+        "score": 1,
         "weight": 1,
         "source": "flywheel",
         "def": "383797c2135d8665",
@@ -430,11 +430,11 @@
         "at": "2026-12-17"
       },
       "2935d42621133a6d": {
-        "score": 0,
+        "score": 1,
         "weight": 1,
         "source": "flywheel",
         "def": "54f9b10fb0892520",
-        "at": "2026-12-17"
+        "at": "2026-12-22"
       },
       "2ab79e804799c471": {
         "score": 1,
@@ -689,11 +689,11 @@
         "at": "2026-12-17"
       },
       "5d06ad9032cdd20f": {
-        "score": 0,
+        "score": 1,
         "weight": 0.6,
         "source": "mined",
         "def": "6375592191d93865",
-        "at": "2026-12-17"
+        "at": "2026-12-22"
       },
       "5d65ca9110baca52": {
         "score": 1,
@@ -804,7 +804,7 @@
         "score": 0,
         "weight": 1,
         "source": "flywheel",
-        "def": "afd91254ef0ed70b",
+        "def": "9241ba1ae360c60e",
         "at": "2026-12-22"
       },
       "77065cea88378705": {
@@ -836,11 +836,11 @@
         "at": "2026-12-17"
       },
       "7a0ec9540af130c1": {
-        "score": 0,
+        "score": 1,
         "weight": 0.6,
         "source": "mined",
         "def": "4703e9a2f752f091",
-        "at": "2026-12-17"
+        "at": "2026-12-22"
       },
       "7a583dc5e595ed33": {
         "score": 1,
@@ -1060,11 +1060,11 @@
         "at": "2026-12-17"
       },
       "a99cd45455ed4aca": {
-        "score": 0,
+        "score": 1,
         "weight": 0.6,
         "source": "mined",
         "def": "288532c949f98d05",
-        "at": "2026-12-17"
+        "at": "2026-12-22"
       },
       "aa539a7ee544e12c": {
         "score": 1,
@@ -1137,11 +1137,11 @@
         "at": "2026-12-17"
       },
       "b9b825897a727526": {
-        "score": 0,
+        "score": 1,
         "weight": 0.6,
         "source": "mined",
         "def": "22d557777cd79350",
-        "at": "2026-12-17"
+        "at": "2026-12-22"
       },
       "ba78837e2a7308c0": {
         "score": 1,
