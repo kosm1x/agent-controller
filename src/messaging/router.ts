@@ -78,7 +78,7 @@ import {
   rearmPendingConfirmationsAtBoot,
   detectConfirmationResponse,
   argsSha256,
-  renderConfirmationSummary,
+  confirmationSummaryParts,
   type PendingConfirmationItem,
 } from "./confirmations.js";
 import { sanitizeToolResult } from "../inference/guards.js";
@@ -3452,7 +3452,7 @@ export class MessageRouter {
         taskPendingConfirmation && pending.tk
           ? pendingCallsOf(taskPendingConfirmation).map((c) => ({
               ...c,
-              summary: renderConfirmationSummary(c.toolName, c.args),
+              ...confirmationSummaryParts(c.toolName, c.args),
             }))
           : [];
       const confirmLine =

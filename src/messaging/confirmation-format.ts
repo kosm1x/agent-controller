@@ -243,8 +243,11 @@ function formatGwsConfirmationResult(
   return line;
 }
 
-/** A card item as the router builds it: the gated call plus its summary. */
-export type CardItem = PendingCall & { summary: string };
+/**
+ * A card item as the router builds it: the gated call plus its summary and
+ * the summary's closing part, which a clipped item keeps.
+ */
+export type CardItem = PendingCall & { summary: string; closing?: string };
 
 /** Caps of the readable line: each value, then the whole line. */
 export const READABLE_VALUE_CAP = 120;
@@ -438,6 +441,25 @@ export function renderReadableLine(
 /** Queue 4l: the card line stays well inside one Telegram message (4096). */
 export const CONFIRM_CARD_MAX = 3500;
 
+/** Chars of a summary's start that a clipped item with a closing part shows. */
+const CLIPPED_START_MIN = 20;
+
+/**
+ * A summary longer than `room`, cut to at most `room + 1` chars. The item's
+ * closing part stays whole and the text before it is cut; one too long for
+ * the room is cut at its end, after the start. Without a closing part that
+ * the summary ends with, the summary is cut at its end.
+ */
+function clipCardSummary(s: string, closing: string, room: number): string {
+  const hasClosing = closing !== "" && closing.length < s.length && s.endsWith(closing);
+  if (!hasClosing) return `${safeSlice(s, room)}…`;
+  const before = s.slice(0, s.length - closing.length);
+  const startRoom = room - closing.length - 1;
+  if (startRoom >= CLIPPED_START_MIN) return `${safeSlice(before, startRoom)}…${closing}`;
+  const start = safeSlice(before, CLIPPED_START_MIN);
+  return `${safeSlice(`${start}…${closing}`, room)}…`;
+}
+
 /**
  * W1 (audit 2026-09-30) + queue 4l: the card line(s) under the reply, from
  * the harness summaries of the STORED args, in run order. One item keeps the
@@ -450,6 +472,7 @@ export function renderConfirmationCard(
   items: readonly (string | CardItem)[],
 ): string {
   const summaries = items.map((it) => (typeof it === "string" ? it : it.summary));
+  const closings = items.map((it) => (typeof it === "string" ? "" : (it.closing ?? "")));
   const readable = items.map((it) =>
     typeof it === "string" ? null : renderReadableLine(it.toolName, it.args),
   );
@@ -479,7 +502,7 @@ export function renderConfirmationCard(
   return [
     head,
     ...summaries.map((s, i) =>
-      line(s.length > room ? `${safeSlice(s, room)}…` : s, i),
+      line(s.length > room ? clipCardSummary(s, closings[i], room) : s, i),
     ),
     tail,
   ].join("\n");

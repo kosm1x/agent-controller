@@ -207,6 +207,18 @@ export function renderConfirmationSummary(
   toolName: string,
   args: Record<string, unknown>,
 ): string {
+  return confirmationSummaryParts(toolName, args).summary;
+}
+
+/**
+ * The summary with the part of it that names the tools a schedule's runs use
+ * unattended and how often: `summary` always ends with `closing`, which is
+ * empty when the call has no such part.
+ */
+export function confirmationSummaryParts(
+  toolName: string,
+  args: Record<string, unknown>,
+): { summary: string; closing: string } {
   const oneLine = (s: string): string =>
     s.replace(/`/g, "\\u0060").replace(/[\r\n]+/g, " ");
   // A value with a control character or backtick renders as JSON (escaped).
@@ -216,7 +228,7 @@ export function renderConfirmationSummary(
       : (JSON.stringify(v) ?? String(v));
   if (toolName === "google_workspace_cli") {
     const argv = buildGwsArgv(args).map(text).join(" ");
-    return oneLine(clip(`${toolName}(gws ${argv})`, SUMMARY_CAP));
+    return { summary: oneLine(clip(`${toolName}(gws ${argv})`, SUMMARY_CAP)), closing: "" };
   }
   const keyValue = (v: unknown): string => {
     const full = text(v);
@@ -260,14 +272,15 @@ export function renderConfirmationSummary(
       : toolName === "update_schedule"
         ? scheduleAfterEdit(args)
         : null;
-  if (!schedule) return line;
+  if (!schedule) return { summary: line, closing: "" };
   const risky = scheduledToolsNeedingApproval(toolRegistry, schedule);
-  if (risky.length === 0) return line;
+  if (risky.length === 0) return { summary: line, closing: "" };
   const cadence =
     typeof schedule.cron === "string" ? describeCron(schedule.cron) : "?";
-  return oneLine(
-    `${line} · usará sin pedir confirmación: ${renderRiskyToolList(risky)} (cadencia: ${cadence})`,
+  const closing = oneLine(
+    ` · usará sin pedir confirmación: ${renderRiskyToolList(risky)} (cadencia: ${cadence})`,
   );
+  return { summary: `${line}${closing}`, closing };
 }
 
 /**
