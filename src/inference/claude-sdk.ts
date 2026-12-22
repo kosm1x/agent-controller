@@ -1460,6 +1460,12 @@ export async function queryClaudeSdk(
         console.log(
           `[claude-sdk] model_refusal_fallback: refused turn retried on fallback model`,
         );
+        metrics.refusalNotice ??= "fallback";
+      } else if (
+        message.type === "system" &&
+        message.subtype === "model_refusal_no_fallback"
+      ) {
+        metrics.refusalNotice = "no_fallback";
       } else if (message.type === "result") {
         if (message.subtype === "success") {
           providerOutcome = "success";
@@ -1610,6 +1616,7 @@ export async function queryClaudeSdk(
     costUsd: metrics.costUsd,
     durationMs: metrics.durationMs,
     dominantUsage: metrics.dominantUsage,
+    stopKind: metrics.stopKind,
     timedOut,
     turnEndedByGate,
   });
@@ -2003,6 +2010,9 @@ function emitSdkTurnTrace(
  * A run refused before the stream starts (breaker open, budget, scrub, a start
  * failure) writes no row. `model_calls` is the SDK's turn count, approximate:
  * the fallback count can run high when one message arrives as several events.
+ * `stop_kind`, `terminal_reason`, `result_subtype` and `refusal_notice` name
+ * how the run stopped, never message text: `stop_kind` is a short lowercase
+ * code or "other", the rest are the SDK's own enum names.
  */
 function emitSdkRunTrace(
   opts: ClaudeSdkQueryOptions,
@@ -2021,6 +2031,12 @@ function emitSdkRunTrace(
       model_calls: metrics.numTurns || assistantTurns,
       ...(metrics.durationMs > 0 && { run_ms: metrics.durationMs }),
       terminal,
+      ...(metrics.stopKind && { stop_kind: metrics.stopKind }),
+      ...(metrics.terminalReason && {
+        terminal_reason: metrics.terminalReason,
+      }),
+      ...(metrics.resultSubtype && { result_subtype: metrics.resultSubtype }),
+      ...(metrics.refusalNotice && { refusal_notice: metrics.refusalNotice }),
     },
   });
 }
@@ -2035,6 +2051,26 @@ interface SdkRunMetrics {
   apiDurationMs: number;
   actualModel: string;
   dominantUsage: ModelUsage | undefined;
+  /** The terminal result's `stop_reason`, `terminal_reason` and `subtype`; unset when not reported. */
+  stopKind?: string;
+  terminalReason?: string;
+  resultSubtype?: string;
+  /** The SDK's refusal notice seen in the stream; `no_fallback` wins over `fallback`. */
+  refusalNotice?: "fallback" | "no_fallback";
+}
+
+/** Writes how a terminal result says the run stopped into `metrics`; a null, missing or empty value is left unset. */
+function sdkStopMetrics(
+  result: SDKResultSuccess | SDKResultError,
+  metrics: SdkRunMetrics,
+): void {
+  // `stop_reason` is a free-form string in the SDK's types, so only a
+  // code-shaped value is recorded as given.
+  const reason = result.stop_reason || undefined;
+  metrics.stopKind =
+    reason && !/^[a-z_]{1,40}$/.test(reason) ? "other" : reason;
+  metrics.terminalReason = result.terminal_reason || undefined;
+  metrics.resultSubtype = result.subtype || undefined;
 }
 
 /** Writes the turns, usage, cost, durations and attributed model a terminal success result reports into `metrics`. */
@@ -2062,6 +2098,7 @@ function sdkSuccessMetrics(
   metrics.costAuthoritative = true;
   metrics.durationMs = success.duration_ms ?? 0;
   metrics.apiDurationMs = success.duration_api_ms ?? 0;
+  sdkStopMetrics(success, metrics);
   // modelUsage keys are the exact model IDs the SDK invoked. Under
   // SDK 0.2.x (in-process) the only key was the requested model, so
   // keys[0] was safe. The 0.3.x native binary adds its own internal
@@ -2172,6 +2209,7 @@ function sdkErrorMetrics(
   metrics.apiDurationMs =
     (error as unknown as { duration_api_ms?: number })
       .duration_api_ms ?? 0;
+  sdkStopMetrics(error, metrics);
   // Attribution parity with the success branch (audit I1, 2026-07-13):
   // SDKResultError also carries modelUsage — without this an
   // error_max_turns on an Opus heavy run stayed labeled Sonnet
@@ -2392,6 +2430,7 @@ function logSdkCompleted({
   costUsd,
   durationMs,
   dominantUsage,
+  stopKind,
   timedOut,
   turnEndedByGate,
 }: {
@@ -2402,6 +2441,7 @@ function logSdkCompleted({
   costUsd: number;
   durationMs: number;
   dominantUsage: ModelUsage | undefined;
+  stopKind: string | undefined;
   timedOut: boolean;
   turnEndedByGate: () => boolean;
 }): void {
@@ -2416,6 +2456,7 @@ function logSdkCompleted({
       (typeof dominantUsage?.thinkingTokens === "number"
         ? ` thinking=${dominantUsage.thinkingTokens}`
         : "") +
+      (stopKind ? ` stop=${stopKind}` : "") +
       (timedOut ? " [TIMED OUT]" : "") +
       (turnEndedByGate() ? " [TURN ENDED: pending confirmation]" : ""),
   );

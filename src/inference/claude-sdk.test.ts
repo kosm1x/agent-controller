@@ -4077,6 +4077,7 @@ describe("SDK cost basis surfacing (queue 2026-10-07 item 5)", () => {
     mockMessages.value = [
       {
         ...SEAM_SUCCESS_RESULT,
+        stop_reason: "end_turn",
         // Aux model listed first with a different basis: the dominant
         // (higher-cost) entry's basis is the one surfaced.
         modelUsage: {
@@ -4092,6 +4093,7 @@ describe("SDK cost basis surfacing (queue 2026-10-07 item 5)", () => {
 
     const line = completedLine(logSpy);
     expect(line).toContain(" basis=list thinking=12");
+    expect(line).toContain(" thinking=12 stop=end_turn");
     expect(recordCostMock).toHaveBeenCalledTimes(1);
     expect(recordCostMock.mock.calls[0][0].costBasis).toBe("list");
   });
@@ -4494,7 +4496,12 @@ describe("queryClaudeSdk task-trace emission (V8.5 Phase 6)", () => {
       runId: "run-pf5",
       latencyMs: 321,
     });
-    expect(row.attrs).toEqual({ model_calls: 2, run_ms: 500, terminal: true });
+    expect(row.attrs).toEqual({
+      model_calls: 2,
+      run_ms: 500,
+      terminal: true,
+      result_subtype: "success",
+    });
   });
 
   it("inference.completed leaves latencyMs out when the result has no duration_api_ms (never 0)", async () => {
@@ -4511,7 +4518,12 @@ describe("queryClaudeSdk task-trace emission (V8.5 Phase 6)", () => {
     ]);
     expect(row.name).toBe("inference.completed");
     expect(row).not.toHaveProperty("latencyMs");
-    expect(row.attrs).toEqual({ model_calls: 1, run_ms: 400, terminal: true });
+    expect(row.attrs).toEqual({
+      model_calls: 1,
+      run_ms: 400,
+      terminal: true,
+      result_subtype: "success",
+    });
   });
 
   it("inference.completed carries the durations of an error-subtype result", async () => {
@@ -4529,7 +4541,12 @@ describe("queryClaudeSdk task-trace emission (V8.5 Phase 6)", () => {
     ]);
     expect(row.name).toBe("inference.completed");
     expect(row.latencyMs).toBe(654);
-    expect(row.attrs).toEqual({ model_calls: 3, run_ms: 900, terminal: true });
+    expect(row.attrs).toEqual({
+      model_calls: 3,
+      run_ms: 900,
+      terminal: true,
+      result_subtype: "error_max_turns",
+    });
   });
 
   it("inference.completed without a terminal result: terminal false, no times, model_calls = assistant messages seen", async () => {
@@ -4556,7 +4573,12 @@ describe("queryClaudeSdk task-trace emission (V8.5 Phase 6)", () => {
     ]);
     expect(row.name).toBe("inference.completed");
     expect(row.latencyMs).toBe(50);
-    expect(row.attrs).toEqual({ model_calls: 2, run_ms: 80, terminal: true });
+    expect(row.attrs).toEqual({
+      model_calls: 2,
+      run_ms: 80,
+      terminal: true,
+      result_subtype: "success",
+    });
   });
 
   it("inference.completed is still written when the stream throws after yielding: terminal false, no times", async () => {
@@ -4566,6 +4588,173 @@ describe("queryClaudeSdk task-trace emission (V8.5 Phase 6)", () => {
     expect(row).not.toHaveProperty("latencyMs");
     expect(row.attrs).toEqual({ model_calls: 2, terminal: false });
     expect(row.attrs).not.toHaveProperty("run_ms");
+  });
+
+  // STP1 (2026-12-22): the row and the completion line record how the run's
+  // final reply stopped. Measurement only.
+  const stopResult = (extra: Record<string, unknown> = {}): MockMessage => ({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: "a",
+    stop_reason: null,
+    num_turns: 1,
+    usage: { input_tokens: 1, output_tokens: 1 },
+    duration_ms: 500,
+    duration_api_ms: 321,
+    ...extra,
+  });
+  const OLD_ATTRS = { model_calls: 1, run_ms: 500, terminal: true };
+  const STOP_KEYS = [
+    "stop_kind",
+    "terminal_reason",
+    "result_subtype",
+    "refusal_notice",
+  ];
+
+  it("inference.completed records the stop kind and subtype of a success result", async () => {
+    const row = await runRow([
+      textTurn("a"),
+      stopResult({ stop_reason: "max_tokens" }),
+    ]);
+    expect(row.attrs).toEqual({
+      ...OLD_ATTRS,
+      stop_kind: "max_tokens",
+      result_subtype: "success",
+    });
+  });
+
+  it("inference.completed leaves out a null stop kind and a missing terminal reason", async () => {
+    const row = await runRow([textTurn("a"), stopResult()]);
+    expect(Object.keys(row.attrs)).toEqual([
+      "model_calls",
+      "run_ms",
+      "terminal",
+      "result_subtype",
+    ]);
+    expect(row.attrs).toEqual({ ...OLD_ATTRS, result_subtype: "success" });
+  });
+
+  it("inference.completed records the stop kind and subtype of an error result", async () => {
+    const row = await runRow([
+      textTurn("partial"),
+      stopResult({
+        subtype: "error_max_turns",
+        is_error: true,
+        result: undefined,
+        errors: ["turn limit"],
+        stop_reason: "tool_use",
+        terminal_reason: "max_turns",
+      }),
+    ]);
+    expect(row.attrs).toEqual({
+      ...OLD_ATTRS,
+      stop_kind: "tool_use",
+      terminal_reason: "max_turns",
+      result_subtype: "error_max_turns",
+    });
+  });
+
+  it("inference.completed records the terminal reason of a success result", async () => {
+    const row = await runRow([
+      textTurn("a"),
+      stopResult({ terminal_reason: "completed" }),
+    ]);
+    expect(row.attrs).toEqual({
+      ...OLD_ATTRS,
+      terminal_reason: "completed",
+      result_subtype: "success",
+    });
+  });
+
+  it.each([
+    [["model_refusal_no_fallback"], "no_fallback"],
+    [["model_refusal_fallback"], "fallback"],
+    [["model_refusal_fallback", "model_refusal_no_fallback"], "no_fallback"],
+    [["model_refusal_no_fallback", "model_refusal_fallback"], "no_fallback"],
+  ])(
+    "inference.completed records the refusal notice: %j → %s",
+    async (subtypes, notice) => {
+      const row = await runRow([
+        ...subtypes.map((subtype) => ({ type: "system", subtype })),
+        textTurn("a"),
+        stopResult(),
+      ]);
+      expect(row.attrs).toEqual({
+        ...OLD_ATTRS,
+        result_subtype: "success",
+        refusal_notice: notice,
+      });
+    },
+  );
+
+  it("inference.completed without a terminal result has none of the stop keys", async () => {
+    const row = await runRow([textTurn("a")]);
+    for (const key of STOP_KEYS) expect(row.attrs).not.toHaveProperty(key);
+  });
+
+  it("a stop kind changes the completion line only by its stop= part, and the returned result not at all", async () => {
+    const run = async (extra: Record<string, unknown>) => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      mockMessages.value = [textTurn("a"), stopResult(extra)];
+      const result = await queryClaudeSdk({
+        prompt: "test",
+        systemPrompt: "sys",
+        toolNames: [],
+      });
+      const line = logSpy.mock.calls
+        .map((c) => String(c[0]))
+        .find((l) => l.startsWith("[claude-sdk] Completed:"));
+      logSpy.mockRestore();
+      return { result, line };
+    };
+    const plain = await run({});
+    const cut = await run({ stop_reason: "max_tokens" });
+    expect(plain.line).toBeDefined();
+    expect(plain.line).not.toContain(" stop=");
+    expect(cut.line).toBe(`${plain.line} stop=max_tokens`);
+    expect(plain.result.text).toBe("a");
+    // Text, turns, cost, model, error class: the whole result.
+    expect(cut.result).toEqual(plain.result);
+  });
+
+  it("a stop reason that is a sentence is recorded as other, in the row and on the completion line", async () => {
+    const sentence = "The model stopped because of Something";
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const row = await runRow([
+      textTurn("a"),
+      stopResult({ stop_reason: sentence }),
+    ]);
+    const line = logSpy.mock.calls
+      .map((c) => String(c[0]))
+      .find((l) => l.startsWith("[claude-sdk] Completed:"));
+    logSpy.mockRestore();
+    expect(row.attrs).toEqual({
+      ...OLD_ATTRS,
+      stop_kind: "other",
+      result_subtype: "success",
+    });
+    expect(line).toContain(" stop=other");
+    expect(line).not.toContain(sentence);
+  });
+
+  it("a 41-character lowercase stop reason is recorded as other", async () => {
+    const row = await runRow([
+      textTurn("a"),
+      stopResult({ stop_reason: "a".repeat(41) }),
+    ]);
+    expect(row.attrs.stop_kind).toBe("other");
+  });
+
+  it("a second terminal result without a stop kind or terminal reason clears the first one's", async () => {
+    const row = await runRow([
+      textTurn("a"),
+      stopResult({ stop_reason: "max_tokens", terminal_reason: "completed" }),
+      stopResult(),
+    ]);
+    expect(row.attrs).not.toHaveProperty("stop_kind");
+    expect(row.attrs).not.toHaveProperty("terminal_reason");
+    expect(row.attrs.result_subtype).toBe("success");
   });
 
   // Queue 3p readout 2026-10-23: Prometheus goal legs reach the SDK through
