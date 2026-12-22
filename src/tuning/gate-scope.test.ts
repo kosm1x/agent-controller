@@ -299,7 +299,12 @@ describe("wireEvalGateProjectScopeGroups", () => {
     expect(src.match(/captureWithoutRunRefusal\(/g)).toHaveLength(1);
     // the later check it makes unreachable is gone; a plain DRY run still exits 3
     expect(src).not.toContain("--update-baseline requires --run");
-    expect(src).toContain("about $6 and 25 min per run, measured on 2026-12-17). exit 3.`,\n    );\n    process.exit(3);\n");
+    expect(src).toContain("about $15 to $19 and 25 min per run at list prices, summed from a run's per-call log lines on 2026-12-22). exit 3.`,\n    );\n    process.exit(3);\n");
+    // the old figure (the flat estimate read as a measurement) is gone, and the run's summary names its estimate as one
+    expect(src).not.toContain("about $6");
+    expect(src.split("flat estimate: $")).toHaveLength(2);
+    expect(src).toContain("(3 cents per scored case, not a measurement; the per-call log lines sum to the real cost)");
+    expect(src.split("about $15 to $19 and 25 min per run at list prices")).toHaveLength(3);
     // the reserved per-case path, right where the per-case path is checked
     const reserved = src.indexOf(
       "  const reserved = percaseOutReservedRefusal(percaseFile, REPO_ROOT);\n  if (reserved) badFlag(`--percase-out refused: ${reserved}`);\n  const refusal = percaseOutRefusal(percaseFile, percaseDeps);\n",

@@ -219,8 +219,9 @@
  * USAGE
  *   npm run eval:gate                        # DRY: free evals only, no spend, exit 3
  *   npm run eval:gate -- --run               # REAL: up to probeRounds model turns per PROBED tool-selection case (default 3), PASS/FAIL.
- *       # about $6 and 25 min per run, measured on 2026-12-17 (full
- *       # population, probes with context).
+ *       # about $15 to $19 and 25 min per run at list prices, summed from the
+ *       # run's own per-call log lines on 2026-12-22 (full population, probes
+ *       # with context).
  *   npm run eval:gate -- --run --update-baseline   # append references for cases that have none
  *   npm run eval:gate -- --run --reset-baseline    # rebuild every reference from this run
  *       # (alone with --run: refuses --update-baseline, the epsilon flags and experiments)
@@ -808,7 +809,7 @@ function printAggregate(r: EvalResult): void {
     `  Classification:   ${r.subscores.classification.toFixed(2)} / 100  (weight 20%)`,
   );
   console.log(
-    `  Cases: ${r.perCase.length} scored   tokens: ${r.totalTokens}   est.cost: $${r.estimatedCostUsd.toFixed(2)}   ${(r.durationMs / 1000).toFixed(1)}s`,
+    `  Cases: ${r.perCase.length} scored   tokens: ${r.totalTokens}   flat estimate: $${r.estimatedCostUsd.toFixed(2)} (3 cents per scored case, not a measurement; the per-call log lines sum to the real cost)   ${(r.durationMs / 1000).toFixed(1)}s`,
   );
   printReachability(r);
   console.log("─".repeat(48));
@@ -928,7 +929,7 @@ async function main(): Promise<void> {
     );
     printReachability(res);
     console.log(
-      `\n[eval-gate] Harness wired OK. Pass --run for the real gate (up to ${probeRounds} model turns per probed case, each with its context; about $6 and 25 min per run, measured on 2026-12-17). exit 3.`,
+      `\n[eval-gate] Harness wired OK. Pass --run for the real gate (up to ${probeRounds} model turns per probed case, each with its context; about $15 to $19 and 25 min per run at list prices, summed from a run's per-call log lines on 2026-12-22). exit 3.`,
     );
     process.exit(3);
   }

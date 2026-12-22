@@ -24,7 +24,7 @@ npm run dev          # tsx watch (hot reload)
 npm run build        # tsc → dist/
 npm run tune:baseline:dry  # run free eval (scope + classification)
 npm run tune:run:dry       # mock overnight loop (3 experiments)
-npm run eval:gate -- --run # model-swap gate: score vs per-case references (~$6, up to three model turns per probed tool_selection case — the run prints the count; ~25 min)
+npm run eval:gate -- --run # model-swap gate: score vs per-case references (about $15 to $19 at list prices, up to three model turns per probed tool_selection case — the run prints the count; ~25 min)
 ```
 
 Always run `typecheck` + `test` after changes before reporting completion.

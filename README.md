@@ -321,7 +321,7 @@ confirmation rules as a scheduled task.
 | `npm run build` | `tsc` to `dist/`, copies the runtime assets, builds the docs pages. |
 | `npm start` | `node dist/index.js`. |
 | `npm run tune:baseline:dry` / `npm run tune:run:dry` | Offline eval and a mock overnight tuning loop (no spend). |
-| `npm run eval:gate -- --run` | Model-swap gate. It uses real inference (about $6 and 25 minutes per run). Run it before changing a model ID, the system prompt or a tool description, and do not ship on exit 1. |
+| `npm run eval:gate -- --run` | Model-swap gate. It uses real inference (about $15 to $19 at list prices and 25 minutes per run). Run it before changing a model ID, the system prompt or a tool description, and do not ship on exit 1. |
 
 Testing rules:
 
