@@ -147,6 +147,26 @@ vi.mock("../dispatch/dispatcher.js", () => ({
   submitTask: (...args: unknown[]) => mockSubmitTask(...args),
 }));
 
+// The message router: only the lookup is replaced, no channel starts.
+const mockWatchRitualTask = vi.hoisted(() => vi.fn());
+const mockGetRouter = vi.hoisted(() => vi.fn());
+vi.mock("../messaging/index.js", () => ({
+  getRouter: () => mockGetRouter(),
+}));
+
+// The real store, with each recorded reaction noted for call-order checks.
+const mockRecordReaction = vi.hoisted(() => vi.fn());
+vi.mock("./store.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./store.js")>();
+  return {
+    ...actual,
+    recordReaction: (...args: Parameters<typeof actual.recordReaction>) => {
+      mockRecordReaction(args[1]);
+      return actual.recordReaction(...args);
+    },
+  };
+});
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -484,7 +504,7 @@ describe("ReactionManager", () => {
         expect(mockSubmitTask).toHaveBeenCalledTimes(1); // Still 1
       });
 
-      it("reacts again once the 30 s window since the last reaction has passed", async () => {
+      it("starts no second retry once the 30 s window since the retry has passed", async () => {
         await triggerTaskFailed("task-1", "ECONNRESET");
         expect(mockSubmitTask).toHaveBeenCalledTimes(1);
         db.prepare(
@@ -492,7 +512,40 @@ describe("ReactionManager", () => {
         ).run("task-1");
 
         await triggerTaskFailed("task-1", "ECONNRESET again");
-        expect(mockSubmitTask).toHaveBeenCalledTimes(2);
+        await new Promise((r) => setImmediate(r));
+        expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+        const reactions = getReactionsBySourceTask(db, "task-1");
+        expect(reactions).toHaveLength(1);
+        expect(reactions[0]).toMatchObject({
+          action: "retry",
+          spawned_task_id: "spawned-1",
+        });
+      });
+
+      it("after a reaction that spawned nothing, reacts again only once the 30 s window has passed", async () => {
+        // One earlier retry link ending at task-1: a plain failure escalates.
+        db.prepare(
+          "INSERT INTO reactions (reaction_id, trigger_type, source_task_id, spawned_task_id, action, attempt, created_at) VALUES ('r-link', 'task_failed', 'root-A', 'task-1', 'retry', 1, datetime('now', '-5 minutes'))",
+        ).run();
+        const rows = () =>
+          getReactionsBySourceTask(db, "task-1").map((r) => ({
+            action: r.action,
+            spawned: r.spawned_task_id,
+          }));
+        const escalated = { action: "escalate", spawned: null };
+
+        await triggerTaskFailed("task-1", "Still broken");
+        expect(rows()).toEqual([escalated]);
+
+        await triggerTaskFailed("task-1", "Still broken");
+        expect(rows()).toEqual([escalated]);
+
+        db.prepare(
+          "UPDATE reactions SET created_at = datetime('now', '-60 seconds') WHERE source_task_id = ?",
+        ).run("task-1");
+        await triggerTaskFailed("task-1", "Still broken");
+        expect(rows()).toEqual([escalated, escalated]);
+        expect(mockSubmitTask).not.toHaveBeenCalled();
       });
     },
   );
@@ -649,5 +702,217 @@ describe("ReactionManager", () => {
         }
       ).status,
     ).toBe("running");
+  });
+
+  describe("delivery watch of a retried ritual", () => {
+    const RETRIES = [
+      { action: "retry", error: "Request timeout after 30s" },
+      { action: "retry_adjusted", error: "Tool xyz not found" },
+    ];
+
+    beforeEach(() => {
+      mockWatchRitualTask.mockReset();
+      mockRecordReaction.mockReset();
+      mockGetRouter.mockReset();
+      mockGetRouter.mockReturnValue({ watchRitualTask: mockWatchRitualTask });
+    });
+
+    /** Fire task.failed and let every pending step of the handler finish. */
+    async function failAndSettle(taskId: string, error: string): Promise<void> {
+      await triggerTaskFailed(taskId, error);
+      for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r));
+    }
+
+    it("retry watches the new task under the same ritual id", async () => {
+      await failAndSettle("task-ritual", "Request timeout after 30s");
+
+      expect(mockWatchRitualTask).toHaveBeenCalledTimes(1);
+      expect(mockWatchRitualTask).toHaveBeenCalledWith(
+        "spawned-1",
+        "skill-evolution",
+      );
+      expect(mockWatchRitualTask.mock.calls[0][0]).not.toBe("task-ritual");
+      expect(getReactionsBySourceTask(db, "task-ritual")[0].action).toBe(
+        "retry",
+      );
+    });
+
+    it("retry_adjusted watches the new task under the same ritual id", async () => {
+      await failAndSettle("task-ritual", "Tool xyz not found");
+
+      expect(mockWatchRitualTask).toHaveBeenCalledTimes(1);
+      expect(mockWatchRitualTask).toHaveBeenCalledWith(
+        "spawned-1",
+        "skill-evolution",
+      );
+      expect(mockWatchRitualTask.mock.calls[0][0]).not.toBe("task-ritual");
+      expect(getReactionsBySourceTask(db, "task-ritual")[0].action).toBe(
+        "retry_adjusted",
+      );
+    });
+
+    it.each(RETRIES)(
+      "$action of a task without a ritual id registers no watch",
+      async ({ action, error }) => {
+        await failAndSettle("task-1", error);
+
+        expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+        expect(mockSubmitTask.mock.calls[0][0].title).toBe("Test task");
+        expect(mockSubmitTask.mock.calls[0][0].ritualId).toBeUndefined();
+        expect(mockWatchRitualTask).not.toHaveBeenCalled();
+        const reactions = getReactionsBySourceTask(db, "task-1");
+        expect(reactions).toHaveLength(1);
+        expect(reactions[0]).toMatchObject({
+          action,
+          status: "completed",
+          spawned_task_id: "spawned-1",
+        });
+      },
+    );
+
+    it.each(RETRIES)(
+      "$action without a router is submitted and recorded as usual",
+      async ({ action, error }) => {
+        mockGetRouter.mockReturnValue(null);
+        await failAndSettle("task-ritual", error);
+
+        expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+        expect(mockSubmitTask.mock.calls[0][0].ritualId).toBe(
+          "skill-evolution",
+        );
+        const reactions = getReactionsBySourceTask(db, "task-ritual");
+        expect(reactions).toHaveLength(1);
+        expect(reactions[0]).toMatchObject({
+          action,
+          status: "completed",
+          spawned_task_id: "spawned-1",
+        });
+        expect(mockEmitEvent).toHaveBeenCalledTimes(1);
+        expect(mockEmitEvent).toHaveBeenCalledWith(
+          "reaction.triggered",
+          expect.objectContaining({
+            action,
+            spawned_task_id: "spawned-1",
+          }),
+        );
+      },
+    );
+
+    it.each(RETRIES)(
+      "$action with a rejected submit registers no watch and records nothing",
+      async ({ error }) => {
+        mockSubmitTask.mockRejectedValueOnce(new Error("submit rejected"));
+        await failAndSettle("task-ritual", error);
+
+        expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+        expect(mockSubmitTask.mock.calls[0][0].ritualId).toBe(
+          "skill-evolution",
+        );
+        expect(mockWatchRitualTask).not.toHaveBeenCalled();
+        expect(getReactionsBySourceTask(db, "task-ritual")).toHaveLength(0);
+        expect(mockEmitEvent).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(RETRIES)(
+      "$action registers the watch before the reaction is recorded",
+      async ({ action, error }) => {
+        await failAndSettle("task-ritual", error);
+
+        expect(mockWatchRitualTask).toHaveBeenCalledTimes(1);
+        expect(mockWatchRitualTask).toHaveBeenCalledWith(
+          "spawned-1",
+          "skill-evolution",
+        );
+        expect(mockRecordReaction).toHaveBeenCalledTimes(1);
+        expect(mockRecordReaction).toHaveBeenCalledWith(
+          expect.objectContaining({
+            action,
+            spawnedTaskId: "spawned-1",
+          }),
+        );
+        expect(mockWatchRitualTask.mock.invocationCallOrder[0]).toBeLessThan(
+          mockRecordReaction.mock.invocationCallOrder[0],
+        );
+      },
+    );
+
+    /** Move the task's reactions out of the 30 s cooldown window. */
+    function passCooldown(taskId: string): void {
+      db.prepare(
+        "UPDATE reactions SET created_at = datetime('now', '-60 seconds') WHERE source_task_id = ?",
+      ).run(taskId);
+    }
+
+    it.each(RETRIES)(
+      "$action of a ritual is submitted and watched once when the same task fails again later",
+      async ({ action, error }) => {
+        await failAndSettle("task-ritual", error);
+        expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+        expect(mockWatchRitualTask).toHaveBeenCalledTimes(1);
+        passCooldown("task-ritual");
+        const before = getReactionsBySourceTask(db, "task-ritual");
+        expect(before).toHaveLength(1);
+        expect(before[0]).toMatchObject({
+          action,
+          status: "completed",
+          spawned_task_id: "spawned-1",
+        });
+
+        await failAndSettle("task-ritual", error);
+
+        expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+        expect(mockWatchRitualTask).toHaveBeenCalledTimes(1);
+        expect(mockWatchRitualTask).toHaveBeenCalledWith(
+          "spawned-1",
+          "skill-evolution",
+        );
+        expect(getReactionsBySourceTask(db, "task-ritual")).toEqual(before);
+      },
+    );
+
+    it.each(RETRIES)(
+      "$action of a task without a ritual id is submitted once when the same task fails again later",
+      async ({ action, error }) => {
+        await failAndSettle("task-1", error);
+        passCooldown("task-1");
+        await failAndSettle("task-1", error);
+
+        expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+        expect(mockSubmitTask.mock.calls[0][0].title).toBe("Test task");
+        const reactions = getReactionsBySourceTask(db, "task-1");
+        expect(reactions).toHaveLength(1);
+        expect(reactions[0]).toMatchObject({
+          action,
+          spawned_task_id: "spawned-1",
+        });
+      },
+    );
+
+    it("a failed retry of a ritual is retried once more and the newest task is watched", async () => {
+      db.prepare(
+        "INSERT INTO reactions (reaction_id, trigger_type, source_task_id, spawned_task_id, action, attempt, created_at) VALUES ('r-first', 'task_failed', 'task-ritual-root', 'task-ritual', 'retry', 1, datetime('now', '-5 minutes'))",
+      ).run();
+      mockSubmitTask.mockResolvedValueOnce({
+        taskId: "spawned-2",
+        agentType: "heavy",
+      });
+      await failAndSettle("task-ritual", "Request timeout after 30s");
+
+      expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+      expect(mockSubmitTask.mock.calls[0][0].ritualId).toBe("skill-evolution");
+      expect(mockWatchRitualTask).toHaveBeenCalledTimes(1);
+      expect(mockWatchRitualTask).toHaveBeenCalledWith(
+        "spawned-2",
+        "skill-evolution",
+      );
+      const reactions = getReactionsBySourceTask(db, "task-ritual");
+      expect(reactions).toHaveLength(1);
+      expect(reactions[0]).toMatchObject({
+        action: "retry",
+        attempt: 2,
+        spawned_task_id: "spawned-2",
+      });
+    });
   });
 });

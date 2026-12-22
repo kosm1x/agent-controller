@@ -28,6 +28,7 @@ vi.mock("../dispatch/dispatcher.js", () => ({
 vi.mock("../db/reflector-gap.js", () => ({
   getLatestGoalSnapshot: () => null,
 }));
+vi.mock("../messaging/index.js", () => ({ getRouter: () => null }));
 
 import { initEventBus, getEventBus, eventBus } from "../lib/event-bus.js";
 import { ReactionManager } from "./manager.js";

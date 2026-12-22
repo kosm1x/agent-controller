@@ -9,6 +9,7 @@
 import type Database from "better-sqlite3";
 import { getEventBus } from "../lib/event-bus.js";
 import { getTask, submitTask } from "../dispatch/dispatcher.js";
+import { getRouter } from "../messaging/index.js";
 import { toolRegistry } from "../tools/registry.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
 import { getLatestGoalSnapshot } from "../db/reflector-gap.js";
@@ -247,6 +248,9 @@ export class ReactionManager {
     // Cooldown check: don't react if we just reacted to this task
     const latest = getLatestReaction(this.db, taskId);
     if (latest) {
+      // A failure that already started a retry starts no second one: the retry
+      // carries the work on.
+      if (latest.spawned_task_id) return;
       // created_at is datetime('now') text: UTC without a zone marker.
       const elapsed =
         Date.now() -
@@ -463,6 +467,10 @@ export class ReactionManager {
       // embeds the day's log, not user words (2026-10-03).
       ...(meta.ritualId && { detectionText: task.title }),
     });
+    // The failed task's watch is gone; the retry's result is delivered only
+    // when the new task is watched.
+    if (meta.ritualId)
+      getRouter()?.watchRitualTask(result.taskId, meta.ritualId);
     const reactionId = recordReaction(this.db, {
       trigger: "task_failed",
       sourceTaskId: taskId,
@@ -507,6 +515,8 @@ export class ReactionManager {
       // embeds the day's log, not user words (2026-10-03).
       ...(meta.ritualId && { detectionText: task.title }),
     });
+    if (meta.ritualId)
+      getRouter()?.watchRitualTask(result.taskId, meta.ritualId);
     const reactionId = recordReaction(this.db, {
       trigger: "task_failed",
       sourceTaskId: taskId,

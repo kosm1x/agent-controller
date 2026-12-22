@@ -157,6 +157,8 @@ vi.mock("../dispatch/dispatcher.js", () => ({
   submitTask: (...args: unknown[]) => mockSubmitTask(...args),
 }));
 
+vi.mock("../messaging/index.js", () => ({ getRouter: () => null }));
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
