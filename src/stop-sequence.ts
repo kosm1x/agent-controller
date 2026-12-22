@@ -86,10 +86,12 @@ export function buildStopSequence({
     // 2026-05-25 morning briefing surfaced the recurring `Service shutdown`
     // blocker (6 chat tasks killed across 8 days); fast-runner chats often
     // need 15-25s, so 10s cut too aggressively.
-    // Ordering matters: drain BEFORE tearing down messaging + tool sources —
-    // a task that survives the grace window still needs its MCP tools to
-    // finish and its messaging channel to deliver the result. The previous
-    // teardown-first order made the grace period defeat its own purpose.
+    // Ordering matters: drain BEFORE tearing down messaging, so a task that
+    // finishes inside the grace window can still deliver its result. Its
+    // external tool servers may already be gone by then (they get the stop
+    // signal together with this process, see the tool-sources step above),
+    // so the window helps a task that is composing its answer, not one
+    // that still needs those servers.
     try {
       const db = getDatabase();
       const running = db
