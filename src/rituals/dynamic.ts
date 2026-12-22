@@ -27,6 +27,7 @@ import {
   handlesIn,
   isMorningSync,
 } from "./ritual-controls.js";
+import { recordRitualFailure } from "./ritual-failure.js";
 import {
   ensureSentItemsTable,
   recordSentItems,
@@ -563,6 +564,8 @@ export function startDynamicScheduler(): void {
     () => {
       return checkAndExecuteSchedules().catch((err) => {
         console.error(`[schedules] Execution error: ${errMsg(err)}`);
+        // The failure is also an event, which the notice and the monitoring read.
+        recordRitualFailure("dynamic-schedules-poller", err, "execute");
       });
     },
     { timezone: TIMEZONE },
@@ -586,6 +589,7 @@ export function stopDynamicScheduler(): void {
  * the current minute, submit a task.
  */
 async function checkAndExecuteSchedules(): Promise<void> {
+  closeLostScheduleRuns();
   const schedules = listSchedules(true);
   if (schedules.length === 0) return;
 
@@ -800,6 +804,8 @@ export function handleScheduledTaskResult(
     }
 
     // Retry exhausted or schedule not found — alert user
+    // A retry's own row is settled here; the first miss settles its row above.
+    if (meta.retryCount > 0) updateScheduleRun(taskId, "delivery_miss", result);
     const alert =
       `⚠️ Scheduled task "${meta.name}" completed but email was NOT sent` +
       (meta.emailTo ? ` (to: ${meta.emailTo})` : "") +
@@ -1020,4 +1026,41 @@ function reapIfDead(taskId: string, pending: PendingSchedule): boolean {
     `[schedules] reaped dead in-flight run of "${pending.name}" (schedule ${pending.scheduleId}, task ${taskId} ${task.status})`,
   );
   return true;
+}
+
+/** Closes the runs whose result can no longer arrive and sends one notice for
+ *  those nothing watches. Never throws: a failure here is recorded as an event. */
+function closeLostScheduleRuns(): void {
+  try {
+    for (const [taskId, pending] of [...pendingScheduled.entries()]) reapIfDead(taskId, pending);
+    const grace = `-${DEAD_RUN_GRACE_SECONDS} seconds`;
+    const rows = getDatabase()
+      .prepare(
+        `SELECT r.task_id, r.schedule_id, t.status
+         FROM schedule_runs r LEFT JOIN tasks t ON t.task_id = r.task_id
+         WHERE r.status = 'running'
+           AND r.spawned_at <= datetime('now', ?)
+           AND (t.task_id IS NULL
+             OR (t.status IN ('completed','completed_with_concerns','failed','cancelled')
+               AND t.completed_at <= datetime('now', ?)))`,
+      )
+      .all(grace, grace) as Array<{ task_id: string; schedule_id: string; status: string | null }>;
+    const names = new Set<string>();
+    let closed = 0;
+    for (const { task_id: taskId, schedule_id: scheduleId, status } of rows) {
+      if (pendingScheduled.has(taskId)) continue;
+      const reason = `lost: no result was recorded for this run (task ${status ?? "not found"})`;
+      updateScheduleRun(taskId, "failed", reason);
+      names.add(getSchedule(scheduleId)?.name ?? scheduleId);
+      closed++;
+    }
+    if (closed === 0) return;
+    const rest = names.size - 5;
+    alertScheduleFailed(
+      [...names].slice(0, 5).join(", ") + (rest > 0 ? ` +${rest} more` : ""),
+      `${closed} run(s) ended without a recorded result`,
+    );
+  } catch (err) {
+    recordRitualFailure("dynamic-schedules-lost-runs", err, "execute");
+  }
 }
