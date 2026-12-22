@@ -51,6 +51,41 @@ kb_janitor_running() {
   return 1
 }
 
+# A fresh hold file means a planned stop, so nobody restarts the service (copied, keep in sync).
+# Returns 0 = active, 2 = no longer holds or has a future time, each with a short text; 1 = no hold.
+maintenance_hold() {
+  local hold=/var/lib/mc-maintenance-hold minutes=30 line="" mtime age
+  [[ -f "$hold" && ! -L "$hold" ]] || return 1
+  mtime=$(stat -c %Y "$hold" 2>/dev/null)
+  [[ "$mtime" =~ ^-?[0-9]+$ ]] || return 1
+  age=$(($(date +%s) - mtime))
+  if [ "$age" -lt 0 ]; then
+    echo "has a time in the future"
+    return 2
+  fi
+  IFS= read -r -n 4 line 2>/dev/null < "$hold"
+  if [[ "$line" =~ ^[0-9]{1,3}$ ]] && [ "$line" -ge 1 ] && [ "$line" -le 120 ]; then
+    minutes=$((10#$line))
+  fi
+  if [ "$age" -lt $((minutes * 60)) ]; then
+    echo "$(((minutes * 60 - age + 59) / 60)) min left"
+    return 0
+  fi
+  echo "ran out $(((age - minutes * 60) / 60)) min ago"
+  return 2
+}
+
+# Prints the state and returns 0 only for a unit that is switched off (copied, keep in sync).
+# Any other answer, or none, returns 1: a doubtful state must not block a restart.
+unit_switched_off() {
+  local state
+  state=$(systemctl is-enabled mission-control 2>/dev/null)
+  case "$state" in
+    disabled|masked|masked-runtime) echo "$state"; return 0 ;;
+  esac
+  return 1
+}
+
 # Prints one code: curl prints nothing when it is missing or fails early, and
 # that reads 000. A 200 counts even when the request then fails.
 mc_probe() {
@@ -83,8 +118,23 @@ if [ "$RESP" = "200" ]; then
   exit 0
 fi
 
+HOLD=$(maintenance_hold)
+case $? in
+  0)
+    echo "[$(date)] healthcheck: maintenance hold ($HOLD) — NO restart (HTTP $RESP)"
+    exit 0
+    ;;
+  2) echo "[$(date)] healthcheck: maintenance hold $HOLD — ignoring it" ;;
+esac
+
 if JANITOR_STATE=$(kb_janitor_running); then
   echo "[$(date)] healthcheck: kb-janitor $JANITOR_STATE — maintenance window, deferring (HTTP $RESP)"
+  exit 0
+fi
+
+# No notice here: the watchdog sends the one about a unit that is off.
+if UNIT_STATE=$(unit_switched_off); then
+  echo "[$(date)] healthcheck: unit is $UNIT_STATE — NO restart (HTTP $RESP)"
   exit 0
 fi
 

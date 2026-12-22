@@ -92,6 +92,42 @@ kb_janitor_running() {
   fi
   return 1
 }
+
+# A fresh hold file means a planned stop, so nobody restarts the service (copied, keep in sync).
+# Returns 0 = active, 2 = no longer holds or has a future time, each with a short text; 1 = no hold.
+maintenance_hold() {
+  local hold=/var/lib/mc-maintenance-hold minutes=30 line="" mtime age
+  [[ -f "$hold" && ! -L "$hold" ]] || return 1
+  mtime=$(stat -c %Y "$hold" 2>/dev/null)
+  [[ "$mtime" =~ ^-?[0-9]+$ ]] || return 1
+  age=$(($(date +%s) - mtime))
+  if [ "$age" -lt 0 ]; then
+    echo "has a time in the future"
+    return 2
+  fi
+  IFS= read -r -n 4 line 2>/dev/null < "$hold"
+  if [[ "$line" =~ ^[0-9]{1,3}$ ]] && [ "$line" -ge 1 ] && [ "$line" -le 120 ]; then
+    minutes=$((10#$line))
+  fi
+  if [ "$age" -lt $((minutes * 60)) ]; then
+    echo "$(((minutes * 60 - age + 59) / 60)) min left"
+    return 0
+  fi
+  echo "ran out $(((age - minutes * 60) / 60)) min ago"
+  return 2
+}
+
+# Prints the state and returns 0 only for a unit that is switched off (copied, keep in sync).
+# Any other answer, or none, returns 1: a doubtful state must not block a restart.
+unit_switched_off() {
+  local state
+  state=$(systemctl is-enabled mission-control 2>/dev/null)
+  case "$state" in
+    disabled|masked|masked-runtime) echo "$state"; return 0 ;;
+  esac
+  return 1
+}
+
 for svc in mission-control; do
   # A masked/disabled unit is intentionally down — don't fight the operator.
   if ! systemctl is-enabled --quiet "$svc" 2>/dev/null; then
@@ -104,6 +140,14 @@ for svc in mission-control; do
       echo "$LOG_PREFIX probe 2: $svc active — transient blip, NO restart"
       continue
     fi
+    HOLD=$(maintenance_hold)
+    case $? in
+      0)
+        echo "$LOG_PREFIX maintenance hold ($HOLD) — NO restart of $svc"
+        continue
+        ;;
+      2) echo "$LOG_PREFIX maintenance hold $HOLD — ignoring it" ;;
+    esac
     if JANITOR_STATE=$(kb_janitor_running); then
       echo "$LOG_PREFIX kb-janitor $JANITOR_STATE — maintenance window, NO restart of $svc"
       continue
@@ -135,10 +179,22 @@ if [ "$MC_HEALTH" != "200" ]; then
   echo "$LOG_PREFIX probe 1: MC health HTTP $MC_HEALTH — re-probing in 10s before restart"
   sleep 10
   MC_HEALTH_RETRY=$(mc_probe)
+  HOLD="" HOLD_RC=1
+  if [ "$MC_HEALTH_RETRY" != "200" ]; then
+    HOLD=$(maintenance_hold)
+    HOLD_RC=$?
+    [ "$HOLD_RC" != 2 ] || echo "$LOG_PREFIX maintenance hold $HOLD — ignoring it"
+  fi
   if [ "$MC_HEALTH_RETRY" = "200" ]; then
     echo "$LOG_PREFIX probe 2: MC health 200 — transient blip, NO restart"
+  elif [ "$HOLD_RC" = 0 ]; then
+    echo "$LOG_PREFIX maintenance hold ($HOLD) — NO restart (MC health HTTP $MC_HEALTH_RETRY)"
   elif JANITOR_STATE=$(kb_janitor_running); then
     echo "$LOG_PREFIX kb-janitor $JANITOR_STATE — maintenance window, NO restart (MC health HTTP $MC_HEALTH_RETRY)"
+  elif UNIT_STATE=$(unit_switched_off); then
+    echo "$LOG_PREFIX unit is $UNIT_STATE — NO restart (MC health HTTP $MC_HEALTH_RETRY)"
+    maybe_alert /var/lib/mc-watchdog-unit-off-alert \
+      "MC health failed twice (HTTP $MC_HEALTH then $MC_HEALTH_RETRY) and the unit is $UNIT_STATE — NOT restarting it"
   else
     systemctl restart mission-control
     # A slow start can outlast one probe, so up to six, until the first 200.
