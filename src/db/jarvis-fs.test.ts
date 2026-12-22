@@ -556,6 +556,81 @@ describe("upsertFile — Drive hand-off carries the row's updated_at", () => {
   });
 });
 
+describe("moveFile — the disk copy follows the row", () => {
+  const onDisk = (p: string) => existsSync(join(testKbDir, p));
+  const diskText = (p: string) => readFileSync(join(testKbDir, p), "utf-8");
+  const rowsUnder = (prefix: string) => listFilePaths().filter((p) => p.startsWith(prefix));
+
+  it("removes the old disk file and writes the new one", () => {
+    upsertFile("knowledge/mv/old.md", "Old", "moved body");
+    expect(onDisk("knowledge/mv/old.md")).toBe(true);
+    expect(moveFile("knowledge/mv/old.md", "knowledge/mv-to/new.md")).toBe(true);
+    expect(onDisk("knowledge/mv/old.md")).toBe(false);
+    expect(diskText("knowledge/mv-to/new.md")).toBe("moved body");
+    expect(rowsUnder("knowledge/mv")).toEqual(["knowledge/mv-to/new.md"]);
+  });
+
+  it("onto an existing target: the old disk file is gone, the target's holds the moved content", () => {
+    upsertFile("knowledge/mv/src.md", "Src", "source body");
+    upsertFile("knowledge/mv/dst.md", "Dst", "target body");
+    expect(moveFile("knowledge/mv/src.md", "knowledge/mv/dst.md")).toBe(true);
+    expect(onDisk("knowledge/mv/src.md")).toBe(false);
+    expect(diskText("knowledge/mv/dst.md")).toBe("source body");
+    expect(rowsUnder("knowledge/mv/")).toEqual(["knowledge/mv/dst.md"]);
+  });
+
+  it("a source without a row returns false and leaves a stray disk file alone", () => {
+    mirrorToDisk("knowledge/mv/stray.md", "stray body");
+    expect(moveFile("knowledge/mv/stray.md", "knowledge/mv/landed.md")).toBe(false);
+    expect(diskText("knowledge/mv/stray.md")).toBe("stray body");
+    expect(onDisk("knowledge/mv/landed.md")).toBe(false);
+  });
+
+  it("onto its own path keeps the disk file", () => {
+    upsertFile("knowledge/mv/self.md", "Self", "self body");
+    expect(moveFile("knowledge/mv/self.md", "knowledge/mv/self.md")).toBe(true);
+    expect(diskText("knowledge/mv/self.md")).toBe("self body");
+  });
+
+  it.each([
+    "knowledge//a.md",
+    "knowledge/./a.md",
+    "knowledge/a.md/",
+    "./knowledge/a.md",
+  ])("onto another spelling of the same disk file (%s) keeps the disk file", (alias) => {
+    upsertFile("knowledge/a.md", "A", "alias body");
+    expect(moveFile("knowledge/a.md", alias)).toBe(true);
+    expect(onDisk("knowledge/a.md")).toBe(true);
+    expect(diskText("knowledge/a.md")).toBe("alias body");
+  });
+
+  it("a target outside the mirror writes nothing outside it and removes the old disk file", () => {
+    // The mirror is a subfolder here, so the outside path stays in the test's own folder.
+    process.env.JARVIS_KB_MIRROR_DIR = join(testKbDir, "mirror");
+    upsertFile("knowledge/mv/out.md", "Out", "out body");
+    expect(onDisk("mirror/knowledge/mv/out.md")).toBe(true);
+    expect(moveFile("knowledge/mv/out.md", "../outside.md")).toBe(true);
+    expect(getFile("../outside.md")?.content).toBe("out body");
+    expect(onDisk("outside.md")).toBe(false);
+    expect(onDisk("mirror/knowledge/mv/out.md")).toBe(false);
+  });
+
+  it("a rename that throws leaves the old disk file in place", () => {
+    upsertFile("knowledge/mv/kept.md", "Kept", "kept body");
+    // Another row holds the target path as its primary key, so the rename breaks that key.
+    getDatabase()
+      .prepare("INSERT INTO jarvis_files (id, path, title) VALUES (?, ?, ?)")
+      .run("knowledge/mv/taken.md", "knowledge/mv/holder.md", "Holder");
+    expect(() => moveFile("knowledge/mv/kept.md", "knowledge/mv/taken.md")).toThrow(
+      "UNIQUE constraint failed: jarvis_files.id",
+    );
+    expect(onDisk("knowledge/mv/kept.md")).toBe(true);
+    expect(diskText("knowledge/mv/kept.md")).toBe("kept body");
+    expect(onDisk("knowledge/mv/taken.md")).toBe(false);
+    expect(getFile("knowledge/mv/kept.md")?.content).toBe("kept body");
+  });
+});
+
 describe("upsertFile — the updatedAt option stores a given date", () => {
   const SHAPE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
   const SYNTHETIC = [

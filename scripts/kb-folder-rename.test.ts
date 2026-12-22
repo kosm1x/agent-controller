@@ -203,12 +203,13 @@ describe("kb-folder-rename — idempotent resume (25 files, 4 subfolders)", () =
     expectFinished();
   });
 
-  it("a crash after the last registry move, before its disk delete, is finished by a re-run", async () => {
+  it("a crash after the last registry move that leaves its old disk file is finished by a re-run", async () => {
     const lastOld = registryPaths(BIG_OLD).at(-1)!;
     ctl.deleteThrowOn = lastOld;
     await expect(run([BIG_OLD, BIG_NEW])).rejects.toThrow("synthetic crash");
     expect(registryPaths(BIG_OLD)).toHaveLength(0);
-    expect(existsSync(join(kbDir, lastOld))).toBe(true);
+    // moveFile removes the old disk file itself; an interrupted run can still leave one.
+    writeFileSync(join(kbDir, lastOld), "leftover");
 
     expect(await run([BIG_OLD, BIG_NEW])).toBe(0);
     expect(lines).toContain("[sweep] 1 leftover old disk file(s) removed.");

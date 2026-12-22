@@ -464,6 +464,9 @@ export function moveFile(oldPath: string, newPath: string): boolean {
     newPath,
     oldPath,
   );
+  // The hourly walk imports a disk file that has no row, so the old copy goes;
+  // before the write, so two spellings of one disk file end with it present.
+  syncDeleteFromKbMirror(oldPath);
   mirrorToDisk(newPath, existing.content);
 
   // Sync move to pgvector: delete old path, upsert new path

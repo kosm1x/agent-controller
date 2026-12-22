@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
+  existsSync,
   mkdtempSync,
   rmSync,
   writeFileSync,
@@ -18,7 +19,7 @@ import {
   upsertFromDiskWrite,
   registryNewerThanDisk,
 } from "./jarvis-reindex.js";
-import { upsertFile, getFile, seedDirectives } from "./jarvis-fs.js";
+import { upsertFile, getFile, moveFile, seedDirectives } from "./jarvis-fs.js";
 
 let testKbDir: string;
 
@@ -131,6 +132,22 @@ describe("reindexJarvisKb", () => {
     expect(r.fsCount).toBe(SEED_FILES + 2);
     expect(r.drift).toBe(1);
     expect(r.upserted).toBe(1);
+  });
+
+  it("imports nothing for the old path of a moved note", () => {
+    upsertFile("knowledge/before.md", "Before", "# Before\n\nbody", ["t1"]);
+    expect(existsSync(join(testKbDir, "knowledge/before.md"))).toBe(true);
+    expect(moveFile("knowledge/before.md", "knowledge/after.md")).toBe(true);
+    const count = () =>
+      (getDatabase().prepare("SELECT COUNT(*) AS n FROM jarvis_files").get() as { n: number }).n;
+    const rows = count();
+    const r = reindexJarvisKb({ kbRoot: testKbDir });
+    expect(getFile("knowledge/before.md")).toBeNull();
+    expect(count()).toBe(rows);
+    expect(r.fsCount).toBe(SEED_FILES + 1);
+    expect(r.upserted).toBe(0);
+    expect(existsSync(join(testKbDir, "knowledge/before.md"))).toBe(false);
+    expect(existsSync(join(testKbDir, "knowledge/after.md"))).toBe(true);
   });
 
   it("skips .git and node_modules", () => {
