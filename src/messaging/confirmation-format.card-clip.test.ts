@@ -354,6 +354,21 @@ describe("the readable line of a new schedule", () => {
     expect(line).not.toContain("para:");
   });
 
+  it("a schedule delivered by both routes shows the recipient first and then the delivery", () => {
+    expect(lineOf({ ...base, delivery: "both", email_to: "ana@example.com" })).toBe(
+      `${VERB} · para: ana@example.com · vía: both · horario: 0 8 * * * · nombre: Reporte · herramientas: web_search, gmail_send`,
+    );
+  });
+
+  it("a long string of recipients shows its total and whole addresses, and the delivery after it", () => {
+    const ten = Array.from({ length: 10 }, (_, i) => `persona-${i}@example.com`);
+    const line = lineOf({ ...base, delivery: "email", email_to: ten.join(", ") });
+    const shown = ten.slice(0, 4).join(", ");
+    expect(line.startsWith(`${VERB} · para: (10 en total) ${shown}… · vía: email`)).toBe(true);
+    expect(line).toHaveLength(READABLE_CAP);
+    expect(line.endsWith("…")).toBe(true);
+  });
+
   it("a recipient of ordinary length and short values show all six labels in order", () => {
     expect(
       lineOf({
@@ -403,6 +418,7 @@ describe("the readable line of a new schedule", () => {
     const lines = card.split("\n");
     expect(lines).toHaveLength(18);
     const room = roomOf8(lines, eight((i) => lines[1 + 2 * i]));
+    expect(eight((i) => codeOf(lines[1 + 2 * i]).length)).toEqual(eight(() => READABLE_CAP));
     items.forEach(({ summary, closing }, i) => {
       expect(lines[1 + 2 * i].startsWith(`${i + 1}. \`${VERB} · para: ${to(i)} · vía: email · horario: `)).toBe(true);
       expect(closing.startsWith(`${WORDS}gmail_send (cadencia: `)).toBe(true);

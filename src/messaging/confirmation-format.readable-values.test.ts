@@ -9,6 +9,7 @@ vi.mock("../dispatch/dispatcher.js", () => ({ submitTask: vi.fn() }));
 vi.mock("./index.js", () => ({ getRouter: () => null }));
 
 import {
+  READABLE_CAP,
   READABLE_VALUE_CAP,
   renderConfirmationCard,
   renderReadableLine,
@@ -47,6 +48,13 @@ describe("readable line: blanks", () => {
     expect(lineOf({ name: `uno  \t\n${NBSP}${EM_SPACE} dos` })).toBe(withName("uno dos"));
   });
 
+  it.each([0x3000, 0x1680, 0x205f, 0x2028].map((c) => [hex(c), c] as const))(
+    "%s alone between two words shows as one plain space",
+    (_, code) => {
+      expect(lineOf({ name: `uno${cp(code)}dos` })).toBe(withName("uno dos"));
+    },
+  );
+
   it("one ordinary space between two words stays one space", () => {
     expect(lineOf({ name: "uno dos" })).toBe(withName("uno dos"));
   });
@@ -75,6 +83,12 @@ describe("readable line: invisible characters", () => {
       expect(lineOf({ name: `uno${cp(code)}dos` })).toBe(withName(`uno${escaped(code)}dos`));
     },
   );
+
+  it("U+E0100, above U+FFFF and neither a control nor a format character, shows as its five-digit code", () => {
+    const line = lineOf({ name: `uno${cp(0xe0100)}dos` });
+    expect(line).toBe(withName("uno\\ue0100dos"));
+    expect(line.includes(cp(0xe0100))).toBe(false);
+  });
 
   it("a value made only of an invisible character shows its code", () => {
     expect(lineOf({ name: FILLER })).toBe(withName(escaped(0x3164)));
@@ -206,6 +220,18 @@ describe("readable line: a string of addresses", () => {
 
   it("a long list of bare handles is cut at the cap, with no total", () => {
     expectPlainCut(Array.from({ length: 12 }, (_, i) => `@nombre-${i}`).join(", "));
+  });
+});
+
+describe("readable line: the first field stays first", () => {
+  it("a recipient of 40 backticks shows as codes cut at the value cap, right after the verb", () => {
+    const backtick = cp(0x60);
+    const line = lineOf({ email_to: `${backtick.repeat(40)}@example.com`, name: "Reporte" });
+    const shown = `${escaped(0x60).repeat(40)}@example.com`.slice(0, READABLE_VALUE_CAP - 1);
+    expect(shown).toHaveLength(119);
+    expect(line.startsWith(`${VERB}${SEP}para: ${shown}…${SEP}`)).toBe(true);
+    expect(line.includes(backtick)).toBe(false);
+    expect(line.length).toBeLessThanOrEqual(READABLE_CAP);
   });
 });
 

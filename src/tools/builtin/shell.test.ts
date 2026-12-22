@@ -231,8 +231,11 @@ describe("minCpuMs — the timing helper the linear-time pins use (queue 4ap)", 
     expect(calls).toBe(3);
   });
 
-  it("reports the cheapest run, not the first or the most expensive", async () => {
-    // Call i burns (4 - i) units of CPU: the first run is 3x the last.
+  it.each([[[6, 1, 5]], [[6, 5, 1]]])("reports the cheapest run, not the first or the most expensive, with runs of %j units", async (units) => {
+    // Each run burns its units of CPU, 10 million loop steps per unit. With the cheapest in the
+    // middle, a helper that reports the first, the last, the largest, the mean or the median figure
+    // fails; with the cheapest last, a helper that leaves out the third run fails. In both orders
+    // the cheapest sits 3x under the last bound.
     const inner: number[] = [];
     let call = 0;
     let sink = 0;
@@ -240,7 +243,7 @@ describe("minCpuMs — the timing helper the linear-time pins use (queue 4ap)", 
       call++;
       const c0 = process.cpuUsage();
       let x = call;
-      for (let k = 0, n = 20_000_000 * (4 - call); k < n; k++) x = (x * 31 + k) | 0;
+      for (let k = 0, n = 10_000_000 * units[call - 1]!; k < n; k++) x = (x * 31 + k) | 0;
       sink ^= x;
       const d = process.cpuUsage(c0);
       inner.push((d.user + d.system) / 1000);
