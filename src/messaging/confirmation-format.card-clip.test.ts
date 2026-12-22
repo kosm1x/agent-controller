@@ -19,6 +19,7 @@ import {
   CONFIRM_CARD_MAX,
   partialReplyRefusal,
   READABLE_CAP,
+  READABLE_VALUE_CAP,
   renderConfirmationCard,
   renderReadableLine,
 } from "./confirmation-format.js";
@@ -32,7 +33,7 @@ const CLOSING = `${WORDS}gmail_send, wp_publish (cadencia: diario 08:00)`;
 const eight = <T>(make: (i: number) => T): T[] => Array.from({ length: 8 }, (_, i) => make(i));
 /** An item with a made-up summary of 900 chars before its closing part. */
 const longItem = (i: number, closing = CLOSING) => ({
-  toolName: "schedule_task",
+  toolName: "otra_tool",
   args: {},
   summary: `schedule_task(name: tarea-${i}, `.padEnd(900, "y") + closing,
   closing,
@@ -45,6 +46,27 @@ const realItem = (toolName: string, args: Record<string, unknown>) => ({
 });
 /** The text inside the inline code of a card line. */
 const codeOf = (line: string) => line.slice(line.indexOf("`") + 1, -1);
+/**
+ * Room per summary on a card of eight items, from the card's own lines: what
+ * the header, the closing instruction and the readable lines (each with its
+ * line break) leave, shared by eight, less 8 for each summary's own frame.
+ */
+const roomOf8 = (lines: string[], readable: string[]) => {
+  const taken = readable.reduce((n, l) => n + l.length + 1, lines[0].length + lines.at(-1)!.length);
+  return Math.floor((CONFIRM_CARD_MAX - taken) / 8) - 8;
+};
+const fake = (name: string, readOnly: boolean) =>
+  defineTool({
+    name,
+    readOnlyHint: readOnly,
+    destructiveHint: !readOnly,
+    idempotentHint: readOnly,
+    openWorldHint: true,
+    requiresConfirmation: !readOnly,
+    description: "test tool",
+    parameters: { type: "object", properties: {} },
+    execute: () => Promise.resolve("{}"),
+  });
 
 describe("card of several items — a long summary keeps its closing part", () => {
   it("eight long items: each keeps its number, its first 20 characters and its whole closing part", () => {
@@ -165,18 +187,6 @@ describe("card of several items — a long summary keeps its closing part", () =
 
 describe("the summary builder hands the closing part to the card", () => {
   const REAL_CLOSING = " · usará sin pedir confirmación: gmail_send (cadencia: diario 08:00)";
-  const fake = (name: string, readOnly: boolean) =>
-    defineTool({
-      name,
-      readOnlyHint: readOnly,
-      destructiveHint: !readOnly,
-      idempotentHint: readOnly,
-      openWorldHint: true,
-      requiresConfirmation: !readOnly,
-      description: "test tool",
-      parameters: { type: "object", properties: {} },
-      execute: () => Promise.resolve("{}"),
-    });
   const store = (scheduleId: string, tools: string[]) =>
     createSchedule({
       scheduleId,
@@ -222,10 +232,14 @@ describe("the summary builder hands the closing part to the card", () => {
     const items = eight((i) => realItem("schedule_task", creation(i)));
     const card = renderConfirmationCard(items);
     const lines = card.split("\n");
+    expect(lines).toHaveLength(18);
+    const room = roomOf8(lines, eight((i) => lines[1 + 2 * i]));
     items.forEach((it, i) => {
-      expect(it.summary.length).toBeGreaterThan(ROOM_8);
-      expect(lines[1 + i].startsWith(`${i + 1}. \`schedule_task(name: Reporte ${i}, `)).toBe(true);
-      expect(lines[1 + i].endsWith(`x…${REAL_CLOSING}\``)).toBe(true);
+      expect(it.summary.length).toBeGreaterThan(room);
+      expect(lines[1 + 2 * i]).toBe(`${i + 1}. \`${renderReadableLine(it.toolName, it.args)}\``);
+      expect(lines[2 + 2 * i].startsWith(`   \`schedule_task(name: Reporte ${i}, `)).toBe(true);
+      expect(lines[2 + 2 * i].endsWith(`x…${REAL_CLOSING}\``)).toBe(true);
+      expect(codeOf(lines[2 + 2 * i])).toHaveLength(room);
     });
     expect(card.length).toBeLessThanOrEqual(CONFIRM_CARD_MAX);
   });
@@ -250,12 +264,13 @@ describe("the summary builder hands the closing part to the card", () => {
     );
     const card = renderConfirmationCard(items);
     const lines = card.split("\n");
+    const room = roomOf8(lines, eight((i) => lines[1 + 2 * i]));
     items.forEach(({ summary, closing }, i) => {
       expect(closing.startsWith(`${WORDS}gmail_send, falsa${WORDS}nada`)).toBe(true);
       expect(closing.endsWith(" (cadencia: diario 08:00)")).toBe(true);
-      expect(summary.length).toBeGreaterThan(ROOM_8);
-      const start = summary.slice(0, ROOM_8 - closing.length - 1);
-      expect(codeOf(lines[1 + i])).toBe(`${start}…${closing}`);
+      expect(summary.length).toBeGreaterThan(room);
+      const start = summary.slice(0, room - closing.length - 1);
+      expect(codeOf(lines[2 + 2 * i])).toBe(`${start}…${closing}`);
     });
     expect(card.length).toBeLessThanOrEqual(CONFIRM_CARD_MAX);
   });
@@ -284,15 +299,16 @@ describe("the summary builder hands the closing part to the card", () => {
     );
     const card = renderConfirmationCard(items);
     const lines = card.split("\n");
-    const room = Math.floor((CONFIRM_CARD_MAX - lines[0].length - partialReplyRefusal(8).length) / 8) - 8;
+    // Line 1 is the other tool's only line; each schedule then has two.
+    const schedules = items.slice(1);
+    const room = roomOf8(lines, schedules.map((_, i) => lines[2 + 2 * i]));
     for (const { summary } of items) expect(summary.length).toBeGreaterThan(room);
     expect(items[0].closing).toBe("");
     expect(codeOf(lines[1])).toBe(`${safeSlice(items[0].summary, room)}…`);
-    const schedules = items.slice(1);
     expect(new Set(schedules.map((it) => it.closing)).size).toBe(7);
     schedules.forEach(({ closing }, i) => {
       expect(closing.startsWith(`${WORDS}gmail_send (cadencia: `)).toBe(true);
-      expect(lines[2 + i].endsWith(`x…${closing}\``)).toBe(true);
+      expect(lines[3 + 2 * i].endsWith(`x…${closing}\``)).toBe(true);
     });
     expect(card.length).toBeLessThanOrEqual(CONFIRM_CARD_MAX);
     expect(lines.at(-1)).toBe(partialReplyRefusal(8));
@@ -305,5 +321,99 @@ describe("the summary builder hands the closing part to the card", () => {
       spreadsParts: router.includes("\n              ...confirmationSummaryParts(c.toolName, c.args),\n"),
       summaryOnly: router.includes("summary: renderConfirmationSummary("),
     }).toEqual({ spreadsParts: true, summaryOnly: false });
+  });
+});
+
+describe("the readable line of a new schedule", () => {
+  const VERB = "Crear una tarea programada";
+  const READ_ONLY = ["web_search", "web_read", "rss_read", "kb_search", "news_search"];
+  const base = {
+    name: "Reporte",
+    description: "Resume las noticias.",
+    cron: "0 8 * * *",
+    tools: ["web_search", "gmail_send"],
+  };
+  const lineOf = (args: Record<string, unknown>) => renderReadableLine("schedule_task", args)!;
+
+  beforeEach(() => {
+    for (const name of READ_ONLY) toolRegistry.register(fake(name, true));
+    toolRegistry.register(fake("gmail_send", false));
+  });
+
+  it("a single card shows recipient, delivery, cron, name and tools above the summary line", () => {
+    const item = realItem("schedule_task", { ...base, delivery: "email", email_to: "ana@example.com" });
+    expect(renderConfirmationCard([item]).split("\n")).toEqual([
+      `\`${VERB} · para: ana@example.com · vía: email · horario: 0 8 * * * · nombre: Reporte · herramientas: web_search, gmail_send\``,
+      `🔐 Si confirmas, se ejecutará exactamente: \`${item.summary}\``,
+    ]);
+  });
+
+  it("a schedule delivered by chat shows the delivery right after the verb and no recipient", () => {
+    const line = lineOf({ ...base, delivery: "telegram" });
+    expect(line.startsWith(`${VERB} · vía: telegram · `)).toBe(true);
+    expect(line).not.toContain("para:");
+  });
+
+  it("a recipient of ordinary length and short values show all six labels in order", () => {
+    expect(
+      lineOf({
+        tools: ["web_search"],
+        email_subject: "Hoy",
+        name: "Ventas",
+        cron: "0 8 * * *",
+        delivery: "email",
+        email_to: "ana.lopez.ventas@example.com",
+      }),
+    ).toBe(
+      `${VERB} · para: ana.lopez.ventas@example.com · vía: email · horario: 0 8 * * * · nombre: Ventas · asunto: Hoy · herramientas: web_search`,
+    );
+  });
+
+  it("a recipient longer than the value cap shows its start, and the line ends at its own cap", () => {
+    const to = `${"r".repeat(READABLE_VALUE_CAP)}@example.com`;
+    const line = lineOf({ ...base, delivery: "email", email_to: to });
+    expect(line.startsWith(`${VERB} · para: ${to.slice(0, READABLE_VALUE_CAP - 1)}…`)).toBe(true);
+    expect(line).toHaveLength(READABLE_CAP);
+    expect(line.endsWith("…")).toBe(true);
+  });
+
+  it("the task text shows on the summary line and not on the readable line", () => {
+    const item = realItem("schedule_task", { ...base, delivery: "telegram", description: "MARCA" });
+    const [readable, summary] = renderConfirmationCard([item]).split("\n");
+    expect(readable).not.toContain("MARCA");
+    expect(summary).toContain("MARCA");
+  });
+
+  it("eight long schedules on one card each show their own recipient whole and their closing part, whole or from its start", () => {
+    const upTo = (n: number) => Array.from({ length: n }, (_, k) => k).join(",");
+    const to = (i: number) => `persona-${i}@example.com`;
+    const items = eight((i) =>
+      realItem("schedule_task", {
+        name: `Tarea ${i} `.padEnd(119, "n"),
+        description: "x".repeat(900),
+        // Odd items spell out the hours; even ones the minutes too, which
+        // makes their closing part longer than the room.
+        cron: `${i % 2 ? "0" : upTo(60)} ${upTo(24)} * * *`,
+        tools: [...READ_ONLY, "gmail_send"],
+        delivery: "email",
+        email_to: to(i),
+      }),
+    );
+    const card = renderConfirmationCard(items);
+    const lines = card.split("\n");
+    expect(lines).toHaveLength(18);
+    const room = roomOf8(lines, eight((i) => lines[1 + 2 * i]));
+    items.forEach(({ summary, closing }, i) => {
+      expect(lines[1 + 2 * i].startsWith(`${i + 1}. \`${VERB} · para: ${to(i)} · vía: email · horario: `)).toBe(true);
+      expect(closing.startsWith(`${WORDS}gmail_send (cadencia: `)).toBe(true);
+      expect(closing.length > room).toBe(i % 2 === 0);
+      const shown = codeOf(lines[2 + 2 * i]);
+      expect(shown.startsWith(summary.slice(0, 20))).toBe(true);
+      if (i % 2) expect(shown.endsWith(`…${closing}`)).toBe(true);
+      // The room holds the 20-character start, one ellipsis and the rest.
+      else expect(shown).toBe(`${summary.slice(0, 20)}…${closing.slice(0, room - 21)}…`);
+    });
+    expect(card.length).toBeLessThanOrEqual(CONFIRM_CARD_MAX);
+    expect(lines.at(-1)).toBe(partialReplyRefusal(8));
   });
 });

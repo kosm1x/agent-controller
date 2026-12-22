@@ -731,6 +731,6 @@ describe("Confirmation card readable line — the tables against the registratio
         missingRecipients: missingRecipients.length,
       },
       `missing: ${[...missingTools, ...missingArgs, ...missingRecipients].join(", ")}`,
-    ).toEqual({ size: 29, missingTools: 0, missingArgs: 0, missingRecipients: 0 });
+    ).toEqual({ size: 30, missingTools: 0, missingArgs: 0, missingRecipients: 0 });
   });
 });

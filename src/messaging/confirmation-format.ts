@@ -281,6 +281,7 @@ export const READABLE_VERB: Readonly<Record<string, string>> = {
   file_delete: "Borrar un archivo",
   jarvis_file_delete: "Borrar un archivo de la base de conocimiento",
   jarvis_files_batch_delete: "Borrar varios archivos de la base de conocimiento",
+  schedule_task: "Crear una tarea programada",
   run_schedule: "Ejecutar ahora una tarea programada",
   delete_schedule: "Borrar una tarea programada",
   update_schedule: "Editar una tarea programada",
@@ -349,6 +350,14 @@ export const READABLE_FIELDS: Readonly<
   file_delete: [["path", "ruta"]],
   jarvis_file_delete: [["path", "ruta"]],
   jarvis_files_batch_delete: [["paths", "rutas"]],
+  schedule_task: [
+    ["email_to", "para"],
+    ["delivery", "vía"],
+    ["cron", "horario"],
+    ["name", "nombre"],
+    ["email_subject", "asunto"],
+    ["tools", "herramientas"],
+  ],
   run_schedule: [["schedule_id", "tarea"]],
   delete_schedule: [["schedule_id", "tarea"]],
   update_schedule: [
