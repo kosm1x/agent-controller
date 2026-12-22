@@ -32,6 +32,31 @@ import { errMsg } from "../lib/err-msg.js";
 import { AGENT_GITHUB_ENV_NAMES } from "../lib/github-authority.js";
 import { renderConversationContext } from "./conversation-context.js";
 
+/**
+ * One line saying why a run judged itself unsuccessful. It becomes the task's
+ * error, and the retry rules decide by the words of an error, so its own words
+ * are none they match and it carries no model-written summary; goal ids are
+ * passed on as they are.
+ */
+function failureNoteOf(
+  targetMissing: boolean | undefined,
+  exitReason: "timeout" | "budget_exhausted" | "aborted" | undefined,
+  unfinishedGoals: string[] | undefined,
+  score: number | undefined,
+): string {
+  if (targetMissing) return "Sandbox stop: the task's target is not in this sandbox";
+  if (!exitReason) {
+    return `Reflection below success gate (score ${typeof score === "number" ? score.toFixed(2) : "?"})`;
+  }
+  const why =
+    exitReason === "timeout"
+      ? "Orchestrator ran out of time"
+      : exitReason === "budget_exhausted"
+        ? "Orchestrator iteration budget exhausted"
+        : "Orchestrator stopped early";
+  return `${why} before every goal finished — unfinished: ${unfinishedGoals?.join(", ") || "unknown"}`;
+}
+
 export const nanoclawRunner: Runner = {
   type: "nanoclaw",
 
@@ -233,6 +258,9 @@ export const nanoclawRunner: Runner = {
       // Parse structured output from the worker (mirrors `executeInContainer` in heavy-runner.ts)
       const parsed = JSON.parse(containerOutput.result ?? "{}") as {
         success?: boolean;
+        exitReason?: "timeout" | "budget_exhausted" | "aborted";
+        unfinishedGoals?: string[];
+        targetMissing?: boolean;
         content?: string;
         score?: number;
         learnings?: string[];
@@ -269,6 +297,15 @@ export const nanoclawRunner: Runner = {
           concerns: [
             "container worker returned no `success` field — completion not self-attested",
           ],
+        }),
+        // `error` stays unset: the dispatcher's chat fallback needs it empty.
+        ...(parsed.success === false && {
+          failureNote: failureNoteOf(
+            parsed.targetMissing,
+            parsed.exitReason,
+            parsed.unfinishedGoals,
+            parsed.score,
+          ),
         }),
         output: {
           content: parsed.content,

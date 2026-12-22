@@ -3677,6 +3677,149 @@ describe("dispatchTask: the agent type on the failed event of a fast-rescued cha
   });
 });
 
+// A sandbox run that judged itself unsuccessful leaves its error empty and says
+// why in failureNote. The note becomes the error only after the chat fallback
+// has had its turn.
+describe("dispatchTask: the failure note of a sandbox run", () => {
+  const fastExecute = vi.fn();
+
+  beforeEach(() => {
+    fastExecute.mockReset();
+    fastExecute.mockResolvedValue({ success: true, status: "DONE", output: "fast answer", durationMs: 0 });
+    registerRunner({ type: "fast", execute: fastExecute });
+  });
+
+  const sandboxReturns = (result: Partial<RunnerOutput>) =>
+    registerRunner({ type: "nanoclaw", execute: async () => ({ durationMs: 0, ...result }) as RunnerOutput });
+
+  /** Submits one sandbox task and returns what its end left on the bus and in the rows. */
+  async function runSandboxTask(tags?: string[]) {
+    vi.mocked(classify).mockReturnValueOnce({
+      agentType: "nanoclaw",
+      score: 5,
+      reason: "coding",
+      explicit: false,
+      modelTier: "standard",
+    } as unknown as ReturnType<typeof classify>);
+    const { taskId } = await submitTask({ title: "sandbox task", description: "d", tags });
+    const endOf = () =>
+      emitEventMock.mock.calls.find(
+        (c) => ["task.completed", "task.failed"].includes(c[0]) && c[1].task_id === taskId,
+      );
+    await vi.waitFor(() => {
+      if (!endOf()) throw new Error("run not ended yet");
+    });
+    const [event, data] = endOf()!;
+    // The failed write of the task row takes (error, output, taskId).
+    const taskErrors = mockRun.mock.calls.filter((c) => c.length === 3 && c[2] === taskId).map((c) => c[0]);
+    // The run row's closing write is the one that carries the goal graph.
+    const runErrors = mockRun.mock.calls
+      .filter((c) => c[0] && typeof c[0] === "object" && "goalGraph" in c[0])
+      .map((c) => c[0].error ?? null);
+    return { event, error: data.error, taskErrors, runErrors };
+  }
+
+  it("not a chat: the note is the error of the failed event, the task row and the run row", async () => {
+    sandboxReturns({ success: false, failureNote: "N" });
+    expect(await runSandboxTask()).toEqual({ event: "task.failed", error: "N", taskErrors: ["N"], runErrors: ["N"] });
+    expect(fastExecute).not.toHaveBeenCalled();
+  });
+
+  it("a chat still falls back to the fast runner, and its success stores no error", async () => {
+    sandboxReturns({ success: false, failureNote: "N" });
+    expect(await runSandboxTask(["messaging"])).toEqual({
+      event: "task.completed",
+      error: undefined,
+      taskErrors: [],
+      runErrors: [null],
+    });
+    expect(fastExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it("a chat whose real sandbox runner reports an unsuccessful blob still falls back to the fast runner", async () => {
+    vi.doMock("../runners/sandbox-backend.js", () => ({
+      spawnSandbox: () => ({
+        name: "stand-in",
+        kill: () => {},
+        result: Promise.resolve({
+          status: "success",
+          result: JSON.stringify({ success: false, exitReason: "timeout", unfinishedGoals: ["g1"] }),
+        }),
+      }),
+    }));
+    vi.doMock("../runners/container.js", () => ({
+      IMAGE_LOCK_LABEL: "label",
+      RUNTIME_CODE_MOUNTS: [],
+      SANDBOX_NEUTRALIZED_ENV: new Map([["MC_API_KEY", "none"]]),
+      generateContainerName: () => "stand-in",
+      imageExistsLocally: async () => true,
+      imageLockDrift: async () => null,
+      missingHostDistAssets: () => [],
+    }));
+    try {
+      const { nanoclawRunner } = await import("../runners/nanoclaw-runner.js");
+      registerRunner(nanoclawRunner);
+      expect(await runSandboxTask(["messaging"])).toMatchObject({ event: "task.completed", taskErrors: [] });
+      expect(fastExecute).toHaveBeenCalledTimes(1);
+      // The same blob outside a chat ends with the note: the stand-in was really read.
+      expect(await runSandboxTask()).toMatchObject({
+        event: "task.failed",
+        error: "Orchestrator ran out of time before every goal finished — unfinished: g1",
+      });
+    } finally {
+      vi.doUnmock("../runners/sandbox-backend.js");
+      vi.doUnmock("../runners/container.js");
+    }
+  });
+
+  it.each([
+    ["returns failed", async () => ({ success: false, error: "fast error", durationMs: 0 })],
+    [
+      "throws",
+      async () => {
+        throw new Error("fast error");
+      },
+    ],
+  ])("a chat whose fast re-run %s ends with the sandbox run's note as its error", async (_how, execute) => {
+    fastExecute.mockImplementation(execute);
+    sandboxReturns({ success: false, failureNote: "N" });
+    expect(await runSandboxTask(["messaging"])).toEqual({
+      event: "task.failed",
+      error: "N",
+      taskErrors: ["N"],
+      runErrors: ["N"],
+    });
+    expect(fastExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it("an error the runner set wins over the note", async () => {
+    sandboxReturns({ success: false, error: "E", failureNote: "N" });
+    expect(await runSandboxTask()).toEqual({ event: "task.failed", error: "E", taskErrors: ["E"], runErrors: ["E"] });
+  });
+
+  it("the note is the error before the undeclared-tool refusal is applied: the refusal carries it", async () => {
+    registerRunner({
+      type: "nanoclaw",
+      execute: async () => {
+        currentExecutionContext()?.recordUndeclaredRefusal("zz_tool");
+        return { success: false, failureNote: "N", durationMs: 0 } as RunnerOutput;
+      },
+    });
+    const error = `${undeclaredRunFailure(["zz_tool"])} — N`;
+    expect(await runSandboxTask()).toEqual({ event: "task.failed", error, taskErrors: [error], runErrors: [error] });
+  });
+
+  it("a successful result that carries a note stores no error", async () => {
+    sandboxReturns({ success: true, output: "x", failureNote: "N" });
+    expect(await runSandboxTask()).toEqual({
+      event: "task.completed",
+      error: undefined,
+      taskErrors: [],
+      runErrors: [null],
+    });
+  });
+});
+
 // A dispatch that throws after its run row is written and before the guarded
 // run: the run row is closed as failed with the timeline row of a thrown run,
 // and the caller marks the task failed.

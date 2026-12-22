@@ -29,6 +29,22 @@ describe("nanoclaw-worker sandbox-sentinel wiring", () => {
   });
 });
 
+describe("nanoclaw-worker result blob", () => {
+  // The runner words the failure note from these three fields.
+  const blob = SRC.match(/const output = \{\s*type: "result",\s*success:[\s\S]*?\n    \};/)?.[0];
+
+  it("the result blob of the normal end carries exitReason and unfinishedGoals", () => {
+    expect(blob).toBeDefined();
+    expect(blob).toMatch(/\n\s*exitReason: result\.exitReason,\n/);
+    expect(blob).toMatch(/\n\s*unfinishedGoals: result\.unfinishedGoals,\n/);
+  });
+
+  it("the result blob of the normal end carries targetMissing", () => {
+    expect(blob).toBeDefined();
+    expect(blob).toMatch(/\n\s*targetMissing,\n/);
+  });
+});
+
 describe("nanoclaw-worker clone directory", () => {
   // The protected-path rules cover the worker's clone only because WORKSPACE
   // is derived from immutable-core.ts MC_CONTAINER_ROOT (the worker

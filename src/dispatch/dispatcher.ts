@@ -1112,6 +1112,12 @@ async function dispatchWithSlot(
       }
     }
 
+    // A run that judged itself unsuccessful states why in `failureNote`; it
+    // becomes the error only here, because the fallback above needs it empty.
+    if (!result.success && !result.error && result.failureNote) {
+      result = { ...result, error: result.failureNote };
+    }
+
     // Operator ruling 2026-10-03 (batch_decompose): a background sub-task
     // whose gate refused a high-risk tool / carrier its run did not declare
     // FAILS — never a quiet success — and the schedule it serves gets the

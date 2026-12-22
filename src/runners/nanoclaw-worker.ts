@@ -213,6 +213,9 @@ async function main(): Promise<void> {
     const output = {
       type: "result",
       success: targetMissing ? false : result.success,
+      exitReason: result.exitReason,
+      unfinishedGoals: result.unfinishedGoals,
+      targetMissing,
       content: summary,
       score: result.reflection.score,
       learnings: result.reflection.learnings,

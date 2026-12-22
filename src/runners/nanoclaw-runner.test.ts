@@ -49,7 +49,15 @@ vi.mock("../observability/prometheus.js", () => ({
   recordNanoclawImageDrift: vi.fn(),
 }));
 
+// The swarm retry policy reads the registry only for tool names; none is given here.
+vi.mock("../tools/registry.js", () => ({
+  toolRegistry: { get: () => undefined },
+}));
+
 import { nanoclawRunner } from "./nanoclaw-runner.js";
+import { classifyRetry } from "./swarm-retry-policy.js";
+import { DEFAULT_RULES, evaluateRules } from "../reactions/rules.js";
+import type { ReactionContext } from "../reactions/types.js";
 import { getConfig } from "../config.js";
 import {
   spawnContainer,
@@ -525,6 +533,171 @@ describe("nanoclawRunner", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toBe("Orchestration crashed");
+  });
+
+  describe("failureNote: why a run judged itself unsuccessful", () => {
+    const CONTENT = "timeout 429 ".repeat(25); // 300 characters, full of words the retry rules match
+
+    const runBlob = (blob: Record<string, unknown>) => {
+      mockSpawnContainer.mockReturnValue({
+        name: "mc-nanoclaw-test-note",
+        process: {} as ContainerHandle["process"],
+        result: Promise.resolve({ status: "success", result: JSON.stringify(blob) } as ContainerOutput),
+        kill: vi.fn(),
+      });
+      return nanoclawRunner.execute({ taskId: "task-note", runId: "run-note", title: "T", description: "D" });
+    };
+
+    it.each([
+      [
+        "timeout",
+        { exitReason: "timeout", unfinishedGoals: ["g1", "goal-2"] },
+        "Orchestrator ran out of time before every goal finished — unfinished: g1, goal-2",
+      ],
+      [
+        "budget_exhausted",
+        { exitReason: "budget_exhausted", unfinishedGoals: ["g1", "goal-2"] },
+        "Orchestrator iteration budget exhausted before every goal finished — unfinished: g1, goal-2",
+      ],
+      [
+        "budget_exhausted without goals",
+        { exitReason: "budget_exhausted" },
+        "Orchestrator iteration budget exhausted before every goal finished — unfinished: unknown",
+      ],
+      [
+        "aborted without goals",
+        { exitReason: "aborted" },
+        "Orchestrator stopped early before every goal finished — unfinished: unknown",
+      ],
+    ])("exit reason %s: the note names it and the unfinished goals; error stays unset", async (_name, exit, note) => {
+      const result = await runBlob({ success: false, content: CONTENT, score: 0.4, ...exit });
+      expect(result.success).toBe(false);
+      expect(result.error).toBeUndefined();
+      expect(result.failureNote).toBe(note);
+    });
+
+    it("without an exit reason the note gives the score to two decimals and none of the content", async () => {
+      expect(CONTENT).toHaveLength(300);
+      const result = await runBlob({ success: false, content: CONTENT, score: 0.314 });
+      expect(result.success).toBe(false);
+      expect(result.error).toBeUndefined();
+      expect(result.failureNote).toBe("Reflection below success gate (score 0.31)");
+      expect(result.output).toMatchObject({ content: CONTENT, score: 0.314 });
+    });
+
+    it("without a score and without content the note shows a question mark", async () => {
+      const result = await runBlob({ success: false });
+      expect(result.success).toBe(false);
+      expect(result.error).toBeUndefined();
+      expect(result.failureNote).toBe("Reflection below success gate (score ?)");
+    });
+
+    it("a missing target without an exit reason: the note names the sandbox stop", async () => {
+      const result = await runBlob({ success: false, content: CONTENT, score: 0.95, targetMissing: true });
+      expect(result.success).toBe(false);
+      expect(result.error).toBeUndefined();
+      expect(result.failureNote).toBe("Sandbox stop: the task's target is not in this sandbox");
+    });
+
+    it("a missing target with an exit reason and unfinished goals: the note still names only the sandbox stop", async () => {
+      const result = await runBlob({
+        success: false,
+        exitReason: "timeout",
+        unfinishedGoals: ["g1", "goal-2"],
+        targetMissing: true,
+      });
+      expect(result.failureNote).toBe("Sandbox stop: the task's target is not in this sandbox");
+    });
+
+    it("a target that is not missing leaves the note as it is without the key", async () => {
+      const result = await runBlob({ success: false, score: 0.314, targetMissing: false });
+      expect(result.failureNote).toBe("Reflection below success gate (score 0.31)");
+    });
+
+    it("the whole result of an unsuccessful blob: every field passed on, the note set, no error key", async () => {
+      const tokenUsage = { promptTokens: 10, completionTokens: 5 };
+      const goalGraph = { goals: [{ id: "g1" }] };
+      const trace = [{ phase: "plan" }];
+      const result = await runBlob({
+        success: false,
+        exitReason: "timeout",
+        unfinishedGoals: ["g1"],
+        content: "summary",
+        score: 0.4,
+        learnings: ["l1"],
+        finalAnswer: "partial answer",
+        toolCalls: ["file_read", "shell_exec"],
+        tokenUsage,
+        goalGraph,
+        trace,
+        durationMs: 5,
+      });
+      expect(result).toEqual({
+        success: false,
+        failureNote: "Orchestrator ran out of time before every goal finished — unfinished: g1",
+        output: { content: "summary", score: 0.4, learnings: ["l1"], finalAnswer: "partial answer" },
+        toolCalls: ["file_read", "shell_exec"],
+        tokenUsage,
+        durationMs: expect.any(Number),
+        goalGraph,
+        trace,
+      });
+      expect(result).not.toHaveProperty("error");
+    });
+
+    it("a successful blob, a blob with an error and a blob without `success` carry no note", async () => {
+      const ok = await runBlob({ success: true, content: "done", exitReason: "timeout" });
+      expect(ok.success).toBe(true);
+      expect(ok).not.toHaveProperty("failureNote");
+
+      const failed = await runBlob({ success: false, error: "Orchestration crashed", exitReason: "timeout" });
+      expect(failed.error).toBe("Orchestration crashed");
+      expect(failed).not.toHaveProperty("failureNote");
+
+      const silent = await runBlob({ content: "did things" });
+      expect(silent.status).toBe("DONE_WITH_CONCERNS");
+      expect(silent).not.toHaveProperty("failureNote");
+    });
+
+    it("no note changes a retry decision: each is judged as an empty error is", async () => {
+      // One decision per number of earlier attempts, first failure to exhausted.
+      const reactionsTo = (error: string) =>
+        [0, 1, 2].map((previousAttempts) => {
+          const ctx: ReactionContext = {
+            task: {} as ReactionContext["task"],
+            error,
+            previousAttempts,
+            classificationFailures24h: 0,
+            goalsTotal: null,
+            goalsFailed: null,
+          };
+          const match = evaluateRules(DEFAULT_RULES, ctx);
+          return { rule: match?.rule.name, decision: match?.decision };
+        });
+      const swarmRetryOf = (error: string | undefined) => classifyRetry({ error, toolCalls: [], retryCount: 0 });
+      // The failed event's text for an empty error.
+      const today = reactionsTo("Unknown error");
+
+      const unfinishedGoals = ["g1", "goal-2"];
+      const blobs = [
+        { exitReason: "timeout", unfinishedGoals },
+        { exitReason: "budget_exhausted", unfinishedGoals },
+        { exitReason: "aborted", unfinishedGoals },
+        { score: 0.314 },
+        { targetMissing: true },
+      ];
+      for (const blob of blobs) {
+        const { failureNote } = await runBlob({ success: false, content: CONTENT, ...blob });
+        expect(failureNote).toBeTruthy();
+        expect(reactionsTo(failureNote!), failureNote).toEqual(today);
+        expect(swarmRetryOf(failureNote), failureNote).toEqual(swarmRetryOf(undefined));
+      }
+
+      // The comparison sees a difference: this wording is retried as transient.
+      const transient = "Orchestrator global timeout before every goal finished — unfinished: g1";
+      expect(reactionsTo(transient)).not.toEqual(today);
+      expect(swarmRetryOf(transient)).not.toEqual(swarmRetryOf(undefined));
+    });
   });
 
   // -----------------------------------------------------------------------

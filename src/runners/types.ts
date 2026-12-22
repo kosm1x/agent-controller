@@ -95,6 +95,8 @@ export interface RunnerOutput {
   output?: RunnerStructuredOutput | string;
   /** Error message if failed. */
   error?: string;
+  /** Why a run judged itself unsuccessful; set when the runner leaves `error` empty. */
+  failureNote?: string;
   /**
    * Token usage for this run.
    *
