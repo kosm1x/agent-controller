@@ -27,9 +27,11 @@ alert() {
   if [ -n "${TELEGRAM_BOT_TOKEN}" ] && [ -n "${TELEGRAM_OWNER_CHAT_ID}" ]; then
     local rc
     rc=$(curl -s -o /dev/null -w "%{http_code}" -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+      --max-time 10 \
       -d chat_id="${TELEGRAM_OWNER_CHAT_ID}" \
       -d parse_mode=HTML \
-      -d text="<b>Watchdog</b>: ${msg}" 2>/dev/null || echo "000")
+      -d text="<b>Watchdog</b>: ${msg}" 2>/dev/null)
+    [[ "$rc" =~ ^[0-9]{3}$ ]] || rc="000"
     if [ "$rc" != "200" ]; then
       echo "$LOG_PREFIX WARNING: Telegram alert failed (HTTP $rc)"
     fi
@@ -119,9 +121,14 @@ done
 # --- Check 2: MC health endpoint ---
 # Same double-probe rule; --max-time so a blocked event loop can't wedge
 # curl (the 07-05 HTTP 000 signature).
+# Prints one code: curl writes 000 itself when nothing answers, so a fallback
+# on its exit status would print a second one. A 200 from a request that fails reads 000.
 mc_probe() {
-  curl -sf --max-time 10 -o /dev/null -w "%{http_code}" \
-    http://localhost:8080/health 2>/dev/null || echo "000"
+  local code
+  code=$(curl -sf --max-time 10 -o /dev/null -w "%{http_code}" \
+    http://localhost:8080/health 2>/dev/null) || [ "$code" != "200" ] || code="000"
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
+  echo "$code"
 }
 MC_HEALTH=$(mc_probe)
 if [ "$MC_HEALTH" != "200" ]; then
@@ -134,8 +141,12 @@ if [ "$MC_HEALTH" != "200" ]; then
     echo "$LOG_PREFIX kb-janitor $JANITOR_STATE — maintenance window, NO restart (MC health HTTP $MC_HEALTH_RETRY)"
   else
     systemctl restart mission-control
-    sleep 5
-    MC_HEALTH2=$(mc_probe)
+    # A slow start can outlast one probe, so up to six, until the first 200.
+    for _ in 1 2 3 4 5 6; do
+      sleep 5
+      MC_HEALTH2=$(mc_probe)
+      [ "$MC_HEALTH2" = "200" ] && break
+    done
     alert "MC health failed twice (HTTP $MC_HEALTH then $MC_HEALTH_RETRY, 10s apart), restarted. Now: HTTP $MC_HEALTH2"
   fi
 fi

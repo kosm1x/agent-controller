@@ -30,6 +30,7 @@ alert() {
   echo "!! $msg"
   if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_OWNER_CHAT_ID:-}" ]; then
     curl -s -o /dev/null -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+      --max-time 10 \
       -d chat_id="${TELEGRAM_OWNER_CHAT_ID}" \
       -d text="🔴 mc state bundle: ${msg}" 2>/dev/null || true
   fi

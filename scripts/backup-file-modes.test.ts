@@ -507,6 +507,21 @@ exec "${realTar}" "$@"
     expect(workNames(dest), "work archives left").toEqual([OLD_WORK]);
   });
 
+  it("sends one notice for an alert, with a time limit on the call", () => {
+    const { dest, copy } = prepareBundle("link");
+    mkdirSync(join(root, "session")); // an empty work folder: one alert
+    writeFileSync(join(root, "work", "repo", ".env"), "TELEGRAM_BOT_TOKEN=made-up-token\nTELEGRAM_OWNER_CHAT_ID=made-up-chat\n");
+    const sent = join(root, "sent");
+    writeFileSync(join(bin, "curl"), `#!${bash}\n{ printf '[%s]' "$@"; echo; } >> "${sent}"\n`, { flag: "wx" });
+    chmodSync(join(bin, "curl"), 0o755);
+    const { alerts } = runWithWork(dest, copy);
+    expect(alerts).toEqual([expect.stringContaining("jarvis-v8-work folder is EMPTY")]);
+    const calls = readFileSync(sent, "utf8").trimEnd().split("\n");
+    expect(calls, "calls of the transfer program").toHaveLength(1);
+    expect(calls[0]).toContain("[chat_id=made-up-chat]");
+    expect(calls[0]).toContain("[--max-time][10]");
+  });
+
   it("counts a work folder holding one file as a good one", () => {
     const { dest, copy } = prepareBundle("link");
     mkdirSync(join(root, "session"));

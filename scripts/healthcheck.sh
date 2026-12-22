@@ -21,6 +21,7 @@ fi
 
 send_telegram() {
   curl -s -X POST "https://api.telegram.org/bot$BOT_TOKEN/sendMessage" \
+    --max-time 10 \
     -d chat_id="$CHAT_ID" -d text="$1" > /dev/null 2>&1
 }
 
@@ -95,10 +96,13 @@ send_telegram "⚠️ Jarvis health check FAILED (HTTP $RESP). Attempting restar
 (
   flock -n 9 || { echo "[$(date)] healthcheck: watchdog restart in progress, deferring"; exit 0; }
   systemctl restart mission-control 2>/dev/null
-  sleep 10
 
-  # Verify recovery
-  RESP2=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$HC_URL" 2>/dev/null)
+  # Verify recovery: a slow start can outlast one probe, so up to six, until the first 200.
+  for _ in 1 2 3 4 5 6; do
+    sleep 5
+    RESP2=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$HC_URL" 2>/dev/null)
+    [ "$RESP2" = "200" ] && break
+  done
   if [ "$RESP2" = "200" ]; then
     echo "[$(date)] healthcheck: recovered after restart"
     send_telegram "✅ Jarvis recovered after restart."
