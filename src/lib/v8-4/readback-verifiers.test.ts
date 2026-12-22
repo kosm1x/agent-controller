@@ -17,6 +17,7 @@ import {
   verifyDocWrite,
   verifyKbFile,
   verifySchedule,
+  verifyScheduleEdit,
   verifySheetWrite,
 } from "./readback-verifiers.js";
 import { _resetReadbacks, hasReadback, sha8 } from "./readback.js";
@@ -143,6 +144,17 @@ describe("verifySchedule", () => {
     expect((await verifySchedule({ schedule_id: "abc" })).evidence).toContain("inactivo");
     mocks.getSchedule.mockReturnValue(null);
     expect((await verifySchedule({ schedule_id: "abc" })).evidence).toContain("no existe");
+  });
+});
+
+describe("verifyScheduleEdit", () => {
+  it("fails a gate that declares no columns: nothing was proven", async () => {
+    mocks.getSchedule.mockReturnValue({ name: "Química", active: 1, cron_expr: "0 13 * * *" });
+    for (const data of [{ schedule_id: "abc", expect: {} }, { schedule_id: "abc" }]) {
+      const v = await verifyScheduleEdit(data);
+      expect(v.ok).toBe(false);
+      expect(v.evidence).toContain("sin campos");
+    }
   });
 });
 

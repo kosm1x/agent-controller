@@ -26,6 +26,8 @@ import { rssReadTool } from "../builtin/rss.js";
 import {
   scheduleTaskTool,
   listSchedulesTool,
+  getScheduleTool,
+  updateScheduleTool,
   runScheduleTool,
   deleteScheduleTool,
 } from "../builtin/schedule.js";
@@ -242,6 +244,8 @@ export const BUILTIN_TOOLS: Tool[] = [
   rssReadTool,
   scheduleTaskTool,
   listSchedulesTool,
+  getScheduleTool,
+  updateScheduleTool,
   runScheduleTool,
   deleteScheduleTool,
   userFactSetTool,

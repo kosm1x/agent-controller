@@ -24,6 +24,7 @@ import {
   handleScheduledTaskFailure,
   handleScheduledTaskResult,
   inFlightScheduleRun,
+  updateSchedule,
 } from "../../rituals/dynamic.js";
 import {
   BACKGROUND_ORIGIN,
@@ -32,10 +33,21 @@ import {
 } from "../rule-of-two.js";
 import {
   deleteScheduleTool,
+  getScheduleTool,
   listSchedulesTool,
   runScheduleTool,
   scheduleTaskTool,
+  updateScheduleTool,
 } from "./schedule.js";
+import { toMexTime } from "../../lib/timezone.js";
+import {
+  PASSWORD_WITHHELD_PLACEHOLDER,
+  passwordFingerprint,
+} from "../../lib/v8-4/password-gate.js";
+import {
+  _resetStoreWithhold,
+  setStoreSeenCheck,
+} from "../../lib/v8-4/store-withhold.js";
 
 const CHAT_ORIGIN = { source: "operator" as const, threadId: "telegram:1" };
 
@@ -336,7 +348,8 @@ describe("delete_schedule — description text", () => {
 DO NOT USE WHEN:
 - The user wants to pause a schedule or stop it for a while: this tool deletes the schedule for good, with no undo; the /rituales pausa command pauses it and keeps it resumable.
 - The routine is a built-in ritual: this tool deletes only stored schedules and returns "not found" for any other id.
-- A run of the schedule has already started and the user wants it stopped: deleting the schedule does not cancel a run in progress.`);
+- A run of the schedule has already started and the user wants it stopped: deleting the schedule does not cancel a run in progress.
+- The user wants to change a schedule (its text, cron, tools or delivery): use update_schedule when it is among your tools; it edits the schedule in place.`);
   });
 
   // The deferred catalog shows the first 120 characters of the whole text:
@@ -392,7 +405,8 @@ USE WHEN:
 - User wants to verify a report is scheduled
 - Before creating/deleting a schedule — check what already exists
 
-RELATED: schedule_task (create), run_schedule (run now), delete_schedule (remove)`);
+RELATED: schedule_task (create), run_schedule (run now), delete_schedule (remove)
+RELATED: get_schedule (one schedule in full, with its task text), update_schedule (edit a schedule)`);
   });
   it("run_schedule: the whole description", () => {
     expect(runScheduleTool.definition.function.description).toBe(`Run an EXISTING recurring schedule now, on demand, outside its cron time. It is the same run the cron starts (same prompt, tools, gates and delivery: Telegram, email or both), marked as a manual run. It starts in the background and this tool returns at once; the report arrives later through the schedule's own delivery, not in this reply.
@@ -413,5 +427,516 @@ Get schedule_id from list_schedules first. If the request does not make clear WH
 It is an extra run, not a re-send: it leaves out items already sent in earlier runs, and the items it sends count as sent for the next run. It does not re-send the last report.
 
 AFTER STARTING: tell the user the run started and where the result will arrive (delivery, email_to).`);
+  });
+  it("get_schedule: the whole description", () => {
+    expect(getScheduleTool.definition.function.description).toBe(`Show ONE stored recurring schedule in full: its whole task text (the prompt every run receives), cron, tools, delivery, email recipient and subject, whether it is active or paused, last run, creation time and how many acceptance gates it has.
+
+USE WHEN:
+- The user wants to see what a schedule does or says: "qué dice la rutina X", "muéstrame el prompt del reporte", "show me that schedule"
+- Before update_schedule: to copy the exact passage to replace
+
+Any other tool named in this description or its parameters is usable only when it is among your tools.
+
+DO NOT USE WHEN:
+- The user wants all the schedules at once → list_schedules
+- The user wants to change the schedule → update_schedule
+- The user wants a run now → run_schedule
+
+Get schedule_id from list_schedules first.`);
+  });
+  it("update_schedule: the whole description", () => {
+    expect(updateScheduleTool.definition.function.description).toBe(`Edit an EXISTING recurring schedule in place: its task text (the prompt every run receives), name, cron, tools, delivery, email recipient or email subject. Fields left out keep their value. For the text send EITHER description (the whole new text) OR replace_text + with_text (one exact passage of the stored text and what replaces it).
+
+USE WHEN:
+- "corrige el paso 2 de la rutina X", "cambia el prompt del reporte", "muévelo a las 9", "change the schedule's recipient"
+
+Any other tool named in this description or its parameters is usable only when it is among your tools.
+
+DO NOT USE WHEN:
+- The schedule does not exist yet → schedule_task
+- The user only wants to read the schedule → get_schedule
+- The user wants to delete the schedule → delete_schedule
+
+Get schedule_id from list_schedules and the stored text from get_schedule first, and copy the passage exactly. A paused schedule can be edited and stays paused. Refused when the id is unknown, no field to change is sent, the passage occurs 0 times or more than once, the cron does not have 5 fields, email delivery would have no recipient, or the caller is a background task.
+
+The change applies from the next run. This tool does not start a run and does not touch a run in progress; for an immediate run use run_schedule after the edit.
+
+AFTER EDITING: tell the user which fields changed.`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// get_schedule / update_schedule (SCH1, 2026-12-21)
+// ---------------------------------------------------------------------------
+
+const STEPS =
+  "Paso 1: busca noticias de pharma. Paso 2: resume en 5 puntos. Paso 3: envía el resumen.";
+
+function seedSteps(
+  scheduleId: string,
+  opts: { delivery?: "telegram" | "email" | "both"; emailTo?: string; description?: string } = {},
+): void {
+  createSchedule({
+    scheduleId,
+    name: "Reporte Pharma",
+    description: opts.description ?? STEPS,
+    cronExpr: "0 8 * * *",
+    tools: ["web_search", "web_read"],
+    delivery: opts.delivery ?? "telegram",
+    emailTo: opts.emailTo,
+    emailSubject: "Pharma hoy",
+  });
+}
+
+function row(scheduleId: string): Record<string, unknown> {
+  return getDatabase()
+    .prepare("SELECT * FROM scheduled_tasks WHERE schedule_id = ?")
+    .get(scheduleId) as Record<string, unknown>;
+}
+
+/** Run update_schedule the way a chat task does: inside an operator run context. */
+async function updateInChat(args: Record<string, unknown>) {
+  const raw = await enterRunToolContext(
+    "chat-task",
+    () => updateScheduleTool.execute(args),
+    CHAT_ORIGIN,
+  );
+  return JSON.parse(raw as string) as Record<string, unknown>;
+}
+
+describe("get_schedule / update_schedule — definitions (k)", () => {
+  it("update_schedule is a confirmed, non-deferred write tool; get_schedule is a read-only, unconfirmed, non-deferred tool", () => {
+    expect(updateScheduleTool.name).toBe("update_schedule");
+    expect(updateScheduleTool.definition.function.name).toBe("update_schedule");
+    expect(updateScheduleTool.readOnlyHint).toBe(false);
+    expect(updateScheduleTool.destructiveHint).toBe(true);
+    expect(updateScheduleTool.idempotentHint).toBe(false);
+    expect(updateScheduleTool.openWorldHint).toBe(true);
+    expect(updateScheduleTool.requiresConfirmation).toBe(true);
+    expect(updateScheduleTool.deferred).toBeUndefined();
+    const up = updateScheduleTool.definition.function.parameters as {
+      properties: Record<string, { type: string; description: string; enum?: string[] }>;
+      required: string[];
+    };
+    expect(up.required).toEqual(["schedule_id"]);
+    expect(Object.keys(up.properties)).toEqual([
+      "schedule_id", "name", "description", "replace_text", "with_text",
+      "cron", "tools", "delivery", "email_to", "email_subject",
+    ]);
+    for (const p of Object.values(up.properties)) expect(p.description.length).toBeGreaterThan(0);
+    expect(up.properties.delivery.enum).toEqual(["telegram", "email", "both"]);
+
+    expect(getScheduleTool.name).toBe("get_schedule");
+    expect(getScheduleTool.definition.function.name).toBe("get_schedule");
+    expect(getScheduleTool.readOnlyHint).toBe(true);
+    expect(getScheduleTool.destructiveHint).toBe(false);
+    expect(getScheduleTool.idempotentHint).toBe(true);
+    expect(getScheduleTool.openWorldHint).toBe(true);
+    expect(getScheduleTool.requiresConfirmation).toBeUndefined();
+    expect(getScheduleTool.deferred).toBeUndefined();
+    const gp = getScheduleTool.definition.function.parameters as {
+      properties: Record<string, { description: string }>;
+      required: string[];
+    };
+    expect(gp.required).toEqual(["schedule_id"]);
+    expect(gp.properties.schedule_id.description).toMatch(/list_schedules/);
+  });
+});
+
+describe("get_schedule (a)", () => {
+  it("returns the row in full: the whole stored text, tools as an array, gates as a count", async () => {
+    const long = `${"Paso detallado. ".repeat(200)}FIN`;
+    seedSteps("s1", { delivery: "email", emailTo: "ana@example.com", description: long });
+    getDatabase()
+      .prepare("UPDATE scheduled_tasks SET gates = ?, last_run_at = '2026-12-01 14:00:00' WHERE schedule_id = 's1'")
+      .run(JSON.stringify([{ id: "G1" }, { id: "G2" }]));
+    const out = JSON.parse((await getScheduleTool.execute({ schedule_id: " s1 " })) as string);
+    const r = getSchedule("s1")!;
+    expect(out).toEqual({
+      schedule_id: "s1",
+      name: "Reporte Pharma",
+      description: long,
+      cron: "0 8 * * *",
+      tools: ["web_search", "web_read"],
+      delivery: "email",
+      email_to: "ana@example.com",
+      email_subject: "Pharma hoy",
+      active: true,
+      last_run_at: toMexTime("2026-12-01 14:00:00"),
+      created_at: toMexTime(r.created_at),
+      gates: 2,
+    });
+    expect(out.description.length).toBeGreaterThan(3000);
+  });
+
+  it("no gates → 0; a background run may read it", async () => {
+    seedSteps("s1");
+    const raw = await enterRunToolContext(
+      "scheduled-task",
+      () => getScheduleTool.execute({ schedule_id: "s1" }),
+      BACKGROUND_ORIGIN,
+    );
+    const out = JSON.parse(raw as string);
+    expect(out.gates).toBe(0);
+    expect(out.description).toBe(STEPS);
+  });
+
+  it.each([[{}], [{ schedule_id: "" }], [{ schedule_id: "  " }], [{ schedule_id: 7 }]])(
+    "missing or empty schedule_id %j → {error}",
+    async (args) => {
+      const out = JSON.parse((await getScheduleTool.execute(args)) as string);
+      expect(out.error).toMatch(/Falta schedule_id/);
+    },
+  );
+
+  it("unknown id → {error}", async () => {
+    const out = JSON.parse((await getScheduleTool.execute({ schedule_id: "nope" })) as string);
+    expect(out.error).toMatch(/No existe el schedule nope/);
+  });
+});
+
+describe("update_schedule — passage replacement (b, c)", () => {
+  it("changes only that passage; every other column is equal; no run is started", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    const out = await updateInChat({
+      schedule_id: "s1",
+      replace_text: "resume en 5 puntos",
+      with_text: "resume en 3 puntos con fuentes",
+    });
+    expect(out).toMatchObject({
+      success: true,
+      schedule_id: "s1",
+      name: "Reporte Pharma",
+      changed: ["description"],
+      previous: { description: { old_passage: "resume en 5 puntos" } },
+    });
+    expect(out.message).toMatch(/próxima ejecución/);
+    expect(out.message).toMatch(/run_schedule/);
+    const after = row("s1");
+    expect(after.description).toBe(
+      "Paso 1: busca noticias de pharma. Paso 2: resume en 3 puntos con fuentes. Paso 3: envía el resumen.",
+    );
+    expect({ ...after, description: before.description }).toEqual(before);
+    expect(mocks.submitTask).not.toHaveBeenCalled();
+  });
+
+  it("with two stored schedules, editing one leaves the other row identical", async () => {
+    seedSteps("s1");
+    seedSteps("s2");
+    const other = row("s2");
+    expect((await updateInChat({ schedule_id: "s1", description: "Texto nuevo." })).success).toBe(true);
+    expect(row("s1").description).toBe("Texto nuevo.");
+    expect(row("s2")).toEqual(other);
+  });
+
+  it("$& and $1 in with_text are stored literally", async () => {
+    seedSteps("s1");
+    await updateInChat({ schedule_id: "s1", replace_text: "resume en 5 puntos", with_text: "cobra $& y $1" });
+    expect(row("s1").description).toBe(
+      "Paso 1: busca noticias de pharma. Paso 2: cobra $& y $1. Paso 3: envía el resumen.",
+    );
+  });
+
+  it("a passage that overlaps itself counts as more than one hit → {error}, row untouched", async () => {
+    seedSteps("s1", { description: "clave aaa fin" });
+    const before = row("s1");
+    const out = await updateInChat({ schedule_id: "s1", replace_text: "aa", with_text: "b" });
+    expect(out.error).toMatch(/más de una vez/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("the result never echoes the new passage: only old_passage, and no raw value the store rule withheld", async () => {
+    const pw = "FakeTestPassWordXYZ2345";
+    seedSteps("s1");
+    setStoreSeenCheck({ size: () => 1, has: (f) => f === passwordFingerprint(pw) });
+    try {
+      const out = await updateInChat({ schedule_id: "s1", replace_text: "resume en 5 puntos", with_text: `usa ${pw}` });
+      expect(out.previous).toEqual({ description: { old_passage: "resume en 5 puntos" } });
+      expect(JSON.stringify(out)).not.toContain(pw);
+    } finally {
+      _resetStoreWithhold();
+    }
+  });
+
+  it("an empty with_text removes the passage", async () => {
+    seedSteps("s1");
+    await updateInChat({ schedule_id: "s1", replace_text: " Paso 3: envía el resumen.", with_text: "" });
+    expect(row("s1").description).toBe(
+      "Paso 1: busca noticias de pharma. Paso 2: resume en 5 puntos.",
+    );
+  });
+
+  it("a passage found 0 times → {error} pointing to get_schedule, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    const out = await updateInChat({ schedule_id: "s1", replace_text: "resume en 7 puntos", with_text: "x" });
+    expect(out.error).toMatch(/no aparece/);
+    expect(out.error).toMatch(/get_schedule/);
+    expect(out.success).toBeUndefined();
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a passage found twice → {error} asking for a longer passage, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    const out = await updateInChat({ schedule_id: "s1", replace_text: "Paso", with_text: "Etapa" });
+    expect(out.error).toMatch(/más de una vez/);
+    expect(out.error).toMatch(/pasaje más largo/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("replace_text without with_text, or the reverse → {error}, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    for (const args of [
+      { schedule_id: "s1", replace_text: "Paso 1" },
+      { schedule_id: "s1", with_text: "Etapa 1" },
+    ]) {
+      expect((await updateInChat(args)).error).toMatch(/van juntos/);
+    }
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a replacement that leaves the text empty → {error}, row untouched", async () => {
+    seedSteps("s1", { description: "solo esto" });
+    const before = row("s1");
+    const out = await updateInChat({ schedule_id: "s1", replace_text: "solo esto", with_text: "  " });
+    expect(out.error).toMatch(/quedaría vacío/);
+    expect(row("s1")).toEqual(before);
+  });
+});
+
+describe("update_schedule — whole text, cron, delivery (d, e, f)", () => {
+  it("description replaces the whole text; previous holds the old text", async () => {
+    seedSteps("s1");
+    const out = await updateInChat({ schedule_id: "s1", description: "Texto nuevo completo." });
+    expect(out.changed).toEqual(["description"]);
+    expect(out.previous).toEqual({ description: STEPS });
+    expect(row("s1").description).toBe("Texto nuevo completo.");
+  });
+
+  it("description together with replace_text → {error}, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    const out = await updateInChat({
+      schedule_id: "s1",
+      description: "Nuevo",
+      replace_text: "Paso 1",
+      with_text: "Etapa 1",
+    });
+    expect(out.error).toMatch(/no ambos/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("an empty name or an empty whole text → {error}, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    expect((await updateInChat({ schedule_id: "s1", name: "  " })).error).toMatch(/name debe ser un texto no vacío/);
+    expect((await updateInChat({ schedule_id: "s1", description: "" })).error).toMatch(/description debe ser un texto no vacío/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a cron without 5 fields → {error}, row untouched; a valid cron is stored", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    for (const cron of ["0 8 * *", "0 8 * * * *", ""]) {
+      expect((await updateInChat({ schedule_id: "s1", cron })).error).toBeTruthy();
+    }
+    expect(row("s1")).toEqual(before);
+    const out = await updateInChat({ schedule_id: "s1", cron: " 30 7 * * 1 " });
+    expect(out.previous).toEqual({ cron: "0 8 * * *" });
+    expect(row("s1").cron_expr).toBe("30 7 * * 1");
+  });
+
+  it("delivery email with no recipient anywhere → {error}, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    for (const delivery of ["email", "both"]) {
+      const out = await updateInChat({ schedule_id: "s1", delivery });
+      expect(out.error).toMatch(/necesita un destinatario/);
+    }
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a text-only edit of a stored email schedule with no recipient → {error}, row untouched", async () => {
+    seedSteps("s1", { delivery: "email" });
+    const before = row("s1");
+    const out = await updateInChat({ schedule_id: "s1", description: "Texto nuevo." });
+    expect(out.error).toMatch(/necesita un destinatario/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("delivery email with the row's own recipient → stored; with email_to in the same call → stored", async () => {
+    seedSteps("s1", { emailTo: "ana@example.com" });
+    const out = await updateInChat({ schedule_id: "s1", delivery: "email" });
+    expect(out.success).toBe(true);
+    expect(row("s1")).toMatchObject({ delivery: "email", email_to: "ana@example.com" });
+    seedSteps("s2");
+    await updateInChat({ schedule_id: "s2", delivery: "both", email_to: " beto@example.com " });
+    expect(row("s2")).toMatchObject({ delivery: "both", email_to: "beto@example.com" });
+  });
+
+  it("a delivery outside the three → {error}", async () => {
+    seedSteps("s1");
+    expect((await updateInChat({ schedule_id: "s1", delivery: "sms" })).error).toMatch(/delivery debe ser/);
+  });
+});
+
+describe("update_schedule — callers (g)", () => {
+  it("a background run is refused, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    const raw = await enterRunToolContext(
+      "scheduled-task",
+      () => updateScheduleTool.execute({ schedule_id: "s1", name: "Otro" }),
+      BACKGROUND_ORIGIN,
+    );
+    expect(JSON.parse(raw as string).error).toMatch(/solo está disponible en una conversación/);
+    const noOrigin = await enterRunToolContext("api-task", () =>
+      updateScheduleTool.execute({ schedule_id: "s1", name: "Otro" }),
+    );
+    expect(JSON.parse(noOrigin as string).error).toMatch(/segundo plano/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("an operator chat run and no run context (the router's confirmed call) both edit", async () => {
+    seedSteps("s1");
+    expect((await updateInChat({ schedule_id: "s1", name: "Uno" })).success).toBe(true);
+    expect(row("s1").name).toBe("Uno");
+    const out = JSON.parse(
+      (await updateScheduleTool.execute({ schedule_id: "s1", name: "Dos" })) as string,
+    );
+    expect(out.success).toBe(true);
+    expect(row("s1").name).toBe("Dos");
+  });
+
+  it("unknown or empty id → {error}", async () => {
+    expect((await updateInChat({ schedule_id: "nope", name: "x" })).error).toMatch(/No existe el schedule nope/);
+    expect((await updateInChat({ name: "x" })).error).toMatch(/Falta schedule_id/);
+  });
+});
+
+describe("update_schedule — field checks (h)", () => {
+  it("no change field → {error}", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    const out = await updateInChat({ schedule_id: "s1" });
+    expect(out.error).toMatch(/ningún cambio/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it.each([["web_search"], [[1]], [[""]], [["web_search", "  "]], [{ a: 1 }]])(
+    "tools %j is not an array of non-empty strings → {error}, row untouched",
+    async (tools) => {
+      seedSteps("s1");
+      const before = row("s1");
+      expect((await updateInChat({ schedule_id: "s1", tools })).error).toMatch(/tools debe ser una lista/);
+      expect(row("s1")).toEqual(before);
+    },
+  );
+
+  it("tools as an array of names is stored; previous holds the old list", async () => {
+    seedSteps("s1");
+    const out = await updateInChat({ schedule_id: "s1", tools: ["jarvis_file_read"] });
+    expect(out.previous).toEqual({ tools: ["web_search", "web_read"] });
+    expect(JSON.parse(row("s1").tools as string)).toEqual(["jarvis_file_read"]);
+  });
+});
+
+describe("update_schedule — store rule (i)", () => {
+  afterEach(() => _resetStoreWithhold());
+  it("name, description and email subject hold the placeholder after an edit", async () => {
+    const pw = "FakeTestPassWordXYZ2345";
+    const fp = passwordFingerprint(pw);
+    seedSteps("s1");
+    setStoreSeenCheck({ size: () => 1, has: (f) => f === fp });
+    const out = await updateInChat({
+      schedule_id: "s1",
+      name: `Revisar ${pw}`,
+      description: `entra con la contraseña ${pw}`,
+      email_subject: `Acceso ${pw}`,
+    });
+    expect(out.name).toBe(`Revisar ${PASSWORD_WITHHELD_PLACEHOLDER}`);
+    expect(row("s1")).toMatchObject({
+      name: `Revisar ${PASSWORD_WITHHELD_PLACEHOLDER}`,
+      description: `entra con la contraseña ${PASSWORD_WITHHELD_PLACEHOLDER}`,
+      email_subject: `Acceso ${PASSWORD_WITHHELD_PLACEHOLDER}`,
+    });
+  });
+
+  it("a passage replacement passes the store rule too", async () => {
+    const pw = "FakeTestPassWordXYZ2345";
+    seedSteps("s1");
+    setStoreSeenCheck({ size: () => 1, has: (f) => f === passwordFingerprint(pw) });
+    await updateInChat({ schedule_id: "s1", replace_text: "resume en 5 puntos", with_text: `usa ${pw}` });
+    expect(row("s1").description).toBe(
+      `Paso 1: busca noticias de pharma. Paso 2: usa ${PASSWORD_WITHHELD_PLACEHOLDER}. Paso 3: envía el resumen.`,
+    );
+  });
+});
+
+describe("update_schedule — untouched columns (j)", () => {
+  it("gates, active (a paused row stays paused), last run, created and project are equal before and after", async () => {
+    seedSteps("s1", { emailTo: "ana@example.com" });
+    getDatabase()
+      .prepare(
+        "UPDATE scheduled_tasks SET gates = ?, active = 0, last_run_at = '2026-12-01 14:00:00', project_slug = 'pharma' WHERE schedule_id = 's1'",
+      )
+      .run(JSON.stringify([{ id: "G1" }]));
+    const before = row("s1");
+    const out = await updateInChat({
+      schedule_id: "s1",
+      name: "Nuevo nombre",
+      description: "Nuevo texto",
+      cron: "0 9 * * 1-5",
+      tools: ["web_search"],
+      delivery: "both",
+      email_to: "beto@example.com",
+      email_subject: "Nuevo asunto",
+    });
+    expect(out.changed).toEqual([
+      "name", "description", "cron", "tools", "delivery", "email_to", "email_subject",
+    ]);
+    expect(out.previous).toEqual({
+      name: "Reporte Pharma",
+      description: STEPS,
+      cron: "0 8 * * *",
+      tools: ["web_search", "web_read"],
+      delivery: "telegram",
+      email_to: "ana@example.com",
+      email_subject: "Pharma hoy",
+    });
+    const after = row("s1");
+    for (const col of ["id", "schedule_id", "gates", "active", "last_run_at", "created_at", "project_slug"]) {
+      expect(after[col], col).toEqual(before[col]);
+    }
+    expect(after).toMatchObject({
+      name: "Nuevo nombre",
+      description: "Nuevo texto",
+      cron_expr: "0 9 * * 1-5",
+      tools: JSON.stringify(["web_search"]),
+      delivery: "both",
+      email_to: "beto@example.com",
+      email_subject: "Nuevo asunto",
+      active: 0,
+    });
+  });
+});
+
+describe("updateSchedule (store)", () => {
+  it("sets only the given columns and returns the stored values; unknown id → null", () => {
+    seedSteps("s1");
+    const before = row("s1");
+    expect(updateSchedule("s1", { cronExpr: "5 5 * * *" })).toEqual({ cron_expr: "5 5 * * *" });
+    expect({ ...row("s1"), cron_expr: before.cron_expr }).toEqual(before);
+    expect(updateSchedule("nope", { name: "x" })).toBeNull();
+  });
+
+  it("no field → throws, nothing written", () => {
+    seedSteps("s1");
+    const before = row("s1");
+    expect(() => updateSchedule("s1", {})).toThrow(/no field/);
+    expect(row("s1")).toEqual(before);
   });
 });

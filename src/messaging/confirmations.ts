@@ -175,6 +175,7 @@ const SUMMARY_KEY_FIELDS: Readonly<Record<string, readonly string[]>> = {
   wp_raw_api: ["method", "path", "site"],
   run_schedule: ["schedule_id", "id"],
   delete_schedule: ["schedule_id", "id"],
+  update_schedule: ["schedule_id", "id"],
   jarvis_dev: ["action", "type", "slug"],
   wp_publish: ["site", "status", "post_id", "slug"],
   wp_plugins: ["site", "action", "plugin"],
@@ -251,14 +252,48 @@ export function renderConfirmationSummary(
   const line = oneLine(`${toolName}(${parts.join(", ")})`);
   // A schedule's yes is asked once, so the line names the tools needing
   // approval that its runs will use unattended and how often, outside the
-  // capped key values (a long tools array is truncated above).
-  if (toolName !== "schedule_task") return line;
-  const risky = scheduledToolsNeedingApproval(toolRegistry, args);
+  // capped key values (a long tools array is truncated above). An edit's line
+  // names them for the schedule as it will be after the edit.
+  const schedule =
+    toolName === "schedule_task"
+      ? args
+      : toolName === "update_schedule"
+        ? scheduleAfterEdit(args)
+        : null;
+  if (!schedule) return line;
+  const risky = scheduledToolsNeedingApproval(toolRegistry, schedule);
   if (risky.length === 0) return line;
-  const cadence = typeof args.cron === "string" ? describeCron(args.cron) : "?";
+  const cadence =
+    typeof schedule.cron === "string" ? describeCron(schedule.cron) : "?";
   return oneLine(
     `${line} · usará sin pedir confirmación: ${renderRiskyToolList(risky)} (cadencia: ${cadence})`,
   );
+}
+
+/**
+ * The tools, cron and delivery a schedule will have after an `update_schedule`
+ * call: what the call sends, else what the row stores. Null when the row cannot
+ * be read. Reads the table here because rituals/dynamic.ts imports messaging.
+ */
+function scheduleAfterEdit(
+  args: Record<string, unknown>,
+): Record<string, unknown> | null {
+  try {
+    const row = getDatabase()
+      .prepare("SELECT tools, cron_expr, delivery FROM scheduled_tasks WHERE schedule_id = ?")
+      .get(String(args.schedule_id).trim()) as
+      | { tools: string; cron_expr: string; delivery: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      tools: Array.isArray(args.tools) ? args.tools : JSON.parse(row.tools),
+      cron: typeof args.cron === "string" ? args.cron : row.cron_expr,
+      delivery: typeof args.delivery === "string" ? args.delivery : row.delivery,
+    };
+  } catch {
+    // best-effort: an unreadable row leaves the plain line; the tool itself refuses an unknown id
+    return null;
+  }
 }
 
 /** At most this many risky tool names on a schedule card; the rest are counted. */

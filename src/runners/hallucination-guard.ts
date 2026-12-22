@@ -68,6 +68,7 @@ export const WRITE_TOOLS = new Set([
   "jarvis_apply_proposal",
   // Other
   "schedule_task",
+  "update_schedule",
   "run_schedule",
   "delete_schedule",
   "user_fact_set",

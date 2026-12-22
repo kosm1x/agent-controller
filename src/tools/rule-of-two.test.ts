@@ -598,7 +598,7 @@ describe("Outward ask — OUTWARD_TOOLS and NOT_OUTSIDE_CONTENT", () => {
     "jarvis_file_write", "jarvis_file_update", "jarvis_file_delete", "jarvis_file_move",
     "jarvis_files_batch_write", "jarvis_files_batch_delete",
     "file_edit", "shell_exec", "evolution_deactivate_skill", "schedule_task",
-    "run_schedule", "delete_schedule",
+    "run_schedule", "delete_schedule", "update_schedule",
     "kb_ingest_pdf_structured", "kb_batch_insert", "jarvis_test_run", "pm_paper_rebalance",
     "hf_generate", "hf_spaces", "gemini_image", "ads_creative_gen",
     "video_create", "video_tts", "video_image", "video_background_download",
@@ -731,6 +731,6 @@ describe("Confirmation card readable line — the tables against the registratio
         missingRecipients: missingRecipients.length,
       },
       `missing: ${[...missingTools, ...missingArgs, ...missingRecipients].join(", ")}`,
-    ).toEqual({ size: 28, missingTools: 0, missingArgs: 0, missingRecipients: 0 });
+    ).toEqual({ size: 29, missingTools: 0, missingArgs: 0, missingRecipients: 0 });
   });
 });

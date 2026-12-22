@@ -926,6 +926,67 @@ describe("scope pattern matching", () => {
     }
   });
 
+  it("edit and show asks about a rutina load the schedule tools", () => {
+    const missed = [
+      "edita la rutina de pharma",
+      "puedes editarla hoy, la rutina de pharma",
+      "modifica mi rutina de las 13:00",
+      "cámbiala hoy, la rutina de pharma",
+      "cambia mi rutina de pharma",
+      "actualízala ya, la rutina de pharma",
+      "hay que corregir la rutina de pharma",
+      "corrige la rutina de pharma",
+      "ajústame la rutina de pharma",
+      "muéstrame la rutina de pharma",
+      "muestra las rutinas",
+      "enséñame la rutina de pharma",
+      "ensename mis rutinas",
+      "quiero ver la rutina de pharma",
+      "dime qué hace la rutina de pharma",
+      "cambia la hora de la rutina",
+      "cambia el horario de la rutina de las 13:00",
+      "cambia la hora de la rutina de pharma a las 14:00",
+      "edita el texto de la rutina de pharma",
+      "quita ese párrafo de la rutina de las 13:00",
+      "muéstrame el texto completo de la rutina de pharma",
+      "qué dice la rutina de las 13:00",
+      "en la rutina de pharma cambia el correo",
+      "agrega un paso a la rutina de pharma",
+      "la rutina de pharma, edítala",
+      "puedes editarla, la rutina de pharma",
+      "bórrale el último párrafo a la rutina de pharma",
+      "hay que eliminar un paso de la rutina de pharma",
+      "a la rutina de pharma añádele un paso",
+    ].filter((msg) => !hasAll(scope(msg), ["update_schedule", "get_schedule"]));
+    expect(missed).toEqual([]);
+  });
+
+  it("the bare word rutina, without a run, edit or show verb, does not load them", () => {
+    for (const msg of [
+      "La rutina de pharma salió bien ayer",
+      "Tengo una rutina de ejercicio nueva",
+      "Rutina",
+    ]) {
+      const tools = scope(msg);
+      expect(tools, msg).not.toContain("update_schedule");
+      expect(tools, msg).not.toContain("get_schedule");
+    }
+  });
+
+  it("a rutina and an edit verb far apart do not load them, in either order", () => {
+    const filler =
+      "me dejó muy cansado ayer por la tarde, así que hoy voy a descansar en casa, comer bien, tomar mucha agua, dormir temprano y leer un libro tranquilo antes de la cena con mi familia, y mañana sin falta";
+    const msgs = [
+      `La rutina de ejercicio ${filler} toca cambiarla`,
+      `Cambiarla ${filler} vuelvo a la rutina`,
+    ];
+    for (const msg of msgs) expect(msg.length).toBeGreaterThan(200);
+    const loaded = msgs.filter((msg) =>
+      scope(msg).some((t) => t === "update_schedule" || t === "get_schedule"),
+    );
+    expect(loaded).toEqual([]);
+  });
+
   it("meta scope loads ALL groups for diagnostics", () => {
     const tools = scope(
       "Vuelve a hacer el autodiagnostico y lista todas las tools",

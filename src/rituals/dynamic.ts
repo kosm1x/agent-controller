@@ -254,6 +254,48 @@ export function deleteSchedule(scheduleId: string): boolean {
   return result.changes > 0;
 }
 
+/** The fields update_schedule may change; any field left out keeps its value. */
+export interface UpdateScheduleChanges {
+  name?: string;
+  description?: string;
+  cronExpr?: string;
+  tools?: string[];
+  delivery?: "telegram" | "email" | "both";
+  emailTo?: string;
+  emailSubject?: string;
+}
+
+/**
+ * Edit a stored schedule in place: ONE UPDATE of only the given columns, whose
+ * names are fixed here. Name, description and email subject pass the store
+ * rule as in createSchedule. Never touches gates, active, last_run_at,
+ * created_at or project_slug. Returns each set column with the value stored
+ * (after the store rule), or null when no row has this id.
+ */
+export function updateSchedule(
+  scheduleId: string,
+  changes: UpdateScheduleChanges,
+): Record<string, string> | null {
+  const stored: Record<string, string> = {};
+  if (changes.name !== undefined) stored.name = withholdForStore(changes.name);
+  if (changes.description !== undefined)
+    stored.description = withholdForStore(changes.description);
+  if (changes.cronExpr !== undefined) stored.cron_expr = changes.cronExpr;
+  if (changes.tools !== undefined) stored.tools = JSON.stringify(changes.tools);
+  if (changes.delivery !== undefined) stored.delivery = changes.delivery;
+  if (changes.emailTo !== undefined) stored.email_to = changes.emailTo;
+  if (changes.emailSubject !== undefined)
+    stored.email_subject = withholdForStore(changes.emailSubject);
+  const columns = Object.keys(stored);
+  if (columns.length === 0) throw new Error("updateSchedule: no field to change");
+  const result = getDatabase()
+    .prepare(
+      `UPDATE scheduled_tasks SET ${columns.map((c) => `${c} = ?`).join(", ")} WHERE schedule_id = ?`,
+    )
+    .run(...Object.values(stored), scheduleId);
+  return result.changes > 0 ? stored : null;
+}
+
 /** `/rituales pausa|reanuda` for DB schedules (Phase 5.5). */
 export function setScheduleActive(scheduleId: string, active: boolean): boolean {
   const result = getDatabase()

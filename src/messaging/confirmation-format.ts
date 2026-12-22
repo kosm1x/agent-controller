@@ -132,6 +132,11 @@ export function formatConfirmationResult(
     }
     case "delete_schedule":
       return `✅ Schedule eliminado.`;
+    case "update_schedule":
+      // Names the changed fields; the edit applies from the next run.
+      return Array.isArray(result.changed) && result.changed.length > 0
+        ? `✅ Schedule editado: ${result.changed.join(", ")}.`
+        : `✅ Schedule editado.`;
     case "run_schedule":
       // Started, not finished: the tool's message says where the result lands.
       return `✅ ${result.message ?? "Ejecución iniciada."}`;
@@ -275,6 +280,7 @@ export const READABLE_VERB: Readonly<Record<string, string>> = {
   jarvis_files_batch_delete: "Borrar varios archivos de la base de conocimiento",
   run_schedule: "Ejecutar ahora una tarea programada",
   delete_schedule: "Borrar una tarea programada",
+  update_schedule: "Editar una tarea programada",
   jarvis_apply_proposal: "Aplicar una propuesta de directiva",
   kb_ingest_pdf_structured: "Importar un PDF a la base de conocimiento",
   memory_forget: "Olvidar recuerdos",
@@ -342,6 +348,18 @@ export const READABLE_FIELDS: Readonly<
   jarvis_files_batch_delete: [["paths", "rutas"]],
   run_schedule: [["schedule_id", "tarea"]],
   delete_schedule: [["schedule_id", "tarea"]],
+  update_schedule: [
+    ["schedule_id", "tarea"],
+    ["email_to", "para"],
+    ["delivery", "vía"],
+    ["cron", "horario"],
+    ["name", "nombre"],
+    ["email_subject", "asunto"],
+    ["tools", "herramientas"],
+    ["replace_text", "reemplaza"],
+    ["with_text", "por"],
+    ["description", "texto"],
+  ],
   jarvis_apply_proposal: [["proposal_slug", "propuesta"]],
   kb_ingest_pdf_structured: [["pdf_path", "archivo"]],
   memory_forget: [
@@ -405,10 +423,14 @@ export function renderReadableLine(
   args: Record<string, unknown>,
 ): string | null {
   if (!Object.hasOwn(READABLE_VERB, toolName) || !Object.hasOwn(READABLE_FIELDS, toolName)) return null;
-  const parts = [READABLE_VERB[toolName]];
+  // An empty with_text deletes the passage. The verb says so, at the front of
+  // the line; the passage's own label says it too, but can be clipped.
+  const deletes = toolName === "update_schedule" && args.with_text === "";
+  const parts = [`${READABLE_VERB[toolName]}${deletes ? " (borra un pasaje)" : ""}`];
   for (const [name, label] of READABLE_FIELDS[toolName]) {
     const value = readableValue(args[name]);
-    if (value !== null) parts.push(`${label}: ${value}`);
+    const shown = deletes && name === "replace_text" ? "borra el pasaje" : label;
+    if (value !== null) parts.push(`${shown}: ${value}`);
   }
   return clipTo(parts.join(" · "), READABLE_CAP);
 }

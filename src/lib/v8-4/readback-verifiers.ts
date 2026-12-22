@@ -297,6 +297,41 @@ export async function verifySchedule(
   };
 }
 
+/**
+ * Edited schedule (update_schedule): every column the edit set still holds
+ * the value the store wrote — `expect` maps column → sha8 of that value,
+ * taken after the store rule. A paused row is not a failure: an edit does
+ * not decide whether the schedule runs.
+ */
+export async function verifyScheduleEdit(
+  data: Record<string, unknown>,
+): Promise<ReadbackVerdict> {
+  const id = asString(data.schedule_id);
+  const row = getSchedule(id);
+  if (!row)
+    return { ok: false, evidence: `Schedule ${id.slice(0, 8)}: no existe` };
+  const expect =
+    data.expect && typeof data.expect === "object"
+      ? (data.expect as Record<string, unknown>)
+      : {};
+  const columns = Object.keys(expect);
+  const values = row as unknown as Record<string, unknown>;
+  const off = columns.filter((c) => {
+    const v = values[c];
+    return typeof v !== "string" || sha8(v) !== expect[c];
+  });
+  if (columns.length === 0 || off.length > 0) {
+    return {
+      ok: false,
+      evidence: `Schedule «${row.name}»: no quedó como se pidió (${(off.length > 0 ? off : ["sin campos"]).join(", ")})`,
+    };
+  }
+  return {
+    ok: true,
+    evidence: `Schedule «${row.name}» editado (${columns.join(", ")})`,
+  };
+}
+
 export function registerReadbackVerifiers(): void {
   registerReadback("jarvis_file_write", verifyKbFile);
   registerReadback("jarvis_file_update", verifyKbFile);
@@ -307,4 +342,5 @@ export function registerReadbackVerifiers(): void {
   registerReadback("gsheets_write", verifySheetWrite);
   registerReadback("gdocs_write", verifyDocWrite);
   registerReadback("schedule_task", verifySchedule);
+  registerReadback("update_schedule", verifyScheduleEdit);
 }

@@ -39,7 +39,7 @@ export const CORE_TOOLS = [
 ];
 
 /** Scheduling tools — only when reports/automation discussed. */
-export const SCHEDULE_TOOLS = ["schedule_task", "run_schedule", "delete_schedule"];
+export const SCHEDULE_TOOLS = ["schedule_task", "get_schedule", "update_schedule", "run_schedule", "delete_schedule"];
 
 /** Google Workspace tools (added when GOOGLE_CLIENT_ID is set). */
 export const GOOGLE_TOOLS = [
@@ -822,8 +822,10 @@ export const DEFAULT_SCOPE_PATTERNS: ScopePattern[] = [
     group: "coding",
   },
   {
+    // Last arm: an edit or show verb within about 60 characters of "rutina", in
+    // either order (75 when the verb comes after: that count includes the verb).
     pattern:
-      /\b(schedules?|delete_schedule|list_schedules|schedule_task|reportes?|programa(r|dos?|ción)?|acci(o|ó)n(es)?\s+programad|cron|diarios?|semanal|automat\w*|recurrent|cada\s+\d+\s*(min|hora|h\b)|cada\s+(media\s+hora|hora)|repite\s+cada|repet[ií]r?\s+cada|peri[oó]dica(?:mente)?|recordatorio|reminder|av[ií]same\s+(cada|en\s+\d)|run_schedule|(?:ejec[uú]t(?:a|ar|alo|ala)|c[oó]rr(?:e|er|elo|ela)|l[aá]nz(?:a|ar|alo|ala))\s+(?:\S+\s+){0,3}rutinas?\b)/i,
+      /\b(schedules?|delete_schedule|list_schedules|schedule_task|reportes?|programa(r|dos?|ción)?|acci(o|ó)n(es)?\s+programad|cron|diarios?|semanal|automat\w*|recurrent|cada\s+\d+\s*(min|hora|h\b)|cada\s+(media\s+hora|hora)|repite\s+cada|repet[ií]r?\s+cada|peri[oó]dica(?:mente)?|recordatorio|reminder|av[ií]same\s+(cada|en\s+\d)|run_schedule|(?:ejec[uú]t(?:a|ar|alo|ala)|c[oó]rr(?:e|er|elo|ela)|l[aá]nz(?:a|ar|alo|ala))\s+(?:\S+\s+){0,3}rutinas?\b|(?:(?:(?:ed[ií]t|mod[ií]f[ií]c|c[aá]mb[ií]|actual[ií]z|aj[uú]st|qu[ií]t|b[oó]rr|el[ií]m[ií]n|agr[eé]g|m(?:u[eé]|o)str|ens[eé][nñ])[aá]r?|corr(?:[ií]ge|eg[ií]r)|a[nñ][aá]d(?:e|[ií]r)|v[eé]r|d[ií]me|dec[ií]r)(?:me|se)?(?:l[aeo]s?)?|qu[eé]\s+(?:dice|hace))(?![\wáéíóúüñ])(?:(?=[\s\S]{0,60}\brutinas?\b)|(?<=\brutinas?\b[\s\S]{0,75})))/i,
     group: "schedule",
   },
   {

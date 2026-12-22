@@ -161,6 +161,60 @@ describe("write tools declare read-back gates inside a run", () => {
     expect(listGates("task-sched")[0].state).toBe("abandoned");
   });
 
+  it("update_schedule → gate on the schedule's key with the stored columns' hashes; red when the row lacks the edit, green after the real edit and for a paused row; delete_schedule in the same task withdraws it", async () => {
+    const { updateScheduleTool, deleteScheduleTool } = await import("../../tools/builtin/schedule.js");
+    const { createSchedule, ensureScheduledTasksTable } = await import("../../rituals/dynamic.js");
+    const { getDatabase } = await import("../../db/index.js");
+    const { runReadback } = await import("./readback.js");
+    ensureScheduledTasksTable();
+    createSchedule({ scheduleId: "su1", name: "Reporte", description: "Paso 1. Paso 2: 5 puntos.", cronExpr: "0 8 * * *", tools: [], delivery: "telegram" });
+    const chat = { source: "operator" as const, threadId: "telegram:1" };
+    const raw = await enterRunToolContext("task-upd", () =>
+      updateScheduleTool.execute({ schedule_id: "su1", replace_text: "5 puntos", with_text: "3 puntos", cron: "0 9 * * *" }), chat);
+    expect(JSON.parse(raw as string).success, raw as string).toBe(true);
+    const rows = listGates("task-upd");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].gate_id).toBe(readbackGateId("schedule:su1"));
+    expect(parseReadback(rows[0])).toEqual({
+      tool: "update_schedule",
+      data: { schedule_id: "su1", expect: { description: sha8("Paso 1. Paso 2: 3 puntos."), cron_expr: sha8("0 9 * * *") } },
+    });
+    expect(await runReadback(rows[0])).toEqual({ ok: true, evidence: "Schedule «Reporte» editado (description, cron_expr)" });
+    const db = getDatabase();
+    db.prepare("UPDATE scheduled_tasks SET active = 0 WHERE schedule_id = 'su1'").run();
+    expect((await runReadback(rows[0])).ok).toBe(true);
+    db.prepare("UPDATE scheduled_tasks SET cron_expr = '0 8 * * *' WHERE schedule_id = 'su1'").run();
+    const red = await runReadback(rows[0]);
+    expect(red.ok).toBe(false);
+    expect(red.evidence).toBe("Schedule «Reporte»: no quedó como se pidió (cron_expr)");
+    await enterRunToolContext("task-upd", () => deleteScheduleTool.execute({ schedule_id: "su1" }), chat);
+    expect(listGates("task-upd")[0].state).toBe("abandoned");
+  });
+
+  it("schedule_task then update_schedule in one task → ONE gate, pointing at the edit; a value the store rule rewrote is not a false failure", async () => {
+    const { scheduleTaskTool, updateScheduleTool } = await import("../../tools/builtin/schedule.js");
+    const { ensureScheduledTasksTable } = await import("../../rituals/dynamic.js");
+    const { runReadback } = await import("./readback.js");
+    const { passwordFingerprint } = await import("./password-gate.js");
+    const { _resetStoreWithhold, setStoreSeenCheck } = await import("./store-withhold.js");
+    ensureScheduledTasksTable();
+    const chat = { source: "operator" as const, threadId: "telegram:1" };
+    const pw = "FakeTestPassWordXYZ2345";
+    try {
+      await enterRunToolContext("task-cu", async () => {
+        const id = JSON.parse((await scheduleTaskTool.execute({ name: "Prueba", description: "x", cron: "0 9 * * *", tools: [], delivery: "telegram" })) as string).schedule_id;
+        setStoreSeenCheck({ size: () => 1, has: (f) => f === passwordFingerprint(pw) });
+        await updateScheduleTool.execute({ schedule_id: id, name: `Prueba ${pw}` });
+      }, chat);
+      const rows = listGates("task-cu");
+      expect(rows).toHaveLength(1);
+      expect(parseReadback(rows[0])?.tool).toBe("update_schedule");
+      expect((await runReadback(rows[0])).ok).toBe(true);
+    } finally {
+      _resetStoreWithhold();
+    }
+  });
+
   it("ruling 2026-10-01: a schedule_task parked for confirmation writes nothing and declares no gate (never a failed read-back)", async () => {
     const { scheduleTaskTool } = await import("../../tools/builtin/schedule.js");
     const { ensureScheduledTasksTable, listSchedules } = await import("../../rituals/dynamic.js");
