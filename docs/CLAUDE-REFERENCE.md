@@ -153,6 +153,8 @@ Every agent loop must have bounded iteration limits, token budgets, and timeouts
 
 Planning steps must be explicit and observable. The planner's goal graph, executor's per-goal logs, and reflector's scoring all serve this. When building new agent capabilities, ensure every decision point records a trace event (`emitTraceEvent` → `task_trace_events`), read with `mc-ctl trace <task_id>`; the dashboard SSE stream carries event-bus events, not trace events.
 
+Two row kinds answer timing questions (both written since 2026-12-21; the time column is `ts`, ISO text in UTC). `tool.completed` is one row per finished registry tool call: columns `tool` and `latency_ms`, attrs `outcome` (`ok`, `error` or `thrown`) and, for a text result, `result_chars`; it never holds an argument, a result text or an error text. `cron.completed` is one row per scheduled job run that was slow or failed, under `task_id` `cron:<job id>`: `latency_ms` is the time until the job's promise settled, attrs `sync_ms` (the part that blocked the event loop) and `outcome` (`ok` or `failed`). A run that succeeds with under 50 ms of blocking and under 1 s in total writes no row, so a missing row means a quick run, not a skipped one. Examples: `SELECT tool, COUNT(*), ROUND(AVG(latency_ms)) FROM task_trace_events WHERE name='tool.completed' AND ts >= '2026-12-22' GROUP BY tool ORDER BY 3 DESC;` and `SELECT task_id, COUNT(*), MAX(json_extract(attrs,'$.sync_ms')) FROM task_trace_events WHERE name='cron.completed' AND ts >= '2026-12-22' GROUP BY task_id;`.
+
 ## Admin CLI
 
 `mc-ctl` — bash admin tool at project root. No npm deps, direct SQLite + systemctl + curl + docker.
