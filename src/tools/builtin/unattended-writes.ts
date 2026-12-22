@@ -1,16 +1,21 @@
 /**
- * Refusals for a run nobody attends (operator ruling 2026-12-03): such a run
+ * Refusals for a run nobody attends. Operator ruling 2026-12-03: such a run
  * cannot give a note a class the prompt builder loads by itself, cannot change
  * a note that has one (through the note tools, or through file_write,
  * file_edit and project_update on the note's copy on disk; a shell command
- * plus the hourly walk is not covered), and cannot save a skill. Outside any
- * run, and in an attended run, nothing is refused. Each refusal records a
- * trace event with its reason only.
+ * plus the hourly walk is not covered), and cannot save a skill. Operator
+ * ruling 2026-12-22: it cannot write into another project's folder through
+ * file_write, file_edit, file_delete, or a shell_exec command whose check
+ * resolved such a write target. Outside any run, and in an attended run,
+ * nothing is refused. Each refusal records a trace event with its reason; the
+ * other-project one also records the folder name.
  */
 
 import { currentExecutionContext, inUnattendedRun } from "../../inference/execution-context.js";
 import { emitTraceEvent } from "../../observability/task-trace.js";
 import { getFile } from "../../db/jarvis-fs.js";
+import { getJarvisKbRoot } from "../../db/kb-root.js";
+import { placeOf } from "./project-write-count.js";
 
 /** The note classes the prompt builder loads without being asked. */
 const AUTO_LOADED_QUALIFIERS: ReadonlySet<string> = new Set([
@@ -19,12 +24,12 @@ const AUTO_LOADED_QUALIFIERS: ReadonlySet<string> = new Set([
   "conditional",
 ]);
 
-type RefusalReason = "has_class" | "sets_class" | "skill_save" | "disk_copy";
+type RefusalReason = "has_class" | "sets_class" | "skill_save" | "disk_copy" | "other_project";
 
-function refuse(reason: RefusalReason, error: string): string {
+function refuse(reason: RefusalReason, error: string, extra: { project?: string } = {}): string {
   const ctx = currentExecutionContext();
   if (ctx) {
-    emitTraceEvent({ taskId: ctx.taskId, name: "write.unattended_refused", attrs: { reason } });
+    emitTraceEvent({ taskId: ctx.taskId, name: "write.unattended_refused", attrs: { reason, ...extra } });
   }
   return JSON.stringify({ error });
 }
@@ -68,4 +73,24 @@ export function skillSaveRefusal(): string | null {
   return inUnattendedRun()
     ? refuse("skill_save", "a run nobody attends cannot save a skill")
     : null;
+}
+
+/**
+ * The error JSON when a run nobody attends would write one of the `resolved`
+ * paths and it lies in another project's folder (`placeOf`); null when
+ * allowed. Every path is looked at; the first such one names the folder.
+ */
+export function otherProjectRefusal(resolved: readonly string[], kbRoot?: string): string | null {
+  if (!inUnattendedRun()) return null;
+  const root = kbRoot ?? getJarvisKbRoot();
+  for (const path of new Set(resolved)) {
+    const where = placeOf(path, root);
+    if (where.place !== "other") continue;
+    return refuse(
+      "other_project",
+      `a run nobody attends cannot write into another project's folder (${where.project}); report this instead of trying another way`,
+      { project: where.project },
+    );
+  }
+  return null;
 }

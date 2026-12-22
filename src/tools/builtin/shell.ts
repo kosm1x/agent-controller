@@ -20,7 +20,8 @@ import { scrubSecrets, secretEnvForCommand } from "../../lib/secret-refs.js";
 import { noStoredLoginEnv } from "../../mcp/env-deny.js";
 import { agentGithubEnv, redactAgentToken } from "../../lib/github-authority.js";
 import { currentRunTaskId } from "../rule-of-two.js";
-import { recordShellWrites } from "./project-write-count.js";
+import { recordShellProjectNames, recordShellWrites } from "./project-write-count.js";
+import { otherProjectRefusal } from "./unattended-writes.js";
 
 /**
  * exec-compatible runner that kills the ENTIRE process group on timeout.
@@ -370,6 +371,9 @@ RESTRICTIONS:
         error: `Command blocked by security policy: ${validation.reason}`,
       });
     }
+    const projectRefused = otherProjectRefusal(writeTargets);
+    if (projectRefused) return projectRefused;
+    recordShellProjectNames(command);
 
     // 3-strike flailing guard: if the last N shell calls sharing a significant
     // token with this command all failed, short-circuit instead of attempting

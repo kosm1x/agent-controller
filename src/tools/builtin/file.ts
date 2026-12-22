@@ -31,7 +31,7 @@ import { currentRunTaskId } from "../rule-of-two.js";
 import { declareReadbackGate, sha8 } from "../../lib/v8-4/readback.js";
 import { realResolve, realResolveParent } from "./write-guard.js";
 import { recordProjectWrite } from "./project-write-count.js";
-import { diskCopyRefusal } from "./unattended-writes.js";
+import { diskCopyRefusal, otherProjectRefusal } from "./unattended-writes.js";
 
 /** Hard cap on a single `file_read` payload — protects against pathological
  *  slice requests (e.g. lines='1-100000' on a giant log). */
@@ -312,6 +312,8 @@ AFTER WRITING: Report the file path written.`,
     const kbRel = kbRegistryPath(real);
     const noteRefused = diskCopyRefusal(kbRel);
     if (noteRefused) return noteRefused;
+    const projectRefused = otherProjectRefusal([real]);
+    if (projectRefused) return projectRefused;
 
     try {
       mkdirSync(dirname(path), { recursive: true });
@@ -444,6 +446,8 @@ CAUTION: This is irreversible. Verify the path is correct before calling.`,
     if (!verdict.allowed) {
       return JSON.stringify({ error: `Deletion blocked: ${verdict.reason}` });
     }
+    const projectRefused = otherProjectRefusal([absPath], kbRoot);
+    if (projectRefused) return projectRefused;
 
     // Delete-specific: at least 1 level below the allow-list entry that
     // admitted the path.

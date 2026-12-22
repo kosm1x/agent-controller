@@ -6,7 +6,11 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const count = vi.hoisted(() => ({ recordShellWrites: vi.fn(), recordProjectWrite: vi.fn() }));
+const count = vi.hoisted(() => ({
+  recordShellWrites: vi.fn(),
+  recordProjectWrite: vi.fn(),
+  recordShellProjectNames: vi.fn(),
+}));
 const check = vi.hoisted(() => ({ verdict: { allowed: true } as { allowed: boolean; reason?: string } }));
 const child = vi.hoisted(() => ({ code: 0, commands: [] as string[] }));
 

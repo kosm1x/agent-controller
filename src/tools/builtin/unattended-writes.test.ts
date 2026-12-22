@@ -1,8 +1,9 @@
 /**
- * The refusals for a run nobody attends (operator ruling 2026-12-03): the
- * auto-loaded classes, the three error texts, the trace label, no refusal
- * outside a run or in an attended one, and the place of the disk-copy check
- * in the three file tools that write a note's copy on disk.
+ * The refusals for a run nobody attends (operator rulings 2026-12-03 and
+ * 2026-12-22): the auto-loaded classes, another project's folder, the error
+ * texts, the trace label, no refusal outside a run or in an attended one, and
+ * the place of the disk-copy check in the three file tools that write a
+ * note's copy on disk.
  *
  * A real in-memory database with the note mirror in a throwaway folder. The
  * module is loaded inside each case so that a missing export fails the case.
@@ -11,13 +12,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { closeDatabase, getDatabase, initDatabase } from "../../db/index.js";
 import { upsertFile } from "../../db/jarvis-fs.js";
 import {
   TaskExecutionContext,
   runWithExecutionContext,
 } from "../../inference/execution-context.js";
+import { MC_PRIMARY_ROOT, MC_WORKTREE_ROOT } from "./immutable-core.js";
 
 const load = () => import("./unattended-writes.js");
 
@@ -116,6 +118,67 @@ describe("skillSaveRefusal", () => {
     expect(inCtx(backgroundAgent, () => skillSaveRefusal())).toBe(SKILL);
     expect(inCtx(operatorChat, () => skillSaveRefusal())).toBeNull();
     expect(skillSaveRefusal()).toBeNull();
+  });
+});
+
+describe("otherProjectRefusal", () => {
+  /** Plain path strings under the projects root; nothing is written there. */
+  const at = (rel: string): string => `${dirname(MC_PRIMARY_ROOT)}/${rel}`;
+  const SITE = at("zz-synthetic-site/src/a.ts");
+  const cannotWrite = (project: string) =>
+    JSON.stringify({
+      error: `a run nobody attends cannot write into another project's folder (${project}); report this instead of trying another way`,
+    });
+
+  it("refuses another project's folder in a run nobody attends, with one trace event", async () => {
+    const { otherProjectRefusal } = await load();
+    for (const ctx of [scheduled, backgroundAgent]) {
+      expect(inCtx(ctx, () => otherProjectRefusal([SITE]))).toBe(cannotWrite("zz-synthetic-site"));
+      expect(refusals(ctx.taskId)).toEqual([{ reason: "other_project", project: "zz-synthetic-site" }]);
+    }
+  });
+
+  it("refuses nothing in an attended run or outside any run", async () => {
+    const { otherProjectRefusal } = await load();
+    for (const ctx of [operatorChat, null]) {
+      expect(inCtx(ctx, () => otherProjectRefusal([SITE]))).toBeNull();
+    }
+    expect(refusals("t-op")).toEqual([]);
+  });
+
+  it("lets the assistant's checkouts, its notes root and paths outside the projects root through", async () => {
+    const { otherProjectRefusal } = await load();
+    const allowed = [`${MC_PRIMARY_ROOT}src/a.ts`, `${MC_WORKTREE_ROOT}src/a.ts`, "/tmp/zz-synthetic-site/a"];
+    for (const path of allowed) {
+      expect(inCtx(scheduled, () => otherProjectRefusal([path])), path).toBeNull();
+    }
+    const notes = at("zz-synthetic-notes");
+    expect(inCtx(scheduled, () => otherProjectRefusal([`${notes}/a.md`], notes))).toBeNull();
+    process.env.JARVIS_KB_MIRROR_DIR = notes;
+    expect(inCtx(scheduled, () => otherProjectRefusal([`${notes}/a.md`]))).toBeNull();
+    expect(inCtx(scheduled, () => otherProjectRefusal([]))).toBeNull();
+    expect(refusals("t-sched")).toEqual([]);
+  });
+
+  it("looks at every path of the list", async () => {
+    const { otherProjectRefusal } = await load();
+    const short = ["/tmp/a", `${MC_WORKTREE_ROOT}src/a.ts`, SITE];
+    expect(inCtx(scheduled, () => otherProjectRefusal(short))).toBe(cannotWrite("zz-synthetic-site"));
+    const long = [...Array.from({ length: 3000 }, (_, i) => `/tmp/zz-synthetic/f${i}`), SITE];
+    expect(inCtx(backgroundAgent, () => otherProjectRefusal(long))).toBe(cannotWrite("zz-synthetic-site"));
+  });
+
+  it("the first other-project path of the list names the folder", async () => {
+    const { otherProjectRefusal } = await load();
+    const paths = [SITE, at("zz-synthetic-app/b")];
+    expect(inCtx(scheduled, () => otherProjectRefusal(paths))).toBe(cannotWrite("zz-synthetic-site"));
+    expect(refusals("t-sched")).toHaveLength(1);
+  });
+
+  it("refuses a path one level below the projects root", async () => {
+    const { otherProjectRefusal } = await load();
+    expect(inCtx(scheduled, () => otherProjectRefusal([at("zz-synthetic-site")]))).toBe(cannotWrite("."));
+    expect(refusals("t-sched")).toEqual([{ reason: "other_project", project: "." }]);
   });
 });
 

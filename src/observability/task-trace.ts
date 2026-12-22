@@ -183,9 +183,17 @@ export type TraceEventName =
   // stands for; shell only: targets, exit}); never a path, a file name or
   // content
   | "write.project_folder"
-  // A run nobody attends was refused a note or skill write ({reason: has_class
-  // | sets_class | skill_save | disk_copy}); never a path or a name
+  // A run nobody attends was refused a note or skill write, or a write into
+  // another project's folder ({reason: has_class | sets_class | skill_save |
+  // disk_copy | other_project; project: the folder name below the projects
+  // root, only for reason other_project}); never a path or a note's name
   | "write.unattended_refused"
+  // The text of a shell_exec command in a run nobody attends names another
+  // project's folder; one per distinct name, at most 5 per command
+  // ({project: the first name below the projects root that the text gives,
+  // heads: the first words of the command's segments when they are in a fixed
+  // list, else `?`, up to 4}); never a path or another part of the command
+  | "shell.project_named"
   // One call of detectImprovements finished, under the fixed task id
   // "improvement-detector" (no task row) ({hours, signal_hours: the read-back
   // window, found: candidates before the cut, handed: candidates returned,

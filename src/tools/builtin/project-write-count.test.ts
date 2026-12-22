@@ -52,7 +52,12 @@ import {
   TaskExecutionContext,
 } from "../../inference/execution-context.js";
 import { MC_PRIMARY_ROOT, MC_WORKTREE_ROOT } from "./immutable-core.js";
-import { placeOf, recordProjectWrite, recordShellWrites } from "./project-write-count.js";
+import {
+  placeOf,
+  recordProjectWrite,
+  recordShellProjectNames,
+  recordShellWrites,
+} from "./project-write-count.js";
 import { validateShellCommand } from "./shell-check.js";
 import { fileDeleteTool, fileWriteTool } from "./file.js";
 import { fileEditTool } from "./code-editing.js";
@@ -472,5 +477,186 @@ describe("recordShellWrites", () => {
       exit_type: "integer",
       exit: 3,
     });
+  });
+});
+
+describe("recordShellProjectNames", () => {
+  const unattended = (id: string): TaskExecutionContext => new TaskExecutionContext(id, false);
+  /** The attrs recorded for one command in a run nobody attends. */
+  const named = (command: string): unknown[] => {
+    runWithExecutionContext(unattended("t-named"), () => recordShellProjectNames(command));
+    return (
+      getDatabase()
+        .prepare("SELECT attrs FROM task_trace_events WHERE name = 'shell.project_named' ORDER BY id")
+        .all() as { attrs: string }[]
+    ).map((r) => JSON.parse(r.attrs));
+  };
+
+  it("records only in a run nobody attends", () => {
+    const command = `ls ${at("alpha-site/src")}`;
+    recordShellProjectNames(command);
+    runWithExecutionContext(chat("t-chat"), () => recordShellProjectNames(command));
+    runWithExecutionContext(new TaskExecutionContext("t-bg", true, { unattended: true }), () =>
+      recordShellProjectNames(command),
+    );
+    runWithExecutionContext(unattended("t-sched"), () => recordShellProjectNames(command));
+    expect(
+      getDatabase()
+        .prepare("SELECT task_id, attrs FROM task_trace_events WHERE name = 'shell.project_named' ORDER BY id")
+        .all(),
+    ).toEqual([
+      { task_id: "t-bg", attrs: '{"project":"alpha-site","heads":"ls"}' },
+      { task_id: "t-sched", attrs: '{"project":"alpha-site","heads":"ls"}' },
+    ]);
+  });
+
+  it.each([
+    ["one absolute path", `ls ${at("alpha-site/src")}`, "ls"],
+    ["two segments", `cd ${at("alpha-site/app")} && git pull`, "cd git"],
+    ["leading NAME=value words", `MODE=fast LEVEL=2 node ${at("alpha-site/run.js")}`, "node"],
+    ["a first word with a folder part", `/usr/bin/rsync -a /tmp/x ${at("alpha-site/x")}`, "rsync"],
+    ["a quoted first word", `"my tool" ${at("alpha-site/x")}`, "?"],
+    ["a first word of 30 characters", `${"a".repeat(30)} ${at("alpha-site/x")}`, "?"],
+    ["a program outside the list", `synthprog ${at("alpha-site/x")} | sort`, "? sort"],
+    ["a program outside the list that begins with a digit", `7synth ${at("alpha-site/x")}`, "?"],
+    ["a quoted value of two words", `NAME="two words" ls ${at("alpha-site/x")}`, "?"],
+    ["a quoted value of three words", `NAME="one two three" ls ${at("alpha-site/x")}`, "?"],
+    ["the tail of 2>&1", `ls ${at("alpha-site/x")} 2>&1`, "ls"],
+    ["the tail of &>", `ls ${at("alpha-site/x")} &> /tmp/o`, "ls"],
+    ["a segment that begins with an input redirect", `ls ${at("alpha-site/x")}; < /tmp/i cat`, "ls"],
+    ["bracket, pipe, ampersand and line break", `(cat ${at("alpha-site/x")} | sort ) & ls\npwd`, "cat sort ls pwd"],
+    ["five different first words", `cat ${at("alpha-site/x")}; sort; ls; wc; pwd`, "cat sort ls wc"],
+    ["repeated first words", `ls /tmp; ls ${at("alpha-site/x")}; cat y`, "ls cat"],
+  ])("heads: %s", (_label, command, heads) => {
+    expect(named(command)).toEqual([{ project: "alpha-site", heads }]);
+  });
+
+  /** The first words that are recorded by name. */
+  const LISTED = (
+    "cd ls cat head tail grep egrep fgrep wc stat test find diff cmp cut tr sort uniq jq awk sed " +
+    "echo printf true file du df pwd which date git npm npx node python python3 bash sh tsx make " +
+    "rsync tar cp mv rm mkdir touch tee ln chmod chown install curl wget sqlite3 docker systemctl " +
+    "crontab sleep timeout xargs env sudo nohup"
+  ).split(" ");
+
+  it("the list holds 64 distinct first words", () => {
+    expect(LISTED).toHaveLength(64);
+    expect(new Set(LISTED).size).toBe(64);
+  });
+
+  it.each(LISTED)("listed first word: %s", (word) => {
+    expect(named(`${word} ${at("zz-a/x")}`)).toEqual([{ project: "zz-a", heads: word }]);
+  });
+
+  it.each([
+    ["a colon", `curl --x ${at("zz-a:hunter2")}`, "curl"],
+    ["a comma", `sudo mount -o credentials=${at("zz-a,password=hunter2")} x y`, "sudo"],
+    ["an at sign", `ls ${at("zz-a@hunter2")}`, "ls"],
+    ["a percent sign", `ls ${at("zz-a%hunter2")}`, "ls"],
+    ["a plus sign", `ls ${at("zz-a+hunter2")}`, "ls"],
+    ["an equals sign", `ls ${at("zz-a=hunter2")}`, "ls"],
+    ["a tilde", `ls ${at("zz-a~hunter2")}`, "ls"],
+  ])("the path text ends at %s", (_label, command, heads) => {
+    const recorded = named(command);
+    expect(recorded).toEqual([{ project: "zz-a", heads }]);
+    expect(JSON.stringify(recorded)).not.toMatch(/hunter2|password/);
+  });
+
+  it("two folders joined by a colon are two records", () => {
+    expect(named(`env PATH=${at("zz-a")}:${at("zz-b/bin")} ls`)).toEqual([
+      { project: "zz-a", heads: "env" },
+      { project: "zz-b", heads: "env" },
+    ]);
+  });
+
+  it.each([":/app", ",readonly"])("the agent's own checkout followed by %s is not recorded", (tail) => {
+    expect(named(`docker run -v ${MC_PRIMARY_ROOT.slice(0, -1)}${tail} x`)).toEqual([]);
+  });
+
+  it.each(["/mnt/copy", "Z", "7", "_", ".", "/", "~", "-"])(
+    "the root text directly after %s is not looked at",
+    (before) => {
+      expect(named(`ls ${before}${at("zz-a/x")}`)).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["an equals sign", `ls --file=${at("zz-a/x")}`, "ls"],
+    ["a double quote", `ls "${at("zz-a/x")}"`, "ls"],
+    ["nothing, at the start of the text", at("zz-a/x"), "?"],
+  ])("a path directly after %s is recorded", (_label, command, heads) => {
+    expect(named(command)).toEqual([{ project: "zz-a", heads }]);
+  });
+
+  it("a place inside a longer path counts toward the first 50", () => {
+    const inside = Array.from({ length: 49 }, () => `/mnt/copy${at("zz-c/x")}`);
+    const command = `cat ${inside.join(" ")} ${at("zz-a/x")} ${at("zz-b/x")}`;
+    expect(named(command)).toEqual([{ project: "zz-a", heads: "cat" }]);
+  });
+
+  it("one record per distinct project", () => {
+    expect(named(`cp ${at("alpha-site/a")} ${at("beta-app/b")}`)).toEqual([
+      { project: "alpha-site", heads: "cp" },
+      { project: "beta-app", heads: "cp" },
+    ]);
+  });
+
+  it("a bare project folder is recorded by its name", () => {
+    expect(named(`cd ${at("zz-synthetic-site")} && git pull`)).toEqual([
+      { project: "zz-synthetic-site", heads: "cd git" },
+    ]);
+  });
+
+  it("two bare project folders are two records", () => {
+    expect(named(`ls ${at("alpha-site")} ${at("beta-app/")}`)).toEqual([
+      { project: "alpha-site", heads: "ls" },
+      { project: "beta-app", heads: "ls" },
+    ]);
+  });
+
+  it("a name is cut to 64 characters", () => {
+    expect(named(`ls ${at("a".repeat(70))}`)).toEqual([{ project: "a".repeat(64), heads: "ls" }]);
+  });
+
+  it("the projects root itself is not recorded", () => {
+    expect(named(`ls ${ROOT} ${at("alpha-site/..")}`)).toEqual([]);
+  });
+
+  it("a project named three times is one record", () => {
+    expect(named(`cat ${at("alpha-site/a")} ${at("alpha-site/b")} ${at("alpha-site/lib/c")}`)).toEqual([
+      { project: "alpha-site", heads: "cat" },
+    ]);
+  });
+
+  it("at most five projects per command", () => {
+    const paths = [1, 2, 3, 4, 5, 6].map((i) => at(`site-${i}/a`));
+    expect(named(`cat ${paths.join(" ")}`)).toEqual(
+      [1, 2, 3, 4, 5].map((i) => ({ project: `site-${i}`, heads: "cat" })),
+    );
+  });
+
+  it("the first 50 places that name the root are looked at", () => {
+    const own = Array.from({ length: 49 }, () => `${MC_PRIMARY_ROOT}a`);
+    const command = `cat ${own.join(" ")} ${at("alpha-site/a")} ${at("beta-app/b")}`;
+    expect(named(command)).toEqual([{ project: "alpha-site", heads: "cat" }]);
+  });
+
+  it("a path that resolves into the agent's own checkout is not recorded", () => {
+    expect(named(`cat ${at("alpha-site/../mission-control/src/x.ts")}`)).toEqual([]);
+  });
+
+  it("the notes root and /tmp/ are not recorded", () => {
+    vi.stubEnv("JARVIS_KB_MIRROR_DIR", at("kb-alpha"));
+    try {
+      expect(named(`cat ${at("kb-alpha/notes/a.md")} /tmp/alpha-site/a`)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("a failing trace store does not reach the command", () => {
+    emit.fail = true;
+    expect(() => named(`ls ${at("alpha-site/src")}`)).not.toThrow();
+    expect(named(`ls ${at("alpha-site/src")}`)).toEqual([]);
   });
 });
