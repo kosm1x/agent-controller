@@ -51,10 +51,19 @@ kb_janitor_running() {
   return 1
 }
 
+# Prints one code: curl prints nothing when it is missing or fails early, and
+# that reads 000. A 200 counts even when the request then fails.
+mc_probe() {
+  local code
+  code=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$HC_URL" 2>/dev/null)
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
+  echo "$code"
+}
+
 # 2026-12-21: restart only after two failed checks, 10 s apart (same rule as
 # watchdog.sh Check 2): a short stall alone can fail one check. From here on
 # RESP holds the second check's answer.
-RESP=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$HC_URL" 2>/dev/null)
+RESP=$(mc_probe)
 
 if [ "$RESP" = "200" ]; then
   # 2026-12-21: read the store file (+ -wal) to nowhere so it stays in the page
@@ -68,7 +77,7 @@ fi
 
 echo "[$(date)] healthcheck: check 1 HTTP $RESP — checking again in 10s before restart"
 sleep 10
-RESP=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$HC_URL" 2>/dev/null)
+RESP=$(mc_probe)
 if [ "$RESP" = "200" ]; then
   echo "[$(date)] healthcheck: check 2 HTTP 200 — transient blip, NO restart"
   exit 0
@@ -100,7 +109,7 @@ send_telegram "⚠️ Jarvis health check FAILED (HTTP $RESP). Attempting restar
   # Verify recovery: a slow start can outlast one probe, so up to six, until the first 200.
   for _ in 1 2 3 4 5 6; do
     sleep 5
-    RESP2=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$HC_URL" 2>/dev/null)
+    RESP2=$(mc_probe)
     [ "$RESP2" = "200" ] && break
   done
   if [ "$RESP2" = "200" ]; then
