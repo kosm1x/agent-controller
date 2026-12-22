@@ -468,10 +468,12 @@ exec "${realTar}" "$@"
     expect(names, "a work archive three days old").toContain(RECENT_WORK);
   });
 
+  // The stub decides what a vanished folder leaves: the real tool's result on a missing folder varies.
   it.each([
-    ["is empty", () => mkdirSync(join(root, "session"))],
+    ["is empty", "jarvis-v8-work folder is EMPTY", () => mkdirSync(join(root, "session"))],
     [
       "holds only top-level clones and runs",
+      "jarvis-v8-work folder is EMPTY",
       () => {
         for (const d of ["clones", "runs"]) {
           mkdirSync(join(root, "session", d), { recursive: true });
@@ -480,18 +482,27 @@ exec "${realTar}" "$@"
       },
     ],
     [
-      "vanishes before it is read",
+      "vanishes before it is read, leaving an empty archive",
+      "jarvis-v8-work folder is EMPTY",
       () => {
         makeWorkFolder();
-        onWorkArchive(`rm -rf "${join(root, "session")}"; exec "${realTar}" "$@" 2>/dev/null`);
+        onWorkArchive(`rm -rf "${join(root, "session")}"; "${realTar}" -czf "$work" -T /dev/null || exit 99; exit 2`);
       },
     ],
-  ])("alerts once and keeps only the old work archive when the work folder %s", (_name, make) => {
+    [
+      "vanishes before it is read, leaving no archive",
+      "jarvis-v8-work archive FAILED",
+      () => {
+        makeWorkFolder();
+        onWorkArchive(`rm -rf "${join(root, "session")}"; rm -f "$work"; exit 2`);
+      },
+    ],
+  ])("alerts once and keeps only the old work archive when the work folder %s", (_name, alert, make) => {
     const { dest, copy } = prepareBundle("link");
     make();
     addOldFiles(dest, OLD_WORK);
     const { out, alerts } = runWithWork(dest, copy);
-    expect(alerts).toEqual([expect.stringContaining("jarvis-v8-work folder is EMPTY")]);
+    expect(alerts).toEqual([expect.stringContaining(alert)]);
     expect(out).not.toMatch(/^ {2}\+ jarvis-v8-work /m);
     expect(workNames(dest), "work archives left").toEqual([OLD_WORK]);
   });
