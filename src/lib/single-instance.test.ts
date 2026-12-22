@@ -232,6 +232,19 @@ describe("src/stop-sequence.ts", () => {
     expect(close).toBeGreaterThan(cancel);
   });
 
+  it("tells the tool sources once that the stop began: after the re-entry flag, before the server close and the first await", () => {
+    const call = "sourceManager.beginStopAll()";
+    const file = readFileSync(resolve(__dirname, "../stop-sequence.ts"), "utf8");
+    expect(file.split(call).length - 1).toBe(1);
+    const seq = stopSequence();
+    const flag = seq.indexOf("shuttingDown = true;");
+    const at = seq.indexOf(call);
+    expect(flag).toBeGreaterThanOrEqual(0);
+    expect(at).toBeGreaterThan(flag);
+    expect(seq.indexOf("httpServer.close(")).toBeGreaterThan(at);
+    expect(seq.search(/\bawait\b/)).toBeGreaterThan(at);
+  });
+
   it("stops the triggers along with the other schedulers", () => {
     const seq = stopSequence();
     expect(seq).toContain("stopTriggers()");

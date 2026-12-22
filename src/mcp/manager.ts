@@ -173,6 +173,8 @@ export class McpManager {
   /** Boot DEGRADED alert raised before any alertFn was wired (delivered on setAlertFn). */
   private pendingBootAlert: string | null = null;
   private isShutdown = false;
+  /** The service is stopping: a closed server is expected, not a death. */
+  private stopping = false;
   /**
    * A record server's project status ("missing" for no row), cached
    * (src/lib/project-status-cache.ts; `updateProject` invalidates). A db
@@ -196,7 +198,7 @@ export class McpManager {
   }
 
   private deliver(msg: string): void {
-    if (!this.alertFn) return;
+    if (this.stopping || !this.alertFn) return;
     try {
       Promise.resolve(this.alertFn(msg)).catch((err) => {
         log.warn(`[mcp] alert could not be delivered: ${errMsg(err)}`);
@@ -492,7 +494,8 @@ export class McpManager {
    * A connected server's transport closed. Outside shutdown that is a death:
    * move it to failedServers, alert once, and start the reconnect loop.
    * The identity check makes repeat close events for the same death (and
-   * closes of a superseded client) no-ops.
+   * closes of a superseded client) no-ops. After beginStop() the entry is
+   * only removed, so a later call fails fast.
    */
   private handleServerClosed(
     serverId: string,
@@ -503,6 +506,7 @@ export class McpManager {
     const entry = this.servers.get(serverId);
     if (!entry || entry.client !== client) return;
     this.servers.delete(serverId);
+    if (this.stopping) return;
     const now = Date.now();
     const deaths = this.recordDeath(serverId);
     const flapping =
@@ -750,6 +754,15 @@ export class McpManager {
       clearInterval(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+  }
+
+  /**
+   * The service began to stop: from here a closed server raises no alert and
+   * no reconnect. Closes nothing, so calls in flight keep working.
+   */
+  beginStop(): void {
+    this.stopping = true;
+    this.stopReconnectLoop();
   }
 
   /** Disconnect all MCP servers gracefully. */

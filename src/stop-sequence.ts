@@ -56,6 +56,9 @@ export function buildStopSequence({
       return;
     }
     shuttingDown = true;
+    // First: the tool servers get the stop signal together with this process,
+    // so their closes arrive before step 5 and must not count as deaths.
+    safeStop("toolSources", () => sourceManager.beginStopAll());
     log.info("shutting down...");
 
     // 1. Stop accepting new requests

@@ -122,6 +122,26 @@ describe("ToolSourceManager", () => {
     });
   });
 
+  describe("beginStopAll", () => {
+    it("calls beginStop in registration order and skips a source without it", () => {
+      const called: string[] = [];
+      const withBeginStop = (name: string): ToolSource => ({
+        ...makeSource(name),
+        beginStop: () => {
+          called.push(name);
+        },
+      });
+      manager.addSource(withBeginStop("z"));
+      manager.addSource(withBeginStop("a"));
+      manager.addSource(makeSource("plain"));
+      manager.addSource(withBeginStop("m"));
+
+      manager.beginStopAll();
+
+      expect(called).toEqual(["z", "a", "m"]);
+    });
+  });
+
   describe("teardownAll", () => {
     it("calls teardown on all sources", async () => {
       const src1 = makeSource("a");

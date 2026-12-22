@@ -94,3 +94,19 @@ describe("McpToolSource config-alert delivery", () => {
     }
   });
 });
+
+describe("McpToolSource beginStop", () => {
+  it("reaches the manager", () => {
+    const source = new McpToolSource();
+    const beginStop = vi.fn();
+    (source as unknown as { manager: unknown }).manager = { beginStop };
+    source.beginStop();
+    expect(beginStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("does nothing, without a throw, before a manager exists", () => {
+    const source = new McpToolSource();
+    expect(() => source.beginStop()).not.toThrow();
+    expect((source as unknown as { manager: unknown }).manager).toBeNull();
+  });
+});

@@ -36,6 +36,9 @@ export interface ToolSource {
   /** Health check. Returns current health status. */
   healthCheck(): Promise<ToolSourceHealth>;
 
+  /** The service began to stop; teardown() follows later. Must not throw. */
+  beginStop?(): void;
+
   /** Clean shutdown. Release connections, timers, etc. */
   teardown(): Promise<void>;
 }
@@ -125,6 +128,11 @@ export class ToolSourceManager {
       }
     }
     return results;
+  }
+
+  /** Tell every source that has beginStop() that the service began to stop. */
+  beginStopAll(): void {
+    for (const source of this.sources.values()) source.beginStop?.();
   }
 
   /** Teardown all sources. */

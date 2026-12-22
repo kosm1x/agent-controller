@@ -110,6 +110,10 @@ export class McpToolSource implements ToolSource {
     };
   }
 
+  beginStop(): void {
+    this.manager?.beginStop();
+  }
+
   async teardown(): Promise<void> {
     if (this.manager) {
       await this.manager.shutdown();
