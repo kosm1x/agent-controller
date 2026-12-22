@@ -5,6 +5,7 @@
 # Requires: TELEGRAM_BOT_TOKEN and TELEGRAM_OWNER_CHAT_ID from .env
 
 HC_URL="http://localhost:8080/health"
+MC_STORE_FILE="${MC_STORE_FILE:-/root/claude/mission-control/data/mc.db}"
 
 # Self-source Telegram vars from .env (cron's `. .env` sources without exporting,
 # so vars don't reach this subprocess). Mirrors the defensive pattern in watchdog.sh.
@@ -55,6 +56,12 @@ kb_janitor_running() {
 RESP=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "$HC_URL" 2>/dev/null)
 
 if [ "$RESP" = "200" ]; then
+  # 2026-12-21: read the store file (+ -wal) to nowhere so it stays in the page
+  # cache and the service's synchronous reads do not wait on the disk; well under
+  # a second of CPU when already in memory; idle disk class so a cold read gives
+  # way to the service. Keep it in this separate process: a second descriptor
+  # closed inside the service would drop the store library's locks.
+  timeout 60 ionice -t -c 3 nice -n 19 cat "$MC_STORE_FILE" "$MC_STORE_FILE-wal" > /dev/null 2>&1
   exit 0
 fi
 
