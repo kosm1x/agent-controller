@@ -32,7 +32,7 @@
 
 import { execFileSync } from "node:child_process";
 import { mkdirSync, rmdirSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import { initDatabase, getDatabase, closeDatabase } from "../src/db/index.js";
 import { syncDeleteFromKbMirror, moveFile } from "../src/db/jarvis-fs.js";
 import { pgDelete, isPgvectorEnabled } from "../src/db/pgvector.js";
@@ -99,6 +99,20 @@ export function moveTarget(path: string): string | null {
     );
   if (path.startsWith("root/")) return "knowledge/domain/" + basename(path);
   return null;
+}
+
+/**
+ * How to put the saved database file back over the live one. The live file's
+ * side files go first: left in place, they can damage the restored file. Both
+ * paths are absolute, so the line works from any folder.
+ */
+export function restoreHint(saved: string, live: string): string {
+  const from = resolve(saved);
+  const to = resolve(live);
+  return (
+    `Restore if needed, with the service stopped: ` +
+    `rm -f ${to}-wal ${to}-shm && cp ${from} ${to}`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -315,9 +329,7 @@ async function main(): Promise<void> {
       `Move collisions: ${moveCollisions.length} relocation(s) skipped — ` +
         `resolve by hand (see MOVE COLLISIONS above).`,
     );
-  console.log(
-    `Restore if needed: cp ${dbBackup} ${DB_PATH}  (with the service stopped).`,
-  );
+  console.log(restoreHint(dbBackup, DB_PATH));
 
   closeDatabase();
 }

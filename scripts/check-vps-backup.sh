@@ -108,7 +108,7 @@ if [ -d "$BUNDLE_DIR" ]; then
         BUNDLE_AGE_H=$(( (NOW - BUNDLE_MTIME) / 3600 ))
         SIZE=$(du -h "$LATEST" | cut -f1)
         if [ "$BUNDLE_AGE_H" -gt 48 ]; then
-            warn "latest bundle is ${BUNDLE_AGE_H}h old: $(basename "$LATEST") ($SIZE)"
+            fail "latest bundle is STALE, ${BUNDLE_AGE_H}h old: $(basename "$LATEST") ($SIZE)"
         else
             pass "latest bundle ${BUNDLE_AGE_H}h old: $(basename "$LATEST") ($SIZE)"
         fi
@@ -129,7 +129,7 @@ if [ -d "$BUNDLE_DIR" ]; then
         SQL_AGE_H=$(( (NOW - SQL_MTIME) / 3600 ))
         SIZE=$(du -h "$LATEST_SQL" | cut -f1)
         if [ "$SQL_AGE_H" -gt 48 ]; then
-            warn "latest pg_dump is ${SQL_AGE_H}h old: $(basename "$LATEST_SQL") ($SIZE)"
+            fail "latest pg_dump is STALE, ${SQL_AGE_H}h old: $(basename "$LATEST_SQL") ($SIZE)"
         else
             pass "latest pg_dump ${SQL_AGE_H}h old: $(basename "$LATEST_SQL") ($SIZE)"
         fi
@@ -140,12 +140,14 @@ echo
 # 6. Free space on D:
 echo "6. Disk space on D:"
 if [ -d "$DEST" ]; then
-    df -h "$DEST" | tail -1 | awk '{
+    df -h "$DEST" | tail -1 | awk '$5 ~ /^[0-9]+%$/ {
+        seen = 1
         used_pct = $5+0
-        if (used_pct > 90) printf "[FAIL] D: at %s used (%s free of %s)\n", $5, $4, $2
+        if (used_pct > 90) { printf "[FAIL] D: at %s used (%s free of %s)\n", $5, $4, $2; exit 1 }
         else if (used_pct > 80) printf "[WARN] D: at %s used (%s free of %s)\n", $5, $4, $2
         else printf "[ OK ] D: at %s used (%s free of %s)\n", $5, $4, $2
-    }'
+    }
+    END { if (!seen) { printf "[FAIL] D: usage could not be read\n"; exit 1 } }' || FAILED=1
 fi
 echo
 

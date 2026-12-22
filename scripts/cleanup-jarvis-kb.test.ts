@@ -3,7 +3,8 @@
  * functions that decide what gets deleted from / moved within production.
  */
 import { describe, it, expect } from "vitest";
-import { deleteReason, moveTarget } from "./cleanup-jarvis-kb.js";
+import { resolve } from "node:path";
+import { deleteReason, moveTarget, restoreHint } from "./cleanup-jarvis-kb.js";
 
 describe("cleanup-jarvis-kb — deleteReason", () => {
   it("flags a workspace [AUTO-PERSIST] dump by content marker", () => {
@@ -110,5 +111,42 @@ describe("cleanup-jarvis-kb — moveTarget", () => {
   it("never moves protected namespaces", () => {
     expect(moveTarget("NorthStar/x.md")).toBeNull();
     expect(moveTarget("directives/x.md")).toBeNull();
+  });
+});
+
+describe("cleanup-jarvis-kb — restoreHint", () => {
+  const saved = "/made-up/saved/copy.db";
+  const live = "/made-up/live/store.db";
+
+  it("names the saved file, the live file and both side files of the live file", () => {
+    const words = restoreHint(saved, live).split(/\s+/);
+    expect(words).toEqual(
+      expect.arrayContaining([saved, live, `${live}-wal`, `${live}-shm`]),
+    );
+  });
+
+  it("removes the side files before it copies the saved file over the live one", () => {
+    const hint = restoreHint(saved, live);
+    const removal = hint.indexOf("rm ");
+    const copy = hint.indexOf(`cp ${saved} ${live}`);
+    expect(removal).toBeGreaterThan(-1);
+    for (const side of [`${live}-wal`, `${live}-shm`]) {
+      expect(hint.indexOf(side), side).toBeGreaterThan(removal);
+      expect(hint.indexOf(side), side).toBeLessThan(copy);
+    }
+  });
+
+  it("says the service must be stopped", () => {
+    expect(restoreHint(saved, live)).toContain("with the service stopped");
+  });
+
+  it("prints absolute paths when it is given relative ones", () => {
+    const from = resolve("saved/copy.db");
+    const to = resolve("./live/store.db");
+    expect([from[0], to[0]]).toEqual(["/", "/"]);
+    const hint = restoreHint("saved/copy.db", "./live/store.db");
+    expect(hint.slice(hint.indexOf("rm "))).toBe(
+      `rm -f ${to}-wal ${to}-shm && cp ${from} ${to}`,
+    );
   });
 });
