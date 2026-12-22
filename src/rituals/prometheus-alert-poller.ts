@@ -13,9 +13,9 @@
  *
  * Notify-once semantics (like Alertmanager): an alert is announced when it
  * starts firing and once more when it resolves; steady-state firing is NOT
- * re-sent every tick. State is in-memory and resets on restart — a still-firing
- * alert re-announces once after a restart, which is acceptable (and never emits
- * a false "resolved", because a failed fetch leaves the state untouched).
+ * re-sent every tick. State is in-memory; after a restart a still-firing critical
+ * is announced once more, a warning already active before the start is not (and
+ * no false "resolved" goes out, because a failed fetch leaves the state untouched).
  *
  * Re-alert cadence (2026-06-12): pure notify-once let a single missed ping become
  * a multi-day silent outage (a sibling service's logout — one 23:00-MX
@@ -246,13 +246,41 @@ export interface AlertPollSummary {
 // In-memory announced-set. Resets on restart (acceptable — see module doc).
 let notifiedState = new Map<string, NotifiedAlert>();
 
-// This process's start time. A warning whose `activeAt` predates it was already
-// firing before this (re)start — see the restart-seed in runPrometheusAlertPoll.
+// This process's start time. An alert whose `activeAt` predates it was already
+// active (pending or firing) before this (re)start — see seedAlreadyFiring.
 const POLLER_START_MS = Date.now();
 
-/** Test helper: clear the in-memory announced-set between cases. */
+// Whether this process has done its one restart seed.
+let restartSeedDone = false;
+
+/** Test helper: clear the in-memory announced-set and the seed mark between cases. */
 export function _resetAlertNotifierState(): void {
   notifiedState = new Map();
+  restartSeedDone = false;
+}
+
+/**
+ * Restart seed: the in-memory announced-set is lost on restart, so at the first
+ * poll whose fetch succeeds, each firing non-critical alert whose `activeAt`
+ * predates this process is marked as already announced and is not sent again.
+ * Later polls seed nothing: `activeAt` is the moment an alert becomes PENDING,
+ * so an alert that begins to fire after the start can still carry an older one,
+ * and it must be announced. Criticals are never seeded: a still-firing critical
+ * is announced again after a restart. The seed is written before the send, so
+ * it holds when that send fails.
+ */
+function seedAlreadyFiring(firing: PromAlert[], now: number): void {
+  if (restartSeedDone) return;
+  restartSeedDone = true;
+  for (const a of firing) {
+    if (RENOTIFY_SEVERITIES.has(a.labels?.severity ?? "")) continue;
+    const activeAtMs = a.activeAt ? Date.parse(a.activeAt) : NaN;
+    if (Number.isFinite(activeAtMs) && activeAtMs < POLLER_START_MS) {
+      const n = toNotified(a, now);
+      if (!notifiedState.has(n.fingerprint))
+        notifiedState.set(n.fingerprint, n);
+    }
+  }
 }
 
 async function defaultFetchAlerts(): Promise<PromAlert[]> {
@@ -308,23 +336,7 @@ export async function runPrometheusAlertPoll(
 
   const firing = await fetchAlerts();
 
-  // Restart-seed: the in-memory announced-set is lost on restart, so without this
-  // every still-firing alert re-announces on each restart — the "constant barrage
-  // during a deploy storm" failure. Suppress that for a WARNING that was ALREADY
-  // firing before this process started (`activeAt < POLLER_START_MS`): seed it as
-  // already-announced so it is not re-sent. A warning that STARTS firing after
-  // startup (activeAt ≥ start, or no activeAt) is announced normally. Criticals
-  // are NEVER seeded — a still-firing critical SHOULD re-surface after a restart
-  // (the intended safety behavior, module doc above).
-  for (const a of firing) {
-    if (RENOTIFY_SEVERITIES.has(a.labels?.severity ?? "")) continue;
-    const activeAtMs = a.activeAt ? Date.parse(a.activeAt) : NaN;
-    if (Number.isFinite(activeAtMs) && activeAtMs < POLLER_START_MS) {
-      const n = toNotified(a, now);
-      if (!notifiedState.has(n.fingerprint))
-        notifiedState.set(n.fingerprint, n);
-    }
-  }
+  seedAlreadyFiring(firing, now);
 
   const plan = planAlertNotifications(firing, notifiedState, {
     now,

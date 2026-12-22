@@ -14,7 +14,11 @@
  */
 
 import { getDatabase } from "../db/index.js";
-import { RateLimitedError, redactApiKeys } from "./types.js";
+import {
+  MARKET_FETCH_LIMIT_MS,
+  RateLimitedError,
+  redactApiKeys,
+} from "./types.js";
 import { canCall, recordCall } from "./rate-limit.js";
 import { recordBudget } from "./budget.js";
 import { errMsg } from "../lib/err-msg.js";
@@ -184,7 +188,9 @@ export class PolymarketAdapter {
     recordCall("polymarket");
     let res: Response;
     try {
-      res = await this.fetchImpl(url);
+      res = await this.fetchImpl(url, {
+        signal: AbortSignal.timeout(MARKET_FETCH_LIMIT_MS),
+      });
     } catch (err) {
       recordBudget({
         provider: "polymarket",

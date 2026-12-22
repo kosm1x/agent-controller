@@ -382,6 +382,118 @@ describe("runPrometheusAlertPoll", () => {
   });
 });
 
+describe("runPrometheusAlertPoll — the restart seed runs once", () => {
+  beforeEach(() => _resetAlertNotifierState());
+
+  // `activeAt` predates this process, as for an alert active before a restart.
+  const oldAlert = (name: string, severity: string): PromAlert => ({
+    ...alert(name, severity),
+    activeAt: "2000-01-01T00:00:00Z",
+  });
+  const poll = (firing: PromAlert[], send: (text: string) => Promise<void>) =>
+    runPrometheusAlertPoll({ fetchAlerts: async () => firing, send });
+
+  it("announces a warning that was pending before the start and is first seen firing at the second poll", async () => {
+    const send = vi.fn(async (_t: string) => {});
+    await poll([], send);
+    const r = await poll([oldAlert("SlowBurn", "warning")], send);
+    expect(r).toMatchObject({ newlyFiring: 1, sent: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]![0]).toContain("SlowBurn summary");
+  });
+
+  it("keeps a warning seeded at the first poll silent while it fires, and announces its resolution", async () => {
+    const send = vi.fn(async (_t: string) => {});
+    const warn = oldAlert("SlowBurn", "warning");
+    for (let i = 0; i < 3; i++) {
+      const r = await poll([warn], send);
+      expect(r).toMatchObject({ firing: 1, newlyFiring: 0, sent: false });
+    }
+    expect(send).not.toHaveBeenCalled();
+
+    const r = await poll([], send);
+    expect(r).toMatchObject({ resolved: 1, sent: true });
+    expect(send.mock.calls[0]![0]).toContain("• SlowBurn");
+  });
+
+  it("seeds at the first successful poll when an earlier fetch failed", async () => {
+    const send = vi.fn(async (_t: string) => {});
+    await expect(
+      runPrometheusAlertPoll({
+        fetchAlerts: async () => {
+          throw new Error("prom down");
+        },
+        send,
+      }),
+    ).rejects.toThrow("prom down");
+
+    const r = await poll([oldAlert("SlowBurn", "warning")], send);
+    expect(r).toMatchObject({ firing: 1, newlyFiring: 0, sent: false });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("keeps the seeded warning silent when the first send fails, and retries only the critical", async () => {
+    const firing = [
+      oldAlert("SlowBurn", "warning"),
+      oldAlert("DiskFull", "critical"),
+    ];
+    await expect(
+      poll(firing, async () => {
+        throw new Error("router down");
+      }),
+    ).rejects.toThrow("router down");
+
+    const send = vi.fn(async (_t: string) => {});
+    const r = await poll(firing, send);
+    expect(r).toMatchObject({ firing: 2, newlyFiring: 1, sent: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]![0]).toContain("DiskFull summary");
+    expect(send.mock.calls[0]![0]).not.toContain("SlowBurn");
+  });
+
+  it("announces a critical that was already firing before the start", async () => {
+    const send = vi.fn(async (_t: string) => {});
+    const r = await poll([oldAlert("DiskFull", "critical")], send);
+    expect(r).toMatchObject({ newlyFiring: 1, sent: true });
+    expect(send.mock.calls[0]![0]).toContain("DiskFull summary");
+  });
+
+  it("announces a warning first seen firing at the second poll when the first send failed", async () => {
+    const first = [
+      oldAlert("SlowBurn", "warning"),
+      oldAlert("DiskFull", "critical"),
+    ];
+    await expect(
+      poll(first, async () => {
+        throw new Error("router down");
+      }),
+    ).rejects.toThrow("router down");
+
+    const send = vi.fn(async (_t: string) => {});
+    const r = await poll([...first, oldAlert("LateBurn", "warning")], send);
+    expect(r).toMatchObject({ firing: 3, newlyFiring: 2, sent: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    const msg = send.mock.calls[0]![0];
+    expect(msg).toContain("LateBurn summary");
+    expect(msg).toContain("DiskFull summary");
+    expect(msg).not.toContain("SlowBurn");
+  });
+
+  it("announces at the first poll a warning that became active after the start, and not an older one", async () => {
+    const send = vi.fn(async (_t: string) => {});
+    const fresh = {
+      ...alert("FreshBurn", "warning"),
+      activeAt: new Date().toISOString(),
+    };
+    const r = await poll([oldAlert("SlowBurn", "warning"), fresh], send);
+    expect(r).toMatchObject({ firing: 2, newlyFiring: 1, sent: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    const msg = send.mock.calls[0]![0];
+    expect(msg).toContain("FreshBurn summary");
+    expect(msg).not.toContain("SlowBurn");
+  });
+});
+
 describe("formatAlertMessage — reminder section", () => {
   const fire = (name: string, sev: string, summary: string): NotifiedAlert => ({
     fingerprint: name,

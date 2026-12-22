@@ -2,7 +2,15 @@
  * Polygon adapter tests — daily, intraday, rate-limit, URL shape, host override.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  type MockInstance,
+} from "vitest";
 import { readFileSync } from "fs";
 import { resolve } from "path";
 
@@ -22,7 +30,7 @@ vi.mock("../../config.js", () => ({
 }));
 
 import { PolygonAdapter } from "./polygon.js";
-import { RateLimitedError } from "../types.js";
+import { MARKET_FETCH_LIMIT_MS, RateLimitedError } from "../types.js";
 import { __resetForTests } from "../rate-limit.js";
 import { isNyseTradingDay } from "../market-calendar.js";
 
@@ -318,5 +326,59 @@ describe("PolygonAdapter", () => {
     const calledUrl = (fakeFetch as any).mock.calls[0][0];
     expect(calledUrl).toContain("api.polygon.io");
     expect(calledUrl).not.toContain("api.massive.com");
+  });
+});
+
+describe("PolygonAdapter time limit", () => {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  let timeoutSpy: MockInstance<typeof AbortSignal.timeout>;
+
+  beforeEach(() => {
+    __resetForTests();
+    mockDb.prepare.mockClear();
+    timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+  });
+  afterEach(() => timeoutSpy.mockRestore());
+
+  it("gives each call its own limit signal", async () => {
+    const signals: unknown[] = [];
+    const fakeFetch = (async (_input: unknown, init?: RequestInit) => {
+      signals.push(init?.signal);
+      return okResponse({ results: [], status: "OK" });
+    }) as typeof fetch;
+    const adapter = new PolygonAdapter("key", "https://x/v2", fakeFetch);
+    await adapter.fetchDaily("SPY", { lookback: 1 });
+    await adapter.fetchDaily("SPY", { lookback: 1 });
+
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[1]).toBeInstanceOf(AbortSignal);
+    expect(signals[1]).not.toBe(signals[0]);
+    expect(timeoutSpy.mock.calls).toEqual([
+      [MARKET_FETCH_LIMIT_MS],
+      [MARKET_FETCH_LIMIT_MS],
+    ]);
+  });
+
+  it("ends a hung call like any other network failure", async () => {
+    timeoutSpy.mockImplementation(() => realTimeout(5));
+    const hungFetch = ((_input: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) return reject(new Error("no limit on this call"));
+        signal.addEventListener("abort", () => reject(signal.reason));
+      })) as typeof fetch;
+    const run = vi.fn();
+    mockDb.prepare.mockReturnValueOnce({ run, all: vi.fn(() => []) });
+    const err = await new PolygonAdapter("key", "https://x/v2", hungFetch)
+      .fetchDaily("SPY", { lookback: 1 })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(RateLimitedError);
+    expect((err as Error).message).toBe(
+      "The operation was aborted due to timeout",
+    );
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.[2]).toBe("error");
   });
 });

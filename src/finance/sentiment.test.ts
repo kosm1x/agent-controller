@@ -2,7 +2,15 @@
  * F6.5 sentiment adapter tests.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  type MockInstance,
+} from "vitest";
 import Database from "better-sqlite3";
 import { readFileSync } from "fs";
 import { resolve } from "path";
@@ -37,7 +45,7 @@ import {
 } from "./sentiment.js";
 import { getConfig } from "../config.js";
 import { __resetForTests } from "./rate-limit.js";
-import { RateLimitedError } from "./types.js";
+import { MARKET_FETCH_LIMIT_MS, RateLimitedError } from "./types.js";
 
 function okResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -316,6 +324,72 @@ describe("getSentimentSnapshot", () => {
     const snap = await getSentimentSnapshot(fakeFetch);
     expect(snap.interpretation).toMatch(/extreme fear/i);
     expect(snap.interpretation).toMatch(/short/);
+  });
+});
+
+describe("sentiment time limit", () => {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  let timeoutSpy: MockInstance<typeof AbortSignal.timeout>;
+
+  beforeEach(() => {
+    __resetForTests();
+    db = freshDb();
+    vi.mocked(getConfig).mockReturnValue({} as ReturnType<typeof getConfig>);
+    timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+  });
+  afterEach(() => timeoutSpy.mockRestore());
+
+  const hungFetch = ((_input: unknown, init?: RequestInit) =>
+    new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) return reject(new Error("no limit on this call"));
+      signal.addEventListener("abort", () => reject(signal.reason));
+    })) as typeof fetch;
+
+  it("gives each call its own limit signal and keeps the request headers", async () => {
+    vi.mocked(getConfig).mockReturnValue({
+      cmcProApiKey: "test-cmc-key",
+    } as unknown as ReturnType<typeof getConfig>);
+    const inits: (RequestInit | undefined)[] = [];
+    const fakeFetch = (async (_input: unknown, init?: RequestInit) => {
+      inits.push(init);
+      return okResponse({ data: [] });
+    }) as typeof fetch;
+    await fetchCmcFearGreed(fakeFetch);
+    await fetchCmcFearGreed(fakeFetch);
+
+    expect(inits[0]?.signal).toBeInstanceOf(AbortSignal);
+    expect(inits[1]?.signal).toBeInstanceOf(AbortSignal);
+    expect(inits[1]?.signal).not.toBe(inits[0]?.signal);
+    expect(inits[0]?.headers).toEqual({ "X-CMC_PRO_API_KEY": "test-cmc-key" });
+    expect(timeoutSpy.mock.calls).toEqual([
+      [MARKET_FETCH_LIMIT_MS],
+      [MARKET_FETCH_LIMIT_MS],
+    ]);
+  });
+
+  it("ends a hung call like any other network failure", async () => {
+    timeoutSpy.mockImplementation(() => realTimeout(5));
+    const err = await fetchAltMeFearGreed(hungFetch).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(RateLimitedError);
+    expect((err as Error).message).toBe(
+      "The operation was aborted due to timeout",
+    );
+    expect(db.prepare("SELECT status FROM api_call_budget").all()).toEqual([
+      { status: "error" },
+    ]);
+  });
+
+  it("turns hung sources into degraded entries of the snapshot", async () => {
+    timeoutSpy.mockImplementation(() => realTimeout(5));
+    const snap = await getSentimentSnapshot(hungFetch);
+    expect(snap.fearGreed).toBeNull();
+    expect(snap.fundingRates).toEqual([]);
+    expect(snap.degradedSources).toHaveLength(5);
+    expect(
+      snap.degradedSources.every((d) => d.endsWith("aborted due to timeout")),
+    ).toBe(true);
   });
 });
 

@@ -98,6 +98,9 @@ export interface BudgetEntry {
   costUnits?: number;
 }
 
+/** Longest one market-data request may take, its body included, before it is aborted. */
+export const MARKET_FETCH_LIMIT_MS = 45_000;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------

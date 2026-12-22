@@ -2,7 +2,15 @@
  * Polymarket adapter tests — mocked fetch + in-memory SQLite for persistence.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  type MockInstance,
+} from "vitest";
 import Database from "better-sqlite3";
 import { readFileSync } from "fs";
 import { resolve } from "path";
@@ -22,7 +30,7 @@ vi.mock("../db/index.js", () => ({
 }));
 
 import { PolymarketAdapter, persistMarkets } from "./prediction-markets.js";
-import { RateLimitedError } from "./types.js";
+import { MARKET_FETCH_LIMIT_MS, RateLimitedError } from "./types.js";
 import { __resetForTests } from "./rate-limit.js";
 
 function okResponse(body: unknown): Response {
@@ -263,6 +271,59 @@ describe("PolymarketAdapter.fetchRecentTrades", () => {
       .mockResolvedValue(okResponse({ error: "" })) as unknown as typeof fetch;
     const adapter = new PolymarketAdapter(fakeFetch);
     expect(await adapter.fetchRecentTrades("m1")).toEqual([]);
+  });
+});
+
+describe("PolymarketAdapter time limit", () => {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  let timeoutSpy: MockInstance<typeof AbortSignal.timeout>;
+
+  beforeEach(() => {
+    __resetForTests();
+    db = freshDb();
+    timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+  });
+  afterEach(() => timeoutSpy.mockRestore());
+
+  it("gives each call its own limit signal", async () => {
+    const signals: unknown[] = [];
+    const fakeFetch = (async (_input: unknown, init?: RequestInit) => {
+      signals.push(init?.signal);
+      return okResponse([]);
+    }) as typeof fetch;
+    const adapter = new PolymarketAdapter(fakeFetch);
+    await adapter.fetchActiveMarkets();
+    await adapter.fetchActiveMarkets();
+
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[1]).toBeInstanceOf(AbortSignal);
+    expect(signals[1]).not.toBe(signals[0]);
+    expect(timeoutSpy.mock.calls).toEqual([
+      [MARKET_FETCH_LIMIT_MS],
+      [MARKET_FETCH_LIMIT_MS],
+    ]);
+  });
+
+  it("ends a hung call like any other network failure", async () => {
+    timeoutSpy.mockImplementation(() => realTimeout(5));
+    const hungFetch = ((_input: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) return reject(new Error("no limit on this call"));
+        signal.addEventListener("abort", () => reject(signal.reason));
+      })) as typeof fetch;
+    const err = await new PolymarketAdapter(hungFetch)
+      .fetchActiveMarkets()
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(RateLimitedError);
+    expect((err as Error).message).toBe(
+      "The operation was aborted due to timeout",
+    );
+    expect(db.prepare("SELECT status FROM api_call_budget").all()).toEqual([
+      { status: "error" },
+    ]);
   });
 });
 

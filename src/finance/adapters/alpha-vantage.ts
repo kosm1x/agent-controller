@@ -19,6 +19,7 @@
 
 import { getConfig } from "../../config.js";
 import {
+  MARKET_FETCH_LIMIT_MS,
   RateLimitedError,
   redactApiKeys,
   type IntradayInterval,
@@ -297,7 +298,9 @@ export class AlphaVantageAdapter implements MarketDataAdapter, MacroAdapter {
 
     let res: Response;
     try {
-      res = await this.fetchImpl(url.toString());
+      res = await this.fetchImpl(url.toString(), {
+        signal: AbortSignal.timeout(MARKET_FETCH_LIMIT_MS),
+      });
     } catch (err) {
       recordBudget({
         provider: "alpha_vantage",

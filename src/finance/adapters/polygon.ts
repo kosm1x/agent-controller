@@ -12,6 +12,7 @@
 
 import { getConfig } from "../../config.js";
 import {
+  MARKET_FETCH_LIMIT_MS,
   RateLimitedError,
   redactApiKeys,
   type IntradayInterval,
@@ -169,7 +170,9 @@ export class PolygonAdapter implements MarketDataAdapter {
 
     let res: Response;
     try {
-      res = await this.fetchImpl(url);
+      res = await this.fetchImpl(url, {
+        signal: AbortSignal.timeout(MARKET_FETCH_LIMIT_MS),
+      });
     } catch (err) {
       recordBudget({
         provider: "polygon",
