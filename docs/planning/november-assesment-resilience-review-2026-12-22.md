@@ -42,7 +42,7 @@ Five findings carry the review:
 
 **Outside services.** The main chat path's last-line fallback is wired correctly. Helper, planning and goal calls reach their fallbacks only once that model's breaker is open (five failures); the first failures of an outage come back as error text, which the planner rejects, retries once and then fails on. When a fallback engages on the adapter path only a log line is written, no trace row, so "it never engaged" cannot be read from the records. Five market-data calls carry no time limit of their own.
 
-**Smaller gaps, each read from code.** An error in listing schedules or matching their times is only logged. The check for hung runs marks a run failed without ending it, so an automatic retry can start beside it. A swarm whose children failed can report as if all succeeded. A confirmed action leaves no record of its start, so a restart in the middle cannot be told from an action that never began. A voice or file message that cannot be fetched is dropped without a word to its sender. Both probes defer to the weekly maintenance for as long as it runs, with no upper bound.
+**Smaller gaps, each read from code.** An error in listing schedules or matching their times is only logged. The check for hung runs marks a run failed without ending it, so an automatic retry can start beside it. A swarm whose children failed can report as if all succeeded. A confirmed action leaves no record of its start, so a restart in the middle cannot be told from an action that never began. A voice or file message that cannot be fetched is dropped without a word to its sender. Both probes defer to the weekly maintenance for as long as it runs; that run has a start limit of 15 minutes, so the deferral is bounded (corrected after a re-measure: the first text said it had no upper bound).
 
 ### Where the assessment, and this review's own pack, were wrong
 
@@ -86,10 +86,10 @@ Each piece: builder → separate auditor → commit → (deploy where needed) �
 
 ### Batch R1 — The outside scripts (no ruling, no deploy)
 
-1. A maintenance hold with an expiry, honoured by both probes, with a notice when it runs out; the probes also stop starting a unit that is not enabled; the deferral to the weekly maintenance gets an upper bound; the repair steps the deploy prints use the hold (core, as a second step). Proof: a throwaway container with the four states (stopped, held, hold run out, crashed); then the next library install shows no start by a probe.
+1. A maintenance hold with an expiry, honoured by both probes (when it runs out the probes act as before and their usual restart notice follows); the probes also stop starting a unit that is switched off; the repair steps the deploy prints use the hold (core, as a second step). Proof: a throwaway container with the four states (stopped, held, hold run out, crashed); then the next library install shows no start by a probe.
 2. (core) The nightly copy fails loudly: pack under a temporary name, check, then rename; an alarm on any failed step; a line when an expected part is missing; the watchdog compares the size with the previous copy instead of a fixed floor. Proof: a throwaway container with a small full disk; then a normal night.
 3. The probes' quiet period starts only after a notice was really delivered; a failed send is logged. Proof: a throwaway container with a stand-in endpoint that fails, then answers.
-4. The check on the operator's computer fails on a stale copy instead of warning; the printed restore hint of the weekly cleanup names all three store files; the one sentence on pre-migration snapshots is corrected.
+4. The check on the operator's computer fails on a stale copy instead of warning; the printed restore hint of the weekly cleanup names all three store files. (A third item, a correction of the sentence on pre-migration snapshots, was dropped: checked against the code, that sentence is right.)
 5. (ruling 4) The daily check that the morning and the nightly routine ran.
 
 ### Batch R2 — Small in-process fixes (no ruling, one deploy)

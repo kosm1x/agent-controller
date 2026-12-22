@@ -212,6 +212,20 @@ After deploy, always verify:
 2. `journalctl -u mission-control --since '30 sec ago' --no-pager | tail -10` — check for startup errors
 3. Test at least one affected endpoint or trigger one affected workflow
 
+### Planned stop: the maintenance hold
+
+Two outside probes (`scripts/healthcheck.sh`, `scripts/watchdog.sh`) run every five minutes and restart the service after two failed checks. A stop on purpose looks like a crash to them, so a planned stop that lasts longer than a few minutes (a library install, store work) gets a hold first:
+
+```bash
+echo 30 > /var/lib/mc-maintenance-hold   # BEFORE the stop: minutes, 1 to 120 (anything else counts as 30)
+rm -f /var/lib/mc-maintenance-hold       # as soon as the work ends
+```
+
+- While the hold is active a probe logs one line (`maintenance hold (N min left) — NO restart`) and neither restarts the service nor sends a notice. **A hold that is left behind hides a real crash until it runs out**, so always remove it.
+- The age counts from the file's last write. A hold that has run out, or one dated in the future, is ignored with a log line and the probes act as before. Only a plain file counts, not a link.
+- A unit that reads `disabled` or masked is not restarted either: the watchdog logs it on every run and sends one notice a day.
+- OPERATOR-run: an agent session does not write under `/var/lib`.
+
 ### Validating a risky / never-run path
 
 Debut a 0-usage or destructive-if-wrong path with a `scripts/validate-*.ts` (or
