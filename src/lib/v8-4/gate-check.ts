@@ -423,7 +423,7 @@ const READ_ONLY_HEADS = new Set([
 
 /** Characters a word may carry outside quotes. */
 const BARE_WORD_CHAR_RE = /[A-Za-z0-9_./=,:+@%^*?-]/;
-/** The one tolerated redirect, matched as a literal word. */
+/** The tolerated error redirect, matched as a literal word. */
 const DEV_NULL_STDERR = "2>/dev/null";
 
 /**
@@ -431,14 +431,19 @@ const DEV_NULL_STDERR = "2>/dev/null";
  * word is in `READ_ONLY_HEADS`. The grammar is a subset where this splitter
  * and dash agree by construction: every accepted word is a bare word or a
  * single-quoted literal, with no assignments, no expansions and no redirects
- * except the literal `2>/dev/null`. One left-to-right scan:
+ * except the two forms below. One left-to-right scan:
  *   - outside quotes only `[A-Za-z0-9_./=,:+@%^*?-]`, space and the
  *     separators `|`, `;`, `&&`, `||` are legal (a lone `&`, `|&` and `;;`
  *     are refused, as is any other character: backslash, `"`, `$`, backtick,
- *     parentheses, braces, `#`, `<`, `>`, `!`, `~`, tab, newline, non-ASCII);
- *   - the ONLY tolerated redirect is the literal word `2>/dev/null`, standing
+ *     parentheses, braces, `#`, `!`, `~`, tab, newline, non-ASCII);
+ *   - one tolerated redirect is the literal word `2>/dev/null`, standing
  *     alone (after a segment start or a space, before the end, a space or a
- *     separator); any other `<` or `>` is refused;
+ *     separator);
+ *   - the other is `<` and a target word in a segment whose first word is
+ *     `wc`: no word touches the `<` on its left, spaces may follow it, and
+ *     the target is not `2>/dev/null` (an input redirect opens its target for
+ *     reading only, and dash has no network pseudo-paths);
+ *   - any other `<` or `>` is refused;
  *   - `'…'` is a literal span: anything but `'` and newline (a backslash is
  *     literal there); an unterminated quote is refused; adjacent spans join;
  *   - segments split only at those separators; the FIRST word of every
@@ -491,6 +496,12 @@ export function isReadOnlyCheck(command: string): boolean {
       if (command[i + 1] !== "&") return false;
       i++;
       endSegment();
+    } else if (c === "<") {
+      if (started) return false;
+      if (words[0] !== "wc") return false;
+      const target = command.slice(i + 1).replace(/^ +/, "");
+      if (target.startsWith(DEV_NULL_STDERR)) return false;
+      if (!target.startsWith("'") && !BARE_WORD_CHAR_RE.test(target.charAt(0))) return false;
     } else if (BARE_WORD_CHAR_RE.test(c)) {
       word += c;
       started = true;

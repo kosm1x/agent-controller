@@ -1028,7 +1028,7 @@ const NOT_READ_ONLY = (p: string): string[] => [
   `'X=y' cat ${p}`,
   `LD_PRELOAD=/tmp/x.so cat ${p}`,
   `HOME=projects jq . ${p}`,
-  // Only the literal word 2>/dev/null is a tolerated redirect.
+  // Of the output redirects only the literal word 2>/dev/null is tolerated.
   `grep x ${p} 2>&1 | tail -1`,
   `grep x ${p} 2>&1`,
   `grep x ${p} 2>/dev/null/`,
@@ -1063,12 +1063,12 @@ describe("resolveCheckCwd — KB-relative paths run from the KB root (swarm 19b7
     ).toBe("/explicit");
   });
 
-  it("a path that exists only under the KB root resolves to the KB root (the live grep shape; the wc `<` shape no longer moves, queue 4d R3)", () => {
+  it("a path that exists only under the KB root resolves to the KB root (the grep shape and the wc input-redirect shape)", () => {
     const deps = { kbRoot, processCwd: procCwd };
     expect(resolveCheckCwd("grep -c 'Índice propuesto' projects/bet-book/README.md", deps)).toBe(kbRoot);
-    expect(resolveCheckCwd("wc -c < projects/bet-book/README.md", deps)).toBeUndefined();
+    expect(resolveCheckCwd("wc -c < projects/bet-book/README.md", deps)).toBe(kbRoot);
     writeFileSync(join(kbRoot, "projects/bet-book/marco-legal-2026-10-07.md"), "x".repeat(10));
-    expect(resolveCheckCwd("wc -c <projects/bet-book/marco-legal-2026-10-07.md", deps)).toBeUndefined();
+    expect(resolveCheckCwd("wc -c <projects/bet-book/marco-legal-2026-10-07.md", deps)).toBe(kbRoot);
   });
 
   it("a path that exists under BOTH the checkout and the KB root keeps the default cwd (qa W2)", () => {
