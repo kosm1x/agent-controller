@@ -3,7 +3,7 @@
   "scoringVersion": 5,
   "definitionKeyId": "3915888afa86b4d4",
   "epsilon": 4,
-  "capturedAt": "2026-12-17T23:32:51.265Z",
+  "capturedAt": "2026-12-22T05:47:25.007Z",
   "model": "INFERENCE_PRIMARY_PROVIDER=claude-sdk",
   "classifierPromptSha256": "c6dafa59ef488366ad0e18fd5a0299e239ab53a7438b5ac0528f648272f3c96b",
   "classifierJevEnabled": true,
@@ -17,6 +17,7 @@
     "0bc95130bfea40c7",
     "0be01f3b8bdb3b5a",
     "0db8eed2d2b7152c",
+    "0fe850af7fd2a290",
     "115211a6d45f5d14",
     "123a169b8ab84eab",
     "14fdd9c7c409f1ce",
@@ -86,6 +87,7 @@
     "6d812cf1451e618f",
     "70507d821909bc28",
     "74e8590f2fbfa0d7",
+    "76987ceba4b44743",
     "77065cea88378705",
     "779197844358e6f2",
     "77bb5337493cef8d",
@@ -307,6 +309,13 @@
         "source": "mined",
         "def": "3241a4ad5cac0edb",
         "at": "2026-12-17"
+      },
+      "0fe850af7fd2a290": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "383797c2135d8665",
+        "at": "2026-12-22"
       },
       "115211a6d45f5d14": {
         "score": 1,
@@ -791,6 +800,13 @@
         "def": "1db336181e02b3ee",
         "at": "2026-12-17"
       },
+      "76987ceba4b44743": {
+        "score": 0,
+        "weight": 1,
+        "source": "flywheel",
+        "def": "afd91254ef0ed70b",
+        "at": "2026-12-22"
+      },
       "77065cea88378705": {
         "score": 0,
         "weight": 1,
@@ -1030,11 +1046,11 @@
         "at": "2026-12-17"
       },
       "a5c79def59797936": {
-        "score": 0,
+        "score": 1,
         "weight": 0.6,
         "source": "mined",
         "def": "970656fce51fc519",
-        "at": "2026-12-17"
+        "at": "2026-12-22"
       },
       "a8e55805e860328c": {
         "score": 1,
@@ -1310,11 +1326,11 @@
         "at": "2026-12-17"
       },
       "e3aad760fa02463c": {
-        "score": 0,
+        "score": 1,
         "weight": 1,
         "source": "seed",
         "def": "0ba6d03767578741",
-        "at": "2026-12-17"
+        "at": "2026-12-22"
       },
       "e6e4a76f07e60296": {
         "score": 1,
