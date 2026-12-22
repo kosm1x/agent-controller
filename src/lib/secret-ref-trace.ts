@@ -7,7 +7,8 @@
  * Also the `tool.completed` row of every finished registry tool call.
  * Keyed by the run's task id (execution context first, then the run-tool
  * context); outside a run there is no timeline to write to, so nothing is
- * emitted. Best-effort: `emitTraceEvent` never throws.
+ * emitted, except a `tool.completed` row whose caller names the task.
+ * Best-effort: `emitTraceEvent` never throws.
  */
 
 import { emitTraceEvent } from "../observability/task-trace.js";
@@ -54,8 +55,10 @@ export function traceToolCompleted(
   latencyMs: number,
   outcome: "ok" | "error" | "thrown",
   resultChars?: number,
+  /** The task the call is attributed to; read only when no context has one. */
+  taskIdHint?: string,
 ): void {
-  const taskId = traceTaskId();
+  const taskId = traceTaskId() ?? taskIdHint;
   if (!taskId) return;
   emitTraceEvent({
     taskId,

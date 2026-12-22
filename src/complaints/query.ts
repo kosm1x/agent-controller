@@ -33,8 +33,8 @@
  * The bound drops rows written after the finishing second, such as those of a
  * run failed by the stuck-task watchdog while its runner is still alive. It
  * makes a run's counts final once its completed_at second has passed, under
- * one assumption: no trace row for a finished run is written after that
- * second ends. ledger.ts judges a run only after that second.
+ * one assumption: no `tool.called` / `tool.gated` row for a finished run is
+ * written after that second ends. ledger.ts judges a run only after that second.
  *
  * With `guards` and `taskText` (the wrapper passes it when the database has
  * both tasks.description and scheduled_tasks.description; without them the

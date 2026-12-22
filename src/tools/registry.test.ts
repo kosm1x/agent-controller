@@ -81,6 +81,8 @@ import { toolMetrics as pf8Metrics } from "../observability/tool-metrics.js";
 import { enterRunToolContext as inRun, currentRunTaskId as pf8RunTaskId } from "./rule-of-two.js";
 import { shouldRecordGatedExecution } from "../lib/v8-3/gated-execution.js";
 import { TaskExecutionContext, runWithExecutionContext } from "../inference/execution-context.js";
+import { withAttributedTask as attributedTo } from "../projects/capabilities.js";
+import { traceToolCompleted } from "../lib/secret-ref-trace.js";
 // Chat scope universe — for the deferred-tool reachability invariant.
 import { getAllAvailableTools } from "../messaging/scope.js";
 import { CLASSIFIER_SYSTEM_PROMPT } from "../messaging/scope-classifier.js";
@@ -2035,5 +2037,102 @@ describe("tool.completed trace row (PF8)", () => {
     } finally {
       record.mockRestore();
     }
+  });
+
+  it("l: outside both contexts, a call attributed to a task gets one row keyed to that task, for a success and for a returned error", async () => {
+    const error = '{"error":"nope"}';
+    const reg = registryWith("zz_pf8_l", (a) => (a.fail ? error : "done"));
+    let runTaskId: string | undefined = "unset";
+    const rows = await rowsOf(() =>
+      attributedTo("t-pf8-l", async () => {
+        runTaskId = pf8RunTaskId();
+        await reg.execute("zz_pf8_l", {});
+        await reg.execute("zz_pf8_l", { fail: true });
+      }),
+    );
+    expect(runTaskId).toBeUndefined();
+    const row = { taskId: "t-pf8-l", name: "tool.completed", tool: "zz_pf8_l", latencyMs: ADVANCE_MS };
+    expect(rows).toEqual([
+      { ...row, attrs: { outcome: "ok", result_chars: 4 } },
+      { ...row, attrs: { outcome: "error", result_chars: error.length } },
+    ]);
+  });
+
+  it("m: an attributed call that throws gets one thrown row keyed to that task, and the caller still sees the failure", async () => {
+    const failure = new Error("zz failure");
+    const reg = registryWith("zz_pf8_m", () => {
+      throw failure;
+    });
+    let call: Promise<string> | undefined;
+    const rows = await rowsOf(async () => {
+      call = attributedTo("t-pf8-m", () => reg.execute("zz_pf8_m", {}));
+      await call.catch(() => undefined);
+    });
+    await expect(call).rejects.toBe(failure);
+    expect(rows).toEqual([
+      { taskId: "t-pf8-m", name: "tool.completed", tool: "zz_pf8_m", latencyMs: ADVANCE_MS, attrs: { outcome: "thrown" } },
+    ]);
+  });
+
+  it("n: no row for a call attributed to no task, and none for an attributed secret-reference refusal", async () => {
+    let ran = 0;
+    const reg = registryWith("zz_pf8_n", () => (ran++, "ok"));
+    expect(await rowsOf(() => attributedTo(null, () => reg.execute("zz_pf8_n", {})))).toEqual([]);
+    expect(ran).toBe(1);
+    vi.mocked(resolveSecretRefs).mockReturnValueOnce({
+      error: JSON.stringify({ error: "no stored secret SECRET_PF8_NOPE" }),
+      reason: "unknown_name",
+    });
+    expect(await rowsOf(() => attributedTo("t-pf8-n", () => reg.execute("zz_pf8_n", {})))).toEqual([]);
+    expect(ran).toBe(1);
+  });
+
+  it("o: the run's or execution context's task id wins over an attribution to another task", async () => {
+    const reg = registryWith("zz_pf8_o", () => "done");
+    const rows = await rowsOf(() =>
+      attributedTo("t-pf8-o-attributed", async () => {
+        await inRun("t-pf8-o-run", () => reg.execute("zz_pf8_o", {}));
+        await runWithExecutionContext(new TaskExecutionContext("t-pf8-o-exec"), () => reg.execute("zz_pf8_o", {}));
+      }),
+    );
+    expect(completed(rows).map((r) => r.taskId)).toEqual(["t-pf8-o-run", "t-pf8-o-exec"]);
+  });
+
+  it("p: a call whose later step throws after the tool returned is counted once by each counter, as a failure", async () => {
+    // The object result of case j: reading it as text for the write outcome throws.
+    const reg = registryWith("file_edit", () => Object.create(null) as object);
+    const record = vi.spyOn(pf8Metrics, "record");
+    const outcomes = async (): Promise<Record<string, number>> => {
+      const { values } = await client.register.getSingleMetric("mc_tool_executions_total")!.get();
+      return Object.fromEntries(values.map((v) => [String(v.labels.outcome), v.value]));
+    };
+    try {
+      const before = await outcomes();
+      await rowsOf(async () => {
+        const call = inRun("t-pf8-p", () => reg.execute("file_edit", { path: "notes/pf8.md" }));
+        await expect(call).rejects.toThrow(TypeError);
+      });
+      const after = await outcomes();
+      expect({
+        recorded: record.mock.calls,
+        ok: after.ok - before.ok,
+        error: after.error - before.error,
+        thrown: after.thrown - before.thrown,
+      }).toEqual({ recorded: [["file_edit", ADVANCE_MS, false]], ok: 0, error: 0, thrown: 1 });
+    } finally {
+      record.mockRestore();
+    }
+  });
+
+  it("q: inside a run, an attribution to no task leaves the row keyed to the run's task", async () => {
+    const reg = registryWith("zz_pf8_q", () => "done");
+    const rows = await rowsOf(() => inRun("t-pf8-q", () => attributedTo(null, () => reg.execute("zz_pf8_q", {}))));
+    expect(completed(rows).map((r) => r.taskId)).toEqual(["t-pf8-q"]);
+  });
+
+  it("r: outside both contexts, an empty task id hint writes no row, and a named one does", async () => {
+    expect(await rowsOf(async () => traceToolCompleted("zz_pf8_r", 1, "ok", 4, ""))).toEqual([]);
+    const named = await rowsOf(async () => traceToolCompleted("zz_pf8_r", 1, "ok", 4, "t-pf8-r"));
+    expect(named.map((r) => r.taskId)).toEqual(["t-pf8-r"]);
   });
 });

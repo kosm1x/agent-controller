@@ -7,12 +7,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { closeDatabase, getDatabase, initDatabase } from "../../db/index.js";
-import { ToolRegistry } from "../../tools/registry.js";
+import { withAttributedTask } from "../../projects/capabilities.js";
+import { ToolRegistry, toolRegistry } from "../../tools/registry.js";
 import type { Tool } from "../../tools/types.js";
 import type { GateConfig } from "./types.js";
 import { recordGatedExecution } from "./gated-execution.js";
+import { executeGatedCapability } from "./trigger.js";
 import { confirmedActionFailure } from "../../messaging/confirmation-format.js";
 import {
+  currentRunTaskId,
   enterRunToolContext,
   outsideRunToolContext,
 } from "../../tools/rule-of-two.js";
@@ -185,6 +188,26 @@ describe("ToolRegistry.execute — V8.3 background seam", () => {
       (r) => r.name === "tool.completed" && r.tool === "gmail_send",
     );
     expect(done).toHaveLength(1);
+  });
+
+  it("a confirmed call attributed to its task, with no run context, commits and writes exactly ONE tool.completed trace row keyed to that task", async () => {
+    process.env.V83_ENABLED = "true";
+    process.env.V83_GATED_CAPABILITIES = "gmail_send";
+    // The confirmed entry point executes through the registry singleton.
+    toolRegistry.register(fakeTool("gmail_send", () => "sent", calls));
+    let runTaskId: string | undefined = "unset";
+    const out = await withAttributedTask("task-attributed", () => {
+      runTaskId = currentRunTaskId();
+      return executeGatedCapability("gmail_send", { to: "a@b.c" }, { threadId: "t1" });
+    });
+    expect(runTaskId).toBeUndefined();
+    expect(out).toBe("sent");
+    expect(calls).toEqual(["gmail_send"]);
+    expect(decisionRows().map((r) => r.status)).toEqual(["committed"]);
+    const done = getDatabase()
+      .prepare("SELECT task_id, tool FROM task_trace_events WHERE name = 'tool.completed'")
+      .all();
+    expect(done).toEqual([{ task_id: "task-attributed", tool: "gmail_send" }]);
   });
 
   it("a nested dispatch under an operator run INHERITS operator origin; a plain run and a queue-drained run stay background", async () => {

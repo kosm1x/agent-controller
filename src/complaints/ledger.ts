@@ -47,9 +47,10 @@
  * whose completed_at second is not strictly before the check's second (or
  * that has no completed_at) is unknown to the guards, like a run in flight:
  * a trace row written later in that second still belongs to the run. The one
- * assumption left: no trace row for a finished run is written after its
- * completed_at second ends. Under it, a judged run's counts never change, so
- * a closed guard stays closed for the same reason a closed verdict does.
+ * assumption left: no `tool.called` / `tool.gated` row for a finished run is
+ * written after its completed_at second ends. Under it, a judged run's
+ * counts never change, so a closed guard stays closed for the same reason a
+ * closed verdict does.
  *
  * The window is fixed at the trace retention. Checked at the clock, every
  * counted run inside it still has its trace rows, so a recorded closure is

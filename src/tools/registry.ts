@@ -35,7 +35,7 @@ import {
   traceToolCompleted,
 } from "../lib/secret-ref-trace.js";
 import { errMsg } from "../lib/err-msg.js";
-import { isToolOfferedToCurrentRun } from "../projects/capabilities.js";
+import { attributedTaskId, isToolOfferedToCurrentRun } from "../projects/capabilities.js";
 import { createLogger } from "../lib/logger.js";
 import { jsonSchemaToZod, validateArgs } from "./schema-validator.js";
 import {
@@ -619,6 +619,8 @@ export class ToolRegistry {
       recordFailedWrite(name, args, resolved.error);
       return resolved.error;
     }
+    // A confirmed call runs outside both contexts, attributed to its task.
+    const attributedTo = attributedTaskId();
     const start = Date.now();
     try {
       const result = scrubResult(await tool.execute(resolved.args));
@@ -628,12 +630,10 @@ export class ToolRegistry {
         log.warn({ tool: name }, "tool result names a read-only file system");
       }
       const elapsed = Date.now() - start;
-      toolMetrics.record(name, elapsed, true);
       // A non-string result (the contract allows only text, scrubResult lets
       // one through) is not an error here.
       const outcome =
         typeof result === "string" && isErrorResult(result) ? "error" : "ok";
-      recordToolExecution(outcome);
       // Mailbox passwords (mailbox-passwords.ts): on the result the model
       // receives, independent of the evidence rules below — a run that wrote
       // a file must not lose a real login result. Never throws.
@@ -688,14 +688,18 @@ export class ToolRegistry {
           recordToolEvidence(runTaskId, result as string);
         }
       }
-      // Last: a throw above gets the catch's row, so a call never has two.
-      traceToolCompleted(name, elapsed, outcome, typeof result === "string" ? result.length : undefined);
+      const resultChars = typeof result === "string" ? result.length : undefined;
+      // Last: a throw above gets the catch's counts and row, so a call never
+      // has two of either.
+      toolMetrics.record(name, elapsed, true);
+      recordToolExecution(outcome);
+      traceToolCompleted(name, elapsed, outcome, resultChars, attributedTo);
       return result;
     } catch (err) {
       const elapsed = Date.now() - start;
       toolMetrics.record(name, elapsed, false);
       recordToolExecution("thrown");
-      traceToolCompleted(name, elapsed, "thrown");
+      traceToolCompleted(name, elapsed, "thrown", undefined, attributedTo);
       const scrubbed = scrubThrown(err);
       // A THROWN write is a failed write too: recorded from the scrubbed
       // value (an Error's message, or `thrownText` for any other value).

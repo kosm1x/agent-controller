@@ -47,7 +47,8 @@ export interface RunProject {
  * that showed the card has ended. Deliberately NOT `enterRunToolContext`:
  * that would hand the Rule-of-Two / V8.3 pipeline an empty prior instead of
  * the unknown one it fails closed on, and record the call's evidence and
- * write outcome against the finished task. Read only by `currentRunProject`.
+ * write outcome against the finished task. Read by `currentRunProject` and
+ * `attributedTaskId`.
  */
 const attributedTask = new AsyncLocalStorage<{ taskId: string | null }>();
 
@@ -59,6 +60,11 @@ const attributedTask = new AsyncLocalStorage<{ taskId: string | null }>();
  */
 export function withAttributedTask<T>(taskId: string | null, fn: () => T): T {
   return attributedTask.run({ taskId }, fn);
+}
+
+/** The task the current call is attributed to; undefined with none (or to no task). */
+export function attributedTaskId(): string | undefined {
+  return attributedTask.getStore()?.taskId ?? undefined;
 }
 
 /**
