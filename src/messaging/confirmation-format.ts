@@ -387,19 +387,37 @@ function clipTo(s: string, cap: number): string {
 }
 
 /**
- * A value kept on its line: a line break or tab becomes a space; a backtick,
- * the field separator, the listed look-alikes of that separator and any other
- * control or format character become their `\uXXXX` text. So a value cannot
- * end the inline code, hold the separator or one of its listed look-alikes,
- * or hide or reorder text through control or format characters.
+ * A value kept on its line: a run of line breaks, tabs and spaces of any
+ * width becomes one space; a backtick, the field separator, the listed
+ * look-alikes of that separator, the blank braille pattern and any other
+ * control, format or default-ignorable character become their `\uXXXX` text.
+ * Only an emoji variation selector directly after a pictograph stays. So a
+ * value cannot end the inline code, hold the separator or one of its listed
+ * look-alikes, push its text out of the cap with a run of blanks, or hide or
+ * reorder text through control, format or default-ignorable characters.
  */
 function readableEscape(s: string): string {
   return s
-    .replace(/[\r\n\t\v\f\x85\p{Zl}\p{Zp}]/gu, " ")
+    .replace(/[\r\n\t\v\f\x85\p{Zs}\p{Zl}\p{Zp}]+/gu, " ")
     .replace(
-      /[`\xb7\u{387}\u{2022}\u{2219}\u{22c5}\u{30fb}\u{ff65}\p{Cc}\p{Cf}]/gu,
+      /(?!(?<=\p{Extended_Pictographic})\u{fe0f})[`\xb7\u{387}\u{1427}\u{16eb}\u{2022}\u{2027}\u{2219}\u{22c5}\u{2800}\u{2e31}\u{30fb}\u{a78f}\u{ff65}\u{10101}\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu,
       (c) => `\\u${c.codePointAt(0)!.toString(16).padStart(4, "0")}`,
     );
+}
+
+/** Items joined with a comma; past the value cap, their total and the whole items that fit. */
+function readableList(items: string[]): string {
+  const all = items.join(", ");
+  if (all.length <= READABLE_VALUE_CAP) return all;
+  const total = `(${items.length} en total) `;
+  const room = READABLE_VALUE_CAP - total.length - 1;
+  let shown = "";
+  for (const item of items) {
+    const next = shown ? `${shown}, ${item}` : item;
+    if (next.length > room) break;
+    shown = next;
+  }
+  return `${total}${shown || safeSlice(items[0], room)}…`;
 }
 
 function readableValue(v: unknown): string | null {
@@ -408,21 +426,16 @@ function readableValue(v: unknown): string | null {
   if (typeof v === "boolean") return v ? "sí" : "no";
   if (typeof v === "number") return String(v);
   if (Array.isArray(v) && v.every((x) => typeof x === "string")) {
-    const items = v.map(readableEscape);
-    const all = items.join(", ");
-    if (all.length <= READABLE_VALUE_CAP) return all;
-    const total = `(${items.length} en total) `;
-    const room = READABLE_VALUE_CAP - total.length - 1;
-    let shown = "";
-    for (const item of items) {
-      const next = shown ? `${shown}, ${item}` : item;
-      if (next.length > room) break;
-      shown = next;
-    }
-    return `${total}${shown || safeSlice(items[0], room)}…`;
+    return readableList(v.map(readableEscape));
   }
-  const text = typeof v === "string" ? v : (JSON.stringify(v) ?? String(v));
-  return clipTo(readableEscape(text), READABLE_VALUE_CAP);
+  const text = readableEscape(typeof v === "string" ? v : (JSON.stringify(v) ?? String(v)));
+  if (text.trim() === "") return "(en blanco)";
+  if (typeof v === "string" && text.length > READABLE_VALUE_CAP) {
+    // A long string of addresses shows its total, like a list of them.
+    const parts = text.split(/[,;]/).map((p) => p.trim()).filter((p) => p !== "");
+    if (parts.length > 1 && parts.every((p) => /^[^\s@]+@[^\s@]+$/u.test(p))) return readableList(parts);
+  }
+  return clipTo(text, READABLE_VALUE_CAP);
 }
 
 /**

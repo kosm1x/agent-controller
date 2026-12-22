@@ -1870,7 +1870,7 @@ describe("confirmation card: the readable line", () => {
     const paths = Array.from({ length: 40 }, (_, i) => `notas/archivo-${i}.md`);
     const batch = renderReadableLine("jarvis_files_batch_delete", { paths })!;
     expect({
-      mailTarget: mail.startsWith(join(READABLE_VERB.gmail_send, "para: user0-")),
+      mailTarget: mail.startsWith(join(READABLE_VERB.gmail_send, "para: (10 en total) user0-")),
       mailClipped: mail.endsWith("…"),
       mailWithinCap: mail.length <= READABLE_CAP,
       batchTarget: batch.startsWith(join(READABLE_VERB.jarvis_files_batch_delete, "rutas: (40 en total) notas/archivo-0.md, ")),
