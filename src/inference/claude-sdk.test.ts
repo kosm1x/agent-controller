@@ -2133,6 +2133,199 @@ describe("queryClaudeSdk circuit breaker (Dim-4 R2 fix)", () => {
   });
 });
 
+describe("queryClaudeSdk: a call cut by its caller before the first reply", () => {
+  let registry: typeof import("../lib/circuit-breaker.js").circuitRegistry;
+  let clock = 0;
+
+  beforeEach(async () => {
+    ({ circuitRegistry: registry } = await import("../lib/circuit-breaker.js"));
+    registry.reset();
+    clock = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    registry.reset();
+  });
+
+  const errorNoContent: MockMessage = {
+    type: "result",
+    subtype: "error_during_execution",
+    errors: ["made-up error"],
+  };
+  const textTurn: MockMessage = {
+    type: "assistant",
+    message: { content: [{ type: "text", text: "made-up reply" }] },
+  };
+  const toolTurn: MockMessage = {
+    type: "assistant",
+    message: {
+      content: [
+        {
+          type: "tool_use",
+          name: "mcp__jarvis__web_search",
+          input: { query: "made-up" },
+        },
+      ],
+    },
+  };
+  const successNoTurn: MockMessage = {
+    type: "result",
+    subtype: "success",
+    result: "ok",
+    num_turns: 1,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  };
+
+  /** Spies on the breaker object the next call will use. */
+  function spyBreaker() {
+    const breaker = registry.get("claude-sdk");
+    return {
+      failure: vi.spyOn(breaker, "recordFailure"),
+      release: vi.spyOn(breaker, "releaseProbe"),
+      success: vi.spyOn(breaker, "recordSuccess"),
+    };
+  }
+
+  /** One call: at stand-in index `at` the clock moves `afterMs` on and, with
+   *  `fire`, the caller's signal aborts. */
+  async function runCall({
+    messages = [],
+    afterMs,
+    at = 0,
+    fire = true,
+    option = true,
+    onCut,
+  }: {
+    messages?: MockMessage[];
+    afterMs: number;
+    at?: number;
+    fire?: boolean;
+    option?: boolean;
+    onCut?: () => void;
+  }): Promise<void> {
+    const ac = new AbortController();
+    let reached = false;
+    mockMessages.value = messages;
+    mockOnYield.value = (i) => {
+      if (i !== at) return;
+      reached = true;
+      onCut?.();
+      clock += afterMs;
+      if (fire) ac.abort();
+    };
+    await queryClaudeSdk({
+      prompt: "p",
+      systemPrompt: "s",
+      toolNames: [],
+      abortSignal: ac.signal,
+      ...(option ? { skipBreakerOnCallerAbort: true } : {}),
+    });
+    expect(reached).toBe(true);
+    expect(ac.signal.aborted).toBe(fire);
+  }
+
+  it.each([
+    { end: "the stream ends with no message", messages: [], throws: false },
+    {
+      end: "an error result with no content",
+      messages: [errorNoContent],
+      throws: false,
+    },
+    {
+      end: "the stream throws an abort error after no message",
+      messages: [],
+      throws: true,
+    },
+  ])(
+    "counts one failure when cut 120 s after the start: $end",
+    async ({ messages, throws }) => {
+      const spies = spyBreaker();
+      if (throws) {
+        mockThrowAfterYield.value = Object.assign(new Error("query aborted"), {
+          name: "AbortError",
+        });
+      }
+      await runCall({ messages, afterMs: 120_000 });
+      expect(spies.failure).toHaveBeenCalledTimes(1);
+      expect(spies.release).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not count a cut one millisecond before the 120 s", async () => {
+    const spies = spyBreaker();
+    await runCall({ afterMs: 119_999 });
+    expect(spies.release).toHaveBeenCalledTimes(1);
+    expect(spies.failure).not.toHaveBeenCalled();
+  });
+
+  it("does not count a late cut after a turn with text", async () => {
+    const spies = spyBreaker();
+    await runCall({ messages: [textTurn], at: 1, afterMs: 600_000 });
+    expect(spies.release).toHaveBeenCalledTimes(1);
+    expect(spies.failure).not.toHaveBeenCalled();
+  });
+
+  it("does not count a late cut after a turn with only a tool call", async () => {
+    const spies = spyBreaker();
+    await runCall({ messages: [toolTurn], at: 1, afterMs: 600_000 });
+    expect(spies.release).toHaveBeenCalledTimes(1);
+    expect(spies.failure).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 120_000])(
+    "without the option a cut %i ms after the start counts one failure",
+    async (afterMs) => {
+      const spies = spyBreaker();
+      await runCall({ afterMs, option: false });
+      expect(spies.failure).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("with the option but no cut, an error result counts one failure", async () => {
+    const spies = spyBreaker();
+    await runCall({
+      messages: [errorNoContent],
+      afterMs: 120_000,
+      fire: false,
+    });
+    expect(spies.failure).toHaveBeenCalledTimes(1);
+  });
+
+  it("a success result without a turn stays a success after a late cut", async () => {
+    const spies = spyBreaker();
+    await runCall({ messages: [successNoTurn], afterMs: 120_000 });
+    expect(spies.success).toHaveBeenCalledTimes(1);
+    expect(spies.failure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { afterMs: 120_000, outcome: "fails the probe", granted: false },
+    { afterMs: 119_999, outcome: "hands the probe back", granted: true },
+  ])(
+    "a held probe: a cut $afterMs ms after the start $outcome",
+    async ({ afterMs, granted }) => {
+      const { CB_COOLDOWN_MS } = await import("../config/constants.js");
+      const breaker = registry.get("claude-sdk", { failureThreshold: 1 });
+      breaker.recordFailure();
+      expect(breaker.getStatus().state).toBe("OPEN");
+      clock += CB_COOLDOWN_MS;
+
+      let stateDuringCall = "";
+      await runCall({
+        afterMs,
+        onCut: () => {
+          stateDuringCall = breaker.getStatus().state;
+        },
+      });
+      expect(stateDuringCall).toBe("HALF_OPEN");
+
+      expect(breaker.getStatus().state).toBe("OPEN");
+      expect(breaker.admit() !== null).toBe(granted);
+    },
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Model selection threading (2026-05-10 Anthropic-only cutover)
 // ---------------------------------------------------------------------------

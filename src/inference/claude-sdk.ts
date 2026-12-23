@@ -1110,7 +1110,8 @@ interface ClaudeSdkQueryOptions {
    * own budget, which says nothing about provider health (V9 W1 grader). The
    * signal may also fire because the run was stopped or reached its time
    * limit. A HALF_OPEN probe the call held is released unjudged (next caller
-   * probes).
+   * probes). A call cut before its first reply after two minutes of waiting
+   * is recorded as a failure all the same.
    */
   skipBreakerOnCallerAbort?: boolean;
   /** Optional vision payloads. When present, the SDK receives a streaming
@@ -1587,7 +1588,10 @@ export async function queryClaudeSdk(
     },
   ));
 
-  recordSdkBreakerOutcome(providerOutcome, opts, breaker, probe);
+  recordSdkBreakerOutcome(providerOutcome, opts, breaker, probe, {
+    assistantTurns,
+    queryStart,
+  });
 
   recordSdkProviderMetrics({
     numTurns: metrics.numTurns,
@@ -2381,12 +2385,22 @@ function settleZeroContent(
   if (kind) noteZeroContentFailure(kind);
 }
 
-/** Records the run's outcome on the circuit breaker, or hands back its probe on a caller abort. */
+/**
+ * A call that its caller cut before the first reply counts against the provider once it
+ * has waited this long. Above the grader's default budget, so that budget alone never counts.
+ */
+const NO_REPLY_COUNTS_AFTER_MS = 120_000;
+
+/**
+ * Records the run's outcome on the circuit breaker, or hands back its probe on a caller abort,
+ * unless the cut call never got a reply.
+ */
 function recordSdkBreakerOutcome(
   providerOutcome: "success" | "failure" | null,
   opts: ClaudeSdkQueryOptions,
   breaker: ReturnType<typeof circuitRegistry.get>,
   probe: number,
+  run: { assistantTurns: number; queryStart: number },
 ): void {
   // Dim-4 round-2 M-RES-4 fix: default null → failure. The prior inversion
   // treated "no terminal signal ever emitted" (SDK subprocess died mid-stream,
@@ -2395,7 +2409,14 @@ function recordSdkBreakerOutcome(
   // success — everything else conservatively trips the failure counter.
   if (providerOutcome === "success") {
     breaker.recordSuccess();
-  } else if (opts.skipBreakerOnCallerAbort && opts.abortSignal?.aborted) {
+  } else if (
+    opts.skipBreakerOnCallerAbort &&
+    opts.abortSignal?.aborted &&
+    !(
+      run.assistantTurns === 0 &&
+      Date.now() - run.queryStart >= NO_REPLY_COUNTS_AFTER_MS
+    )
+  ) {
     // Caller's own budget abort — not a provider failure (see option doc).
     // Still hand back a HALF_OPEN probe it held, or the breaker freezes.
     breaker.releaseProbe(probe);
