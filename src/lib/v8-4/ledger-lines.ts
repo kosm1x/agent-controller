@@ -30,6 +30,13 @@ export const REPORT_PERSIST_PREFIX = "📄 Reporte guardado:";
 export const SWARM_FOOTER_PREFIX = "[swarm] sin verificar: ";
 
 /**
+ * The swarm's completion line naming the goals of a successful run that failed
+ * or never ran ("[swarm] incompleto: 1 de 5 objetivos fallaron (…); 1 de 5 sin
+ * ejecutar (…)") — a harness count, never a model claim.
+ */
+export const SWARM_INCOMPLETE_PREFIX = "[swarm] incompleto: ";
+
+/**
  * password-gate.ts: the one line appended when a mailbox password this run
  * did not prove was withheld — a harness line, never a model claim.
  */
@@ -47,6 +54,7 @@ export const LEDGER_LINE_PREFIXES: readonly string[] = [
   "⚠️ Quité ", // "⚠️ Quité N referencias que no existen…"
   REPORT_PERSIST_PREFIX,
   SWARM_FOOTER_PREFIX,
+  SWARM_INCOMPLETE_PREFIX,
   PASSWORD_WITHHELD_PREFIX,
 ];
 

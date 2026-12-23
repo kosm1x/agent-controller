@@ -39,7 +39,10 @@ import {
 import { recordSwarmSubtaskRetry } from "../observability/prometheus.js";
 import { errMsg } from "../lib/err-msg.js";
 import { gateSpecsFromGoal, gatesMode } from "../lib/v8-4/gates.js";
-import { SWARM_FOOTER_PREFIX } from "../lib/v8-4/ledger-lines.js";
+import {
+  SWARM_FOOTER_PREFIX,
+  SWARM_INCOMPLETE_PREFIX,
+} from "../lib/v8-4/ledger-lines.js";
 import { PASSWORD_WITHHELD_LINE } from "../lib/v8-4/password-gate.js";
 import {
   proseGradeSpecsFromGoal,
@@ -1082,6 +1085,38 @@ function abandonedChildrenNote(
   return abandonedNote;
 }
 
+/** The line and the concern naming the goals that failed or never ran, or undefined when there is none. */
+function incompleteGoalsNote(
+  graph: GoalGraph,
+): { line: string; concern: string } | undefined {
+  const failed = graph.getByStatus(GoalStatus.FAILED).map((g) => g.id);
+  const notRun = [
+    ...graph.getByStatus(GoalStatus.PENDING),
+    ...graph.getByStatus(GoalStatus.BLOCKED),
+  ].map((g) => g.id);
+  if (failed.length === 0 && notRun.length === 0) return undefined;
+
+  const total = graph.summary().total;
+  const idList = (ids: string[]): string =>
+    ids.slice(0, 8).join(", ") + (ids.length > 8 ? ` +${ids.length - 8}` : "");
+  const lineParts: string[] = [];
+  const concernParts: string[] = [];
+  if (failed.length > 0) {
+    const ids = idList(failed);
+    lineParts.push(`${failed.length} de ${total} objetivos fallaron (${ids})`);
+    concernParts.push(`${failed.length} of ${total} goal(s) failed (${ids})`);
+  }
+  if (notRun.length > 0) {
+    const ids = idList(notRun);
+    lineParts.push(`${notRun.length} de ${total} sin ejecutar (${ids})`);
+    concernParts.push(`${notRun.length} of ${total} goal(s) never ran (${ids})`);
+  }
+  return {
+    line: `${SWARM_INCOMPLETE_PREFIX}${lineParts.join("; ")}`,
+    concern: `Swarm incomplete: ${concernParts.join("; ")}`,
+  };
+}
+
 /** Re-run each completed child's ledger from the parent until the run is stopped; in enforce mode a failed verdict fails the goal. */
 async function reverifyFinishedChildren(
   input: RunnerInput,
@@ -1184,6 +1219,20 @@ function buildSwarmResult(
     summary,
     executionResults,
   );
+  // The footer goes on the field the operator sees (finalAnswer first,
+  // DELIVERABLE_FIELDS order), so it reaches the chat reply.
+  const footedOutput = ungatedFooter
+    ? appendToDeliverable(structuredOutput, ungatedFooter)
+    : structuredOutput;
+
+  // Only a success verdict carries the note; any other carries an error text.
+  const incomplete = reflectionResult.success
+    ? incompleteGoalsNote(graph)
+    : undefined;
+  const concerns = [
+    ...(abandonedNote ? [abandonedNote] : []),
+    ...(incomplete ? [incomplete.concern] : []),
+  ];
 
   return {
     success: reflectionResult.success,
@@ -1194,16 +1243,15 @@ function buildSwarmResult(
     }),
     // Audit W2: a success verdict with abandoned children is a qualified
     // success — surface the note structurally, not only inside content.
-    ...(abandonedNote &&
+    ...(concerns.length > 0 &&
       reflectionResult.success && {
         status: "DONE_WITH_CONCERNS" as const,
-        concerns: [abandonedNote],
+        concerns,
       }),
-    // The footer goes on the field the operator sees (finalAnswer first,
-    // DELIVERABLE_FIELDS order), so it reaches the chat reply.
-    output: ungatedFooter
-      ? appendToDeliverable(structuredOutput, ungatedFooter)
-      : structuredOutput,
+    // The incomplete line follows the footer, on the same field.
+    output: incomplete
+      ? appendToDeliverable(footedOutput, incomplete.line)
+      : footedOutput,
     durationMs: Date.now() - start,
     goalGraph: graph.toJSON(),
     tokenUsage: parentUsage,
