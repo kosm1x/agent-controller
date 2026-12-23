@@ -361,6 +361,120 @@ DO NOT USE WHEN:
   });
 });
 
+describe("delete_schedule — a schedule with a declared check", () => {
+  /** A schedule whose one check passes the store's own validation. */
+  function seedWithCheck(): void {
+    createSchedule({
+      scheduleId: "s1",
+      name: "Reporte Pharma",
+      description: "Busca noticias de pharma.",
+      cronExpr: "0 8 * * *",
+      tools: ["web_search"],
+      delivery: "telegram",
+      gates: [{ criterion: "El reporte se guardó" }],
+    });
+  }
+
+  /** A schedule holding this raw `gates` value. */
+  function seedWithStored(gates: string | null): void {
+    seedSteps("s1");
+    getDatabase()
+      .prepare("UPDATE scheduled_tasks SET gates = ? WHERE schedule_id = 's1'")
+      .run(gates);
+  }
+
+  async function deleteInChat(scheduleId: string) {
+    const raw = await enterRunToolContext(
+      "chat-task",
+      () => deleteScheduleTool.execute({ schedule_id: scheduleId }),
+      CHAT_ORIGIN,
+    );
+    return JSON.parse(raw as string) as Record<string, unknown>;
+  }
+
+  it("a valid one-check list → {error} naming the schedule and update_schedule, row untouched", async () => {
+    seedWithCheck();
+    const before = row("s1");
+    expect(JSON.parse(before.gates as string)).toHaveLength(1);
+    const out = await deleteInChat("s1");
+    expect(out.error).toContain("«Reporte Pharma»");
+    expect(out.error).toContain("update_schedule");
+    expect(out.success).toBeUndefined();
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a background run is refused too, row untouched", async () => {
+    seedWithCheck();
+    const before = row("s1");
+    const raw = await enterRunToolContext(
+      "scheduled-task",
+      () => deleteScheduleTool.execute({ schedule_id: "s1" }),
+      BACKGROUND_ORIGIN,
+    );
+    expect(JSON.parse(raw as string).error).toMatch(/comprobación declarada/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a stored value that cannot be parsed → {error}, row untouched", async () => {
+    seedWithStored("not json");
+    const before = row("s1");
+    expect((await deleteInChat("s1")).error).toMatch(/comprobación declarada/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it.each([[null], ["[]"], ["  "]])(
+    "gates %j declares no check → deleted",
+    async (gates) => {
+      seedWithStored(gates);
+      expect(await deleteInChat("s1")).toEqual({
+        success: true,
+        message: "Schedule s1 deleted.",
+      });
+      expect(row("s1")).toBeUndefined();
+    },
+  );
+
+  it("unknown id → the not-found {error}", async () => {
+    expect(await deleteInChat("nope")).toEqual({
+      error: "Schedule nope not found.",
+    });
+  });
+
+  it("the refusal carries the schedule id in the operator's command line", async () => {
+    seedWithCheck();
+    expect((await deleteInChat("s1")).error).toContain(
+      "./mc-ctl schedule-delete s1",
+    );
+  });
+
+  it("called with no run context (the confirmed card) → {error}, row untouched", async () => {
+    seedWithCheck();
+    const before = row("s1");
+    const out = JSON.parse(
+      (await deleteScheduleTool.execute({ schedule_id: "s1" })) as string,
+    ) as Record<string, unknown>;
+    expect(out.error).toMatch(/comprobación declarada/);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a paused schedule with a check → {error}, row untouched", async () => {
+    seedWithCheck();
+    const { gates } = row("s1");
+    getDatabase()
+      .prepare("UPDATE scheduled_tasks SET active = 0 WHERE schedule_id = 's1'")
+      .run();
+    expect((await deleteInChat("s1")).error).toMatch(/comprobación declarada/);
+    expect(row("s1")).toMatchObject({ gates, active: 0 });
+  });
+
+  it("the refusal names the pause command with the schedule's name", async () => {
+    seedWithCheck();
+    expect((await deleteInChat("s1")).error).toContain(
+      "/rituales pausa Reporte Pharma",
+    );
+  });
+});
+
 // Description pins: each tool's whole description text as registered, and the exact text of the parameters pinned below.
 describe("tool description texts", () => {
   it("schedule_task: the whole description", () => {

@@ -713,7 +713,7 @@ interface PendingSchedule {
 const pendingScheduled = new Map<string, PendingSchedule>();
 
 /** A stored `gates` value that names at least one check; a value that cannot be parsed counts. */
-function declaresCheck(schedule: ScheduledTaskRow): boolean {
+export function declaresCheck(schedule: ScheduledTaskRow): boolean {
   const stored = schedule.gates?.trim();
   return Boolean(stored) && stored !== "[]";
 }

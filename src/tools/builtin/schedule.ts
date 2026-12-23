@@ -11,6 +11,7 @@ import {
   getSchedule,
   updateSchedule,
   deleteSchedule,
+  declaresCheck,
   executeScheduleNow,
   inFlightScheduleRun,
   type ScheduledTaskRow,
@@ -856,6 +857,12 @@ DO NOT USE WHEN:
 
   async execute(args: Record<string, unknown>): Promise<string> {
     const scheduleId = args.schedule_id as string;
+    const schedule = getSchedule(scheduleId);
+    if (schedule && declaresCheck(schedule)) {
+      return refuse(
+        `No borré «${schedule.name}»: tiene una comprobación declarada por el operador y borrarlo la perdería. Para cambiarlo usa update_schedule, que conserva la comprobación; no crees otro en su lugar. Para detenerlo, el operador usa /rituales pausa ${schedule.name}. Para borrarlo de verdad, el operador ejecuta en el servidor: ./mc-ctl schedule-delete ${scheduleId}`,
+      );
+    }
     const deleted = deleteSchedule(scheduleId);
 
     if (deleted) {
