@@ -949,8 +949,10 @@ export class TelegramAdapter implements ChannelAdapter {
         // sync-surfacing surfaced_at stamp). A partial delivery (earlier chunks
         // landed, this one didn't) also throws: the strategic line rides in the
         // final chunk, so a lost tail means the operator did not see it.
-        console.error("[telegram] Send failed:", err);
-        throw err instanceof Error ? err : new Error(String(err));
+        // The thrown error carries the cleaned message only.
+        const reason = redactBotToken(errMsg(err));
+        console.error(`[telegram] Send failed: ${reason}`);
+        throw new Error(reason);
       }
     }
 

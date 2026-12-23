@@ -141,6 +141,106 @@ describe("send() failure contract (2026-08-03 — the tally is a consent record)
       adapter.send({ channel: "telegram", to: "1", text: "hola" }),
     ).resolves.toBe("77");
   });
+
+  const MADE_UP = "made-up-value-zz";
+  const HOST = ["api", "telegram", "org"].join(".");
+
+  /** A failure whose message holds an address, with an inner error attached. */
+  function addressFailure() {
+    const address = `https://${HOST}/bot${MADE_UP}/sendMessage`;
+    return Object.assign(new Error(`request to ${address} failed`), {
+      error: new Error(`inner: ${address}`),
+    });
+  }
+
+  /** What a failing send() rejects with; fails the case if it resolves. */
+  async function rejectionOf(thrown: unknown): Promise<unknown> {
+    const adapter = adapterWithBot(vi.fn().mockRejectedValue(thrown));
+    return adapter.send({ channel: "telegram", to: "1", text: "hola" }).then(
+      () => {
+        throw new Error("send() resolved");
+      },
+      (err: unknown) => err,
+    );
+  }
+
+  it("rejects with a new plain error that carries the cleaned message only", async () => {
+    const thrown = addressFailure();
+    const err = await rejectionOf(thrown);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("[REDACTED]");
+    expect((err as Error).message).not.toContain(MADE_UP);
+    expect((err as Error).message).toBe(redactBotToken(thrown.message));
+    expect(err).not.toBe(thrown);
+    expect(Object.hasOwn(err as Error, "error")).toBe(false);
+    expect((err as Error).cause).toBeUndefined();
+    expect(Object.keys(err as Error)).toEqual([]);
+  });
+
+  it("logs a failed send as one string with the cleaned message", async () => {
+    const thrown = addressFailure();
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await rejectionOf(thrown);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0]).toHaveLength(1);
+      const line: unknown = spy.mock.calls[0][0];
+      expect(line).toBe(
+        `[telegram] Send failed: ${redactBotToken(thrown.message)}`,
+      );
+      expect(line).toContain("[REDACTED]");
+      expect(line).not.toContain(MADE_UP);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("rejects with an Error that holds the text of a thrown string", async () => {
+    const err = await rejectionOf("plain text failure");
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe("plain text failure");
+  });
+
+  it("rejects with the fixed sentence when the failure has no message", async () => {
+    const err = await rejectionOf(new Error(""));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe("unknown error (no message given)");
+  });
+
+  /** A text that the adapter's own formatter splits into several chunks. */
+  async function severalChunksText(): Promise<string> {
+    const { formatForTelegram } = await import("../formatter.js");
+    const text = "hola ".repeat(2000);
+    expect(formatForTelegram(text).length).toBeGreaterThan(1);
+    return text;
+  }
+
+  it("rejects when a later chunk fails after the first one was sent", async () => {
+    const text = await severalChunksText();
+    const sendMessage = vi
+      .fn()
+      .mockRejectedValue(new Error("429"))
+      .mockResolvedValueOnce({ message_id: 77 });
+    const adapter = adapterWithBot(sendMessage);
+    await expect(
+      adapter.send({ channel: "telegram", to: "1", text }),
+    ).rejects.toThrow("429");
+  });
+
+  it("sends no later chunk after a failed one", async () => {
+    const text = await severalChunksText();
+    const sendMessage = vi
+      .fn()
+      .mockResolvedValue({ message_id: 77 })
+      .mockRejectedValueOnce(new Error("429"))
+      .mockRejectedValueOnce(new Error("429"));
+    const adapter = adapterWithBot(sendMessage);
+    await expect(
+      adapter.send({ channel: "telegram", to: "1", text }),
+    ).rejects.toThrow("429");
+    // The formatted try and the plain-text retry of the first chunk only.
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("document handler writes EXTRACTED_FILE_MARKER before the file text (the DENUE guard cuts there)", () => {
