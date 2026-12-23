@@ -2085,3 +2085,215 @@ describe("executeGoal — the tool-loop legs pass the confirmation gate", () => 
     }
   });
 });
+
+describe.each(["openai", "claude-sdk"])("executeGoal — the goal's time limit ends its tool loop (%s)", (branch) => {
+  type Mock = ReturnType<typeof vi.fn>;
+  const loop = (branch === "openai" ? mockInferWithTools : sdk.asInferWithTools) as unknown as Mock;
+  const assess = (branch === "openai" ? mockInfer : sdk.asInfer) as unknown as Mock;
+  const NO_SPEND = { promptTokens: 0, completionTokens: 0 };
+
+  /** The signal the i-th started tool loop received. */
+  const signalOf = (i: number) => (loop.mock.calls[i][3] as { signal?: AbortSignal }).signal;
+  const reply = (prompt: number, completion: number) => ({
+    content: "Output zz",
+    messages: [{ role: "assistant", content: "Output zz" }],
+    toolRepairs: [],
+    exitReason: "natural",
+    roundsCompleted: 1,
+    contextPressure: 0,
+    totalUsage: { prompt_tokens: prompt, completion_tokens: completion },
+  });
+  const verdict = (met: boolean, prompt: number, completion: number) => ({
+    content: JSON.stringify({ met, unmetCriteria: met ? [] : ["criterion 1"], reasoning: "zz" }),
+    usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion },
+    provider: "mock",
+    latency_ms: 0,
+  });
+  const pendingForever = () => new Promise(() => {});
+  const timedOut = (id: string, limitMs: number, tokenUsage: object) => ({
+    goalId: id,
+    ok: false,
+    error: `Goal ${id} timed out after ${limitMs}ms`,
+    durationMs: expect.any(Number),
+    toolCalls: 0,
+    toolNames: [],
+    toolFailures: 1,
+    tokenUsage,
+  });
+  const run = (
+    limitMs: number | undefined,
+    { goal = makeGoal(), signal, meter }: { goal?: Goal; signal?: AbortSignal; meter?: SpendMeter } = {},
+  ) => executeGoal(goal, "", undefined, undefined, limitMs, signal, true, undefined, meter);
+
+  beforeEach(() => {
+    provider.value = branch;
+    loop.mockReset();
+    assess.mockReset();
+    assess.mockResolvedValue(verdict(true, 0, 0));
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    provider.value = "openai";
+  });
+
+  it.each([
+    ["without a run signal", undefined],
+    ["with a run signal", new AbortController().signal],
+  ])("the limit fires while the loop is pending: the timed-out failure, and the loop's signal is aborted (%s)", async (_name, signal) => {
+    loop.mockImplementation(pendingForever);
+    const pending = run(100, { signal });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await pending).toEqual(timedOut("g-1", 100, NO_SPEND));
+    expect(loop).toHaveBeenCalledTimes(1);
+    expect(signalOf(0)?.aborted).toBe(true);
+    expect(signal?.aborted ?? false).toBe(false);
+  });
+
+  it.each(["rejects", "replies"])("a loop that %s inside its abort listener does not change the timed-out failure", async (how) => {
+    loop.mockImplementation(
+      (_m: unknown, _d: unknown, _e: unknown, { signal }: { signal?: AbortSignal }) =>
+        new Promise((resolve, reject) => {
+          signal?.addEventListener("abort", () =>
+            how === "rejects" ? reject(new Error("zz cut")) : resolve(reply(10, 5)),
+          );
+        }),
+    );
+    const pending = run(100);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await pending).toEqual(timedOut("g-1", 100, NO_SPEND));
+  });
+
+  it("a goal that finishes in time: the loop's signal is not aborted, at return or after the limit has passed", async () => {
+    loop.mockImplementation(
+      () => new Promise((resolve) => setTimeout(() => resolve(reply(10, 5)), 40)),
+    );
+    const pending = run(100);
+    await vi.advanceTimersByTimeAsync(60);
+    expect((await pending).ok).toBe(true);
+    expect(signalOf(0)?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(signalOf(0)?.aborted).toBe(false);
+  });
+
+  it.each([undefined, 0])("no limit configured (%s): the loop still receives a signal, not aborted", async (limitMs) => {
+    loop.mockResolvedValue(reply(10, 5));
+    expect((await run(limitMs)).ok).toBe(true);
+    expect(signalOf(0)).toBeInstanceOf(AbortSignal);
+    expect(signalOf(0)?.aborted).toBe(false);
+  });
+
+  it("the run's signal fires while the loop is pending: the loop's signal follows it, and the goal ends as aborted", async () => {
+    const runAbort = new AbortController();
+    loop.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          runAbort.signal.addEventListener("abort", () => reject(new Error("Operation aborted")));
+        }),
+    );
+    const pending = run(1_000, { signal: runAbort.signal });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(signalOf(0)?.aborted).toBe(false);
+    runAbort.abort();
+    expect(signalOf(0)?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000); // the retry back-off
+    expect(await pending).toEqual({
+      goalId: "g-1",
+      ok: false,
+      error: "Aborted",
+      durationMs: expect.any(Number),
+      toolCalls: 0,
+      toolNames: [],
+      toolFailures: 0,
+      tokenUsage: NO_SPEND,
+    });
+    expect(loop).toHaveBeenCalledTimes(1);
+  });
+
+  it("two goals side by side, one hits its limit: the other's loop signal is not aborted", async () => {
+    loop
+      .mockImplementationOnce(pendingForever)
+      .mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve(reply(10, 5)), 300)),
+      );
+    const first = run(100, { goal: makeGoal({ id: "g-1" }) });
+    const second = run(1_000, { goal: makeGoal({ id: "g-2" }) });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await first).toEqual(timedOut("g-1", 100, NO_SPEND));
+    expect(signalOf(0)?.aborted).toBe(true);
+    expect(signalOf(1)?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await second).toMatchObject({ goalId: "g-2", ok: true });
+    expect(signalOf(1)?.aborted).toBe(false);
+  });
+
+  it("a retried attempt's loop receives its own signal, not aborted", async () => {
+    loop.mockRejectedValueOnce(new Error("zz transient")).mockResolvedValueOnce(reply(10, 5));
+    const pending = run(100);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await pending).ok).toBe(true);
+    expect(loop).toHaveBeenCalledTimes(2);
+    expect(signalOf(1)).not.toBe(signalOf(0));
+    expect(signalOf(1)?.aborted).toBe(false);
+  });
+
+  it.each([
+    ["the run's signal itself", new AbortController().signal],
+    ["no signal when the run has none", undefined],
+  ])("the reflection retry receives %s", async (_name, signal) => {
+    loop.mockResolvedValue(reply(10, 5));
+    assess.mockResolvedValueOnce(verdict(false, 3, 1));
+    expect((await run(100, { signal })).selfAssessRounds).toBe(1);
+    expect(loop).toHaveBeenCalledTimes(2);
+    expect(signalOf(1)).toBe(signal);
+  });
+
+  it.each(["rejection", "reply"])("a late %s of the cut loop changes neither the result nor the spend, and is not unhandled", async (kind) => {
+    let settle = () => {};
+    let calls = 0;
+    // A plain function, not a vi.fn: through a vi.fn this case cannot see a rejection left without a handler.
+    const plainLoop = () => {
+      calls++;
+      return new Promise((resolve, reject) => {
+        settle = () => (kind === "rejection" ? reject(new Error("zz late")) : resolve(reply(700, 70)));
+      });
+    };
+    const name = branch === "openai" ? "inferWithTools" : "queryClaudeSdkAsInferWithTools";
+    const exported = (branch === "openai"
+      ? await import("../inference/adapter.js")
+      : await import("../inference/claude-sdk.js")) as unknown as Record<string, unknown>;
+    const original = exported[name];
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      exported[name] = plainLoop;
+      const meter = new SpendMeter();
+      const pending = run(100, { meter });
+      await vi.advanceTimersByTimeAsync(200);
+      const result = await pending;
+      settle();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(result).toEqual(timedOut("g-1", 100, NO_SPEND));
+      expect(meter.read()).toEqual(NO_SPEND);
+      expect(calls).toBe(1);
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      exported[name] = original;
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it("a timed-out goal returns the spend of its earlier paid replies", async () => {
+    loop
+      .mockResolvedValueOnce(reply(4000, 400))
+      .mockRejectedValueOnce(new Error("zz transient"))
+      .mockImplementationOnce(pendingForever);
+    assess.mockResolvedValueOnce(verdict(false, 44, 4));
+    const meter = new SpendMeter();
+    const pending = run(100, { meter });
+    await vi.advanceTimersByTimeAsync(2_000 + 200);
+    const spend = { promptTokens: 4044, completionTokens: 404 };
+    expect(await pending).toEqual(timedOut("g-1", 100, spend));
+    expect(meter.read()).toEqual(spend);
+  });
+});

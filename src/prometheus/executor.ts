@@ -539,9 +539,12 @@ function startGoalInference(
   messages: ChatMessage[],
   definitions: ToolDefinition[],
   loopOptions: GoalLoopOptions,
+  limit: AbortSignal,
 ) {
   const { signal, TOKEN_BUDGET_HEAVY, compressionContext, useOpus, trace } =
     loopOptions;
+  // The loop ends when the run is aborted or the goal's time limit fires.
+  const loopSignal = signal ? AbortSignal.any([signal, limit]) : limit;
   const inferPromise = useSdkPath()
     ? queryClaudeSdkTiered(useOpus, (model) =>
         queryClaudeSdkAsInferWithTools(
@@ -550,7 +553,7 @@ function startGoalInference(
           (name, args) => toolRegistry.execute(name, args),
           {
             maxRounds: MAX_ROUNDS_PER_GOAL,
-            signal,
+            signal: loopSignal,
             tokenBudget: TOKEN_BUDGET_HEAVY,
             compressionContext,
             model,
@@ -567,7 +570,7 @@ function startGoalInference(
         gatedExecute,
         {
           maxRounds: MAX_ROUNDS_PER_GOAL,
-          signal,
+          signal: loopSignal,
           tokenBudget: TOKEN_BUDGET_HEAVY,
           compressionContext,
         },
@@ -580,6 +583,7 @@ async function awaitWithGoalTimeout<T>(
   goal: Goal,
   goalTimeoutMs: number | undefined,
   inferPromise: Promise<T>,
+  limit: AbortController,
 ): Promise<Awaited<T>> {
   // Apply per-goal timeout if configured
   // A reply still running when the timeout fires has reported no usage, so it is not counted.
@@ -588,10 +592,13 @@ async function awaitWithGoalTimeout<T>(
     let timer: ReturnType<typeof setTimeout>;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
-        () =>
+        () => {
+          // Reject first: the goal reports its timeout, not the cut loop's outcome.
           reject(
             new Error(`Goal ${goal.id} timed out after ${goalTimeoutMs}ms`),
-          ),
+          );
+          limit.abort();
+        },
         goalTimeoutMs,
       );
     });
@@ -890,15 +897,18 @@ export async function executeGoal(
         useOpus,
         trace,
       };
+      const limit = new AbortController();
       const inferPromise = startGoalInference(
         messages,
         definitions,
         loopOptions,
+        limit.signal,
       );
       const result = await awaitWithGoalTimeout(
         goal,
         goalTimeoutMs,
         inferPromise,
+        limit,
       );
       // Paid the moment it returns, before anything below can throw. The
       // model is the SDK-reported one (last reply wins, so a Sonnet fallback
