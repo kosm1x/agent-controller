@@ -41,6 +41,10 @@ npm run typecheck
 npx vitest run src/config.test.ts
 ```
 
+With npm 12 or newer, plain `npm ci` stops with `EALLOWGIT`: one dependency of a dependency is
+fetched from a code repository, and npm 12 refuses that unless told otherwise. Run
+`npm_config_allow_git=all npm ci` instead; the allowance holds for that one command only.
+
 `npm ci` prints `npm warn deprecated …` lines, an `npm audit` vulnerability summary and possibly
 an `npm notice New major version of npm available` block; none of them blocks the install (exit 0). `npm run typecheck` prints npm's script header (`> tsc --noEmit`),
 no errors, and exits 0. The test run ends with:
