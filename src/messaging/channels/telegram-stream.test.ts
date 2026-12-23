@@ -12,6 +12,21 @@ vi.mock("../../observability/outcome-counters.js", () => ({
   recordOutboundSend,
 }));
 
+// The real logger, with each warning of the stream controller noted. Assigned,
+// not spied on: vi.restoreAllMocks() below would take a spy off again.
+const logWarn = vi.hoisted(() => vi.fn());
+vi.mock("../../lib/logger.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/logger.js")>();
+  return {
+    ...actual,
+    createLogger: (...args: Parameters<typeof actual.createLogger>) => {
+      const logger = actual.createLogger(...args);
+      if (args[0] === "telegram-stream") logger.warn = logWarn;
+      return logger;
+    },
+  };
+});
+
 /** The one text finalize() rejects with when the reply was not delivered in full. */
 const NOT_DELIVERED = "streamed reply was not delivered";
 
@@ -271,6 +286,7 @@ describe("TelegramStreamController.finalize() last resort: the password-withheld
 describe("TelegramStreamController: one outbound send counted per finalized reply", () => {
   beforeEach(() => {
     recordOutboundSend.mockReset();
+    logWarn.mockReset();
   });
 
   const threeChunks = Array.from(
@@ -410,6 +426,65 @@ describe("TelegramStreamController: one outbound send counted per finalized repl
     const { error } = await undelivered(bot, "Publicado.");
     expect(String(error)).not.toContain("MARKER");
     expect((error as Error).cause).toBeUndefined();
+  });
+
+  it("a failed last-resort send is logged once with its reason", async () => {
+    const { bot } = fakeBot();
+    bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
+    bot.api.sendMessage
+      .mockResolvedValueOnce({ message_id: 777 })
+      .mockRejectedValue(new Error("network down"));
+    await undelivered(bot, "Publicado.");
+    expect(logWarn).toHaveBeenCalledTimes(1);
+    const args: unknown[] = logWarn.mock.calls[0];
+    expect(args).toHaveLength(1);
+    expect(args[0]).toBeTypeOf("string");
+    expect(args[0]).toContain("Last-resort send failed");
+    expect(args[0]).toContain("network down");
+  });
+
+  it("the logged reason is cleaned of a request address's credential", async () => {
+    const { bot } = fakeBot();
+    bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
+    bot.api.sendMessage
+      .mockResolvedValueOnce({ message_id: 777 })
+      .mockRejectedValue(
+        new Error(
+          "request to https://api.telegram.org/bot111:MADEUP/sendMessage failed",
+        ),
+      );
+    await undelivered(bot, "Publicado.");
+    expect(logWarn).toHaveBeenCalledTimes(1);
+    const line = String(logWarn.mock.calls[0][0]);
+    expect(line).toContain("bot[REDACTED]/sendMessage");
+    expect(line).not.toContain("111:MADEUP");
+  });
+
+  it("a last-resort send that rejects with no error object is logged and rejects the same way", async () => {
+    const { bot } = fakeBot();
+    bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
+    bot.api.sendMessage
+      .mockResolvedValueOnce({ message_id: 777 })
+      .mockRejectedValue(undefined);
+    await undelivered(bot, "Publicado.");
+    expect(logWarn).toHaveBeenCalledTimes(1);
+    expect(String(logWarn.mock.calls[0][0])).toContain(
+      "Last-resort send failed: undefined",
+    );
+  });
+
+  it("a last-resort send that works logs nothing", async () => {
+    const { bot } = fakeBot();
+    bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
+    await reply(bot, "Publicado.");
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2); // placeholder + last resort
+    expect(logWarn).not.toHaveBeenCalled();
+  });
+
+  it("a reply delivered by the edit logs nothing", async () => {
+    const { bot } = fakeBot();
+    await reply(bot, "Publicado.");
+    expect(logWarn).not.toHaveBeenCalled();
   });
 
   it("a caller's catch handler runs once when the reply was not delivered in full", async () => {

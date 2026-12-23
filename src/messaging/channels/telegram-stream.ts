@@ -7,9 +7,14 @@
  */
 
 import type { Bot } from "grammy";
+import { errMsg } from "../../lib/err-msg.js";
+import { createLogger } from "../../lib/logger.js";
 import { cutKeepingWithheldLine } from "../../lib/v8-4/password-gate.js";
 import { recordOutboundSend } from "../../observability/outcome-counters.js";
 import { formatForTelegram } from "../formatter.js";
+import { redactBotToken } from "./telegram.js";
+
+const log = createLogger("telegram-stream");
 
 const EDIT_THROTTLE_MS = 1_500;
 const MAX_MSG_LENGTH = 4_000; // leave margin below Telegram's 4096 limit
@@ -127,8 +132,11 @@ export class TelegramStreamController {
           ),
         );
         recordOutboundSend("telegram", "sent");
-      } catch {
+      } catch (lastErr) {
         recordOutboundSend("telegram", "failed");
+        log.warn(
+          `[telegram-stream] Last-resort send failed: ${redactBotToken(errMsg(lastErr))}`,
+        );
         throw new Error(NOT_DELIVERED);
       }
     }
