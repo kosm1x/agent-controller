@@ -12,7 +12,7 @@
 
 import { getDatabase } from "../db/index.js";
 import { submitTask } from "../dispatch/dispatcher.js";
-import { parseGateSpecs, type GateSpec } from "../lib/v8-4/gates.js";
+import { declareGates, listGates, parseGateSpecs, type GateRow, type GateSpec } from "../lib/v8-4/gates.js";
 import { getRouter } from "../messaging/index.js";
 import cron, { type ScheduledTask } from "node-cron";
 import { scheduleCron } from "../lib/cron.js";
@@ -695,6 +695,8 @@ interface PendingSchedule {
   delivery: string;
   emailTo: string | null;
   scheduleId: string;
+  /** The schedule carries declared checks: the run row waits for the harness's verdict. */
+  declaresCheck: boolean;
   /** How many times this execution has been retried after delivery miss. */
   retryCount: number;
   /** Set when this run carries the day's strategic reading (sync-surfacing):
@@ -709,6 +711,12 @@ interface PendingSchedule {
 }
 
 const pendingScheduled = new Map<string, PendingSchedule>();
+
+/** A stored `gates` value that names at least one check; a value that cannot be parsed counts. */
+function declaresCheck(schedule: ScheduledTaskRow): boolean {
+  const stored = schedule.gates?.trim();
+  return Boolean(stored) && stored !== "[]";
+}
 
 /** Exported for tests (the strategic-delivery seam is exercised through
  *  `handleScheduledTaskResult`, which reads this map). */
@@ -725,6 +733,7 @@ export function watchScheduledTask(
     delivery: schedule.delivery,
     emailTo: schedule.email_to,
     scheduleId: schedule.schedule_id,
+    declaresCheck: declaresCheck(schedule),
     retryCount,
     strategic,
     manual,
@@ -754,12 +763,51 @@ export function watchScheduleRetry(
     db.prepare(
       "INSERT INTO schedule_runs (schedule_id, task_id) VALUES (?, ?)",
     ).run(run.schedule_id, retryTaskId);
+    // A retry is a run of the same schedule: it carries the schedule's checks too.
+    try {
+      declareGates(retryTaskId, scheduleGates(schedule), "ritual");
+    } catch (err) {
+      log.warn(
+        `checks of schedule ${run.schedule_id} not declared for retry ${retryTaskId}: ${errMsg(err)}`,
+      );
+    }
     watchScheduledTask(retryTaskId, schedule, 1);
     return true;
   } catch (err) {
     log.warn(`[schedules] retry watch failed: ${errMsg(err)}`);
     return false;
   }
+}
+
+const CHECK_NOT_MET = "its declared check was not met";
+const CHECK_UNVERIFIED = "its declared check could not be verified";
+
+/** Why the harness did not confirm a run's declared checks, or null when it did. */
+function unconfirmedCheck(taskId: string): string | null {
+  let declared: GateRow[];
+  try {
+    declared = listGates(taskId).filter((g) => g.source === "ritual");
+  } catch (err) {
+    log.warn(`declared check of run ${taskId} could not be read: ${errMsg(err)}`);
+    return CHECK_UNVERIFIED;
+  }
+  const testable = declared.filter((g) => g.check_kind !== "manual");
+  // Checks only a person can settle are not the harness's to fail.
+  if (declared.length > 0 && testable.length === 0) return null;
+  if (testable.some((g) => g.state === "failed")) return CHECK_NOT_MET;
+  return testable.length > 0 && testable.every((g) => g.state === "met")
+    ? null
+    : CHECK_UNVERIFIED;
+}
+
+/** Settles a run whose declared check is unconfirmed; the notice goes out even when the row cannot be written. */
+function settleCheckUnconfirmed(taskId: string, name: string, why: string): void {
+  try {
+    updateScheduleRun(taskId, "failed", why);
+  } catch (err) {
+    log.warn(`run ${taskId} could not be marked failed: ${errMsg(err)}`);
+  }
+  alertScheduleFailed(name, why);
 }
 
 /**
@@ -813,6 +861,10 @@ export function handleScheduledTaskResult(
   pendingScheduled.delete(taskId);
 
   const router = getRouter();
+  // A declared check the harness did not confirm settles the row and tells the operator
+  // first; the run's own content still goes out below, under the usual rules.
+  const unconfirmed = meta.declaresCheck ? unconfirmedCheck(taskId) : null;
+  if (unconfirmed) settleCheckUnconfirmed(taskId, meta.name, unconfirmed);
 
   // Verify email delivery: if the schedule required email, check gmail_send was called
   const expectsEmail = meta.delivery === "email" || meta.delivery === "both";
@@ -824,7 +876,7 @@ export function handleScheduledTaskResult(
       console.warn(
         `[schedules] DELIVERY MISS — retrying "${meta.name}" (attempt ${meta.retryCount + 1})`,
       );
-      updateScheduleRun(taskId, "delivery_miss", result);
+      if (!unconfirmed) updateScheduleRun(taskId, "delivery_miss", result);
       const schedule = getSchedule(meta.scheduleId);
       if (schedule) {
         retryScheduledTask(schedule, meta.retryCount + 1).catch((err) => {
@@ -838,7 +890,7 @@ export function handleScheduledTaskResult(
 
     // Retry exhausted or schedule not found — alert user
     // A retry's own row is settled here; the first miss settles its row above.
-    if (meta.retryCount > 0) updateScheduleRun(taskId, "delivery_miss", result);
+    if (meta.retryCount > 0 && !unconfirmed) updateScheduleRun(taskId, "delivery_miss", result);
     const alert =
       `⚠️ Scheduled task "${meta.name}" completed but email was NOT sent` +
       (meta.emailTo ? ` (to: ${meta.emailTo})` : "") +
@@ -848,7 +900,7 @@ export function handleScheduledTaskResult(
           ? ". Task had inference issues (wrap-up recovery)."
           : ". gmail_send was never called.");
     console.warn(`[schedules] DELIVERY MISS: ${alert}`);
-    if (router) {
+    if (router && !unconfirmed) {
       router.broadcastToAll(alert, undefined, { raw: true }).catch((err) => {
         console.error(`[schedules] Delivery alert broadcast failed: ${err}`);
       });
@@ -862,8 +914,8 @@ export function handleScheduledTaskResult(
   const outcome =
     status === "completed_with_concerns" ? status : "completed";
   const unreachable = chatDue && !empty && !router;
-  updateScheduleRun(taskId, empty ? "empty" : unreachable ? "not_delivered" : outcome, result);
-  if (empty) alertNothingDelivered(meta.name, "empty");
+  if (!unconfirmed) updateScheduleRun(taskId, empty ? "empty" : unreachable ? "not_delivered" : outcome, result);
+  if (empty && !unconfirmed) alertNothingDelivered(meta.name, "empty");
   if (unreachable) {
     log.warn(`[schedules] "${meta.name}" not delivered: no router`);
   }
@@ -922,7 +974,10 @@ export function handleScheduledTaskResult(
     router
       .broadcastToAll(outbound)
       .then((tally) => {
-        if (tally.sent === 0) settleNotDelivered(taskId, meta.name, result);
+        if (tally.sent === 0 && !unconfirmed) settleNotDelivered(taskId, meta.name, result);
+        if (tally.sent === 0 && unconfirmed) {
+          log.warn(`run ${taskId} of "${meta.name}": content reached no channel; the row stays failed`);
+        }
         // Phase 5.6 (R2 W5 / R3 W2): the deferrals folded into this Morning
         // Sync are consumed only once it was delivered AND only those whose
         // handle the delivered text actually carries — a dropped fold stays
@@ -961,7 +1016,7 @@ export function handleScheduledTaskResult(
       })
       .catch((err) => {
         console.error(`[schedules] Broadcast failed: ${err}`);
-        settleNotDelivered(taskId, meta.name, result);
+        if (!unconfirmed) settleNotDelivered(taskId, meta.name, result);
       });
     console.log(`[schedules] Broadcast scheduled task result: ${taskId}`);
   }

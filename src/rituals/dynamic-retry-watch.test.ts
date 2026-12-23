@@ -20,6 +20,7 @@ vi.mock("./ritual-failure.js", () => ({
 }));
 
 import { closeDatabase, getDatabase, initDatabase } from "../db/index.js";
+import { listGates } from "../lib/v8-4/gates.js";
 import {
   createSchedule,
   deleteSchedule,
@@ -33,6 +34,18 @@ import {
 
 const SOURCE = "t-source";
 const RETRY = "t-retry";
+const CHECK = {
+  id: "C1",
+  criterion: "El marcador del faro existe",
+  check: "test -f /nonexistent/marker",
+};
+/** The gate row of CHECK. */
+const DECLARED = {
+  gate_id: CHECK.id,
+  criterion: CHECK.criterion,
+  check_kind: "shell",
+  check_cmd: CHECK.check,
+};
 
 function schedule(
   scheduleId: string,
@@ -165,6 +178,30 @@ describe("watchScheduleRetry", () => {
     expect(watchScheduleRetry(SOURCE, RETRY)).toBe(false);
     expect(runs()).toEqual([sourceRun("s1")]);
     expect(isScheduledTask(RETRY)).toBe(false);
+  });
+
+  it("19. a retry of a schedule with checks carries them", () => {
+    schedule("s1", "Reporte", { gates: [CHECK] });
+    seedRun("s1", SOURCE, 600);
+    expect(watchScheduleRetry(SOURCE, RETRY)).toBe(true);
+    expect(listGates(RETRY)).toEqual([
+      expect.objectContaining({ ...DECLARED, source: "ritual", state: "pending" }),
+    ]);
+  });
+
+  it("20. a declaration that throws still watches the retry", () => {
+    schedule("s1", "Reporte", { gates: [CHECK] });
+    seedRun("s1", SOURCE, 600);
+    const db = getDatabase();
+    const prepare = db.prepare.bind(db);
+    vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.includes("INTO task_gates")) throw new Error("database is locked");
+      return prepare(sql);
+    }) as never);
+    expect(watchScheduleRetry(SOURCE, RETRY)).toBe(true);
+    expect(runs()).toEqual([sourceRun("s1"), retryRun("s1", "running")]);
+    expect(isScheduledTask(RETRY)).toBe(true);
+    expect(listGates(RETRY)).toEqual([]);
   });
 });
 
