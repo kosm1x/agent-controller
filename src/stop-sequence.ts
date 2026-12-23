@@ -16,6 +16,7 @@ import { stopRitualScheduler } from "./rituals/scheduler.js";
 import { stopIntelCollectors } from "./intel/scheduler.js";
 import { stopDynamicScheduler } from "./rituals/dynamic.js";
 import { shutdownMessaging } from "./messaging/index.js";
+import { confirmedActionsRunning } from "./messaging/confirmations.js";
 import { stopProactiveScheduler } from "./intelligence/proactive.js";
 import type { ReactionManager } from "./reactions/manager.js";
 import type { ToolSourceManager } from "./tools/source.js";
@@ -92,16 +93,18 @@ export function buildStopSequence({
     // signal together with this process, see the tool-sources step above),
     // so the window helps a task that is composing its answer, not one
     // that still needs those servers.
+    // A confirmed action that is running counts as in flight too.
     try {
       const db = getDatabase();
       const running = db
         .prepare(`SELECT COUNT(*) as cnt FROM tasks WHERE status = 'running'`)
         .get() as { cnt: number } | undefined;
       const inFlight = running?.cnt ?? 0;
-      if (inFlight > 0) {
+      const confirmedActions = confirmedActionsRunning();
+      if (inFlight > 0 || confirmedActions > 0) {
         const graceMs = readShutdownGraceMs();
         log.info(
-          { inFlight, graceMs },
+          { inFlight, confirmedActions, graceMs },
           "waiting for in-flight task(s) to complete before shutdown",
         );
         const deadline = Date.now() + graceMs;
@@ -111,7 +114,7 @@ export function buildStopSequence({
               `SELECT COUNT(*) as cnt FROM tasks WHERE status = 'running'`,
             )
             .get() as { cnt: number } | undefined;
-          if ((still?.cnt ?? 0) === 0) break;
+          if ((still?.cnt ?? 0) === 0 && confirmedActionsRunning() === 0) break;
           // W3 audit fold: shutdown handler is already async, use a proper
           // promise sleep instead of the Atomics.wait+SharedArrayBuffer idiom.
           await new Promise((resolve) => setTimeout(resolve, 500));
@@ -121,7 +124,12 @@ export function buildStopSequence({
           .get() as { cnt: number } | undefined;
         const completed = inFlight - (final?.cnt ?? 0);
         log.info(
-          { drained: completed, stillRunning: final?.cnt ?? 0, graceMs },
+          {
+            drained: completed,
+            stillRunning: final?.cnt ?? 0,
+            confirmedActionsStillRunning: confirmedActionsRunning(),
+            graceMs,
+          },
           "shutdown grace period elapsed",
         );
       }

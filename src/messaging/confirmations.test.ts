@@ -2343,4 +2343,51 @@ describe("a decided card never comes back", () => {
     ]);
     expect(getPendingConfirmation(tk)).toBeNull();
   });
+
+  it("the boot sweep leaves a card whose rows cannot be read and goes on to the next chat", () => {
+    quiet();
+    storePendingConfirmation(otherThread, "gmail_send", args, "o");
+    storeOne(); // the newest row: the sweep reads this thread's card first
+    restart();
+    failOnce("AND requested_at = (");
+    const resolver = vi.fn((_threadKey: string) => vi.fn());
+    expect(rearmPendingConfirmationsAtBoot(resolver)).toEqual({ armed: 1, lapsed: 0 });
+    expect(resolver).toHaveBeenCalledWith(otherThread);
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+  });
+});
+
+import {
+  confirmedActionEnded,
+  confirmedActionsRunning,
+  confirmedActionStarted,
+} from "./confirmations.js";
+
+describe("confirmed actions in flight are counted", () => {
+  beforeEach(() => _resetPendingConfirmationsForTests());
+  afterEach(() => _resetPendingConfirmationsForTests());
+
+  it("the count rises with each start and falls with each end", () => {
+    expect(confirmedActionsRunning()).toBe(0);
+    confirmedActionStarted();
+    expect(confirmedActionsRunning()).toBe(1);
+    confirmedActionStarted();
+    expect(confirmedActionsRunning()).toBe(2);
+    confirmedActionEnded();
+    expect(confirmedActionsRunning()).toBe(1);
+    confirmedActionEnded();
+    expect(confirmedActionsRunning()).toBe(0);
+  });
+
+  it("an end without a start leaves the count at zero", () => {
+    confirmedActionEnded();
+    expect(confirmedActionsRunning()).toBe(0);
+  });
+
+  it("the test reset sets the count to zero", () => {
+    confirmedActionStarted();
+    confirmedActionStarted();
+    _resetPendingConfirmationsForTests();
+    expect(confirmedActionsRunning()).toBe(0);
+  });
 });

@@ -488,6 +488,7 @@ import {
   storePendingConfirmation,
   storePendingConfirmationList,
   argsSha256,
+  confirmedActionsRunning,
   renderConfirmationSummary,
 } from "./confirmations.js";
 import { toolRegistry } from "../tools/registry.js";
@@ -11233,6 +11234,46 @@ describe("confirmation gate → router: store, confirm, continue (2026-09-29)", 
         ["confirmation.action_started", "approval:whatsapp"],
         ["confirmation.action_ended", "approval:whatsapp"],
       ]);
+    });
+
+    it("a confirmed action is counted as running while it runs and not after", async () => {
+      await showCard([item(1)]);
+      expect(confirmedActionsRunning()).toBe(0);
+      let during = -1;
+      gatedExec.executeGatedCapability.mockImplementation(async () => {
+        during = confirmedActionsRunning();
+        return JSON.stringify({ ok: true });
+      });
+      await answer("sí");
+      expect(during).toBe(1);
+      expect(confirmedActionsRunning()).toBe(0);
+    });
+
+    it("an action that throws is no longer counted", async () => {
+      await showCard([item(1)]);
+      gatedExec.executeGatedCapability.mockRejectedValue(new Error("zz broke"));
+      await answer("sí");
+      expect(gatedExec.executeGatedCapability).toHaveBeenCalledTimes(1);
+      expect(confirmedActionsRunning()).toBe(0);
+    });
+
+    it("a card of two actions: one is counted at a time and none after", async () => {
+      await showCard([item(1), item(2)]);
+      const during: number[] = [];
+      gatedExec.executeGatedCapability.mockImplementation(async () => {
+        during.push(confirmedActionsRunning());
+        return JSON.stringify({ ok: true });
+      });
+      await answer("sí");
+      expect(during).toEqual([1, 1]);
+      expect(confirmedActionsRunning()).toBe(0);
+    });
+
+    it("a declined card counts nothing", async () => {
+      await showCard([item(1)]);
+      await answer("no");
+      expect(gatedExec.executeGatedCapability).not.toHaveBeenCalled();
+      expect(confirmedActionsRunning()).toBe(0);
     });
   });
 });

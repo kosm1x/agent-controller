@@ -105,6 +105,24 @@ const unwrittenDecisions = new Map<
   { decision: ApprovalDecision; approver: string }
 >();
 
+/** Confirmed actions that are running now, counted in this process only. */
+let confirmedActionsInFlight = 0;
+
+/** Called as a confirmed action starts. */
+export function confirmedActionStarted(): void {
+  confirmedActionsInFlight += 1;
+}
+
+/** Called as a confirmed action ends, however it ends. */
+export function confirmedActionEnded(): void {
+  confirmedActionsInFlight = Math.max(0, confirmedActionsInFlight - 1);
+}
+
+/** How many confirmed actions are running now; the stop sequence waits for zero. */
+export function confirmedActionsRunning(): number {
+  return confirmedActionsInFlight;
+}
+
 /** Timers for auto-expiry. */
 const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -907,7 +925,8 @@ export function rearmPendingConfirmationsAtBoot(
       seen.add(row.thread_key);
       if (pendingConfirmations.has(row.thread_key)) continue;
       // Queue 4l: the whole card this newest row belongs to.
-      const cardRows = loadCardRows(row.thread_key);
+      const cardRows = dbWrite(() => loadCardRows(row.thread_key));
+      if (cardRows === undefined) continue;
       const items = cardRows.length > 0 ? itemsFromRows(cardRows) : null;
       if (!items) {
         markThreadRows(row.thread_key, "superseded");
@@ -1079,6 +1098,7 @@ export function _resetPendingConfirmationsForTests(): void {
   expiryNotifiers.clear();
   pendingConfirmations.clear();
   unwrittenDecisions.clear();
+  confirmedActionsInFlight = 0;
   bootNotifierResolver = null;
 }
 

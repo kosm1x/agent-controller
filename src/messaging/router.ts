@@ -78,6 +78,8 @@ import {
   rearmPendingConfirmationsAtBoot,
   detectConfirmationResponse,
   argsSha256,
+  confirmedActionStarted,
+  confirmedActionEnded,
   confirmationSummaryParts,
   type PendingConfirmation,
   type PendingConfirmationItem,
@@ -2038,6 +2040,7 @@ export class MessageRouter {
           const index = lines.length;
           let outcome: "ok" | "error" | "thrown" = "thrown";
           traceConfirmedAction(approved, tk, index);
+          confirmedActionStarted();
           try {
             // Tools with handler-level precious-path / precious-target re-checks
             // (jarvis_file_delete, jarvis_files_batch_delete, etc.) ALSO read a
@@ -2079,6 +2082,7 @@ export class MessageRouter {
           } catch (err) {
             line = `Error ejecutando ${item.toolName}: ${errMsg(err)}`;
           }
+          confirmedActionEnded();
           traceConfirmedAction(approved, tk, index, outcome);
           lines.push(line);
           if (raw === null) {
