@@ -465,7 +465,7 @@ export class TelegramAdapter implements ChannelAdapter {
   // Audit W1 round 1: guards against a single failure incrementing the
   // restart counter twice (e.g. synchronous throw + async .catch both firing).
   private restartScheduled = false;
-  // Audit W2 round 1: suppresses the "giving up" log when stop() closed the
+  // Audit W2 round 1: suppresses the restart when stop() closed the
   // bot on purpose. Set in stop(), checked at restartPolling() entry.
   private shuttingDown = false;
   // When true, the most recent polling failure was a 409 Conflict (external
@@ -474,6 +474,7 @@ export class TelegramAdapter implements ChannelAdapter {
   // failure site instead. Cleared on any non-409 outcome.
   private lastFailureWas409 = false;
   private static readonly MAX_RESTART_ATTEMPTS = 5;
+  private static readonly SLOW_RESTART_MS = 300_000;
 
   /** True iff the error is a Telegram 409 Conflict from a competing getUpdates. */
   private static is409Conflict(err: unknown): boolean {
@@ -494,7 +495,7 @@ export class TelegramAdapter implements ChannelAdapter {
     return this.pollingActive && this.bot !== null;
   }
 
-  /** Restart polling after a fatal error. Caps at 5 attempts, then gives up. */
+  /** Restart polling after a fatal error: 5 quick attempts, then one every five minutes. */
   private restartPolling(): void {
     // Shutdown: silently exit. stop() already set shuttingDown + nulled bot.
     if (this.shuttingDown) {
@@ -506,12 +507,9 @@ export class TelegramAdapter implements ChannelAdapter {
     // failure that fires both `bot.start().catch` and the outer `try/catch`
     // would otherwise burn through two attempt slots per real failure.
     if (this.restartScheduled) return;
-    if (
-      this.restartAttempts >= TelegramAdapter.MAX_RESTART_ATTEMPTS ||
-      !this.bot
-    ) {
+    if (!this.bot) {
       console.error(
-        `[telegram] Polling restart failed after ${this.restartAttempts} attempts — giving up`,
+        "[telegram] Polling is not restarted: the bot object is gone",
       );
       this.pollingActive = false;
       return;
@@ -519,13 +517,22 @@ export class TelegramAdapter implements ChannelAdapter {
     this.restartAttempts++;
     this.pollingActive = false;
     this.restartScheduled = true;
-    const delay = Math.min(5000 * this.restartAttempts, 30_000);
+    const slow = this.restartAttempts > TelegramAdapter.MAX_RESTART_ATTEMPTS;
+    const delay = slow
+      ? TelegramAdapter.SLOW_RESTART_MS
+      : Math.min(5000 * this.restartAttempts, 30_000);
+    if (this.restartAttempts === TelegramAdapter.MAX_RESTART_ATTEMPTS + 1) {
+      log.warn(
+        "[telegram] Quick restart attempts used up: polling is retried every five minutes",
+      );
+    }
     // 409 path: terse single-line notice was already logged at the failure
     // site. Skip the "Restarting… / Restarted successfully" pair to avoid
     // 3× log noise per cycle for this known class.
     if (!this.lastFailureWas409) {
+      const limit = slow ? ", slow" : `/${TelegramAdapter.MAX_RESTART_ATTEMPTS}`;
       console.warn(
-        `[telegram] Restarting polling in ${delay}ms (attempt ${this.restartAttempts}/${TelegramAdapter.MAX_RESTART_ATTEMPTS})`,
+        `[telegram] Restarting polling in ${delay}ms (attempt ${this.restartAttempts}${limit})`,
       );
     }
     // eslint-disable-next-line @typescript-eslint/no-misused-promises -- the callback catches its own errors
@@ -569,7 +576,7 @@ export class TelegramAdapter implements ChannelAdapter {
         console.error("[telegram] Polling restart failed:", errMsg(err));
         this.restartPolling(); // Retry with backoff
       }
-    }, delay);
+    }, delay).unref();
   }
 
   async start(): Promise<void> {
@@ -606,7 +613,7 @@ export class TelegramAdapter implements ChannelAdapter {
     // start() promise, and without this .catch the rejection becomes an
     // `unhandled rejection` — the polling loop dies silently and Telegram
     // stays dead until a manual systemd restart. Route the rejection into
-    // the same restartPolling() path middleware errors already use.
+    // restartPolling().
     this.bot
       .start({
         drop_pending_updates: true,
@@ -874,8 +881,7 @@ export class TelegramAdapter implements ChannelAdapter {
 
     this.bot.catch((err) => {
       console.error("[telegram] Bot error:", err.message);
-      // Reconnect on fatal polling errors — without this, Telegram dies silently
-      this.restartPolling();
+      // A handler error leaves polling running: there is nothing to restart.
     });
   }
 
@@ -936,7 +942,7 @@ export class TelegramAdapter implements ChannelAdapter {
   async stop(): Promise<void> {
     // Audit W2 round 1: signal shutdown BEFORE bot.stop() so any late
     // start() rejection that fires during teardown is silently absorbed
-    // by restartPolling() instead of logging "giving up".
+    // by restartPolling() instead of scheduling a restart.
     this.shuttingDown = true;
     this.pollingActive = false;
     if (this.bot) {
