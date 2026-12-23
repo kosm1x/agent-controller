@@ -108,6 +108,8 @@ export async function initMessaging(
 ): Promise<MessageRouter | null> {
   clearChatRetry();
   router = instance;
+  // Subscribed before any channel starts: a task can end while others still start.
+  router.subscribeTaskEvents();
 
   // Channel init is ISOLATED: a channel whose start() throws — or HANGS — must
   // not take down the others. WhatsApp's start() resolves only on a successful
@@ -194,6 +196,7 @@ export async function initMessaging(
   // A pending chat retry needs the router wired, even with no channel up yet.
   if (router.channelCount === 0 && !chatRetryTimer) {
     console.log("[messaging] No channels enabled");
+    router.unsubscribeTaskEvents();
     router = null;
     return null;
   }

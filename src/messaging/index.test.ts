@@ -32,6 +32,8 @@ const FLAGS = ["WHATSAPP_ENABLED", "TELEGRAM_ENABLED", "EMAIL_ENABLED"];
 function standIn(channelCount: number) {
   return {
     channelCount,
+    subscribeTaskEvents: vi.fn(),
+    unsubscribeTaskEvents: vi.fn(),
     startEventListeners: vi.fn(),
     rearmPendingApprovals: vi.fn(),
     stopAll: vi.fn(async () => {}),
@@ -88,6 +90,26 @@ describe("initMessaging", () => {
     expect(r.startEventListeners).not.toHaveBeenCalled();
     expect(r.rearmPendingApprovals).not.toHaveBeenCalled();
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("with no channel enabled the task events are subscribed, then unsubscribed once", async () => {
+    const r = standIn(0);
+    expect(await initMessaging(r as unknown as MessageRouter)).toBeNull();
+    expect(r.subscribeTaskEvents).toHaveBeenCalledTimes(1);
+    expect(r.unsubscribeTaskEvents).toHaveBeenCalledTimes(1);
+    expect(r.unsubscribeTaskEvents.mock.invocationCallOrder[0]).toBeGreaterThan(
+      r.subscribeTaskEvents.mock.invocationCallOrder[0],
+    );
+    expect(r.startEventListeners).not.toHaveBeenCalled();
+    expect(getRouter()).toBeNull();
+  });
+
+  it("with a channel up the task events are subscribed once and stay subscribed", async () => {
+    const r = standIn(1);
+    await initMessaging(r as unknown as MessageRouter);
+    expect(r.subscribeTaskEvents).toHaveBeenCalledTimes(1);
+    expect(r.startEventListeners).toHaveBeenCalledTimes(1);
+    expect(r.unsubscribeTaskEvents).not.toHaveBeenCalled();
   });
 });
 

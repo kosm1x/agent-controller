@@ -1208,8 +1208,9 @@ export class MessageRouter {
     this.channels.delete(name);
   }
 
-  /** Start listening for task completion/failure events. */
-  startEventListeners(): void {
+  /** Subscribe to the task events; does nothing while already subscribed. */
+  subscribeTaskEvents(): void {
+    if (this.subscriptions.length > 0) return;
     const bus = getEventBus();
 
     const completedSub = bus.subscribe(
@@ -1246,6 +1247,19 @@ export class MessageRouter {
     );
 
     this.subscriptions.push(completedSub, failedSub, cancelledSub, warningSub);
+  }
+
+  /** Drop every task event subscription; a later subscribe starts afresh. */
+  unsubscribeTaskEvents(): void {
+    for (const sub of this.subscriptions) {
+      sub.unsubscribe();
+    }
+    this.subscriptions = [];
+  }
+
+  /** Start listening for task completion/failure events. */
+  startEventListeners(): void {
+    this.subscribeTaskEvents();
 
     // Notify user about tasks killed by service restart.
     // On shutdown, orphaned tasks get status='failed', error='Service shutdown'
@@ -3185,10 +3199,7 @@ export class MessageRouter {
     clearAllFeedbackWindows();
 
     // Clear event subscriptions
-    for (const sub of this.subscriptions) {
-      sub.unsubscribe();
-    }
-    this.subscriptions = [];
+    this.unsubscribeTaskEvents();
 
     // Clear pending timers
     for (const pending of this.pendingReplies.values()) {

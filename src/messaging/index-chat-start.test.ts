@@ -25,9 +25,28 @@ const h = vi.hoisted(() => ({
   /** Every adapter and router call in order, as "<call> <instance or router>". */
   calls: [] as string[],
   warn: [] as unknown[][],
+  /** Set by the one case that starts the phone channel; its adapter must not load otherwise. */
+  phoneChannel: false,
 }));
 
 vi.mock("./channels/whatsapp.js", () => {
+  if (h.phoneChannel)
+    return {
+      WhatsAppAdapter: class {
+        readonly name = "whatsapp";
+        readonly id = "phone";
+        constructor() {
+          h.calls.push("new #phone");
+        }
+        async start(): Promise<void> {
+          h.calls.push("start #phone");
+        }
+        async stop(): Promise<void> {}
+        async send(): Promise<string> {
+          return "msg-zz-2";
+        }
+      },
+    };
   throw new Error("channel adapter must not load in this test");
 });
 vi.mock("./channels/email.js", () => {
@@ -113,6 +132,8 @@ function standIn(label: string) {
       h.calls.push(`unregister ${name} ${label}`);
       store.delete(name);
     }),
+    subscribeTaskEvents: vi.fn(),
+    unsubscribeTaskEvents: vi.fn(),
     startEventListeners: vi.fn(),
     rearmPendingApprovals: vi.fn(),
     stopAll: vi.fn(async () => {
@@ -255,6 +276,23 @@ describe("chat channel start", () => {
     expect(getRouter()).toBe(r);
     expect(r.startEventListeners).toHaveBeenCalledTimes(1);
     expect(r.rearmPendingApprovals).toHaveBeenCalledTimes(1);
+  });
+
+  it("the task events are subscribed once, before the first adapter is made; the listeners step follows the start", async () => {
+    const r = standIn("A");
+    r.subscribeTaskEvents.mockImplementation(() => void h.calls.push("subscribe A"));
+    r.startEventListeners.mockImplementation(() => void h.calls.push("listeners A"));
+    await init(r);
+    expect(h.calls).toEqual(["subscribe A", "new #1", "register #1 A", "start #1", "listeners A"]);
+  });
+
+  it("the only channel fails and a retry is pending: the task events stay subscribed", async () => {
+    startsAre(["reject"], "resolve");
+    const r = standIn("A");
+    await init(r);
+    expect(r.subscribeTaskEvents).toHaveBeenCalledTimes(1);
+    expect(r.unsubscribeTaskEvents).not.toHaveBeenCalled();
+    expect(r.startEventListeners).toHaveBeenCalledTimes(1);
   });
 
   it("with the flag off and no channel: null, no adapter, no timer", async () => {
@@ -476,6 +514,21 @@ describe("chat channel start", () => {
       expect(timeouts.mock.results[retry].value.hasRef()).toBe(false);
     } finally {
       timeouts.mockRestore();
+    }
+  });
+
+  it("the task events are subscribed before the phone channel, the first one handled, is made", async () => {
+    delete process.env.TELEGRAM_ENABLED;
+    process.env.WHATSAPP_ENABLED = "true";
+    h.phoneChannel = true;
+    try {
+      const r = standIn("A");
+      r.subscribeTaskEvents.mockImplementation(() => void h.calls.push("subscribe A"));
+      expect(await init(r)).toBe(r);
+      expect(h.calls).toEqual(["subscribe A", "new #phone", "start #phone", "register #phone A"]);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      h.phoneChannel = false;
     }
   });
 });
