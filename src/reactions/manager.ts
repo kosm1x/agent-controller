@@ -80,6 +80,48 @@ function isNonInteractiveMeta(meta: {
   return !!meta.ritualId || !!meta.tags?.includes("scheduled");
 }
 
+/** The tool names a task's records show, and whether a record could not be read. */
+function recordedCalls(
+  db: Database.Database,
+  taskId: string,
+): { names: Set<string>; unreadable: boolean } {
+  const names = new Set<string>();
+  let unreadable = false;
+  try {
+    const row = db
+      .prepare(
+        "SELECT tool_calls FROM runs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(taskId) as { tool_calls: string | null } | undefined;
+    const parsed: unknown = row?.tool_calls ? JSON.parse(row.tool_calls) : [];
+    if (Array.isArray(parsed)) {
+      for (const n of parsed) if (typeof n === "string") names.add(n);
+    } else unreadable = true;
+  } catch {
+    unreadable = true; // the trace rows are still read
+  }
+  try {
+    const rows = db
+      .prepare(
+        "SELECT DISTINCT tool FROM task_trace_events WHERE task_id = ? AND name = 'tool.called' AND tool IS NOT NULL",
+      )
+      .all(taskId) as { tool: string }[];
+    for (const r of rows) names.add(r.tool);
+  } catch {
+    unreadable = true; // the run record alone gives the names
+  }
+  return { names, unreadable };
+}
+
+/** The first high-risk tool among the names, or null. */
+function firstHighRisk(names: Set<string>): string | null {
+  for (const n of names) {
+    const bare = n.replace(/^mcp__jarvis__/, ""); // same as claude-sdk.ts
+    if (toolRegistry.getEffectiveRiskTier(bare) === "high") return bare;
+  }
+  return null;
+}
+
 /**
  * First high-risk tool (gmail_send, tweet_post, …) the failed attempt already
  * called, or null. Reads the latest run's `tool_calls` (written on the
@@ -98,34 +140,7 @@ function isNonInteractiveMeta(meta: {
  * (retry as before).
  */
 function highRiskCallOf(db: Database.Database, taskId: string): string | null {
-  const names = new Set<string>();
-  try {
-    const row = db
-      .prepare(
-        "SELECT tool_calls FROM runs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
-      )
-      .get(taskId) as { tool_calls: string | null } | undefined;
-    const parsed: unknown = row?.tool_calls ? JSON.parse(row.tool_calls) : [];
-    if (Array.isArray(parsed))
-      for (const n of parsed) if (typeof n === "string") names.add(n);
-  } catch {
-    /* unreadable run record — fall through to the trace rows */
-  }
-  try {
-    const rows = db
-      .prepare(
-        "SELECT DISTINCT tool FROM task_trace_events WHERE task_id = ? AND name = 'tool.called' AND tool IS NOT NULL",
-      )
-      .all(taskId) as { tool: string }[];
-    for (const r of rows) names.add(r.tool);
-  } catch {
-    /* no trace table — the run record alone decides */
-  }
-  for (const n of names) {
-    const bare = n.replace(/^mcp__jarvis__/, ""); // same as claude-sdk.ts
-    if (toolRegistry.getEffectiveRiskTier(bare) === "high") return bare;
-  }
-  return null;
+  return firstHighRisk(recordedCalls(db, taskId).names);
 }
 
 /** Every task at or below a task: the task itself and all tasks spawned under it. */
@@ -139,9 +154,9 @@ const TASK_FAMILY = `WITH RECURSIVE family(task_id) AS (
  * What the run of a hung task, or of any task below it, may already have done: a short
  * description, or null when no high-risk call was found. A runner whose calls this process
  * cannot read counts as "may have acted", and so does a failed read of the family itself:
- * fail toward not repeating. Each task is read through highRiskCallOf, with its limits: it
- * looks at the latest run of a task and at the task's trace rows, and a record it cannot
- * parse counts as no call.
+ * fail toward not repeating. Each task is read through recordedCalls: the latest run of the
+ * task and the task's trace rows; a record that cannot be read or parsed counts as "may have
+ * acted" too.
  */
 function hungRunMayHaveActed(
   db: Database.Database,
@@ -172,11 +187,14 @@ function hungRunMayHaveActed(
     (type) => type === "a2a" || ranInContainer(type),
   );
   if (unreadable) return `a ${unreadable} run whose calls cannot be read`;
+  let unreadableRecord = false;
   for (const id of family) {
-    const sent = highRiskCallOf(db, id);
+    const calls = recordedCalls(db, id);
+    const sent = firstHighRisk(calls.names);
     if (sent) return `it called ${sent}`;
+    if (calls.unreadable) unreadableRecord = true;
   }
-  return null;
+  return unreadableRecord ? "a record of its calls could not be read" : null;
 }
 
 // ---------------------------------------------------------------------------

@@ -86,7 +86,7 @@
     "src/prometheus/provenance.ts": 1,
     "src/prometheus/reflector.ts": 1,
     "src/prometheus/snapshot.ts": 1,
-    "src/reactions/manager.ts": 7,
+    "src/reactions/manager.ts": 5,
     "src/rituals/canary.ts": 2,
     "src/rituals/evolution-log.ts": 1,
     "src/runners/checkpoint-prune-cron.ts": 1,

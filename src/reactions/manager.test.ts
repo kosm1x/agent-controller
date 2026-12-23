@@ -479,6 +479,34 @@ describe("ReactionManager", () => {
     expect(getReactionsBySourceTask(db, "task-scheduled")[0].action).toBe("escalate");
   });
 
+  it("an ordinary failure with an unparsable run record is decided as before", async () => {
+    recordRun("task-scheduled", null);
+    db.prepare("UPDATE runs SET tool_calls = ? WHERE task_id = ?").run(
+      "{not json",
+      "task-scheduled",
+    );
+    await triggerTaskFailed("task-scheduled", "Request timeout after 30s");
+    expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+    expect(mockSubmitTask.mock.calls[0][0].interactive).toBe(false);
+    expect(
+      getReactionsBySourceTask(db, "task-scheduled").map((r) => r.action),
+    ).toEqual(["retry"]);
+  });
+
+  it("a high-risk trace row still counts when the run record is unparsable", async () => {
+    recordRun("task-scheduled", null);
+    db.prepare("UPDATE runs SET tool_calls = ? WHERE task_id = ?").run(
+      "{not json",
+      "task-scheduled",
+    );
+    db.prepare(
+      "INSERT INTO task_trace_events (task_id, name, tool) VALUES ('task-scheduled', 'tool.called', 'gmail_send')",
+    ).run();
+    await triggerTaskFailed("task-scheduled", "Request timeout after 30s");
+    expect(mockSubmitTask).not.toHaveBeenCalled();
+    expect(getReactionsBySourceTask(db, "task-scheduled")[0].action).toBe("escalate");
+  });
+
   it("scheduled task with only low-risk calls still retries non-interactive", async () => {
     recordRun("task-scheduled", ["web_search", "web_read"]);
     await triggerTaskFailed("task-scheduled", "Request timeout after 30s");
@@ -1061,6 +1089,78 @@ describe("ReactionManager", () => {
       expect(reactions.map((r) => r.action)).toEqual(["suppress"]);
       expect(reactions[0].status).toBe("suppressed");
       expect(notes("task-1")).toEqual([]);
+    });
+
+    const UNREAD = "a record of its calls could not be read";
+    /** Puts a raw text in the run record of a task. */
+    const setRawCalls = (taskId: string, raw: string) =>
+      db
+        .prepare("UPDATE runs SET tool_calls = ? WHERE task_id = ?")
+        .run(raw, taskId);
+
+    it("a hung task whose run record cannot be parsed is escalated", async () => {
+      addHung("task-1");
+      setRawCalls("task-1", "{not json");
+      await check();
+      expectEscalated("task-1", UNREAD);
+    });
+
+    it("a run record that is not a list of names is escalated", async () => {
+      addHung("task-1");
+      setRawCalls("task-1", '{"a":1}');
+      await check();
+      expectEscalated("task-1", UNREAD);
+    });
+
+    it("a failing read of the trace rows is escalated", async () => {
+      addHung("task-1", { calls: ["web_search"] });
+      const prepare = db.prepare.bind(db);
+      const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        if (sql.includes("FROM task_trace_events WHERE task_id"))
+          throw new Error("database is locked");
+        return prepare(sql);
+      }) as never);
+      onTestFinished(() => spy.mockRestore());
+      await check();
+      expectEscalated("task-1", UNREAD);
+      expect(mockLogWarn).not.toHaveBeenCalled();
+    });
+
+    it("an unreadable record of a task below the hung one counts too", async () => {
+      addHung("task-1", { calls: ["web_search"] });
+      addChild("child-1", "task-1");
+      setRawCalls("child-1", "{not json");
+      await check();
+      expectEscalated("task-1", UNREAD);
+    });
+
+    it("a high-risk call found in the family is named even when another record is unreadable", async () => {
+      addHung("task-1");
+      setRawCalls("task-1", "{not json");
+      addChild("child-1", "task-1", { calls: ["gmail_send"] });
+      await check();
+      expectEscalated("task-1", SENT);
+    });
+
+    it("a hung task whose run record is still empty is retried", async () => {
+      addHung("task-1");
+      await check();
+      expectRetried("task-1");
+    });
+
+    it("a hung task with no run row is retried", async () => {
+      addHung("task-1");
+      db.prepare("DELETE FROM runs WHERE task_id = ?").run("task-1");
+      await check();
+      expectRetried("task-1");
+    });
+
+    it("an unreadable record of the hung task counts when the task below it is clean", async () => {
+      addHung("task-1");
+      setRawCalls("task-1", "{not json");
+      addChild("child-1", "task-1", { calls: ["web_search"] });
+      await check();
+      expectEscalated("task-1", UNREAD);
     });
   });
 
