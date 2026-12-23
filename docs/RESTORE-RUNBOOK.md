@@ -189,4 +189,4 @@ year.
 
 | Date (UTC) | What | Archive of | Result | Time |
 | --- | --- | --- | --- | --- |
-| — | Practice run in a throwaway container | — | not yet run | — |
+| 2026-12-23 | Practice run in a throwaway container, by the operator | the nightly copy of 2026-12-23 (02:30 UTC) | ok, every step passed: 144 tables, 380,376 rows (a size signal), a store of 543 MiB from an archive of 309 MiB | 21.6 s |
