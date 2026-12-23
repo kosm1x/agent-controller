@@ -59,6 +59,7 @@ export async function orchestrate(
   config?: Partial<OrchestratorConfig>,
   toolNames?: string[],
   snapshot?: PrometheusSnapshot,
+  stop?: AbortSignal,
 ): Promise<OrchestratorResult> {
   const meter = new SpendMeter();
   const exit: { clearTimer?: () => void } = {};
@@ -73,11 +74,19 @@ export async function orchestrate(
       (clearTimer) => {
         exit.clearTimer = clearTimer;
       },
+      stop,
     );
   } catch (err) {
     throw withCountedSpend(err, meter.counted());
   } finally {
     exit.clearTimer?.();
+  }
+}
+
+/** Ends the run by throwing when a stop was ordered from outside it. */
+function throwIfStopped(stop: AbortSignal | undefined): void {
+  if (stop?.aborted) {
+    throw new Error("Orchestration aborted: a stop was ordered");
   }
 }
 
@@ -90,6 +99,7 @@ async function runOrchestration(
   snapshot: PrometheusSnapshot | undefined,
   meter: SpendMeter,
   onExit: (cleanup: () => void) => void,
+  stop: AbortSignal | undefined,
 ): Promise<OrchestratorResult> {
   const cfg = defaultConfig(config);
   const trace = createTrace();
@@ -127,6 +137,7 @@ async function runOrchestration(
     cfg.timeoutMs,
   );
   onExit(() => clearTimeout(globalTimer));
+  throwIfStopped(stop);
 
   let graph: GoalGraph;
   let executionResults: ExecutionResult;
@@ -167,13 +178,18 @@ async function runOrchestration(
     let failedPlanSpend: TokenUsage | undefined;
     for (let planAttempt = 1; ; planAttempt++) {
       try {
-        const { graph: g, usage } = await plan(taskDescription, useOpus);
+        const { graph: g, usage } = await plan(taskDescription, useOpus, stop);
         graph = g;
         meter.add(withoutModel(sumSpend(failedPlanSpend, usage)));
         break;
       } catch (err) {
         const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
         if (spent) failedPlanSpend = sumSpend(failedPlanSpend, spent);
+        // A stopped plan call is booked and never tried again.
+        if (stop?.aborted) {
+          if (failedPlanSpend) meter.add(failedPlanSpend);
+          throwIfStopped(stop);
+        }
         if (planAttempt === 1 && /unparseable JSON/i.test(errMsg(err))) {
           traceRecord(trace, "phase_error", {
             phase: Phase.PLAN,
@@ -193,6 +209,8 @@ async function runOrchestration(
         throw new Error(`Planning failed: ${errMsg(err)}`);
       }
     }
+    // Outside the try: its catch would book a failed first attempt twice.
+    throwIfStopped(stop);
 
     recordPlan(taskId, graph, trace);
 
@@ -232,6 +250,7 @@ async function runOrchestration(
       // Each goal reply is fed here as it arrives; the pass's own
       // `tokenUsage` roll-up is not added again.
       meter,
+      stop,
     );
     // Merge: keep prior snapshot results + add newly executed results
     executionResults = {
@@ -246,6 +265,8 @@ async function runOrchestration(
 
     await recordPassRecords(taskId, executionResults);
 
+    // A stopped pass leaves goal statuses that nothing below may read.
+    throwIfStopped(stop);
     reportPassEnd(taskId, graph, trace);
 
     // Check replan triggers. Soft votes are gated by the k=2 stability
@@ -293,6 +314,7 @@ async function runOrchestration(
           graph,
           vote.reason,
           useOpus,
+          stop,
         );
         graph = rg;
         resyncGradeSpecs(
@@ -307,9 +329,11 @@ async function runOrchestration(
         // A replan reply that did not parse was still paid for: book it.
         const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
         if (spent) meter.add(withoutModel(spent));
+        throwIfStopped(stop);
         console.warn(`[orchestrator] Replan failed: ${errMsg(err)}`);
         break;
       }
+      throwIfStopped(stop);
       continue;
     }
     break;
@@ -353,8 +377,10 @@ async function runOrchestration(
     executionResults,
     taskId,
     useOpus,
+    stop,
   );
   meter.add(withoutModel(reflectUsage));
+  throwIfStopped(stop);
 
   traceRecord(trace, "phase_end", {
     phase: Phase.REFLECT,

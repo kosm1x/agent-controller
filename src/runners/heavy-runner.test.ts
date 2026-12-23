@@ -578,7 +578,57 @@ describe("heavyRunner", () => {
       },
       ["shell", "file"],
       undefined,
+      undefined,
     );
+  });
+
+  describe("a stop on the in-process path", () => {
+    const spend = { promptTokens: 4100, completionTokens: 410 };
+    const inputWith = (signal: AbortSignal) => ({
+      taskId: "task-zz-stop",
+      runId: "run-zz-stop",
+      title: "Stop zz",
+      description: "In-process stop",
+      signal,
+    });
+
+    it("hands the caller's signal to the run as its sixth argument", async () => {
+      const { signal } = new AbortController();
+      mockOrchestrate.mockResolvedValueOnce(makeOrchestratorResult());
+      await heavyRunner.execute(inputWith(signal));
+      expect(mockOrchestrate.mock.calls.at(-1)![5]).toBe(signal);
+    });
+
+    it("a run that rejects after the stop fired is cancelled and keeps its spend", async () => {
+      const controller = new AbortController();
+      mockOrchestrate.mockImplementationOnce(async () => {
+        controller.abort();
+        throw Object.assign(new Error("run ended zz"), { planningUsage: spend });
+      });
+      expect(await heavyRunner.execute(inputWith(controller.signal))).toEqual({
+        success: false,
+        error: "cancelled",
+        toolCalls: [],
+        tokenUsage: spend,
+        terminationReason: "aborted",
+        durationMs: expect.any(Number),
+      });
+    });
+
+    it("a run that rejects under a quiet signal keeps its own error", async () => {
+      const { signal } = new AbortController();
+      mockOrchestrate.mockRejectedValueOnce(
+        Object.assign(new Error("run broke zz"), { planningUsage: spend }),
+      );
+      expect(await heavyRunner.execute(inputWith(signal))).toEqual({
+        success: false,
+        error: "run broke zz",
+        toolCalls: [],
+        tokenUsage: spend,
+        terminationReason: "error",
+        durationMs: expect.any(Number),
+      });
+    });
   });
 
   it("passes the operator's GOAL_TIMEOUT_MS / ORCHESTRATOR_TIMEOUT_MS to orchestrate — the knobs were dead with `undefined` (task 2b170ca6, 2026-09-03)", async () => {
@@ -664,6 +714,49 @@ describe("heavyRunner container mode", () => {
       description: "worker sent null",
     });
     expect(nul.status).toBe("DONE_WITH_CONCERNS");
+  });
+
+  describe("a stop on the container path", () => {
+    const inputWith = (signal: AbortSignal) => ({
+      taskId: "task-zz-cstop",
+      runId: "run-zz-cstop",
+      title: "Stop zz",
+      description: "Container stop",
+      signal,
+    });
+
+    beforeEach(() => {
+      mockSpawnContainer.mockClear();
+      mockSpawnContainer.mockReturnValue({
+        name: "mc-heavy-test-stop",
+        process: {} as ContainerHandle["process"],
+        result: Promise.resolve({
+          status: "success",
+          result: JSON.stringify({ success: true, content: "Container zz" }),
+        } as ContainerOutput),
+        kill: vi.fn(),
+      });
+    });
+
+    it("already fired: no container is started and the task is cancelled", async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const result = await heavyRunner.execute(inputWith(controller.signal));
+      expect(mockSpawnContainer).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        success: false,
+        error: "cancelled",
+        terminationReason: "aborted",
+        durationMs: expect.any(Number),
+      });
+    });
+
+    it("quiet: the container is started and its result returned", async () => {
+      const { signal } = new AbortController();
+      const result = await heavyRunner.execute(inputWith(signal));
+      expect(mockSpawnContainer).toHaveBeenCalledTimes(1);
+      expect(result.success).toBe(true);
+    });
   });
 
   it("should call spawnContainer when containerized", async () => {

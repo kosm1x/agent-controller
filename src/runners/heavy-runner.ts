@@ -92,6 +92,7 @@ async function executeInProcess(input: RunnerInput): Promise<RunnerOutput> {
       },
       input.tools,
       snapshot,
+      input.signal,
     );
 
     // Promote graded-down completions: every goal completed but reflection
@@ -180,13 +181,14 @@ async function executeInProcess(input: RunnerInput): Promise<RunnerOutput> {
   } catch (err) {
     // A throw out of orchestrate() carries the spend counted up to it.
     const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
+    const stopped = input.signal?.aborted === true;
     return {
       success: false,
-      error: errMsg(err),
+      error: stopped ? "cancelled" : errMsg(err),
       // orchestrate() threw: its executionResults are gone; the run context is not.
       toolCalls: calledSoFar(),
       ...(spent && { tokenUsage: spent }),
-      terminationReason: "error",
+      terminationReason: stopped ? "aborted" : "error",
       durationMs: Date.now() - start,
     };
   }
@@ -300,6 +302,15 @@ async function executeInContainer(input: RunnerInput): Promise<RunnerOutput> {
       envVars.HOME = "/root";
     }
 
+    // A signal that has already fired never reaches the listener attached below.
+    if (input.signal?.aborted) {
+      return {
+        success: false,
+        error: "cancelled",
+        terminationReason: "aborted",
+        durationMs: Date.now() - start,
+      };
+    }
     handle = spawnSandbox({
       image: config.heavyRunnerImage,
       name: generateContainerName(`heavy-${input.taskId.slice(0, 8)}`),

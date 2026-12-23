@@ -230,7 +230,8 @@ describe("orchestrate", () => {
       await orchestrate("t-1", "Test task", config);
 
       expect(mockExecuteGraph).toHaveBeenCalledTimes(1);
-      expect(mockExecuteGraph.mock.calls[0]).toHaveLength(8);
+      expect(mockExecuteGraph.mock.calls[0]).toHaveLength(9);
+      expect(mockExecuteGraph.mock.calls[0][8]).toBeUndefined();
       expect(mockExecuteGraph.mock.calls[0][6]).toStrictEqual(expected);
       // The run's meter, fed by the goals as their replies arrive.
       expect(mockExecuteGraph.mock.calls[0][7]).toBeInstanceOf(SpendMeter);
@@ -1671,5 +1672,375 @@ describe("a throw out of orchestrate carries every paid reply counted so far, on
     expect(boom.message).toBe("config read zz");
     expect("planningUsage" in boom).toBe(false);
     expect(mockPlan).not.toHaveBeenCalled();
+  });
+});
+
+describe("a stop ordered from outside ends the run at the next check", () => {
+  type Carrier = Error & { planningUsage?: Record<string, unknown> };
+  const planSpend = { promptTokens: 1000, completionTokens: 100 };
+  const passSpend = { promptTokens: 20000, completionTokens: 2000 };
+  const replanSpend = { promptTokens: 300000, completionTokens: 30000 };
+  const reflectSpend = { promptTokens: 4000000, completionTokens: 400000 };
+  const zero = { promptTokens: 0, completionTokens: 0 };
+
+  let controller: AbortController;
+  let saved: ReturnType<typeof vi.fn>;
+  let cleared: ReturnType<typeof vi.fn>;
+  let drift: ReturnType<typeof vi.fn>;
+
+  // Every paid call has a default that lets a run go on to its end.
+  beforeEach(async () => {
+    controller = new AbortController();
+    const snapshot = await import("./snapshot.js");
+    saved = vi.mocked(snapshot.saveSnapshot) as never;
+    cleared = vi.mocked(snapshot.clearSnapshot) as never;
+    const driftModule = await import("./drift.js");
+    drift = vi.spyOn(driftModule, "checkAndRecordDrift").mockReturnValue({
+      taskType: "zz",
+      currentScore: 1,
+      rollingAvg: 1,
+      stdDev: 0,
+      drifting: false,
+    }) as never;
+    vi.spyOn(driftModule, "pruneBaselines").mockReturnValue(undefined as never);
+    mockPlan.mockReset();
+    mockPlan.mockImplementation(async () => ({
+      graph: makeGraph(),
+      usage: planSpend,
+    }));
+    mockExecuteGraph.mockReset();
+    mockExecuteGraph.mockImplementation(async (...args) => {
+      args[7]?.add(passSpend);
+      return makeExecResult();
+    });
+    mockReplan.mockReset();
+    mockReplan.mockImplementation(async () => ({
+      graph: makeGraph(),
+      usage: replanSpend,
+    }));
+    mockReflect.mockReset();
+    mockReflect.mockImplementation(async () => ({
+      result: makeReflection(),
+      usage: reflectSpend,
+    }));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function run(stop?: AbortSignal, config?: { timeoutMs: number }) {
+    return orchestrate("task-zz-stop", "Stop task", config, undefined, undefined, stop);
+  }
+
+  async function endOf(promise: Promise<unknown>): Promise<Carrier> {
+    const caught = (await promise.then(
+      () => new Error("the run went on to its end"),
+      (err: unknown) => err,
+    )) as Carrier;
+    expect(caught.message).toContain("aborted");
+    return caught;
+  }
+
+  function graphWith(...statuses: GoalStatus[]): GoalGraph {
+    const graph = new GoalGraph();
+    statuses.forEach((status, i) =>
+      graph.addGoal({ id: `g-${i + 1}`, description: `Goal ${i + 1}`, status }),
+    );
+    return graph;
+  }
+
+  /** Two goals done or failed: g-2 ended with `error`. */
+  function failedPass(error: string): ExecutionResult {
+    const exec = makeExecResult();
+    exec.goalResults["g-2"] = {
+      ...exec.goalResults["g-2"]!,
+      ok: false,
+      result: undefined,
+      error,
+    };
+    exec.summary = { ...exec.summary, completed: 1, failed: 1 };
+    return exec;
+  }
+
+  /** The first pass leaves g-2 failed, which asks for a replan at once. */
+  function firstPassAsksForReplan(): void {
+    mockPlan.mockImplementationOnce(async () => ({
+      graph: graphWith(GoalStatus.COMPLETED, GoalStatus.FAILED),
+      usage: planSpend,
+    }));
+    mockExecuteGraph.mockImplementationOnce(async (...args) => {
+      args[7]?.add(passSpend);
+      return failedPass("Goal g-2 timed out after 120000ms");
+    });
+  }
+
+  it("already fired: no plan, nothing saved, no reflection", async () => {
+    controller.abort();
+    await endOf(run(controller.signal));
+    expect(mockPlan).not.toHaveBeenCalled();
+    expect(saved).not.toHaveBeenCalled();
+    expect(mockReflect).not.toHaveBeenCalled();
+  });
+
+  it("fired inside a plan that returns: no pass starts, the plan's spend is carried", async () => {
+    mockPlan.mockImplementationOnce(async () => {
+      controller.abort();
+      return { graph: makeGraph(), usage: planSpend };
+    });
+    const caught = await endOf(run(controller.signal));
+    expect(mockExecuteGraph).not.toHaveBeenCalled();
+    expect(caught.planningUsage).toEqual(planSpend);
+  });
+
+  it("fired inside a plan that throws the bad-output error: no second try, the failed attempt's spend is carried", async () => {
+    mockPlan.mockImplementationOnce(async () => {
+      controller.abort();
+      throw Object.assign(new Error("LLM returned unparseable JSON"), {
+        planningUsage: planSpend,
+      });
+    });
+    const caught = await endOf(run(controller.signal));
+    expect(mockPlan).toHaveBeenCalledTimes(1);
+    expect(caught.planningUsage).toEqual(planSpend);
+  });
+
+  it("fired inside the second try, which returns a plan: both attempts' spend is carried once", async () => {
+    mockPlan.mockRejectedValueOnce(
+      Object.assign(new Error("LLM returned unparseable JSON"), {
+        planningUsage: { promptTokens: 7, completionTokens: 3 },
+      }),
+    );
+    mockPlan.mockImplementationOnce(async () => {
+      controller.abort();
+      return { graph: makeGraph(), usage: planSpend };
+    });
+    const caught = await endOf(run(controller.signal));
+    expect(mockPlan).toHaveBeenCalledTimes(2);
+    expect(mockExecuteGraph).not.toHaveBeenCalled();
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 1007,
+      completionTokens: 103,
+    });
+  });
+
+  it("fired inside a pass that returns its results: no replan, no snapshot, no surrender, no reflection, the pass's spend is carried", async () => {
+    mockPlan.mockImplementationOnce(async () => ({
+      graph: graphWith(
+        GoalStatus.COMPLETED,
+        GoalStatus.FAILED,
+        GoalStatus.IN_PROGRESS,
+        GoalStatus.PENDING,
+      ),
+      usage: planSpend,
+    }));
+    mockExecuteGraph.mockImplementationOnce(async (...args) => {
+      controller.abort();
+      args[7]?.add(passSpend);
+      const exec = failedPass("Aborted");
+      exec.summary = { ...exec.summary, in_progress: 1, pending: 1, total: 4 };
+      return exec;
+    });
+    const caught = await endOf(run(controller.signal));
+    expect(mockExecuteGraph).toHaveBeenCalledTimes(1);
+    expect(mockReplan).not.toHaveBeenCalled();
+    expect(saved).not.toHaveBeenCalled();
+    expect(mockAbandonPlanGates).not.toHaveBeenCalled();
+    expect(mockWithdrawGradeSpecs).not.toHaveBeenCalled();
+    expect(mockReflect).not.toHaveBeenCalled();
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 21000,
+      completionTokens: 2100,
+    });
+  });
+
+  it("fired inside a replan that returns a plan: no second pass, the replan's spend is carried", async () => {
+    firstPassAsksForReplan();
+    mockReplan.mockImplementationOnce(async () => {
+      controller.abort();
+      return { graph: makeGraph(), usage: replanSpend };
+    });
+    const caught = await endOf(run(controller.signal));
+    expect(mockReplan).toHaveBeenCalledTimes(1);
+    expect(mockExecuteGraph).toHaveBeenCalledTimes(1);
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 321000,
+      completionTokens: 32100,
+    });
+  });
+
+  it("fired inside a replan that throws: no reflection, the replan's spend is carried", async () => {
+    firstPassAsksForReplan();
+    mockReplan.mockImplementationOnce(async () => {
+      controller.abort();
+      throw Object.assign(new Error("replan broke zz"), {
+        planningUsage: replanSpend,
+      });
+    });
+    const caught = await endOf(run(controller.signal));
+    expect(mockReplan).toHaveBeenCalledTimes(1);
+    expect(mockReflect).not.toHaveBeenCalled();
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 321000,
+      completionTokens: 32100,
+    });
+  });
+
+  it("fired inside a reflection that returns: no drift row, the reflection's spend is carried", async () => {
+    mockReflect.mockImplementationOnce(async () => {
+      controller.abort();
+      return { result: makeReflection(), usage: reflectSpend };
+    });
+    const caught = await endOf(run(controller.signal));
+    expect(mockReflect).toHaveBeenCalledTimes(1);
+    expect(drift).not.toHaveBeenCalled();
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 4021000,
+      completionTokens: 402100,
+    });
+  });
+
+  it("fired inside a resumed run's pass: the resumed snapshot is not cleared", async () => {
+    mockExecuteGraph.mockImplementationOnce(async () => {
+      controller.abort();
+      return makeExecResult();
+    });
+    await endOf(
+      orchestrate(
+        "task-zz-stop",
+        "Stop task",
+        undefined,
+        undefined,
+        {
+          taskId: "task-zz-stop",
+          goalGraph: makeGraph().toJSON(),
+          goalResults: {},
+          executionState: {
+            budgetConsumed: 0,
+            replanCount: 0,
+            tokenUsage: zero,
+            traceEvents: [],
+          },
+          taskDescription: "Stop task",
+          toolNames: null,
+          config: null,
+          exitReason: "timeout",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+        controller.signal,
+      ),
+    );
+    expect(mockExecuteGraph).toHaveBeenCalledTimes(1);
+    expect(cleared).not.toHaveBeenCalled();
+  });
+
+  it("a quiet stop is the last argument of the plan, the pass, the replan and the reflection; the pass keeps the run's own signal as its fifth", async () => {
+    firstPassAsksForReplan();
+    await run(controller.signal);
+    expect(mockExecuteGraph).toHaveBeenCalledTimes(2);
+    expect(mockPlan.mock.calls[0]).toHaveLength(3);
+    expect(mockPlan.mock.calls[0]![2]).toBe(controller.signal);
+    for (const call of mockExecuteGraph.mock.calls) {
+      expect(call).toHaveLength(9);
+      expect(call[8]).toBe(controller.signal);
+      expect(call[4]).toBeInstanceOf(AbortSignal);
+      expect(call[4]).not.toBe(controller.signal);
+    }
+    expect(mockReplan.mock.calls[0]).toHaveLength(5);
+    expect(mockReplan.mock.calls[0]![4]).toBe(controller.signal);
+    expect(mockReflect.mock.calls[0]).toHaveLength(6);
+    expect(mockReflect.mock.calls[0]![5]).toBe(controller.signal);
+    expect(drift).toHaveBeenCalledTimes(1);
+  });
+
+  it("the global limit with a quiet stop: the snapshot is saved and the reflection runs, given the quiet stop", async () => {
+    mockPlan.mockImplementationOnce(async () => ({
+      graph: graphWith(GoalStatus.COMPLETED, GoalStatus.PENDING),
+      usage: planSpend,
+    }));
+    mockExecuteGraph.mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) =>
+        args[4]!.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      const exec = makeExecResult();
+      delete exec.goalResults["g-2"];
+      exec.summary = { ...exec.summary, completed: 1, pending: 1 };
+      return exec;
+    });
+    const result = await run(controller.signal, { timeoutMs: 20 });
+    expect(result.exitReason).toBe("timeout");
+    expect(saved).toHaveBeenCalledTimes(1);
+    expect(mockReflect).toHaveBeenCalledTimes(1);
+    expect(mockReflect.mock.calls[0]![5]).toBe(controller.signal);
+    expect(controller.signal.aborted).toBe(false);
+  });
+
+  it("without a stop every call gets undefined, and a stop that never fires changes nothing in the result", async () => {
+    const varying = ["traceId", "timestamp", "durationMs", "createdAt", "updatedAt"];
+    const timeless = (r: Awaited<ReturnType<typeof run>>): unknown =>
+      JSON.parse(
+        JSON.stringify(r, (key, value: unknown) =>
+          varying.includes(key) ? undefined : value,
+        ),
+      );
+    firstPassAsksForReplan();
+    const without = await run();
+    expect(mockPlan.mock.calls[0]![2]).toBeUndefined();
+    expect(mockExecuteGraph.mock.calls[0]![8]).toBeUndefined();
+    expect(mockReplan.mock.calls[0]![4]).toBeUndefined();
+    expect(mockReflect.mock.calls[0]![5]).toBeUndefined();
+
+    firstPassAsksForReplan();
+    const withQuiet = await run(controller.signal);
+    expect(mockReplan).toHaveBeenCalledTimes(2);
+    expect(timeless(withQuiet)).toEqual(timeless(without));
+  });
+
+  it("fired inside a plan that throws: the carried spend keeps the failed attempt's model name", async () => {
+    const named = { ...planSpend, actualModel: "model-zz-p" };
+    mockPlan.mockImplementationOnce(async () => {
+      controller.abort();
+      throw Object.assign(new Error("plan broke zz"), { planningUsage: named });
+    });
+    const caught = await endOf(run(controller.signal));
+    expect(caught.planningUsage).toEqual(named);
+  });
+
+  it("fired inside a pass that returns its results: the pass's records are still written", async () => {
+    const repairs = [{ original: "zz_serch", repaired: "zz_search" }];
+    const recorded = vi
+      .spyOn(
+        await import("../intelligence/scope-telemetry.js"),
+        "recordToolRepairs",
+      )
+      .mockImplementation(() => {});
+    mockExecuteGraph.mockImplementationOnce(async () => {
+      controller.abort();
+      return { ...makeExecResult(), toolRepairs: repairs };
+    });
+    await endOf(run(controller.signal));
+    expect(recorded).toHaveBeenCalledTimes(1);
+    expect(recorded).toHaveBeenCalledWith("task-zz-stop", repairs);
+  });
+
+  it("fired inside the second try, which throws: the stop error, not the planning failure", async () => {
+    mockPlan.mockRejectedValueOnce(
+      Object.assign(new Error("LLM returned unparseable JSON"), {
+        planningUsage: { promptTokens: 7, completionTokens: 3 },
+      }),
+    );
+    mockPlan.mockImplementationOnce(async () => {
+      controller.abort();
+      throw Object.assign(new Error("plan broke zz"), {
+        planningUsage: planSpend,
+      });
+    });
+    const caught = await endOf(run(controller.signal));
+    expect(mockPlan).toHaveBeenCalledTimes(2);
+    expect(caught.message).toBe("Orchestration aborted: a stop was ordered");
+    expect(caught.planningUsage).toEqual({
+      promptTokens: 1007,
+      completionTokens: 103,
+    });
   });
 });
