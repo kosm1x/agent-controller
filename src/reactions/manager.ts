@@ -15,6 +15,7 @@ import { toolRegistry } from "../tools/registry.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
 import { getLatestGoalSnapshot } from "../db/reflector-gap.js";
 import type { Subscription } from "../lib/events/types.js";
+import type { AgentType } from "../runners/types.js";
 import type {
   ReactionContext,
   ReactionDecision,
@@ -32,6 +33,7 @@ import {
 import { errMsg } from "../lib/err-msg.js";
 import { toIsoUtc } from "../lib/timezone.js";
 import { createLogger } from "../lib/logger.js";
+import { ranInContainer } from "../lib/v8-4/consumer.js";
 
 const log = createLogger("manager");
 
@@ -126,6 +128,57 @@ function highRiskCallOf(db: Database.Database, taskId: string): string | null {
   return null;
 }
 
+/** Every task at or below a task: the task itself and all tasks spawned under it. */
+const TASK_FAMILY = `WITH RECURSIVE family(task_id) AS (
+  SELECT ?
+  UNION
+  SELECT t.task_id FROM tasks t JOIN family f ON t.parent_task_id = f.task_id
+)`;
+
+/**
+ * What the run of a hung task, or of any task below it, may already have done: a short
+ * description, or null when no high-risk call was found. A runner whose calls this process
+ * cannot read counts as "may have acted", and so does a failed read of the family itself:
+ * fail toward not repeating. Each task is read through highRiskCallOf, with its limits: it
+ * looks at the latest run of a task and at the task's trace rows, and a record it cannot
+ * parse counts as no call.
+ */
+function hungRunMayHaveActed(
+  db: Database.Database,
+  taskId: string,
+): string | null {
+  let family: string[];
+  let runners: AgentType[];
+  try {
+    family = (
+      db.prepare(`${TASK_FAMILY} SELECT task_id FROM family`).all(taskId) as {
+        task_id: string;
+      }[]
+    ).map((r) => r.task_id);
+    runners = (
+      db
+        .prepare(
+          `${TASK_FAMILY} SELECT DISTINCT r.agent_type FROM runs r JOIN family f ON r.task_id = f.task_id`,
+        )
+        .all(taskId) as { agent_type: AgentType }[]
+    ).map((r) => r.agent_type);
+  } catch (err) {
+    log.warn(
+      `[reactions] hung task ${taskId}: its records could not be read: ${errMsg(err)}`,
+    );
+    return "its records could not be read";
+  }
+  const unreadable = runners.find(
+    (type) => type === "a2a" || ranInContainer(type),
+  );
+  if (unreadable) return `a ${unreadable} run whose calls cannot be read`;
+  for (const id of family) {
+    const sent = highRiskCallOf(db, id);
+    if (sent) return `it called ${sent}`;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Manager
 // ---------------------------------------------------------------------------
@@ -135,6 +188,8 @@ export class ReactionManager {
   private progressSubscription: Subscription | null = null;
   private stuckCheckInterval: ReturnType<typeof setInterval> | null = null;
   private lateWarned = new Set<string>();
+  /** Tasks the hung-run check is reporting right now; held only while their failure event is delivered. */
+  private hungTaskIds = new Set<string>();
 
   // Cached prepared statements for hot-path queries
   private stmtStuckTasks!: Database.Statement;
@@ -388,7 +443,10 @@ export class ReactionManager {
     return ctx;
   }
 
-  /** Escalate a non-interactive retry whose failed attempt already made a high-risk call. */
+  /**
+   * Turn a retry into an escalation in two cases: a non-interactive task whose failed attempt
+   * already made a high-risk call, and a task of any kind whose hung run may already have acted.
+   */
   private dedupDecision(
     taskId: string,
     task: ReactionContext["task"],
@@ -405,6 +463,18 @@ export class ReactionManager {
       const sent = highRiskCallOf(this.db, taskId);
       if (sent) {
         dedupReason = `attempt already called ${sent} — not retrying an irreversible action`;
+        decision = { action: "escalate", reason: dedupReason };
+      }
+    }
+    // A hung run was cut off in the middle: whatever it, or a task below it, already did
+    // would be done again by a retry. This holds for every kind of task.
+    if (
+      (decision.action === "retry" || decision.action === "retry_adjusted") &&
+      this.hungTaskIds.has(taskId)
+    ) {
+      const acted = hungRunMayHaveActed(this.db, taskId);
+      if (acted) {
+        dedupReason = `the hung run may already have acted (${acted}); not retried automatically`;
         decision = { action: "escalate", reason: dedupReason };
       }
     }
@@ -637,6 +707,7 @@ export class ReactionManager {
           },
         });
 
+        this.hungTaskIds.add(stuck.task_id);
         try {
           getEventBus().emitEvent("task.failed", {
             task_id: stuck.task_id,
@@ -648,6 +719,7 @@ export class ReactionManager {
         } catch {
           // Best effort
         }
+        this.hungTaskIds.delete(stuck.task_id);
       }
     } catch (err) {
       console.error("[reactions] Error checking stuck tasks:", err);

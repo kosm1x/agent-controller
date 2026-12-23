@@ -184,6 +184,29 @@ vi.mock("./store.js", async (importOriginal) => {
   };
 });
 
+// The config holds only the one field read on the manager's behalf, by the container
+// helper it imports: the real getConfig() needs environment variables that a test does not set.
+const heavyInContainer = vi.hoisted(() => ({ on: false }));
+vi.mock("../config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../config.js")>()),
+  getConfig: () => ({ heavyRunnerContainerized: heavyInContainer.on }),
+}));
+
+// The real logger, with each warning of the manager noted.
+const mockLogWarn = vi.hoisted(() => vi.fn());
+vi.mock("../lib/logger.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/logger.js")>();
+  return {
+    ...actual,
+    createLogger: (...args: Parameters<typeof actual.createLogger>) => {
+      const logger = actual.createLogger(...args);
+      if (args[0] === "manager")
+        vi.spyOn(logger, "warn").mockImplementation(mockLogWarn);
+      return logger;
+    },
+  };
+});
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -770,6 +793,274 @@ describe("ReactionManager", () => {
       expect(mockEndHungRun).not.toHaveBeenCalled();
       expect(statuses("healthy-1")).toEqual({ task: "running", run: "running" });
       expect(failedEvents()).toEqual([]);
+    });
+  });
+
+  describe("a hung task whose run may already have acted is not retried automatically", () => {
+    const HUNG = "Stuck task detected (no progress for 15 minutes)";
+    const SENT = "it called gmail_send";
+
+    /** The private parts these cases reach. */
+    type Inner = {
+      checkStuckTasks(): void;
+      handleTaskFailed(taskId: string, error: string): Promise<void>;
+    };
+    const spyOnHandling = () =>
+      vi.spyOn(manager as unknown as Inner, "handleTaskFailed");
+    let handling: ReturnType<typeof spyOnHandling>;
+
+    beforeEach(() => {
+      heavyInContainer.on = false;
+      mockLogWarn.mockReset();
+      mockEndHungRun.mockReset().mockReturnValue(false);
+      // The event bus hands an event to its subscribers inside emitEvent.
+      mockEmitEvent.mockReset().mockImplementation((type: string, data) => {
+        if (type === "task.failed") capturedHandlers.get(type)!({ type, data });
+      });
+      // Passes through; only the promises of the handling are collected.
+      handling = spyOnHandling();
+    });
+    afterEach(() => {
+      handling.mockRestore();
+      mockEmitEvent.mockReset();
+      mockEndHungRun.mockReset().mockReturnValue(false);
+      mockLogWarn.mockReset();
+      heavyInContainer.on = false;
+    });
+
+    type Row = {
+      parent?: string;
+      runner?: string;
+      calls?: string[] | null;
+    };
+    const addTask = (id: string, status: string, idle: number, row: Row) => {
+      db.prepare(
+        `INSERT INTO tasks (task_id, parent_task_id, description, status, title, started_at, updated_at) VALUES (?, ?, 'd', ?, 't', datetime('now','-40 minutes'), datetime('now', ?))`,
+      ).run(id, row.parent ?? null, status, `-${idle} minutes`);
+      db.prepare(
+        "INSERT INTO runs (run_id, task_id, agent_type, input, status, tool_calls) VALUES (?, ?, ?, 'in', ?, ?)",
+      ).run(
+        `run-${id}`,
+        id,
+        row.runner ?? "fast",
+        status,
+        row.calls ? JSON.stringify(row.calls) : null,
+      );
+    };
+    /** A running task that has reported nothing for 20 minutes. */
+    const addHung = (id: string, row: Row = {}) =>
+      addTask(id, "running", 20, row);
+    /** A finished task below another one. */
+    const addChild = (id: string, parent: string, row: Row = {}) =>
+      addTask(id, "completed", 1, { ...row, parent });
+
+    /** The real check, then the end of every failure handling it started. */
+    async function check(): Promise<void> {
+      (manager as unknown as Inner).checkStuckTasks();
+      await Promise.all(handling.mock.results.map((r) => r.value));
+    }
+
+    const newReason = (what: string) =>
+      `the hung run may already have acted (${what}); not retried automatically`;
+    const notes = (taskId: string) =>
+      mockEmitEvent.mock.calls
+        .filter(
+          (c) =>
+            c[0] === "notification.warning" && c[1].context.taskId === taskId,
+        )
+        .map((c) => c[1]);
+
+    /** One escalation row with this reason, and a notification that carries it. */
+    function expectEscalationOf(taskId: string, reason: string): void {
+      const reactions = getReactionsBySourceTask(db, taskId);
+      expect(reactions.map((r) => r.action)).toEqual(["escalate"]);
+      expect(JSON.parse(reactions[0].metadata).reason).toBe(reason);
+      expect(notes(taskId)).toHaveLength(1);
+      expect(notes(taskId)[0].message).toContain(reason);
+      expect(notes(taskId)[0].context.reason).toBe(reason);
+    }
+    function expectEscalated(taskId: string, what: string): void {
+      expect(mockSubmitTask).not.toHaveBeenCalled();
+      expectEscalationOf(taskId, newReason(what));
+    }
+    function expectRetried(taskId: string): void {
+      expect(mockSubmitTask).toHaveBeenCalledTimes(1);
+      expect(
+        getReactionsBySourceTask(db, taskId).map((r) => r.action),
+      ).toEqual(["retry_adjusted"]);
+      expect(notes(taskId)).toEqual([]);
+    }
+
+    it("a hung interactive task whose run made a high-risk call is escalated", async () => {
+      addHung("task-1", { calls: ["web_search", "gmail_send"] });
+      await check();
+      expectEscalated("task-1", SENT);
+    });
+
+    it("a high-risk call that exists only as a trace row counts too", async () => {
+      addHung("task-1");
+      db.prepare(
+        "INSERT INTO task_trace_events (task_id, name, tool) VALUES ('task-1', 'tool.called', 'gmail_send')",
+      ).run();
+      await check();
+      expectEscalated("task-1", SENT);
+    });
+
+    it("a high-risk call made by a child task counts", async () => {
+      addHung("task-1", { calls: ["web_search"] });
+      addChild("child-1", "task-1", { calls: ["gmail_send"] });
+      await check();
+      expectEscalated("task-1", SENT);
+    });
+
+    it("a high-risk call made by a child of a child counts", async () => {
+      addHung("task-1", { calls: ["web_search"] });
+      addChild("child-1", "task-1", { calls: ["web_search"] });
+      addChild("grandchild-1", "child-1", { calls: ["gmail_send"] });
+      await check();
+      expectEscalated("task-1", SENT);
+    });
+
+    it.each(["nanoclaw", "a2a"])(
+      "a hung run in a runner whose calls cannot be read is escalated (%s)",
+      async (runner) => {
+        addHung("task-1", { runner });
+        await check();
+        expectEscalated("task-1", `a ${runner} run whose calls cannot be read`);
+      },
+    );
+
+    it("a child that ran in such a runner counts", async () => {
+      addHung("task-1", { calls: ["web_search"] });
+      addChild("child-1", "task-1", { runner: "nanoclaw" });
+      await check();
+      expectEscalated("task-1", "a nanoclaw run whose calls cannot be read");
+    });
+
+    describe("a hung heavy run counts only when heavy runs in a container", () => {
+      it("in a container: escalated", async () => {
+        heavyInContainer.on = true;
+        addHung("task-1", { runner: "heavy", calls: ["web_search"] });
+        await check();
+        expectEscalated("task-1", "a heavy run whose calls cannot be read");
+      });
+
+      it("in this process without a high-risk call: retried", async () => {
+        addHung("task-1", { runner: "heavy", calls: ["web_search"] });
+        await check();
+        expectRetried("task-1");
+      });
+    });
+
+    it("records that cannot be read count as may have acted", async () => {
+      addHung("task-1", { calls: ["web_search"] });
+      const prepare = db.prepare.bind(db);
+      const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        if (sql.includes("WITH RECURSIVE family"))
+          throw new Error("database is locked");
+        return prepare(sql);
+      }) as never);
+      onTestFinished(() => spy.mockRestore());
+      await check();
+      expectEscalated("task-1", "its records could not be read");
+      expect(mockLogWarn.mock.calls).toEqual([
+        [
+          "[reactions] hung task task-1: its records could not be read: database is locked",
+        ],
+      ]);
+    });
+
+    it("a hung task with only low-risk calls is retried as before", async () => {
+      addHung("task-1", { calls: ["web_search", "web_read"] });
+      await check();
+      expectRetried("task-1");
+      expect(mockLogWarn).not.toHaveBeenCalled();
+    });
+
+    it("a hung task with a low-risk call and a finished child with low-risk calls is retried", async () => {
+      addHung("task-1", { calls: ["web_search"] });
+      addChild("child-1", "task-1", { calls: ["web_read"] });
+      await check();
+      expectRetried("task-1");
+    });
+
+    it("an ordinary failure of an interactive task with a high-risk call is retried as before", async () => {
+      addHung("task-1", { calls: ["web_search", "gmail_send"] });
+      await triggerTaskFailed("task-1", HUNG);
+      await Promise.all(handling.mock.results.map((r) => r.value));
+      expectRetried("task-1");
+    });
+
+    it("a hung task is forgotten once the check has reported it", async () => {
+      addHung("task-1", { calls: ["gmail_send"] });
+      mockEmitEvent.mockImplementation((type: string) => {
+        if (type === "task.failed") throw new Error("bus down");
+      });
+      await check();
+      expect(mockEmitEvent.mock.calls.map((c) => c[0])).toEqual([
+        "task.failed",
+      ]);
+      expect(handling).not.toHaveBeenCalled();
+      expect(getReactionsBySourceTask(db, "task-1")).toEqual([]);
+
+      await triggerTaskFailed("task-1", HUNG);
+      await Promise.all(handling.mock.results.map((r) => r.value));
+      expect(handling).toHaveBeenCalledTimes(1);
+      expectRetried("task-1");
+    });
+
+    it("a hung task that runs without a person keeps the existing reason", async () => {
+      addHung("task-scheduled", { calls: ["gmail_send"] });
+      await check();
+      expect(mockSubmitTask).not.toHaveBeenCalled();
+      expectEscalationOf(
+        "task-scheduled",
+        "attempt already called gmail_send — not retrying an irreversible action",
+      );
+    });
+
+    it("a hung task whose rule decides against a retry keeps that decision", async () => {
+      addHung("task-1", { calls: ["gmail_send"] });
+      // One earlier retry link ending at task-1: a plain failure escalates.
+      db.prepare(
+        "INSERT INTO reactions (reaction_id, trigger_type, source_task_id, spawned_task_id, action, attempt, created_at) VALUES ('r-link', 'task_failed', 'root-A', 'task-1', 'retry', 1, datetime('now', '-5 minutes'))",
+      ).run();
+      await check();
+      expect(mockSubmitTask).not.toHaveBeenCalled();
+      const reactions = getReactionsBySourceTask(db, "task-1");
+      expect(reactions.map((r) => r.action)).toEqual(["escalate"]);
+      expect(JSON.parse(reactions[0].metadata)).toEqual({
+        error: HUNG,
+        rule: "escalate",
+        reason:
+          "retry 1 failed again (non-transient) — escalating to human",
+      });
+      expect(notes("task-1").map((n) => n.context)).toEqual([
+        { taskId: "task-1", error: HUNG },
+      ]);
+    });
+
+    it("two hung tasks in one pass are each decided on their own records", async () => {
+      addHung("task-1", { calls: ["gmail_send"] });
+      addHung("task-2", { calls: ["web_search"] });
+      await check();
+      expectEscalationOf("task-1", newReason(SENT));
+      expectRetried("task-2");
+    });
+
+    it("a hung task that the rules suppress stays suppressed", async () => {
+      for (let i = 0; i < 3; i++) {
+        db.prepare(
+          `INSERT INTO task_outcomes (task_id, classified_as, ran_on, tools_used, duration_ms, success, tags) VALUES (?, ?, ?, '[]', 100, 0, '[]')`,
+        ).run(`t-fail-${i}`, "fast", "fast");
+      }
+      addHung("task-1", { calls: ["gmail_send"] });
+      await check();
+      expect(mockSubmitTask).not.toHaveBeenCalled();
+      const reactions = getReactionsBySourceTask(db, "task-1");
+      expect(reactions.map((r) => r.action)).toEqual(["suppress"]);
+      expect(reactions[0].status).toBe("suppressed");
+      expect(notes("task-1")).toEqual([]);
     });
   });
 
