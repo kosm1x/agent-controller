@@ -19,12 +19,22 @@ fi
 
 LOG_PREFIX="[$(date '+%Y-%m-%d %H:%M:%S')]"
 ACTIONS=()
+# 1 after a send that got no answer at all: the rest of this run's repeatable notices are
+# skipped, and the next run tries them again if they are still due; a one-time notice is
+# always tried.
+NOTICE_UNANSWERED=0
 
+# Returns 1 only when delivery of a notice was not confirmed; without credentials there is
+# nothing to deliver. Plain calls ignore the status, so a failed send never stops the run.
 alert() {
   local msg="$1"
   ACTIONS+=("$msg")
   echo "$LOG_PREFIX ACTION: $msg"
   if [ -n "${TELEGRAM_BOT_TOKEN}" ] && [ -n "${TELEGRAM_OWNER_CHAT_ID}" ]; then
+    if [ "$NOTICE_UNANSWERED" = 1 ] && [ "${2:-}" = again ]; then
+      echo "$LOG_PREFIX WARNING: notice not sent — no answer from the notice service earlier in this run"
+      return 1
+    fi
     local rc
     rc=$(curl -s -o /dev/null -w "%{http_code}" -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
       --max-time 10 \
@@ -32,13 +42,18 @@ alert() {
       -d parse_mode=HTML \
       -d text="<b>Watchdog</b>: ${msg}" 2>/dev/null)
     [[ "$rc" =~ ^[0-9]{3}$ ]] || rc="000"
+    [ "$rc" != "000" ] || NOTICE_UNANSWERED=1
     if [ "$rc" != "200" ]; then
       echo "$LOG_PREFIX WARNING: Telegram alert failed (HTTP $rc)"
+      return 1
     fi
   fi
+  return 0
 }
 
 # Helper: alert at most once per cooldown (default 24h) per state file.
+# Every notice starts the cooldown, also without credentials, except one whose delivery was
+# not confirmed: the next run tries that one again.
 # Optional 3rd arg overrides the cooldown in seconds (e.g. 3600 for hourly).
 maybe_alert() {
   local state_file="$1"
@@ -48,8 +63,11 @@ maybe_alert() {
   now=$(date +%s)
   last=$(cat "$state_file" 2>/dev/null || echo 0)
   if [ $((now - last)) -gt "$ttl" ]; then
-    alert "$msg"
-    echo "$now" > "$state_file"
+    if alert "$msg" again; then
+      echo "$now" > "$state_file"
+    else
+      echo "$LOG_PREFIX notice not delivered — quiet period not started ($(basename "$state_file"))"
+    fi
   fi
 }
 
@@ -187,6 +205,7 @@ if [ "$MC_HEALTH" != "200" ]; then
   fi
   if [ "$MC_HEALTH_RETRY" = "200" ]; then
     echo "$LOG_PREFIX probe 2: MC health 200 — transient blip, NO restart"
+    rm -f /var/lib/mc-watchdog-unit-off-alert
   elif [ "$HOLD_RC" = 0 ]; then
     echo "$LOG_PREFIX maintenance hold ($HOLD) — NO restart (MC health HTTP $MC_HEALTH_RETRY)"
   elif JANITOR_STATE=$(kb_janitor_running); then
@@ -205,6 +224,9 @@ if [ "$MC_HEALTH" != "200" ]; then
     done
     alert "MC health failed twice (HTTP $MC_HEALTH then $MC_HEALTH_RETRY, 10s apart), restarted. Now: HTTP $MC_HEALTH2"
   fi
+else
+  # The service answers, so the next switch-off gets a notice of its own.
+  rm -f /var/lib/mc-watchdog-unit-off-alert
 fi
 
 # --- Checks 3 & 4 (Hindsight health/CPU) REMOVED 2026-06-15 ---
@@ -281,33 +303,23 @@ SB_DIR=/opt/supabase/backups
 if [ -d "$SB_DIR" ]; then
   SB_LATEST=$(find "$SB_DIR" -maxdepth 1 -name '*.sql.gz' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
   if [ -z "$SB_LATEST" ]; then
-    STATE=/var/lib/mc-watchdog-sb-alert
-    NOW=$(date +%s); LAST=$(cat "$STATE" 2>/dev/null || echo 0)
-    if [ $((NOW - LAST)) -gt 86400 ]; then
-      alert "Supabase backups dir empty — pg_dump has never run or all dumps were removed"
-      echo "$NOW" > "$STATE"
-    fi
+    maybe_alert /var/lib/mc-watchdog-sb-alert \
+      "Supabase backups dir empty — pg_dump has never run or all dumps were removed"
   else
     SB_AGE_S=$(( $(date +%s) - $(stat -c %Y "$SB_LATEST") ))
     SB_AGE_H=$(( SB_AGE_S / 3600 ))
     SB_SIZE=$(stat -c %s "$SB_LATEST")
     SB_NAME=$(basename "$SB_LATEST")
-    STATE=/var/lib/mc-watchdog-sb-alert
-    NOW=$(date +%s); LAST=$(cat "$STATE" 2>/dev/null || echo 0)
     if [ "$SB_AGE_H" -gt 36 ]; then
-      if [ $((NOW - LAST)) -gt 86400 ]; then
-        alert "Supabase latest pg_dump is ${SB_AGE_H}h old (${SB_NAME}, threshold 36h) — 4 AM UTC backup cron may have failed"
-        echo "$NOW" > "$STATE"
-      fi
+      maybe_alert /var/lib/mc-watchdog-sb-alert \
+        "Supabase latest pg_dump is ${SB_AGE_H}h old (${SB_NAME}, threshold 36h) — 4 AM UTC backup cron may have failed"
     elif [ "$SB_AGE_S" -ge 0 ] && [ "$SB_AGE_S" -lt 900 ]; then
       : # backup likely still writing (file <15min old); next tick re-checks.
       # The `-ge 0` guard prevents a future-dated mtime (clock skew, manual touch)
       # from muting every Check 8 alert forever.
     elif [ "$SB_SIZE" -lt 1048576 ]; then
-      if [ $((NOW - LAST)) -gt 86400 ]; then
-        alert "Supabase latest pg_dump suspiciously small: ${SB_NAME} is ${SB_SIZE} bytes (expected >=1 MB)"
-        echo "$NOW" > "$STATE"
-      fi
+      maybe_alert /var/lib/mc-watchdog-sb-alert \
+        "Supabase latest pg_dump suspiciously small: ${SB_NAME} is ${SB_SIZE} bytes (expected >=1 MB)"
     fi
   fi
 else
@@ -319,11 +331,14 @@ fi
 # same /opt/supabase/backups dir at 02:30 UTC daily (the offsite rsync then carries
 # it). That bundle is the only offsite copy of irreplaceable Jarvis state (hot mc.db
 # snapshot + stateful subdirs + retention archives). Alert if the newest is stale
-# (>30h ⇒ missed a daily run) or suspiciously small (<50 MB ⇒ truncated/failed
-# snapshot). Young-file (<15min) size check is skipped: tar -czf grows the archive
-# in place, the same in-flight race handled in Check 8.
+# (>30h ⇒ missed a daily run), smaller than three quarters of the one before, or
+# below a fixed floor (<50 MB); both sizes point to a truncated/failed snapshot.
+# A young file is judged too: the script packs under a temporary name ending in
+# .part and renames it when it is complete, so a file with the final name is whole.
 if [ -d "$SB_DIR" ]; then
-  MB_LATEST=$(find "$SB_DIR" -maxdepth 1 -name 'mission-control-*.tar.gz' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+  MB_NEWEST_TWO=$(find "$SB_DIR" -maxdepth 1 -name 'mission-control-*.tar.gz' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -2 | cut -d' ' -f2-)
+  MB_LATEST=$(sed -n 1p <<< "$MB_NEWEST_TWO")
+  MB_PREV=$(sed -n 2p <<< "$MB_NEWEST_TWO")
   if [ -z "$MB_LATEST" ]; then
     maybe_alert /var/lib/mc-watchdog-bundle-alert \
       "MC state bundle missing — no mission-control-*.tar.gz in $SB_DIR. backup-state-bundle.sh (02:30 UTC cron) has never run or all bundles were removed"
@@ -332,11 +347,14 @@ if [ -d "$SB_DIR" ]; then
     MB_AGE_H=$(( MB_AGE_S / 3600 ))
     MB_SIZE=$(stat -c %s "$MB_LATEST")
     MB_NAME=$(basename "$MB_LATEST")
+    # Without a copy before, or with an empty one, this is 0 and nothing counts as shrunk.
+    MB_PREV_SIZE=$(stat -c %s "$MB_PREV" 2>/dev/null || echo 0)
     if [ "$MB_AGE_H" -gt 30 ]; then
       maybe_alert /var/lib/mc-watchdog-bundle-alert \
         "MC state bundle is ${MB_AGE_H}h old (${MB_NAME}, threshold 30h) — 02:30 UTC backup-state-bundle cron may have failed"
-    elif [ "$MB_AGE_S" -ge 0 ] && [ "$MB_AGE_S" -lt 900 ]; then
-      : # bundle likely still writing (file <15min old); next tick re-checks.
+    elif [ $((MB_SIZE * 4)) -lt $((MB_PREV_SIZE * 3)) ]; then
+      maybe_alert /var/lib/mc-watchdog-bundle-shrank-alert \
+        "MC state bundle shrank: ${MB_NAME} is ${MB_SIZE} bytes, the one before ($(basename "$MB_PREV")) is ${MB_PREV_SIZE} bytes — snapshot may be truncated"
     elif [ "$MB_SIZE" -lt 52428800 ]; then
       maybe_alert /var/lib/mc-watchdog-bundle-alert \
         "MC state bundle suspiciously small: ${MB_NAME} is ${MB_SIZE} bytes (expected >=50 MB) — snapshot may be truncated"

@@ -21,8 +21,13 @@ fi
 
 send_telegram() {
   curl -s -X POST "https://api.telegram.org/bot$BOT_TOKEN/sendMessage" \
-    --max-time 10 \
+    --fail --max-time 10 \
     -d chat_id="$CHAT_ID" -d text="$1" > /dev/null 2>&1
+  local rc=$?
+  [ "$rc" != 0 ] || return 0
+  echo "[$(date)] healthcheck: notice NOT delivered (exit $rc)"
+  # 22 is an answer that refuses the notice; it does not become the script's exit status.
+  [ "$rc" = 22 ] || return "$rc"
 }
 
 # 4bz (2026-11-08): same guard as watchdog.sh (copied, keep in sync).
