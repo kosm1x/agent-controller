@@ -125,15 +125,22 @@ Each piece: builder → separate auditor → commit → (deploy where needed) �
 
 1. (ruling 2) The interruption notice, for a stop and a crash alike.
 2. (ruling 3) The scheduled run's real status and the two notices.
-3. Zero-content model failures: counted first (one marker on both shapes). Recording them as failed would start automatic retries, so that step is put to the operator with the count.
+3. Zero-content model failures: counted and marked on the trace record (one marker on both shapes). Recording them as failed would start automatic retries, so that step is put to the operator with the count.
 4. A swarm with failed children says so.
 5. A confirmed action records its start and its end; a start without an end is named in the interruption notice of ruling 2, never run again.
 
 ### Batch R5 — Messages during downtime (ruling 1)
 
+1. A message sent to the chat channel while the service was down is kept and answered after the start. An update that is delivered a second time is acted on once. A message that arrives more than ten minutes late is not acted on: the sender gets one line that says so and can send again what is still needed.
+
 ### Batch R6 — Proof of recovery (ruling 5)
 
+1. A written restore procedure for the store, and a practice kit that restores an archive inside a throwaway container with no network. The timed practice run on a real archive is the operator's step; its result goes into the procedure's record table.
+2. Open, asked first: whether the nightly copy should also hold the service definition and the schedule lines.
+
 ### Batch R7 — Alert rules (ruling 6; with the threshold check due 2026-12-26)
+
+1. Three noisy alert rules are retuned against their recorded numbers; the operator reloads the monitoring.
 
 ### Waiting for a count before any build
 
