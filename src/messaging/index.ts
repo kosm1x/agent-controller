@@ -9,7 +9,10 @@ import type { MessageRouter } from "./router.js";
 import type { ChannelAdapter } from "./types.js";
 import { withTimeout } from "../lib/with-timeout.js";
 import { errMsg } from "../lib/err-msg.js";
+import { createLogger } from "../lib/logger.js";
 import { recordOutboundSend } from "../observability/outcome-counters.js";
+
+const log = createLogger("messaging");
 
 let router: MessageRouter | null = null;
 
@@ -36,6 +39,65 @@ export function countSends(adapter: ChannelAdapter): void {
 /** Per-channel init window. A channel's start() must not exceed this. */
 const CHANNEL_START_TIMEOUT_MS = 20_000;
 
+const CHAT_RETRY_FIRST_MS = 30_000;
+const CHAT_RETRY_MAX_MS = 600_000;
+let chatRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+// Starts a new chat adapter on `target`, registered first so that no message is
+// missed; on failure it is unregistered and stopped. Never rejects: false = not up.
+async function startChatChannel(target: MessageRouter): Promise<boolean> {
+  let adapter: ChannelAdapter | null = null;
+  try {
+    const { TelegramAdapter } = await import("./channels/telegram.js");
+    adapter = new TelegramAdapter();
+    countSends(adapter);
+    target.registerChannel(adapter);
+    await withTimeout(
+      adapter.start(),
+      CHANNEL_START_TIMEOUT_MS,
+      "Telegram start()",
+    );
+    if (router !== target) throw new Error("messaging layer stopped or replaced");
+    console.log("[messaging] Telegram channel active");
+    return true;
+  } catch (err) {
+    if (adapter) {
+      target.unregisterChannel(adapter.name);
+      await withTimeout(
+        adapter.stop(),
+        CHANNEL_START_TIMEOUT_MS,
+        "Telegram stop()",
+      ).catch(() => {
+        // best-effort: the adapter is already unregistered and its start failure is logged below
+      });
+    }
+    console.error(
+      "[messaging] Telegram channel FAILED — skipped:",
+      errMsg(err),
+    );
+    return false;
+  }
+}
+
+// Tries the chat channel again after `delayMs`, then at doubling delays up to
+// the maximum, for as long as `target` is the active router.
+function scheduleChatRetry(target: MessageRouter, delayMs: number): void {
+  log.warn(`chat channel is down, next start in ${delayMs / 1000} s`);
+  chatRetryTimer = setTimeout(() => {
+    chatRetryTimer = null;
+    void startChatChannel(target).then((up) => {
+      if (!up && router === target)
+        scheduleChatRetry(target, Math.min(delayMs * 2, CHAT_RETRY_MAX_MS));
+    });
+  }, delayMs);
+  chatRetryTimer.unref();
+}
+
+function clearChatRetry(): void {
+  if (chatRetryTimer) clearTimeout(chatRetryTimer);
+  chatRetryTimer = null;
+}
+
 /**
  * The caller constructs the router and hands it in, so this module — imported
  * by many others for its accessors — needs the router only as a type and does
@@ -44,6 +106,7 @@ const CHANNEL_START_TIMEOUT_MS = 20_000;
 export async function initMessaging(
   instance: MessageRouter,
 ): Promise<MessageRouter | null> {
+  clearChatRetry();
   router = instance;
 
   // Channel init is ISOLATED: a channel whose start() throws — or HANGS — must
@@ -78,23 +141,8 @@ export async function initMessaging(
   }
 
   if (process.env.TELEGRAM_ENABLED === "true") {
-    try {
-      const { TelegramAdapter } = await import("./channels/telegram.js");
-      const tg = new TelegramAdapter();
-      await withTimeout(
-        tg.start(),
-        CHANNEL_START_TIMEOUT_MS,
-        "Telegram start()",
-      );
-      countSends(tg);
-      router.registerChannel(tg);
-      console.log("[messaging] Telegram channel active");
-    } catch (err) {
-      console.error(
-        "[messaging] Telegram channel FAILED — skipped:",
-        errMsg(err),
-      );
-    }
+    if (!(await startChatChannel(instance)) && router === instance)
+      scheduleChatRetry(instance, CHAT_RETRY_FIRST_MS);
   }
 
   if (process.env.EMAIL_ENABLED === "true") {
@@ -143,7 +191,8 @@ export async function initMessaging(
     }
   }
 
-  if (router.channelCount === 0) {
+  // A pending chat retry needs the router wired, even with no channel up yet.
+  if (router.channelCount === 0 && !chatRetryTimer) {
     console.log("[messaging] No channels enabled");
     router = null;
     return null;
@@ -170,8 +219,11 @@ export function getMessagingStatus(): Record<string, boolean> {
 }
 
 export async function shutdownMessaging(): Promise<void> {
+  clearChatRetry();
   if (router) {
     await router.stopAll();
+    // A retry start that fails while the router stops schedules another one.
+    clearChatRetry();
     router = null;
     console.log("[messaging] Shutdown complete");
   }
