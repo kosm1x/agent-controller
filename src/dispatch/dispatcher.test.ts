@@ -549,6 +549,29 @@ describe("cancelTask", () => {
       mockPrepare.mockImplementation(defaultPrepare);
     }
   });
+
+  it("a cancel by request announces the request for the task and for its sub-task", () => {
+    mockGet.mockReturnValueOnce({ task_id: "running-1", status: "running" });
+    mockAll.mockReturnValueOnce([{ task_id: "sub-1" }]);
+    mockGet.mockReturnValueOnce({ task_id: "sub-1", status: "running" });
+
+    expect(cancelTask("running-1")).toBe(true);
+
+    expect(
+      emitEventMock.mock.calls.filter((c) => c[0] === "task.cancelled").map((c) => c[1]),
+    ).toEqual([
+      {
+        task_id: "sub-1",
+        cancelled_by: "api",
+        reason: "User requested cancellation",
+      },
+      {
+        task_id: "running-1",
+        cancelled_by: "api",
+        reason: "User requested cancellation",
+      },
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2430,6 +2453,103 @@ describe("dispatchTask: a run that the hung-run check ended", () => {
         .map((c) => c[1].task_id),
     ).toEqual(["child-1", "child-2"]);
     await dispatchOver();
+  });
+
+  it("the children of the ended run are announced as cancelled with their hung parent", async () => {
+    const seen = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({ title: "parent", description: "d" });
+    await started(seen);
+    childRows.mockReturnValueOnce([{ task_id: "child-1" }, { task_id: "child-2" }]);
+    mockGet.mockReturnValueOnce({ task_id: "child-1", status: "running" });
+    mockGet.mockReturnValueOnce({ task_id: "child-2", status: "queued" });
+
+    expect(end(taskId)).toBe(true);
+
+    expect(
+      emitEventMock.mock.calls.filter((c) => c[0] === "task.cancelled").map((c) => c[1]),
+    ).toEqual([
+      {
+        task_id: "child-1",
+        cancelled_by: "hung-run",
+        reason: "The parent run was ended as hung",
+      },
+      {
+        task_id: "child-2",
+        cancelled_by: "hung-run",
+        reason: "The parent run was ended as hung",
+      },
+    ]);
+    await dispatchOver();
+  });
+
+  it("a sub-task below a cancelled child carries the same cause", async () => {
+    const seen = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({ title: "parent", description: "d" });
+    await started(seen);
+    childRows.mockReturnValueOnce([{ task_id: "child-1" }]);
+    mockGet.mockReturnValueOnce({ task_id: "child-1", status: "running" });
+    childRows.mockReturnValueOnce([{ task_id: "grand-1" }]);
+    mockGet.mockReturnValueOnce({ task_id: "grand-1", status: "running" });
+
+    expect(end(taskId)).toBe(true);
+
+    expect(
+      emitEventMock.mock.calls.filter((c) => c[0] === "task.cancelled").map((c) => c[1]),
+    ).toEqual([
+      {
+        task_id: "grand-1",
+        cancelled_by: "hung-run",
+        reason: "The parent run was ended as hung",
+      },
+      {
+        task_id: "child-1",
+        cancelled_by: "hung-run",
+        reason: "The parent run was ended as hung",
+      },
+    ]);
+    expect(taskEndWrites().map((w) => [/'cancelled'/.test(w.sql), w.args])).toEqual([
+      [true, ["child-1"]],
+      [true, ["grand-1"]],
+    ]);
+    await dispatchOver();
+  });
+
+  it("a child with a run of its own in flight is stopped and announced once", async () => {
+    // As in a real store: a task whose cancel was written reads cancelled.
+    const prepare = mockPrepare.getMockImplementation()!;
+    const statusRow = vi.fn();
+    statusRow.mockImplementation((id: unknown) => {
+      const cancels = taskEndWrites().filter((w) => /'cancelled'/.test(w.sql));
+      if (cancels.some((w) => w.args[0] === id)) return { status: "cancelled" };
+      return { status: ended ? "failed" : "running" };
+    });
+    mockPrepare.mockImplementation((sql: string) =>
+      sql === STATUS_SQL ? { ...prepare(sql), get: statusRow } : prepare(sql),
+    );
+    const parentRun = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({ title: "parent", description: "d" });
+    await started(parentRun);
+    classifyAsNanoclaw();
+    const childRun = holdRunner("nanoclaw", () => LATE_SUCCESS);
+    const { taskId: childId } = await submitTask({ title: "child", description: "d" });
+    await started(childRun);
+    childRows.mockReturnValueOnce([{ task_id: childId }]);
+    mockGet.mockReturnValueOnce({ task_id: childId, status: "running" });
+
+    expect(end(taskId)).toBe(true);
+
+    expect(childRun.signal!.aborted).toBe(true);
+    await dispatchOver();
+    expect(
+      emitEventMock.mock.calls.filter((c) => c[0] === "task.cancelled").map((c) => c[1]),
+    ).toEqual([
+      {
+        task_id: childId,
+        cancelled_by: "hung-run",
+        reason: "The parent run was ended as hung",
+      },
+    ]);
+    expect(_announcedCancelCountForTests()).toBe(0);
   });
 
   it("a failing child query is logged and the end still counts", async () => {

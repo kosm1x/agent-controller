@@ -309,10 +309,10 @@ const containerQueue: QueuedContainerTask[] = [];
 const activeAborts = new Map<string, AbortController>();
 
 /**
- * Tasks with a run in flight whose cancel `cancelTask()` has announced on the
- * bus. The run's cancelled close announces only when its task is not here, so
- * a cancel is announced exactly once whichever way it arrived. An entry lives
- * exactly as long as the task's `activeAborts` entry.
+ * Tasks with a run in flight whose cancel `cancelWithCause()` has announced on
+ * the bus. The run's cancelled close announces only when its task is not here,
+ * so a cancel is announced exactly once whichever way it arrived. An entry
+ * lives exactly as long as the task's `activeAborts` entry.
  */
 const announcedCancels = new Set<string>();
 
@@ -1374,13 +1374,13 @@ function taskIsCancelled(
   );
 }
 
-/** Announces a run's cancel on the bus unless cancelTask() already did. */
+/** Announces a run's cancel on the bus unless cancelWithCause() already did. */
 function announceUnrecordedCancel(
   taskId: string,
   abortController: AbortController,
 ): void {
-  // A cancel is announced on the bus exactly once. cancelTask() records the
-  // cancels it announced; any other cancel (a row written by another
+  // A cancel is announced on the bus exactly once. cancelWithCause() records
+  // the cancels it announced; any other cancel (a row written by another
   // process, or an abort whose caller never got a cancel announced) is
   // announced here by the cancelled close.
   if (announcedCancels.has(taskId)) return;
@@ -2483,6 +2483,20 @@ export function getTaskWithRuns(
   return { task, runs, subtasks };
 }
 
+/** Who cancelled a task and why, as announced on the bus. */
+interface CancelCause {
+  cancelled_by: string;
+  reason: string;
+}
+const CANCELLED_BY_REQUEST: CancelCause = {
+  cancelled_by: "api",
+  reason: "User requested cancellation",
+};
+const CANCELLED_WITH_HUNG_PARENT: CancelCause = {
+  cancelled_by: "hung-run",
+  reason: "The parent run was ended as hung",
+};
+
 /**
  * Ends the run of a task that the hung-run check is about to mark failed.
  * Writes no row and sends no event for the task itself: the caller does both.
@@ -2499,7 +2513,8 @@ export function endHungRun(taskId: string): boolean {
         "SELECT task_id FROM tasks WHERE parent_task_id = ? AND status NOT IN ('completed', 'completed_with_concerns', 'failed', 'cancelled')",
       )
       .all(taskId) as { task_id: string }[];
-    for (const child of children) cancelTask(child.task_id);
+    for (const child of children)
+      cancelWithCause(child.task_id, CANCELLED_WITH_HUNG_PARENT);
   } catch (err) {
     log.warn(
       { taskId, err: errMsg(err) },
@@ -2513,6 +2528,11 @@ export function endHungRun(taskId: string): boolean {
  * Cancel a task and all its sub-tasks (cascade).
  */
 export function cancelTask(taskId: string): boolean {
+  return cancelWithCause(taskId, CANCELLED_BY_REQUEST);
+}
+
+/** Cancels a task and all its sub-tasks, announcing each cancel with the given cause. */
+function cancelWithCause(taskId: string, cause: CancelCause): boolean {
   const db = getDatabase();
   const task = getTask(taskId);
   if (!task) return false;
@@ -2543,7 +2563,7 @@ export function cancelTask(taskId: string): boolean {
       )
       .all(taskId) as { task_id: string }[];
     for (const sub of subtasks) {
-      cancelTask(sub.task_id);
+      cancelWithCause(sub.task_id, cause);
     }
   })();
 
@@ -2558,8 +2578,7 @@ export function cancelTask(taskId: string): boolean {
   try {
     getEventBus().emitEvent("task.cancelled", {
       task_id: taskId,
-      cancelled_by: "api",
-      reason: "User requested cancellation",
+      ...cause,
     });
     // Recorded only once the emit returned: a failed emit leaves the
     // announcement to the run's cancelled close. The close cannot run before
