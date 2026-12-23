@@ -19,7 +19,7 @@ Unified AI agent orchestrator. Routes tasks by complexity to 5 runner types (fas
 
 ```bash
 npm run typecheck    # tsc --noEmit — must be zero errors
-npm test             # vitest run — all tests must pass
+npm test             # vitest run — the whole suite; the pre-commit hook and CI run it, by hand run scoped tests
 npm run dev          # tsx watch (hot reload)
 npm run build        # tsc → dist/
 npm run tune:baseline:dry  # run free eval (scope + classification)
@@ -27,7 +27,7 @@ npm run tune:run:dry       # mock overnight loop (3 experiments)
 npm run eval:gate -- --run # model-swap gate: score vs per-case references (about $15 to $19 at list prices, up to three model turns per probed tool_selection case — the run prints the count; ~25 min)
 ```
 
-Always run `typecheck` + `test` after changes before reporting completion.
+Before reporting completion run `npm run typecheck` and the scoped tests for what you changed (CLAUDE.md §Testing); the full suite belongs to the pre-commit hook and CI.
 CI (`.github/workflows/ci.yml`) runs `tsc --noEmit` + sharded `vitest` on push/PR — it is the enforced gate; the local pre-commit hook is a convenience, not the only line of defense.
 
 **Lint gate (CI only, operator ruling 2026-12-19).** The same workflow has a `lint` job: ESLint with exactly three typed rules, `no-floating-promises`, `no-misused-promises` and `await-thenable` (a promise nobody waits for, a promise-returning function handed where none is expected, a wait on a non-promise), over `src` and `scripts`, tests included. There is no baseline: the tree had 37 findings when the gate was ruled, two of them real faults, and all were cleared first. The full typed rule set was measured the same day (8,793 findings, about nine in ten noise by sample) and is not adopted.
@@ -252,13 +252,13 @@ The two scripts are exact inverses; round-trip tests verify multi-cycle stabilit
 
 ### tsx caching gotcha
 
-`tsx` caches compiled files in `/tmp/tsx-0/`. When live behavior doesn't match source code:
+`tsx` caches compiled files in `/tmp/tsx-0/`. When `npm run dev` or a tsx-run script behaves differently from its source:
 
 ```bash
-rm -rf /tmp/tsx-0/ && systemctl restart mission-control
+rm -rf /tmp/tsx-0/
 ```
 
-This applies to dev mode (`npm run dev`) and any tsx-based service.
+Then start it again. The live service runs compiled `dist/` and does not use tsx.
 
 ### Scope & deferred tools at runtime
 

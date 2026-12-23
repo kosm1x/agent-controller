@@ -141,4 +141,4 @@ drop-on-connect) — the integration tests in `src/email-verify/verify.test.ts` 
 - Disposable-domain list as a data file (today ~60 hand-picked domains + `EMAIL_VERIFY_EXTRA_DISPOSABLE`).
 - Persist the daily counter (survives restarts).
 - Dogfood script over the doctoralia list (1,007 addresses ≈ 2 days at the default cap).
-- `npm run eval:gate -- --run` for the new description (operator, ~$5) per CLAUDE.md.
+- `npm run eval:gate -- --run` for the new description (operator, about $15 to $19) per CLAUDE.md.
