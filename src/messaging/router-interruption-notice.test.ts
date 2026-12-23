@@ -117,7 +117,15 @@ describe("the notice about requests cut off by a restart", () => {
     db = new Database(":memory:");
     db.exec(
       `CREATE TABLE tasks (task_id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL,
-                           error TEXT, metadata TEXT, completed_at TEXT)`,
+                           error TEXT, metadata TEXT, completed_at TEXT);
+       CREATE TABLE tool_approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_key TEXT NOT NULL,
+         tool TEXT NOT NULL, args_sha256 TEXT NOT NULL, args_json TEXT NOT NULL, summary TEXT,
+         requested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), decided_at TEXT,
+         decision TEXT NOT NULL DEFAULT 'pending', approver TEXT, task_id TEXT);
+       CREATE TABLE task_trace_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
+         run_id TEXT, ts TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), name TEXT NOT NULL,
+         round INTEGER, tool TEXT, tokens_in INTEGER, tokens_out INTEGER, cost_usd REAL,
+         latency_ms INTEGER, attrs TEXT);`,
     );
     h.db = db;
     sent = [];
@@ -284,15 +292,16 @@ describe("the notice about requests cut off by a restart", () => {
     expect(sent[0].text).not.toMatch(/task-zz|shutdown|Orphaned|non-graceful/i);
   });
 
-  it("a store that fails: no throw, one error line", () => {
+  it("a store that fails: no throw, one error line for each of the two steps", () => {
     h.db = {
       prepare: () => {
         throw new Error("zz store failure");
       },
     };
     expect(notify).not.toThrow();
-    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledTimes(2);
     expect(errorSpy.mock.calls[0].join(" ")).toContain("zz store failure");
+    expect(errorSpy.mock.calls[1].join(" ")).toContain("zz store failure");
     expect(sent).toEqual([]);
   });
 
@@ -357,5 +366,278 @@ describe("the notice about requests cut off by a restart", () => {
     expect(toldCount()).toBe(21);
     notify();
     expect(sent).toHaveLength(2);
+  });
+
+  describe("and about confirmed actions a restart cut off", () => {
+    interface Action {
+      /** The approval's stored summary. */
+      summary?: string | null;
+      threadKey?: string;
+      task?: string;
+      /** SQLite modifier applied to now, for the start record. */
+      age?: string;
+    }
+    /** For each send, how many end records existed at that moment. */
+    let endsAtSend: number[];
+
+    const trace = (name: string, task: string, attrs: object, age: string) =>
+      db
+        .prepare(
+          `INSERT INTO task_trace_events (task_id, ts, name, tool, attrs)
+           VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?), ?, 'zz_tool', ?)`,
+        )
+        .run(task, age, name, JSON.stringify(attrs));
+    /** An approval row and the start record of its action; the approval's id. */
+    const start = (a: Action = {}): number => {
+      const task = a.task ?? "task-zz-a";
+      const id = Number(
+        db
+          .prepare(
+            `INSERT INTO tool_approvals (thread_key, tool, args_sha256, args_json, summary, decision, task_id)
+             VALUES (?, 'zz_tool', 'zz-sha', '{"ref":"zz-args"}', ?, 'confirmed', ?)`,
+          )
+          .run(a.threadKey ?? "telegram", a.summary === undefined ? "zz act" : a.summary, task)
+          .lastInsertRowid,
+      );
+      trace(
+        "confirmation.action_started",
+        task,
+        { approval_id: id, item: 1, items: 1 },
+        a.age ?? "-1 minutes",
+      );
+      return id;
+    };
+    const end = (id: number, outcome = "ok", task = "task-zz-a") =>
+      trace(
+        "confirmation.action_ended",
+        task,
+        { approval_id: id, item: 1, items: 1, outcome },
+        "-1 minutes",
+      );
+    const ends = () =>
+      (
+        db
+          .prepare(
+            `SELECT task_id, tool, attrs FROM task_trace_events
+             WHERE name = 'confirmation.action_ended' ORDER BY id`,
+          )
+          .all() as Array<{ task_id: string; tool: string; attrs: string }>
+      ).map((r) => ({ ...r, attrs: JSON.parse(r.attrs) }));
+    const interrupted = (id: number, task = "task-zz-a") => ({
+      task_id: task,
+      tool: "zz_tool",
+      attrs: { approval_id: id, item: 1, items: 1, outcome: "interrupted" },
+    });
+    const recorder = (name: "telegram" | "whatsapp"): ChannelAdapter => ({
+      ...channel(name),
+      send: async (msg) => {
+        endsAtSend.push(ends().length);
+        sent.push(msg);
+        return "sent-zz";
+      },
+    });
+    /** The service comes back: a router made now, after the rows. */
+    const restart = (...names: Array<"telegram" | "whatsapp">) => {
+      router = new MessageRouter();
+      vi.spyOn(router as unknown as Inside, "getOwnerAddress").mockImplementation(
+        (name) => OWNERS[name] ?? "",
+      );
+      for (const name of names) router.registerChannel(recorder(name));
+    };
+
+    beforeEach(() => {
+      endsAtSend = [];
+    });
+
+    it("a start without an end: its owner is told once, and the end record was written before the send", () => {
+      const id = start({ summary: "zz alpha" });
+      restart("telegram");
+      notify();
+      expect(sent).toEqual([
+        { channel: "telegram", to: OWNERS.telegram, text: expect.stringContaining('"zz alpha"') },
+      ]);
+      expect(ends()).toEqual([interrupted(id)]);
+      expect(endsAtSend).toEqual([1]);
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it("a second call: nothing sent, no second end record", () => {
+      start();
+      restart("telegram");
+      notify();
+      notify();
+      expect(sent).toHaveLength(1);
+      expect(ends()).toHaveLength(1);
+    });
+
+    it("a start that has its end: nothing sent, nothing written", () => {
+      end(start());
+      restart("telegram");
+      notify();
+      expect(sent).toEqual([]);
+      expect(ends()).toHaveLength(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it("an action started after this router was made: not told, not ended, by a later call either", () => {
+      restart("telegram");
+      start({ age: "+1 seconds" });
+      notify();
+      notify();
+      expect(sent).toEqual([]);
+      expect(ends()).toEqual([]);
+    });
+
+    it("an action started after this router was made is still not told a minute later", () => {
+      restart("telegram");
+      start({ age: "+1 seconds" });
+      // Only the JavaScript clock moves; the store's own clock does not.
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
+      try {
+        notify();
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(sent).toEqual([]);
+      expect(ends()).toEqual([]);
+    });
+
+    it("a start older than 24 hours: nothing; one just inside is told", () => {
+      start({ summary: "zz old", age: "-1445 minutes" });
+      restart("telegram");
+      notify();
+      expect(sent).toEqual([]);
+      expect(ends()).toEqual([]);
+      const id = start({ summary: "zz new", age: "-1435 minutes" });
+      notify();
+      expect(sent).toHaveLength(1);
+      expect(sent[0].text).not.toContain("zz old");
+      expect(ends()).toEqual([interrupted(id)]);
+    });
+
+    it("the channel is not up: no message and no end record; once it is registered the next call tells", () => {
+      const id = start();
+      restart();
+      notify();
+      expect(sent).toEqual([]);
+      expect(ends()).toEqual([]);
+      router.registerChannel(recorder("telegram"));
+      notify();
+      notify();
+      expect(sent).toHaveLength(1);
+      expect(ends()).toEqual([interrupted(id)]);
+    });
+
+    it("several recipients: each gets only its own labels", () => {
+      start({ summary: "alpha" });
+      start({ summary: "beta", threadKey: "whatsapp" });
+      start({ summary: "gamma", threadKey: `whatsapp:${GROUP}:${OWNERS.whatsapp}` });
+      restart("telegram", "whatsapp");
+      notify();
+      expect(
+        sent.map(({ channel: name, to, text }) => [name, to, text.match(/alpha|beta|gamma/g)]),
+      ).toEqual([
+        ["whatsapp", GROUP, ["gamma"]],
+        ["whatsapp", OWNERS.whatsapp, ["beta"]],
+        ["telegram", OWNERS.telegram, ["alpha"]],
+      ]);
+    });
+
+    it("seven starts of one recipient: the five newest by name, the other two as a number, all seven ended", () => {
+      for (let i = 1; i <= 7; i++) start({ summary: `zz-n${i}` });
+      restart("telegram");
+      notify();
+      expect(sent).toHaveLength(1);
+      expect(sent[0].text).toContain('"zz-n7", "zz-n6", "zz-n5", "zz-n4", "zz-n3" y 2 más.');
+      expect(ends()).toHaveLength(7);
+    });
+
+    it("22 starts of one recipient: the twenty newest first, the two oldest by the next call", () => {
+      const ids = Array.from({ length: 22 }, (_, i) => start({ summary: `zz-n${i + 1}` }));
+      restart("telegram");
+      notify();
+      expect(sent).toHaveLength(1);
+      expect(sent[0].text).toContain(" y 15 más.");
+      expect(ends()).toEqual(ids.slice(2).reverse().map((id) => interrupted(id)));
+      notify();
+      expect(sent).toHaveLength(2);
+      expect(sent[1].text).toContain('"zz-n2", "zz-n1".');
+      expect(ends()).toHaveLength(22);
+    });
+
+    it.each([
+      ["line breaks and a long text", `  zz one\n\n two\t${"x".repeat(100)}`, `zz one two ${"x".repeat(69)}`],
+      ["no summary", null, "zz_tool"],
+      ["a blank summary", " \n ", "zz_tool"],
+    ])("the label of an action with %s", (_what, summary, label) => {
+      start({ summary });
+      restart("telegram");
+      notify();
+      expect(sent).toHaveLength(1);
+      expect(sent[0].text).toContain(`: "${label}". `);
+    });
+
+    it("a start without an approval id, or whose approval has no row: nothing, and no error line", () => {
+      trace("confirmation.action_started", "task-zz-a", { item: 1, items: 1 }, "-1 minutes");
+      trace(
+        "confirmation.action_started",
+        "task-zz-b",
+        { approval_id: 999, item: 1, items: 1 },
+        "-1 minutes",
+      );
+      restart("telegram");
+      expect(notify).not.toThrow();
+      expect(sent).toEqual([]);
+      expect(ends()).toEqual([]);
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it("one label and several labels each have their own sentence; no id and no argument in either", () => {
+      start({ summary: "alpha" });
+      restart("telegram");
+      notify();
+      start({ summary: "beta" });
+      start({ summary: "gamma" });
+      restart("telegram");
+      notify();
+      expect(sent.map((m) => m.text)).toEqual([
+        'El servicio se reinició mientras ejecutaba una acción que confirmaste: "alpha". No sé si llegó a completarse; revísalo antes de pedirla otra vez. No la vuelvo a ejecutar automáticamente.',
+        'El servicio se reinició mientras ejecutaba acciones que confirmaste: "gamma", "beta". No sé si llegaron a completarse; revísalo antes de pedirlas otra vez. No las vuelvo a ejecutar automáticamente.',
+      ]);
+      for (const { text } of sent) expect(text).not.toMatch(/task-zz|zz-args|approval:/);
+    });
+
+    it("a cut-off request and a cut-off action in one call: both are told", () => {
+      insert("task-zz-1", { title: "Chat: alpha" });
+      start({ summary: "beta" });
+      restart("telegram");
+      notify();
+      expect(sent.map((m) => m.text.match(/alpha|beta/g))).toEqual([["alpha"], ["beta"]]);
+      expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it("the request step fails: the action is still told, with one error line", () => {
+      const id = start({ summary: "beta" });
+      db.exec("DROP TABLE tasks");
+      restart("telegram");
+      expect(notify).not.toThrow();
+      expect(sent.map((m) => m.text.match(/beta/g))).toEqual([["beta"]]);
+      expect(ends()).toEqual([interrupted(id)]);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["before", "after"])(
+      "two actions of one card, the first one's end written %s the second one's start: only the second is told",
+      (when) => {
+        const first = start({ summary: "alpha" });
+        if (when === "before") end(first);
+        const second = start({ summary: "beta" });
+        if (when === "after") end(first);
+        restart("telegram");
+        notify();
+        expect(sent.map((m) => m.text.match(/alpha|beta/g))).toEqual([["beta"]]);
+        expect(ends().slice(1)).toEqual([interrupted(second)]);
+      },
+    );
   });
 });

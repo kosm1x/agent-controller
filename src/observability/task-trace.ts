@@ -49,6 +49,11 @@ export type TraceEventName =
   | "confirmation.expiry_notice_failed"
   // A confirmed card's item failed; the items after it never ran (queue 4l)
   | "confirmation.list_aborted"
+  // One confirmed action is about to run: {approval_id?, item, items}; numbers only
+  | "confirmation.action_started"
+  // The same action is over: the same numbers and {outcome: ok | error | thrown |
+  // interrupted}; interrupted = written by the notice after a restart
+  | "confirmation.action_ended"
   | "confirmation.partial_reply_refused"
   // openai path dropped tool definitions outside the run's declared list
   // (audit S2, rulings 1–2)

@@ -11063,6 +11063,178 @@ describe("confirmation gate → router: store, confirm, continue (2026-09-29)", 
       dbAll.mockReset().mockImplementation(() => []);
     }
   });
+
+  describe("a confirmed action leaves one start and one end record", () => {
+    type Item = { toolName: string; args: Record<string, unknown> };
+    const item = (n: number): Item => ({ toolName: `zz_tool_${n}`, args: { ref: `r${n}` } });
+    const records = () =>
+      traceMock.emitTraceEvent.mock.calls
+        .map(([ev]) => ev as { taskId: string; name: string; tool?: string; attrs: object })
+        .filter((ev) => ev.name.startsWith("confirmation.action_"));
+    const started = (n: number, items: number) => ({
+      taskId: "task-rec",
+      name: "confirmation.action_started",
+      tool: `zz_tool_${n}`,
+      attrs: { approval_id: 300 + n, item: n, items },
+    });
+    const ended = (n: number, items: number, outcome: string) => ({
+      taskId: "task-rec",
+      name: "confirmation.action_ended",
+      tool: `zz_tool_${n}`,
+      attrs: { approval_id: 300 + n, item: n, items, outcome },
+    });
+    /** A stored card of `items`, their approval rows 301, 302, … */
+    async function showCard(items: Item[], stored = true): Promise<void> {
+      // `stored` false: the insert returns no row, so no item has an approval id.
+      dbAll.mockImplementation((sql: string) =>
+        stored && sql.includes("INSERT INTO tool_approvals") ? items.map((_, i) => ({ id: 301 + i })) : [],
+      );
+      queueTask("task-rec");
+      await say("haz las acciones de prueba y luego avísame");
+      runOutput({ ...items[0], items });
+      complete("task-rec", "¿Procedo?");
+      dbStatusGet.mockReturnValue(undefined);
+      expect(getPendingConfirmation(tk)!.items.map((i) => [i.toolName, i.approvalId])).toEqual(
+        items.map((i, n) => [i.toolName, stored ? 301 + n : undefined]),
+      );
+    }
+    async function answer(text: string): Promise<void> {
+      queueTask("task-rec-next");
+      await say(text);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    afterEach(() => {
+      dbAll.mockReset().mockImplementation(() => []);
+    });
+
+    it("a good result: the start is recorded before the call, the end (ok) after it", async () => {
+      await showCard([item(1)]);
+      let during: unknown[] = [];
+      gatedExec.executeGatedCapability.mockImplementation(async () => {
+        during = records();
+        return JSON.stringify({ ok: true });
+      });
+      await answer("sí");
+      expect(gatedExec.executeGatedCapability).toHaveBeenCalledTimes(1);
+      expect(during).toEqual([started(1, 1)]);
+      expect(records()).toEqual([started(1, 1), ended(1, 1, "ok")]);
+    });
+
+    it("an error result: the end says error", async () => {
+      await showCard([item(1)]);
+      gatedExec.executeGatedCapability.mockResolvedValue(JSON.stringify({ error: "zz refused" }));
+      await answer("sí");
+      expect(records()).toEqual([started(1, 1), ended(1, 1, "error")]);
+    });
+
+    it("a call that throws: the end says thrown", async () => {
+      await showCard([item(1)]);
+      gatedExec.executeGatedCapability.mockRejectedValue(new Error("zz broke"));
+      await answer("sí");
+      expect(records()).toEqual([started(1, 1), ended(1, 1, "thrown")]);
+    });
+
+    it("the second of three fails: records for the first two only, and the list-aborted record stays", async () => {
+      await showCard([item(1), item(2), item(3)]);
+      gatedExec.executeGatedCapability
+        .mockResolvedValueOnce(JSON.stringify({ ok: true }))
+        .mockResolvedValueOnce(JSON.stringify({ error: "zz refused" }));
+      await answer("sí");
+      expect(records()).toEqual([
+        started(1, 3),
+        ended(1, 3, "ok"),
+        started(2, 3),
+        ended(2, 3, "error"),
+      ]);
+      expect(tracedEvents("confirmation.list_aborted")).toHaveLength(1);
+    });
+
+    it("a declined card: no record", async () => {
+      await showCard([item(1)]);
+      await answer("no");
+      expect(getPendingConfirmation(tk)).toBeNull();
+      expect(gatedExec.executeGatedCapability).not.toHaveBeenCalled();
+      expect(records()).toEqual([]);
+    });
+
+    it("a stale card (its arguments no longer match the approval): no record", async () => {
+      await showCard([item(1)]);
+      getPendingConfirmation(tk)!.items[0].args.ref = "changed";
+      await answer("sí");
+      expect(waAdapter.sentMessages.at(-1)!.text).toContain("ya no es válida");
+      expect(gatedExec.executeGatedCapability).not.toHaveBeenCalled();
+      expect(records()).toEqual([]);
+    });
+
+    it("a non-answer on a card of several: no record", async () => {
+      await showCard([item(1), item(2)]);
+      await answer("espera, una duda");
+      expect(tracedEvents("confirmation.partial_reply_refused")).toHaveLength(1);
+      expect(gatedExec.executeGatedCapability).not.toHaveBeenCalled();
+      expect(records()).toEqual([]);
+    });
+
+    it("the records hold ids, position and outcome only: no argument value reaches the trace", async () => {
+      const MARKER = "zz-marker-in-args";
+      await showCard([{ toolName: "zz_tool_1", args: { ref: MARKER } }]);
+      await answer("sí");
+      expect(gatedExec.executeGatedCapability.mock.calls[0][1]).toMatchObject({ ref: MARKER });
+      expect(records().map((r) => Object.keys(r.attrs).sort())).toEqual([
+        ["approval_id", "item", "items"],
+        ["approval_id", "item", "items", "outcome"],
+      ]);
+      expect(JSON.stringify(traceMock.emitTraceEvent.mock.calls)).not.toContain(MARKER);
+    });
+
+    it("a good call whose result cannot be formatted: one end, ok", async () => {
+      await showCard([item(1)]);
+      // Not JSON: reading it for the reply line throws after the call returned.
+      gatedExec.executeGatedCapability.mockResolvedValue("zz plain text");
+      await answer("sí");
+      expect(waAdapter.sentMessages.at(-1)!.text).toBe("✅ zz_tool_1 ejecutado.");
+      expect(records()).toEqual([started(1, 1), ended(1, 1, "ok")]);
+    });
+
+    it("an item whose approval row was not stored: both records, without an approval id", async () => {
+      await showCard([item(1)], false);
+      await answer("sí");
+      expect(gatedExec.executeGatedCapability).toHaveBeenCalledTimes(1);
+      expect(records().map((r) => r.name)).toEqual([
+        "confirmation.action_started",
+        "confirmation.action_ended",
+      ]);
+      // Key lists: `toEqual` on the objects would accept a key holding undefined.
+      expect(records().map((r) => Object.keys(r.attrs).sort())).toEqual([
+        ["item", "items"],
+        ["item", "items", "outcome"],
+      ]);
+      expect(records().map((r) => r.attrs)).toEqual([
+        { item: 1, items: 1 },
+        { item: 1, items: 1, outcome: "ok" },
+      ]);
+    });
+
+    it("a card without a task id: both records are keyed on the card's approval id", async () => {
+      await showCard([item(1)]);
+      delete getPendingConfirmation(tk)!.taskId;
+      await answer("sí");
+      expect(records().map((r) => [r.name, r.taskId])).toEqual([
+        ["confirmation.action_started", "approval:301"],
+        ["confirmation.action_ended", "approval:301"],
+      ]);
+    });
+
+    it("a card without a task id: with no approval id either, both records are keyed on the thread", async () => {
+      await showCard([item(1)], false);
+      delete getPendingConfirmation(tk)!.taskId;
+      await answer("sí");
+      expect(records().map((r) => [r.name, r.taskId])).toEqual([
+        ["confirmation.action_started", "approval:whatsapp"],
+        ["confirmation.action_ended", "approval:whatsapp"],
+      ]);
+    });
+  });
 });
 
 describe("a restricted channel keeps its restricted tool list", () => {

@@ -79,6 +79,7 @@ import {
   detectConfirmationResponse,
   argsSha256,
   confirmationSummaryParts,
+  type PendingConfirmation,
   type PendingConfirmationItem,
 } from "./confirmations.js";
 import { sanitizeToolResult } from "../inference/guards.js";
@@ -449,6 +450,29 @@ function traceContinuation(
   attrs: Record<string, unknown>,
 ): void {
   emitTraceEvent({ taskId: resume.taskId, name, attrs });
+}
+
+/** One timeline record around a confirmed action: ids, position and outcome only. */
+function traceConfirmedAction(
+  approved: PendingConfirmation,
+  tk: string,
+  index: number,
+  outcome?: "ok" | "error" | "thrown",
+): void {
+  const item = approved.items[index];
+  emitTraceEvent({
+    taskId:
+      approved.taskId ??
+      (approved.approvalId !== undefined ? `approval:${approved.approvalId}` : `approval:${tk}`),
+    name: outcome === undefined ? "confirmation.action_started" : "confirmation.action_ended",
+    tool: item.toolName,
+    attrs: {
+      ...(item.approvalId !== undefined && { approval_id: item.approvalId }),
+      item: index + 1,
+      items: approved.items.length,
+      ...(outcome !== undefined && { outcome }),
+    },
+  });
 }
 
 /** Phase 1.2: the subset of the chat TaskSubmission a scope re-run replays. */
@@ -1133,6 +1157,11 @@ export class MessageRouter {
   /** R1 continuation context per thread key, beside the pending confirmation. */
   private confirmationResumes = new Map<string, ConfirmationResume>();
   /**
+   * When this router was made: an action whose start record is older cannot be
+   * running in this process.
+   */
+  private readonly startedAt = new Date().toISOString();
+  /**
    * Per recipient (channel + to): the chat task whose reply is the LAST thing
    * the router showed there. Every other send to that recipient — and every
    * broadcast on its channel — deletes it. An "excelente" outside the feedback
@@ -1277,61 +1306,152 @@ export class MessageRouter {
    * is unknown) is left unmarked, so a later call can still tell it. A row is
    * marked `interruptionToldAt` BEFORE the send: at most one notice per row,
    * even when the send fails. Runs at boot and after a late chat start; never
-   * throws.
+   * throws. A second step does the same for the confirmed actions a restart cut
+   * off (`tellCutOffActions`); a failure of one step does not stop the other.
    */
   notifyOrphanedTasks(): void {
-    try {
-      const db = getDatabase();
-      // The two error texts are written by the stop sequence and by
-      // reconcileOrphanedTasks.
-      const rows = db
-        .prepare(
-          `SELECT task_id, title, json_extract(metadata, '$.threadId') AS thread_id
-           FROM tasks
-           WHERE status = 'failed'
-             AND (error = 'Service shutdown'
-                  OR error LIKE 'Orphaned across non-graceful restart%')
-             AND completed_at > datetime('now', '-24 hours')
-             AND json_extract(metadata, '$.threadId') IS NOT NULL
-             AND EXISTS (SELECT 1 FROM json_each(metadata, '$.tags') WHERE value = 'messaging')
-             AND json_extract(metadata, '$.interruptionToldAt') IS NULL
-           ORDER BY completed_at DESC
-           LIMIT 20`,
-        )
-        .all() as Array<{ task_id: string; title: string; thread_id: string }>;
-      const mark = db.prepare(
-        `UPDATE tasks SET metadata = json_set(metadata, '$.interruptionToldAt', ?)
-         WHERE task_id = ?`,
+    for (const tell of [
+      () => this.tellCutOffRequests(),
+      () => this.tellCutOffActions(),
+    ]) {
+      try {
+        tell();
+      } catch (err) {
+        console.error("[router] Interruption notice failed:", errMsg(err));
+      }
+    }
+  }
+
+  /** The chat requests a restart cut off; see `notifyOrphanedTasks`. */
+  private tellCutOffRequests(): void {
+    const db = getDatabase();
+    // The two error texts are written by the stop sequence and by
+    // reconcileOrphanedTasks.
+    const rows = db
+      .prepare(
+        `SELECT task_id, title, json_extract(metadata, '$.threadId') AS thread_id
+         FROM tasks
+         WHERE status = 'failed'
+           AND (error = 'Service shutdown'
+                OR error LIKE 'Orphaned across non-graceful restart%')
+           AND completed_at > datetime('now', '-24 hours')
+           AND json_extract(metadata, '$.threadId') IS NOT NULL
+           AND EXISTS (SELECT 1 FROM json_each(metadata, '$.tags') WHERE value = 'messaging')
+           AND json_extract(metadata, '$.interruptionToldAt') IS NULL
+         ORDER BY completed_at DESC
+         LIMIT 20`,
+      )
+      .all() as Array<{ task_id: string; title: string; thread_id: string }>;
+    const mark = db.prepare(
+      `UPDATE tasks SET metadata = json_set(metadata, '$.interruptionToldAt', ?)
+       WHERE task_id = ?`,
+    );
+
+    const groups = new Map<
+      string,
+      { channel: ChannelName; to: string; titles: string[] }
+    >();
+    for (const row of rows) {
+      const recipient = this.resolveApprovalRecipient(row.thread_id);
+      if (!recipient) continue;
+      mark.run(new Date().toISOString(), row.task_id);
+      const key = `${recipient.channel}:${recipient.to}`;
+      const group = groups.get(key) ?? { ...recipient, titles: [] };
+      group.titles.push(row.title.replace("Chat: ", "").slice(0, 50));
+      groups.set(key, group);
+    }
+
+    for (const { channel, to, titles } of groups.values()) {
+      const named = titles
+        .slice(0, 5)
+        .map((t) => `"${t}"`)
+        .join(", ");
+      const rest = titles.length > 5 ? ` y ${titles.length - 5} más` : "";
+      this.sendToChannel(
+        channel,
+        to,
+        `El servicio se reinició mientras trabajaba en tu solicitud. Lo que se interrumpió: ${named}${rest}. No vuelvo a ejecutar nada automáticamente; puedes enviarlo otra vez y lo intento de nuevo.`,
       );
+    }
+  }
 
-      const groups = new Map<
-        string,
-        { channel: ChannelName; to: string; titles: string[] }
-      >();
-      for (const row of rows) {
-        const recipient = this.resolveApprovalRecipient(row.thread_id);
-        if (!recipient) continue;
-        mark.run(new Date().toISOString(), row.task_id);
-        const key = `${recipient.channel}:${recipient.to}`;
-        const group = groups.get(key) ?? { ...recipient, titles: [] };
-        group.titles.push(row.title.replace("Chat: ", "").slice(0, 50));
-        groups.set(key, group);
-      }
+  /**
+   * The confirmed actions with a start record older than this process and no
+   * end record: whether they took effect is not known, and the notice says so.
+   * The end record written here (`interrupted`) is the told-once mark, written
+   * BEFORE the send; a row that resolves to nobody gets none.
+   */
+  private tellCutOffActions(): void {
+    // `ts` and toISOString() share one text format; datetime('now') does not.
+    const rows = getDatabase()
+      .prepare(
+        `SELECT s.id, s.task_id, s.tool,
+                json_extract(s.attrs, '$.approval_id') AS approval_id,
+                json_extract(s.attrs, '$.item') AS item,
+                json_extract(s.attrs, '$.items') AS items,
+                a.thread_key, a.summary
+         FROM task_trace_events s
+         JOIN tool_approvals a ON a.id = json_extract(s.attrs, '$.approval_id')
+         WHERE s.name = 'confirmation.action_started'
+           AND s.ts > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')
+           AND s.ts < ?
+           AND NOT EXISTS (
+             SELECT 1 FROM task_trace_events e
+             WHERE e.name = 'confirmation.action_ended'
+               AND e.id > s.id
+               AND json_extract(e.attrs, '$.approval_id') = json_extract(s.attrs, '$.approval_id'))
+         ORDER BY s.id DESC
+         LIMIT 20`,
+      )
+      .all(this.startedAt) as Array<{
+      id: number;
+      task_id: string;
+      tool: string;
+      approval_id: number;
+      item: number;
+      items: number;
+      thread_key: string;
+      summary: string | null;
+    }>;
 
-      for (const { channel, to, titles } of groups.values()) {
-        const named = titles
-          .slice(0, 5)
-          .map((t) => `"${t}"`)
-          .join(", ");
-        const rest = titles.length > 5 ? ` y ${titles.length - 5} más` : "";
-        this.sendToChannel(
-          channel,
-          to,
-          `El servicio se reinició mientras trabajaba en tu solicitud. Lo que se interrumpió: ${named}${rest}. No vuelvo a ejecutar nada automáticamente; puedes enviarlo otra vez y lo intento de nuevo.`,
-        );
-      }
-    } catch (err) {
-      console.error("[router] Interruption notice failed:", errMsg(err));
+    const groups = new Map<
+      string,
+      { channel: ChannelName; to: string; labels: string[] }
+    >();
+    for (const row of rows) {
+      const recipient = this.resolveApprovalRecipient(row.thread_key);
+      if (!recipient) continue;
+      emitTraceEvent({
+        taskId: row.task_id,
+        name: "confirmation.action_ended",
+        tool: row.tool,
+        attrs: {
+          approval_id: row.approval_id,
+          item: row.item,
+          items: row.items,
+          outcome: "interrupted",
+        },
+      });
+      const key = `${recipient.channel}:${recipient.to}`;
+      const group = groups.get(key) ?? { ...recipient, labels: [] };
+      const summary = (row.summary ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+      group.labels.push(summary || row.tool);
+      groups.set(key, group);
+    }
+
+    for (const { channel, to, labels } of groups.values()) {
+      const named = labels
+        .slice(0, 5)
+        .map((l) => `"${l}"`)
+        .join(", ");
+      const rest = labels.length > 5 ? ` y ${labels.length - 5} más` : "";
+      this.sendToChannel(
+        channel,
+        to,
+        labels.length === 1
+          ? `El servicio se reinició mientras ejecutaba una acción que confirmaste: ${named}. No sé si llegó a completarse; revísalo antes de pedirla otra vez. No la vuelvo a ejecutar automáticamente.`
+          : `El servicio se reinició mientras ejecutaba acciones que confirmaste: ${named}${rest}. No sé si llegaron a completarse; revísalo antes de pedirlas otra vez. No las vuelvo a ejecutar automáticamente.`,
+      );
     }
   }
 
@@ -1915,6 +2035,9 @@ export class MessageRouter {
         for (const item of approved.items) {
           let line: string;
           let raw: string | null = null;
+          const index = lines.length;
+          let outcome: "ok" | "error" | "thrown" = "thrown";
+          traceConfirmedAction(approved, tk, index);
           try {
             // Tools with handler-level precious-path / precious-target re-checks
             // (jarvis_file_delete, jarvis_files_batch_delete, etc.) ALSO read a
@@ -1941,6 +2064,7 @@ export class MessageRouter {
             );
             // Format result for user — human-readable confirmation
             const failure = confirmedActionFailure(item.toolName, result);
+            outcome = failure !== null ? "error" : "ok";
             if (failure !== null) {
               line = `Error: ${failure}`;
             } else {
@@ -1955,6 +2079,7 @@ export class MessageRouter {
           } catch (err) {
             line = `Error ejecutando ${item.toolName}: ${errMsg(err)}`;
           }
+          traceConfirmedAction(approved, tk, index, outcome);
           lines.push(line);
           if (raw === null) {
             failed = true;
