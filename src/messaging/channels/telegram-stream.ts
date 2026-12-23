@@ -72,7 +72,7 @@ export class TelegramStreamController {
     if (!this.messageId) {
       // The placeholder never landed (sendPlaceholder swallows its error) and
       // the router skips its «Recibido» ack whenever a controller exists, so
-      // returning here dropped the reply without a trace. Send it fresh.
+      // nothing of this reply is in the chat yet. Send it fresh.
       try {
         const chunks = formatForTelegram(fullText);
         await this.sendChunks(chunks, 0);
