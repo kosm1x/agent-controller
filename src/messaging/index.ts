@@ -80,14 +80,16 @@ async function startChatChannel(target: MessageRouter): Promise<boolean> {
 }
 
 // Tries the chat channel again after `delayMs`, then at doubling delays up to
-// the maximum, for as long as `target` is the active router.
+// the maximum, for as long as `target` is the active router. Once the channel is
+// up, the senders whose requests a restart cut off are told.
 function scheduleChatRetry(target: MessageRouter, delayMs: number): void {
   log.warn(`chat channel is down, next start in ${delayMs / 1000} s`);
   chatRetryTimer = setTimeout(() => {
     chatRetryTimer = null;
     void startChatChannel(target).then((up) => {
-      if (!up && router === target)
-        scheduleChatRetry(target, Math.min(delayMs * 2, CHAT_RETRY_MAX_MS));
+      if (router !== target) return;
+      if (up) target.notifyOrphanedTasks();
+      else scheduleChatRetry(target, Math.min(delayMs * 2, CHAT_RETRY_MAX_MS));
     });
   }, delayMs);
   chatRetryTimer.unref();

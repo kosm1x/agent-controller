@@ -73,7 +73,7 @@
     "src/messaging/day-log.ts": 1,
     "src/messaging/kb-injection.ts": 1,
     "src/messaging/message-scope.ts": 1,
-    "src/messaging/router.ts": 26,
+    "src/messaging/router.ts": 24,
     "src/messaging/scope-classifier.ts": 2,
     "src/observability/failure-counters.ts": 5,
     "src/observability/prometheus.ts": 1,

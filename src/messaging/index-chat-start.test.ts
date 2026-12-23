@@ -136,6 +136,7 @@ function standIn(label: string) {
     unsubscribeTaskEvents: vi.fn(),
     startEventListeners: vi.fn(),
     rearmPendingApprovals: vi.fn(),
+    notifyOrphanedTasks: vi.fn(),
     stopAll: vi.fn(async () => {
       store.clear();
     }),
@@ -250,6 +251,28 @@ describe("chat channel start", () => {
     await advance(HOUR_MS);
     expect(h.calls).toEqual(["new #2", "register #2 A", "start #2"]);
     expect(r.store.get("telegram")).toBe(instances()[1]);
+  });
+
+  it("a late start that succeeds is followed by one call of the restart notice, after the start", async () => {
+    startsAre(["reject"], "resolve");
+    const r = standIn("A");
+    r.notifyOrphanedTasks.mockImplementation(() => void h.calls.push("notice A"));
+    await init(r);
+    expect(r.notifyOrphanedTasks).not.toHaveBeenCalled();
+    h.calls.length = 0;
+    await advance(30_000);
+    expect(h.calls).toEqual(["new #2", "register #2 A", "start #2", "notice A"]);
+    await advance(HOUR_MS);
+    expect(r.notifyOrphanedTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it("a late start that fails makes no call of the restart notice", async () => {
+    startsAre(["reject", "reject"], "resolve");
+    const r = standIn("A");
+    await init(r);
+    await advance(30_000);
+    expect(h.calls.at(-1)).toBe("stop #2");
+    expect(r.notifyOrphanedTasks).not.toHaveBeenCalled();
   });
 
   it("while every start fails the delay doubles up to ten minutes and stays there", async () => {

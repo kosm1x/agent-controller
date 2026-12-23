@@ -1271,64 +1271,67 @@ export class MessageRouter {
   }
 
   /**
-   * Find tasks killed by the last service restart and notify the user.
-   * Only looks at tasks from the last 10 minutes to avoid spamming on
-   * first boot after a long downtime.
+   * Tell each sender once about the chat requests a restart cut off in the last
+   * 24 hours; nothing is re-run. The recipient comes from the task's thread
+   * key; a row whose key resolves to nobody (its channel is not up, or the key
+   * is unknown) is left unmarked, so a later call can still tell it. A row is
+   * marked `interruptionToldAt` BEFORE the send: at most one notice per row,
+   * even when the send fails. Runs at boot and after a late chat start; never
+   * throws.
    */
-  private notifyOrphanedTasks(): void {
+  notifyOrphanedTasks(): void {
     try {
       const db = getDatabase();
-      const orphans = db
+      // The two error texts are written by the stop sequence and by
+      // reconcileOrphanedTasks.
+      const rows = db
         .prepare(
-          `SELECT task_id, title FROM tasks
-           WHERE error = 'Service shutdown'
-             AND completed_at > datetime('now', '-10 minutes')
-             AND title LIKE 'Chat:%'
+          `SELECT task_id, title, json_extract(metadata, '$.threadId') AS thread_id
+           FROM tasks
+           WHERE status = 'failed'
+             AND (error = 'Service shutdown'
+                  OR error LIKE 'Orphaned across non-graceful restart%')
+             AND completed_at > datetime('now', '-24 hours')
+             AND json_extract(metadata, '$.threadId') IS NOT NULL
+             AND EXISTS (SELECT 1 FROM json_each(metadata, '$.tags') WHERE value = 'messaging')
+             AND json_extract(metadata, '$.interruptionToldAt') IS NULL
            ORDER BY completed_at DESC
-           LIMIT 3`,
+           LIMIT 20`,
         )
-        .all() as Array<{ task_id: string; title: string }>;
+        .all() as Array<{ task_id: string; title: string; thread_id: string }>;
+      const mark = db.prepare(
+        `UPDATE tasks SET metadata = json_set(metadata, '$.interruptionToldAt', ?)
+         WHERE task_id = ?`,
+      );
 
-      if (orphans.length === 0) return;
-
-      // Find the most recent channel from thread history
-      const defaultChannel: ChannelName = this.channels.has("telegram")
-        ? "telegram"
-        : "whatsapp";
-      const defaultTo = ""; // Will be populated from thread if available
-
-      // Get the sender from thread entries for the first orphan
-      const thread = db
-        .prepare(`SELECT metadata FROM tasks WHERE task_id = ? LIMIT 1`)
-        .get(orphans[0].task_id) as { metadata: string } | undefined;
-
-      let channel: ChannelName = defaultChannel;
-      let to = defaultTo;
-      try {
-        if (thread?.metadata) {
-          const meta = JSON.parse(thread.metadata);
-          if (meta.channel) channel = meta.channel as ChannelName;
-          if (meta.from) to = meta.from;
-        }
-      } catch {
-        /* best effort */
+      const groups = new Map<
+        string,
+        { channel: ChannelName; to: string; titles: string[] }
+      >();
+      for (const row of rows) {
+        const recipient = this.resolveApprovalRecipient(row.thread_id);
+        if (!recipient) continue;
+        mark.run(new Date().toISOString(), row.task_id);
+        const key = `${recipient.channel}:${recipient.to}`;
+        const group = groups.get(key) ?? { ...recipient, titles: [] };
+        group.titles.push(row.title.replace("Chat: ", "").slice(0, 50));
+        groups.set(key, group);
       }
 
-      if (!to) return; // Can't determine recipient — skip silently
-
-      const titles = orphans
-        .map((o) => o.title.replace("Chat: ", "").slice(0, 50))
-        .join(", ");
-      this.sendToChannel(
-        channel,
-        to,
-        `Tuve un reinicio mientras procesaba tu solicitud. Lo que se interrumpió: "${titles}". Puedes repetirlo y lo intento de nuevo.`,
-      );
-      console.log(
-        `[router] Notified user about ${orphans.length} task(s) killed by restart`,
-      );
-    } catch {
-      // Best effort — don't crash startup
+      for (const { channel, to, titles } of groups.values()) {
+        const named = titles
+          .slice(0, 5)
+          .map((t) => `"${t}"`)
+          .join(", ");
+        const rest = titles.length > 5 ? ` y ${titles.length - 5} más` : "";
+        this.sendToChannel(
+          channel,
+          to,
+          `El servicio se reinició mientras trabajaba en tu solicitud. Lo que se interrumpió: ${named}${rest}. No vuelvo a ejecutar nada automáticamente; puedes enviarlo otra vez y lo intento de nuevo.`,
+        );
+      }
+    } catch (err) {
+      console.error("[router] Interruption notice failed:", errMsg(err));
     }
   }
 
