@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { closeDatabase, getDatabase, initDatabase } from "../src/db/index.js";
 import { getFile, upsertFile } from "../src/db/jarvis-fs.js";
@@ -172,6 +172,55 @@ describe("kb-folder-rename — apply", () => {
   });
 });
 
+describe("kb-folder-rename — the printed undo line", () => {
+  const START = "[restore] to undo instead (service stopped): ";
+  const byHand = () => ` ; then delete the partial new dir ${kbDir}/${NEW} by hand`;
+
+  function undoLine(): string {
+    const found = lines.filter((l) => l.startsWith(START));
+    expect(found).toHaveLength(1);
+    return found[0]!;
+  }
+
+  /** The database part: everything between the start and the first ` ; `. */
+  const dbPart = () => undoLine().slice(START.length).split(" ; ")[0];
+
+  /** Absolute path of the one backup file with this ending. */
+  function saved(ending: string): string {
+    const names = readdirSync(backupDir).filter((n) => n.endsWith(ending));
+    expect(names).toHaveLength(1);
+    return join(backupDir, names[0]!);
+  }
+
+  it("removes both side files of the live file, then copies the saved file, in one && chain", async () => {
+    closeDatabase();
+    const live = join(kbDir, "store.db");
+    initDatabase(live);
+    for (const f of FILES) upsertFile(`${OLD}${f}`, f, `synthetic ${f}`);
+    expect(await run([OLD, NEW], join(kbDir, "elsewhere.db"))).toBe(0);
+    expect(dbPart()).toBe(`rm -f ${live}-wal ${live}-shm && cp ${saved(".db")} ${live}`);
+  });
+
+  it("names the saved file by its absolute path when the backup folder is given relative", async () => {
+    const given = relative(process.cwd(), backupDir);
+    expect(isAbsolute(given)).toBe(false);
+    expect(await runRename([OLD, NEW], { backupDir: given, log: (l) => lines.push(l) })).toBe(0);
+    expect(isAbsolute(saved(".db"))).toBe(true);
+    expect(dbPart()).toBe(`rm -f <db file>-wal <db file>-shm && cp ${saved(".db")} <db file>`);
+  });
+
+  it("unpacks the old folder's archive when that folder is on disk, and ends with the by-hand part", async () => {
+    expect(await run([OLD, NEW])).toBe(0);
+    expect(undoLine()).toBe(`${START}${dbPart()} ; tar -xzf ${saved(".tar.gz")} -C ${kbDir}${byHand()}`);
+  });
+
+  it("has no archive part when the old folder is not on disk, and ends with the by-hand part", async () => {
+    rmSync(join(kbDir, OLD), { recursive: true });
+    expect(await run([OLD, NEW])).toBe(0);
+    expect(undoLine()).toBe(`${START}${dbPart()}${byHand()}`);
+  });
+});
+
 describe("kb-folder-rename — idempotent resume (25 files, 4 subfolders)", () => {
   const BIG_OLD = "projects/Big-X/";
   const BIG_NEW = "projects/big-x/";
@@ -291,7 +340,10 @@ describe("kb-folder-rename — refusals (exit 1, nothing changed)", () => {
 describe("kb-folder-rename — source pins", () => {
   const src = readFileSync(join(here, "kb-folder-rename.ts"), "utf-8");
   it("never removes recursively", () => {
-    expect(src).not.toMatch(/rmSync|\brm\b|-rf\b/);
+    // The one allowed `rm` is text: the printed undo line's two side files.
+    const parts = src.split("rm -f ${live}-wal ${live}-shm && cp ");
+    expect(parts).toHaveLength(2);
+    expect(parts.join("")).not.toMatch(/rmSync|\brm\b|-rf\b/);
   });
   it("never writes a KB file directly", () => {
     expect(src).not.toMatch(/writeFile|appendFile|createWriteStream/);

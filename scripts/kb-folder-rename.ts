@@ -6,9 +6,11 @@
  * rows behind and the hourly kb-reindex walk re-adds the new disk paths as
  * duplicates. Same mechanism as scripts/cleanup-jarvis-kb.ts moves:
  *
- *   1. moveFile(old, new)          -> registry path + FTS, mirrors the NEW disk
- *                                     file, pgvector re-embed, markIndexDirty.
- *   2. syncDeleteFromKbMirror(old) -> removes the OLD disk file.
+ *   1. moveFile(old, new)          -> registry path + FTS, removes the OLD disk
+ *                                     file, mirrors the NEW one, pgvector
+ *                                     re-embed, markIndexDirty.
+ *   2. syncDeleteFromKbMirror(old) -> repeats the OLD disk file's removal, so
+ *                                     the result does not rest on moveFile.
  *   3. pgDelete(old) (awaited)     -> removes the old embedding (when enabled).
  *   4. after the loop, the old disk file of EVERY row now under new is removed
  *      (covers a crash between a registry move and its disk delete).
@@ -264,13 +266,16 @@ export async function runRename(argv: string[], opts: RunOptions): Promise<numbe
     log(`[backup] ${kbBackup}`);
   } else log(`[backup] ${kbRoot}/${args.oldDir} not on disk — nothing to archive`);
   log(`[restore] to finish an interrupted run: re-run this same command.`);
+  // The live file's side files go first: left in place, they can damage the
+  // restored file.
+  const live = dbFile || "<db file>";
   log(
-    `[restore] to undo instead (service stopped): cp ${dbBackup} ${dbFile || "<db file>"}` +
+    `[restore] to undo instead (service stopped): rm -f ${live}-wal ${live}-shm && cp ${resolve(dbBackup)} ${live}` +
       (oldOnDisk ? ` ; tar -xzf ${kbBackup} -C ${kbRoot}` : "") +
       ` ; then delete the partial new dir ${kbRoot}/${args.newDir} by hand`,
   );
 
-  // ---- per file: registry + new disk file, then old disk file -------------
+  // ---- per file: registry, old disk file, new disk file; old file again ---
   let moved = 0;
   for (const m of plan.moves) {
     if (moveFile(m.from, m.to)) {

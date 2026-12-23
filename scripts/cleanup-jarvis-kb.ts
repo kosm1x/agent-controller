@@ -237,7 +237,8 @@ async function main(): Promise<void> {
   let moved = 0;
   for (const m of toMove) {
     if (moveFile(m.from, m.to)) {
-      // moveFile mirrors the NEW disk path but does not remove the OLD one.
+      // moveFile removes the OLD disk path itself; this call repeats that, so
+      // the result does not rest on moveFile.
       syncDeleteFromKbMirror(m.from);
       if (isPgvectorEnabled()) await pgDelete(m.from);
       moved++;
