@@ -161,6 +161,7 @@ async function requestReflection(
   messages: ChatMessage[],
   useOpus: boolean,
   graph: GoalGraph,
+  signal?: AbortSignal,
 ): Promise<{
   assessment: ReflectionAssessment;
   usage: TokenUsage;
@@ -175,9 +176,16 @@ async function requestReflection(
   try {
     const response = useSdkPath()
       ? await queryClaudeSdkTiered(useOpus, (model) =>
-          queryClaudeSdkAsInfer(messages, { model, costLedger: false }),
+          queryClaudeSdkAsInfer(messages, {
+            model,
+            costLedger: false,
+            ...(signal && { signal }),
+          }),
         )
-      : await infer({ messages, temperature: 0.3 });
+      : await infer(
+          { messages, temperature: 0.3 },
+          signal ? { signal } : undefined,
+        );
     // The reply is paid for before it is parsed: its usage is set first so a
     // reply that does not parse still reports it (the heuristic path below).
     usage = {
@@ -306,6 +314,7 @@ export async function reflect(
   executionResults: ExecutionResult,
   taskId?: string,
   useOpus = true,
+  signal?: AbortSignal,
 ): Promise<{ result: ReflectionResult; usage: TokenUsage }> {
   const userContent = buildReflectPrompt(
     taskDescription,
@@ -318,7 +327,7 @@ export async function reflect(
   ];
 
   const { assessment, usage, llmAvailable, rawLlmScore } =
-    await requestReflection(messages, useOpus, graph);
+    await requestReflection(messages, useOpus, graph, signal);
 
   // Heuristic override: if LLM score diverges > 0.3 from goal completion ratio
   let heuristicScore = computeHeuristicScore(graph);

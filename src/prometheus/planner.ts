@@ -187,6 +187,7 @@ interface PlanResponse {
 export async function plan(
   taskDescription: string,
   useOpus = true,
+  signal?: AbortSignal,
 ): Promise<{ graph: GoalGraph; usage: TokenUsage }> {
   // OR-semantics tag filter; "reflection" is the tag the reflector actually
   // writes (no row has ever carried "planning" — see executor.recallLearnings).
@@ -243,9 +244,16 @@ export async function plan(
 
   const response = useSdkPath()
     ? await queryClaudeSdkTiered(useOpus, (model) =>
-        queryClaudeSdkAsInfer(messages, { model, costLedger: false }),
+        queryClaudeSdkAsInfer(messages, {
+          model,
+          costLedger: false,
+          ...(signal && { signal }),
+        }),
       )
-    : await infer({ messages, temperature: 0.4 });
+    : await infer(
+        { messages, temperature: 0.4 },
+        signal ? { signal } : undefined,
+      );
   return planFromReply(response);
 }
 
@@ -257,6 +265,7 @@ export async function replan(
   graph: GoalGraph,
   reason: string,
   useOpus = true,
+  signal?: AbortSignal,
 ): Promise<{ graph: GoalGraph; usage: TokenUsage }> {
   // A KB drop here is counted only: the planner has no task to trace on.
   const enforceKb = buildKnowledgeBaseSection([], true, undefined, "planner");
@@ -277,9 +286,16 @@ export async function replan(
 
   const response = useSdkPath()
     ? await queryClaudeSdkTiered(useOpus, (model) =>
-        queryClaudeSdkAsInfer(messages, { model, costLedger: false }),
+        queryClaudeSdkAsInfer(messages, {
+          model,
+          costLedger: false,
+          ...(signal && { signal }),
+        }),
       )
-    : await infer({ messages, temperature: 0.4 });
+    : await infer(
+        { messages, temperature: 0.4 },
+        signal ? { signal } : undefined,
+      );
   return planFromReply(response);
 }
 

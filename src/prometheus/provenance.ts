@@ -224,6 +224,7 @@ Respond ONLY with the condensed list. Max 15 sources.`;
 export async function condenseSearchResults(
   extraction: ProvenanceExtraction,
   messages: ChatMessage[],
+  signal?: AbortSignal,
 ): Promise<{ summary: string; usage: TokenUsage } | null> {
   if (extraction.searchQueries.length < 3) return null;
 
@@ -265,17 +266,20 @@ export async function condenseSearchResults(
     `## Raw search results (${searchContents.length} unique)\n${searchContents.join("\n---\n")}`;
 
   try {
-    const response = await infer({
-      messages: [
-        { role: "system", content: CONDENSE_SYSTEM },
-        { role: "user", content: userContent },
-      ],
-      temperature: 0.2,
-      max_tokens: 500,
-      // Metered via the executor's usage aggregate (executor.ts condensed
-      // usage += ...) -> dispatcher recordCost — seam opt-out. (3.3 audit C1)
-      costLedger: false,
-    });
+    const response = await infer(
+      {
+        messages: [
+          { role: "system", content: CONDENSE_SYSTEM },
+          { role: "user", content: userContent },
+        ],
+        temperature: 0.2,
+        max_tokens: 500,
+        // Metered via the executor's usage aggregate (executor.ts condensed
+        // usage += ...) -> dispatcher recordCost — seam opt-out. (3.3 audit C1)
+        costLedger: false,
+      },
+      signal ? { signal } : undefined,
+    );
 
     return {
       summary: response.content ?? "",

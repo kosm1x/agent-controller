@@ -16,6 +16,15 @@ vi.mock("../config.js", () => ({
   getConfig: () => ({ inferencePrimaryProvider: "openai" }),
 }));
 
+// The tier helper names the model after the choice it was given.
+vi.mock("../inference/claude-sdk.js", () => ({
+  queryClaudeSdkAsInfer: vi.fn(),
+  queryClaudeSdkTiered: (
+    useOpus: unknown,
+    call: (model: string) => Promise<unknown>,
+  ) => call(`model-zz-${String(useOpus)}`),
+}));
+
 const mockRecall = vi.fn(async () => [] as Array<{ content: string }>);
 vi.mock("../memory/index.js", () => ({
   getMemoryService: () => ({ recall: mockRecall, retain: vi.fn() }),
@@ -34,7 +43,10 @@ vi.mock("../db/jarvis-fs.js", () => ({
 }));
 
 import { plan, replan, splitCriteria } from "./planner.js";
+import { GoalGraph } from "./goal-graph.js";
 import { infer } from "../inference/adapter.js";
+import { queryClaudeSdkAsInfer } from "../inference/claude-sdk.js";
+import * as configModule from "../config.js";
 import { searchMaps, getNodes } from "../db/knowledge-maps.js";
 import { getFilesByQualifier } from "../db/jarvis-fs.js";
 // The refusal list only: a Set, nothing in the guard runs.
@@ -868,5 +880,146 @@ describe("a paid planning reply that does not parse carries its usage on the thr
     const err = await caught(plan("Task zz"));
     expect(err.message).toBe("provider down");
     expect(err.planningUsage).toBeUndefined();
+  });
+});
+
+describe.each([
+  {
+    name: "plan",
+    run: (...rest: [useOpus?: boolean, signal?: AbortSignal]) =>
+      plan("Task zz", ...rest),
+  },
+  {
+    name: "replan",
+    run: (...rest: [useOpus?: boolean, signal?: AbortSignal]) =>
+      replan("Task zz", new GoalGraph(), "Reason zz", ...rest),
+  },
+])("$name hands a stop signal to its model call", ({ run }) => {
+  const mockSdk = vi.mocked(queryClaudeSdkAsInfer);
+  const reply = {
+    content: JSON.stringify({
+      goals: [
+        {
+          id: "g-1",
+          description: "Goal zz",
+          completion_criteria: ["criterion zz"],
+          parent_id: null,
+          depends_on: [],
+        },
+      ],
+    }),
+    tool_calls: undefined,
+    usage: {
+      prompt_tokens: 41,
+      completion_tokens: 23,
+      total_tokens: 64,
+      cost_usd: 0.004,
+    },
+    provider: "test",
+    latency_ms: 1,
+    model: "model-zz-reply",
+  };
+
+  beforeEach(() => {
+    // One fixed clock, so two graphs built from one reply compare equal.
+    vi.useFakeTimers({ now: 0, toFake: ["Date"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  describe("infer branch", () => {
+    beforeEach(() => {
+      mockInfer.mockResolvedValueOnce(reply);
+    });
+
+    it("with a signal: the second argument carries that same signal", async () => {
+      const { signal } = new AbortController();
+      await run(true, signal);
+      expect(mockInfer).toHaveBeenCalledOnce();
+      expect(mockInfer.mock.calls[0][1]?.signal).toBe(signal);
+    });
+
+    it("without a signal: the second argument is undefined", async () => {
+      await run();
+      expect(mockInfer).toHaveBeenCalledOnce();
+      expect(mockInfer.mock.calls[0][1]).toBeUndefined();
+    });
+
+    it("the request object has no signal key, with or without a signal", async () => {
+      mockInfer.mockResolvedValueOnce(reply);
+      await run(true, new AbortController().signal);
+      await run();
+      expect(mockInfer).toHaveBeenCalledTimes(2);
+      for (const [request] of mockInfer.mock.calls) {
+        expect("signal" in request).toBe(false);
+      }
+    });
+
+    it("the graph and the usage are the same with and without a signal", async () => {
+      mockInfer.mockResolvedValueOnce(reply);
+      const withSignal = await run(true, new AbortController().signal);
+      const without = await run();
+      expect(withSignal.graph.toJSON()).toEqual(without.graph.toJSON());
+      expect(withSignal.usage).toEqual(without.usage);
+      expect(without.usage.promptTokens).toBe(41);
+    });
+  });
+
+  describe("claude-sdk branch", () => {
+    beforeEach(() => {
+      vi.spyOn(configModule, "getConfig").mockReturnValue({
+        inferencePrimaryProvider: "claude-sdk",
+      } as ReturnType<typeof configModule.getConfig>);
+      mockSdk.mockResolvedValueOnce(reply);
+    });
+
+    it("with a signal: the options object carries that same signal", async () => {
+      const { signal } = new AbortController();
+      await run(true, signal);
+      expect(mockInfer).not.toHaveBeenCalled();
+      expect(mockSdk).toHaveBeenCalledOnce();
+      expect(mockSdk.mock.calls[0][1]?.signal).toBe(signal);
+    });
+
+    it("without a signal: the options object has no signal key", async () => {
+      await run();
+      expect(mockSdk).toHaveBeenCalledOnce();
+      const options = mockSdk.mock.calls[0][1]!;
+      expect(Object.hasOwn(options, "signal")).toBe(false);
+      expect(options).toStrictEqual({
+        model: "model-zz-true",
+        costLedger: false,
+      });
+    });
+
+    it.each([true, false])(
+      "with a signal the model choice stays the caller's (%s)",
+      async (useOpus) => {
+        await run(useOpus, new AbortController().signal);
+        expect(mockSdk.mock.calls[0][1]?.model).toBe(`model-zz-${useOpus}`);
+      },
+    );
+
+    it("the messages have no signal key, with or without a signal", async () => {
+      mockSdk.mockResolvedValueOnce(reply);
+      await run(true, new AbortController().signal);
+      await run();
+      expect(mockSdk).toHaveBeenCalledTimes(2);
+      for (const [messages] of mockSdk.mock.calls) {
+        expect("signal" in messages).toBe(false);
+        expect(messages.some((m) => "signal" in m)).toBe(false);
+      }
+    });
+
+    it("the graph and the usage are the same with and without a signal", async () => {
+      mockSdk.mockResolvedValueOnce(reply);
+      const withSignal = await run(true, new AbortController().signal);
+      const without = await run();
+      expect(withSignal.graph.toJSON()).toEqual(without.graph.toJSON());
+      expect(withSignal.usage).toEqual(without.usage);
+      expect(without.usage.promptTokens).toBe(41);
+    });
   });
 });

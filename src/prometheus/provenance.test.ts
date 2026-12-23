@@ -427,3 +427,74 @@ describe("condenseSearchResults", () => {
     expect(result).toBeNull();
   });
 });
+
+describe("condenseSearchResults hands a stop signal to its model call", () => {
+  const searches = (count: number): ChatMessage[] =>
+    Array.from({ length: count }, (_, i) => [
+      searchToolCall(`tc-${i}`, `query zz ${i}`),
+      searchResult(`tc-${i}`, [
+        { title: `R${i}`, url: `https://r${i}.com`, description: "zz" },
+      ]),
+    ]).flat();
+  const run = (count: number, ...rest: [signal?: AbortSignal]) => {
+    const messages = searches(count);
+    return condenseSearchResults(extractProvenance(messages), messages, ...rest);
+  };
+  const answeringInfer = () =>
+    vi
+      .mocked(infer)
+      .mockReset()
+      .mockResolvedValue({
+        content: "summary zz",
+        usage: { prompt_tokens: 41, completion_tokens: 23, total_tokens: 64 },
+        provider: "test",
+        latency_ms: 1,
+      });
+
+  afterEach(() => {
+    vi.mocked(infer).mockReset();
+  });
+
+  it("with a signal: the second argument carries that same signal", async () => {
+    const mockInfer = answeringInfer();
+    const { signal } = new AbortController();
+    await run(3, signal);
+    expect(mockInfer).toHaveBeenCalledOnce();
+    expect(mockInfer.mock.calls[0][1]?.signal).toBe(signal);
+  });
+
+  it("without a signal: the second argument is undefined", async () => {
+    const mockInfer = answeringInfer();
+    await run(3);
+    expect(mockInfer).toHaveBeenCalledOnce();
+    expect(mockInfer.mock.calls[0][1]).toBeUndefined();
+  });
+
+  it("the request object has no signal key, with or without a signal", async () => {
+    const mockInfer = answeringInfer();
+    await run(3, new AbortController().signal);
+    await run(3);
+    expect(mockInfer).toHaveBeenCalledTimes(2);
+    for (const [request] of mockInfer.mock.calls) {
+      expect("signal" in request).toBe(false);
+    }
+  });
+
+  it("the summary and the usage are the same with and without a signal", async () => {
+    answeringInfer();
+    const withSignal = await run(3, new AbortController().signal);
+    const without = await run(3);
+    expect(withSignal).toEqual(without);
+    expect(without).toEqual({
+      summary: "summary zz",
+      usage: { promptTokens: 41, completionTokens: 23 },
+    });
+  });
+
+  it("fewer than three search queries: null and no model call, signal or not", async () => {
+    const mockInfer = answeringInfer();
+    expect(await run(2, new AbortController().signal)).toBeNull();
+    expect(await run(2)).toBeNull();
+    expect(mockInfer).not.toHaveBeenCalled();
+  });
+});
