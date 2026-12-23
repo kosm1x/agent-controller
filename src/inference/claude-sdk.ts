@@ -1103,8 +1103,10 @@ interface ClaudeSdkQueryOptions {
   /**
    * When true and the caller's `abortSignal` fired, a non-success outcome is
    * NOT recorded on the circuit breaker: the caller cut the call short on its
-   * own budget, which says nothing about provider health (V9 W1 grader). A
-   * HALF_OPEN probe the call held is released unjudged (next caller probes).
+   * own budget, which says nothing about provider health (V9 W1 grader). The
+   * signal may also fire because the run was stopped or reached its time
+   * limit. A HALF_OPEN probe the call held is released unjudged (next caller
+   * probes).
    */
   skipBreakerOnCallerAbort?: boolean;
   /** Optional vision payloads. When present, the SDK receives a streaming
@@ -2948,6 +2950,7 @@ export async function queryClaudeSdkAsInfer(
     model: options?.model,
     effort: options?.effort,
     abortSignal: options?.signal,
+    skipBreakerOnCallerAbort: true,
     costLedger: options?.costLedger,
   });
 
@@ -3080,6 +3083,7 @@ export async function queryClaudeSdkAsInferWithTools(
     effort: options?.effort,
     taskBudgetTokens,
     abortSignal: options?.signal,
+    skipBreakerOnCallerAbort: true,
     costLedger: options?.costLedger,
     ...(options?.trace && { trace: options.trace, gatesStopHook: false }),
   });

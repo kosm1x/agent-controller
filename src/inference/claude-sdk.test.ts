@@ -885,6 +885,36 @@ describe("queryClaudeSdk error_max_turns handling", () => {
 // v7.9 Prometheus Sonnet port — adapter tests
 // ---------------------------------------------------------------------------
 
+/** Breaker state after enough failed queries to open it; with `fire`, each
+ *  query's caller signal aborts while the query is running. */
+async function breakerStateAfterFailures(
+  call: (signal: AbortSignal) => Promise<unknown>,
+  fire: boolean,
+): Promise<string> {
+  const { circuitRegistry } = await import("../lib/circuit-breaker.js");
+  const { CB_FAILURE_THRESHOLD } = await import("../config/constants.js");
+  circuitRegistry.reset();
+  try {
+    for (let i = 0; i < CB_FAILURE_THRESHOLD; i++) {
+      const ac = new AbortController();
+      mockMessages.value = [
+        {
+          type: "result",
+          subtype: "error_during_execution",
+          errors: ["query failed"],
+        },
+      ];
+      mockOnYield.value = fire ? () => ac.abort() : null;
+      await call(ac.signal);
+      expect(ac.signal.aborted).toBe(fire);
+    }
+    return circuitRegistry.get("claude-sdk").getStatus().state;
+  } finally {
+    mockOnYield.value = null;
+    circuitRegistry.reset();
+  }
+}
+
 describe("queryClaudeSdkAsInfer (openai-path compatibility)", () => {
   it("maps SDK success to InferenceResponse shape", async () => {
     mockMessages.value = [
@@ -992,6 +1022,32 @@ describe("queryClaudeSdkAsInfer (openai-path compatibility)", () => {
     expect(response.usage.completion_tokens).toBe(200);
     expect(response.usage.cache_read_tokens).toBe(8000);
     expect(response.usage.cache_creation_tokens).toBe(500);
+  });
+
+  it("queryClaudeSdkAsInfer: a query cut by the caller's signal records no failure on the breaker", async () => {
+    const state = await breakerStateAfterFailures(
+      (signal) =>
+        queryClaudeSdkAsInfer([{ role: "user", content: "hola" }], { signal }),
+      true,
+    );
+    expect(state).toBe("CLOSED");
+  });
+
+  it("queryClaudeSdkAsInfer: a failed query whose caller signal never fires is recorded on the breaker", async () => {
+    const state = await breakerStateAfterFailures(
+      (signal) =>
+        queryClaudeSdkAsInfer([{ role: "user", content: "hola" }], { signal }),
+      false,
+    );
+    expect(state).toBe("OPEN");
+  });
+
+  it("queryClaudeSdkAsInfer: a failed query without a caller signal is recorded on the breaker", async () => {
+    const state = await breakerStateAfterFailures(
+      () => queryClaudeSdkAsInfer([{ role: "user", content: "hola" }]),
+      false,
+    );
+    expect(state).toBe("OPEN");
   });
 });
 
@@ -1211,6 +1267,47 @@ describe("queryClaudeSdkAsInferWithTools (openai-path compatibility)", () => {
       },
     },
   };
+
+  it("queryClaudeSdkAsInferWithTools: a query cut by the caller's signal records no failure on the breaker", async () => {
+    const state = await breakerStateAfterFailures(
+      (signal) =>
+        queryClaudeSdkAsInferWithTools(
+          [{ role: "user", content: "hola" }],
+          [fakeTool],
+          async () => "",
+          { signal },
+        ),
+      true,
+    );
+    expect(state).toBe("CLOSED");
+  });
+
+  it("queryClaudeSdkAsInferWithTools: a failed query whose caller signal never fires is recorded on the breaker", async () => {
+    const state = await breakerStateAfterFailures(
+      (signal) =>
+        queryClaudeSdkAsInferWithTools(
+          [{ role: "user", content: "hola" }],
+          [fakeTool],
+          async () => "",
+          { signal },
+        ),
+      false,
+    );
+    expect(state).toBe("OPEN");
+  });
+
+  it("queryClaudeSdkAsInferWithTools: a failed query without a caller signal is recorded on the breaker", async () => {
+    const state = await breakerStateAfterFailures(
+      () =>
+        queryClaudeSdkAsInferWithTools(
+          [{ role: "user", content: "hola" }],
+          [fakeTool],
+          async () => "",
+        ),
+      false,
+    );
+    expect(state).toBe("OPEN");
+  });
 
   it("maps SDK streaming result to inferWithTools shape with synthetic messages", async () => {
     mockMessages.value = [

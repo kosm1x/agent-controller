@@ -2389,6 +2389,7 @@ const fastRunnerBranches = {
               maxTurns: maxRounds,
               unlimited: input.unlimited,
               abortSignal: input.signal,
+              skipBreakerOnCallerAbort: true,
               // Metered by the dispatcher aggregate over result.tokenUsage (and
               // by recordReflectionCost when reflection invokes this runner
               // directly) — seam recording here would double-count. (3.3)
@@ -2478,6 +2479,7 @@ const fastRunnerBranches = {
                   : Math.max(4, Math.ceil(maxRounds / 2)),
                 unlimited: input.unlimited,
                 abortSignal: input.signal,
+                skipBreakerOnCallerAbort: true,
                 costLedger: false,
                 trace: { taskId: input.taskId, runId: input.runId },
                 // A capped vision task keeps its image on resume (R2 info).
@@ -2541,6 +2543,7 @@ const fastRunnerBranches = {
                 maxTurns: maxRounds,
                 unlimited: input.unlimited,
                 abortSignal: input.signal,
+                skipBreakerOnCallerAbort: true,
                 costLedger: false,
                 trace: { taskId: input.taskId, runId: input.runId },
                 ...(sdkImages.length > 0 && { images: sdkImages }),

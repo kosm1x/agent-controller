@@ -876,6 +876,53 @@ describe("SDK last line — end to end through the real runner and adapter", () 
     });
     expectSealed();
   });
+
+  /** Leg `leg` got the run's own signal and keeps its abort off the breaker. */
+  const expectRunSignalSent = (leg: number, signal: AbortSignal) => {
+    const sent = sdk.queryClaudeSdk.mock.calls[leg][0] as { abortSignal?: AbortSignal };
+    expect(sent).toMatchObject({ abortSignal: signal, skipBreakerOnCallerAbort: true });
+    expect(sent.abortSignal).toBe(signal);
+  };
+
+  it("the first SDK leg gets the run's signal and keeps its abort off the breaker", async () => {
+    sdk.queryClaudeSdk.mockReset();
+    sdk.queryClaudeSdk.mockResolvedValueOnce(
+      sdkAnswer("Example Corp has three offices.\n\nSTATUS: DONE"),
+    );
+    stubFetch();
+    const { signal } = new AbortController();
+    await run({ signal });
+    expect(sdk.queryClaudeSdk).toHaveBeenCalledTimes(1);
+    expectRunSignalSent(0, signal);
+  });
+
+  it("the auto-resume leg gets the run's signal and keeps its abort off the breaker", async () => {
+    sdk.queryClaudeSdk.mockReset();
+    sdk.queryClaudeSdk
+      .mockResolvedValueOnce(
+        sdkAnswer(
+          "[error_max_turns — the run reached its turn limit] Partial response below\n\nExample Corp has",
+        ),
+      )
+      .mockResolvedValueOnce(sdkAnswer("Example Corp has three offices.\n\nSTATUS: DONE"));
+    stubFetch();
+    const { signal } = new AbortController();
+    await run({ signal });
+    expect(sdk.queryClaudeSdk).toHaveBeenCalledTimes(2);
+    expectRunSignalSent(1, signal);
+  });
+
+  it("the auth retry leg gets the run's signal and keeps its abort off the breaker", async () => {
+    sdk.queryClaudeSdk.mockReset();
+    sdk.queryClaudeSdk
+      .mockResolvedValueOnce(sdkAuthFailure())
+      .mockResolvedValueOnce(sdkAnswer("Example Corp has three offices.\n\nSTATUS: DONE"));
+    stubFetch();
+    const { signal } = new AbortController();
+    await run({ signal });
+    expect(sdk.queryClaudeSdk).toHaveBeenCalledTimes(2);
+    expectRunSignalSent(1, signal);
+  });
 });
 
 describe("own tool list loaded up front on the other model path", () => {
