@@ -10,6 +10,7 @@ import type Database from "better-sqlite3";
 import { getEventBus } from "../lib/event-bus.js";
 import { getTask, submitTask } from "../dispatch/dispatcher.js";
 import { getRouter } from "../messaging/index.js";
+import { watchScheduleRetry } from "../rituals/dynamic.js";
 import { toolRegistry } from "../tools/registry.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
 import { getLatestGoalSnapshot } from "../db/reflector-gap.js";
@@ -133,6 +134,7 @@ export class ReactionManager {
   private subscription: Subscription | null = null;
   private progressSubscription: Subscription | null = null;
   private stuckCheckInterval: ReturnType<typeof setInterval> | null = null;
+  private lateWarned = new Set<string>();
 
   // Cached prepared statements for hot-path queries
   private stmtStuckTasks!: Database.Statement;
@@ -250,7 +252,10 @@ export class ReactionManager {
     if (latest) {
       // A failure that already started a retry starts no second one: the retry
       // carries the work on.
-      if (latest.spawned_task_id) return;
+      if (latest.spawned_task_id) {
+        this.warnLateHighRiskCall(taskId, task, error, latest.spawned_task_id);
+        return;
+      }
       // created_at is datetime('now') text: UTC without a zone marker.
       const elapsed =
         Date.now() -
@@ -303,6 +308,38 @@ export class ReactionManager {
         `[reactions] Failed to execute ${decision.action} for task ${taskId}:`,
         err,
       );
+    }
+  }
+
+  /**
+   * Warn the operator once per task when a non-interactive attempt whose retry
+   * has already started had made a high-risk call. Never throws.
+   */
+  private warnLateHighRiskCall(
+    taskId: string,
+    task: ReactionContext["task"],
+    error: string,
+    retryTaskId: string,
+  ): void {
+    if (this.lateWarned.has(taskId)) return;
+    try {
+      if (!isNonInteractiveMeta(parseTaskMeta(taskId, task.metadata))) return;
+      const sent = highRiskCallOf(this.db, taskId);
+      if (!sent) return;
+      this.lateWarned.add(taskId);
+      getEventBus().emitEvent("notification.warning", {
+        title: "Retry may repeat an action",
+        message: `Task "${task.title}" failed after its retry had started: the failed attempt already called ${sent}. The retry has no confirmation step and may repeat that call.`,
+        source: "reaction-engine",
+        context: {
+          taskId,
+          error,
+          retryTaskId,
+          reason: `attempt already called ${sent} — a retry has already started`,
+        },
+      });
+    } catch (err) {
+      log.warn(`[reactions] late high-risk warning failed: ${errMsg(err)}`);
     }
   }
 
@@ -471,6 +508,7 @@ export class ReactionManager {
     // when the new task is watched.
     if (meta.ritualId)
       getRouter()?.watchRitualTask(result.taskId, meta.ritualId);
+    else watchScheduleRetry(taskId, result.taskId);
     const reactionId = recordReaction(this.db, {
       trigger: "task_failed",
       sourceTaskId: taskId,
@@ -517,6 +555,7 @@ export class ReactionManager {
     });
     if (meta.ritualId)
       getRouter()?.watchRitualTask(result.taskId, meta.ritualId);
+    else watchScheduleRetry(taskId, result.taskId);
     const reactionId = recordReaction(this.db, {
       trigger: "task_failed",
       sourceTaskId: taskId,

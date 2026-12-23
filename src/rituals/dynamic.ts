@@ -17,6 +17,7 @@ import { getRouter } from "../messaging/index.js";
 import cron, { type ScheduledTask } from "node-cron";
 import { scheduleCron } from "../lib/cron.js";
 import { errMsg } from "../lib/err-msg.js";
+import { createLogger } from "../lib/logger.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
 import { PAUSE_SCHEDULE_TAG } from "../messaging/deliverable-filter.js";
 import { cronMatchesAt } from "./cron-next.js";
@@ -44,6 +45,8 @@ import {
   renderSyncStrategicLine,
   type StrategicInjection,
 } from "../lib/v8-2/sync-surfacing.js";
+
+const log = createLogger("dynamic");
 
 // ---------------------------------------------------------------------------
 // Types
@@ -727,6 +730,36 @@ export function watchScheduledTask(
     manual,
     deferralIds,
   });
+}
+
+/**
+ * Record the retry of a scheduled run as a run of the same schedule and watch
+ * it. Returns false when the source task is no run of an existing schedule or
+ * the store fails; never throws.
+ */
+export function watchScheduleRetry(
+  sourceTaskId: string,
+  retryTaskId: string,
+): boolean {
+  try {
+    const db = getDatabase();
+    const run = db
+      .prepare(
+        "SELECT schedule_id FROM schedule_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+      )
+      .get(sourceTaskId) as { schedule_id: string } | undefined;
+    if (!run) return false;
+    const schedule = getSchedule(run.schedule_id);
+    if (!schedule) return false;
+    db.prepare(
+      "INSERT INTO schedule_runs (schedule_id, task_id) VALUES (?, ?)",
+    ).run(run.schedule_id, retryTaskId);
+    watchScheduledTask(retryTaskId, schedule, 1);
+    return true;
+  } catch (err) {
+    log.warn(`[schedules] retry watch failed: ${errMsg(err)}`);
+    return false;
+  }
 }
 
 /**

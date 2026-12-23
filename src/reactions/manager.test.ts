@@ -6,11 +6,20 @@
  * and FK constraints, so a run row needs its task row first.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  onTestFinished,
+} from "vitest";
 import type Database from "better-sqlite3";
 import { initDatabase, closeDatabase } from "../db/index.js";
 import { ReactionManager } from "./manager.js";
 import { getReactionsBySourceTask } from "./store.js";
+import { toolRegistry } from "../tools/registry.js";
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -152,6 +161,12 @@ const mockWatchRitualTask = vi.hoisted(() => vi.fn());
 const mockGetRouter = vi.hoisted(() => vi.fn());
 vi.mock("../messaging/index.js", () => ({
   getRouter: () => mockGetRouter(),
+}));
+
+// The schedule layer: only the watch of a retried run is replaced.
+const mockWatchScheduleRetry = vi.hoisted(() => vi.fn(() => false));
+vi.mock("../rituals/dynamic.js", () => ({
+  watchScheduleRetry: mockWatchScheduleRetry,
 }));
 
 // The real store, with each recorded reaction noted for call-order checks.
@@ -712,6 +727,7 @@ describe("ReactionManager", () => {
 
     beforeEach(() => {
       mockWatchRitualTask.mockReset();
+      mockWatchScheduleRetry.mockClear();
       mockRecordReaction.mockReset();
       mockGetRouter.mockReset();
       mockGetRouter.mockReturnValue({ watchRitualTask: mockWatchRitualTask });
@@ -913,6 +929,187 @@ describe("ReactionManager", () => {
         attempt: 2,
         spawned_task_id: "spawned-2",
       });
+    });
+
+    it.each(RETRIES)(
+      "$action of a task without a ritual id hands both task ids to the schedule layer once",
+      async ({ action, error }) => {
+        await failAndSettle("task-scheduled", error);
+
+        expect(mockWatchScheduleRetry.mock.calls).toEqual([
+          ["task-scheduled", "spawned-1"],
+        ]);
+        expect(mockWatchRitualTask).not.toHaveBeenCalled();
+        expect(getReactionsBySourceTask(db, "task-scheduled")[0].action).toBe(
+          action,
+        );
+      },
+    );
+
+    it.each(RETRIES)(
+      "$action of a ritual is watched by the router only, never by the schedule layer",
+      async ({ error }) => {
+        await failAndSettle("task-ritual", error);
+
+        expect(mockWatchRitualTask.mock.calls).toEqual([
+          ["spawned-1", "skill-evolution"],
+        ]);
+        expect(mockWatchScheduleRetry).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(RETRIES)(
+      "$action reaches the schedule layer before the reaction is recorded",
+      async ({ error }) => {
+        await failAndSettle("task-scheduled", error);
+
+        expect(mockWatchScheduleRetry).toHaveBeenCalledTimes(1);
+        expect(mockRecordReaction).toHaveBeenCalledTimes(1);
+        expect(
+          mockWatchScheduleRetry.mock.invocationCallOrder[0],
+        ).toBeLessThan(mockRecordReaction.mock.invocationCallOrder[0]);
+      },
+    );
+  });
+
+  describe("a failure that arrives after its retry started", () => {
+    const LATE = "Container timed out";
+
+    afterEach(() => {
+      mockEmitEvent.mockReset();
+    });
+
+    /** Run the handler itself, so a rejection reaches the test. */
+    const fail = (taskId: string, error: string) =>
+      (
+        manager as unknown as {
+          handleTaskFailed(taskId: string, error: string): Promise<void>;
+        }
+      ).handleTaskFailed(taskId, error);
+
+    /** One failure that starts a retry, then the attempt's calls on record. */
+    async function retried(taskId: string, toolCalls: string[]): Promise<void> {
+      await fail(taskId, "Request timeout after 30s");
+      expect(getReactionsBySourceTask(db, taskId)).toMatchObject([
+        { action: "retry", spawned_task_id: "spawned-1" },
+      ]);
+      recordRun(taskId, toolCalls);
+      mockSubmitTask.mockClear();
+      mockEmitEvent.mockClear();
+    }
+
+    /** No task started and no reaction row beyond the first retry's. */
+    function expectNothingStarted(taskId: string): void {
+      expect(mockSubmitTask).not.toHaveBeenCalled();
+      expect(getReactionsBySourceTask(db, taskId)).toHaveLength(1);
+    }
+
+    const warning = (taskId: string, title: string) => [
+      "notification.warning",
+      {
+        title: "Retry may repeat an action",
+        message: `Task "${title}" failed after its retry had started: the failed attempt already called gmail_send. The retry has no confirmation step and may repeat that call.`,
+        source: "reaction-engine",
+        context: {
+          taskId,
+          error: LATE,
+          retryTaskId: "spawned-1",
+          reason:
+            "attempt already called gmail_send — a retry has already started",
+        },
+      },
+    ];
+    const SCHEDULED = warning(
+      "task-scheduled",
+      "[Scheduled] Reporte — 2026-09-29",
+    );
+
+    it("warns once when the attempt had made a high-risk call; starts and records nothing", async () => {
+      await retried("task-scheduled", ["web_search", "gmail_send"]);
+      await fail("task-scheduled", LATE);
+
+      expect(mockEmitEvent.mock.calls).toEqual([SCHEDULED]);
+      expectNothingStarted("task-scheduled");
+    });
+
+    it("a further failure of the same task adds no second warning", async () => {
+      await retried("task-scheduled", ["gmail_send"]);
+      await fail("task-scheduled", LATE);
+      await fail("task-scheduled", LATE);
+
+      expect(mockEmitEvent.mock.calls).toEqual([SCHEDULED]);
+      expectNothingStarted("task-scheduled");
+    });
+
+    it("stays silent without a high-risk call on record", async () => {
+      await retried("task-scheduled", ["web_search"]);
+      await fail("task-scheduled", LATE);
+
+      expect(mockEmitEvent).not.toHaveBeenCalled();
+      expectNothingStarted("task-scheduled");
+    });
+
+    it("stays silent for an interactive task: its retry keeps the confirmation step", async () => {
+      await retried("task-1", ["gmail_send"]);
+      await fail("task-1", LATE);
+
+      expect(mockEmitEvent).not.toHaveBeenCalled();
+      expectNothingStarted("task-1");
+    });
+
+    it("warns for each task on its own", async () => {
+      await retried("task-scheduled", ["gmail_send"]);
+      await fail("task-scheduled", LATE);
+      expect(mockEmitEvent.mock.calls).toEqual([SCHEDULED]);
+
+      await retried("task-ritual", ["gmail_send"]);
+      await fail("task-ritual", LATE);
+      expect(mockEmitEvent.mock.calls).toEqual([
+        warning("task-ritual", "Skill evolution — 2026-05-24"),
+      ]);
+      expectNothingStarted("task-ritual");
+    });
+
+    it("a throwing event bus does not reject the handler", async () => {
+      await retried("task-scheduled", ["gmail_send"]);
+      mockEmitEvent.mockImplementation(() => {
+        throw new Error("bus down");
+      });
+      await expect(fail("task-scheduled", LATE)).resolves.toBeUndefined();
+      await expect(fail("task-scheduled", LATE)).resolves.toBeUndefined();
+
+      expect(mockEmitEvent.mock.calls).toEqual([SCHEDULED]);
+      expectNothingStarted("task-scheduled");
+    });
+
+    it("a store that throws for the run record does not reject the handler and warns of nothing", async () => {
+      await retried("task-scheduled", ["gmail_send"]);
+      const prepare = db.prepare.bind(db);
+      const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        if (sql.includes("SELECT tool_calls FROM runs"))
+          throw new Error("database is locked");
+        return prepare(sql);
+      }) as never);
+      onTestFinished(() => spy.mockRestore());
+      await expect(fail("task-scheduled", LATE)).resolves.toBeUndefined();
+
+      expect(mockEmitEvent).not.toHaveBeenCalled();
+      expectNothingStarted("task-scheduled");
+    });
+
+    it("a tier look-up that throws does not reject the handler and warns of nothing", async () => {
+      await retried("task-scheduled", ["gmail_send"]);
+      const tier = vi
+        .spyOn(toolRegistry, "getEffectiveRiskTier")
+        .mockImplementation(() => {
+          throw new Error("registry down");
+        });
+      onTestFinished(() => tier.mockRestore());
+      await expect(fail("task-scheduled", LATE)).resolves.toBeUndefined();
+
+      expect(tier).toHaveBeenCalledTimes(1);
+      expect(mockEmitEvent).not.toHaveBeenCalled();
+      expectNothingStarted("task-scheduled");
     });
   });
 });
