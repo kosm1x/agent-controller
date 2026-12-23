@@ -67,7 +67,6 @@
     "src/memory/migrate-learnings.ts": 1,
     "src/memory/precedents.ts": 1,
     "src/memory/sqlite-backend.ts": 2,
-    "src/messaging/channels/telegram-stream.ts": 1,
     "src/messaging/channels/telegram.ts": 1,
     "src/messaging/completion-learning.ts": 5,
     "src/messaging/critical-data.ts": 1,

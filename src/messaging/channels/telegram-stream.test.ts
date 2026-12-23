@@ -1,9 +1,16 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { TelegramStreamController } from "./telegram-stream.js";
 import {
   PASSWORD_WITHHELD_LINE,
   PASSWORD_WITHHELD_PLACEHOLDER,
 } from "../../lib/v8-4/password-gate.js";
+
+const { recordOutboundSend } = vi.hoisted(() => ({
+  recordOutboundSend: vi.fn(),
+}));
+vi.mock("../../observability/outcome-counters.js", () => ({
+  recordOutboundSend,
+}));
 
 function fakeBot() {
   const edits: string[] = [];
@@ -253,5 +260,153 @@ describe("TelegramStreamController.finalize() last resort: the password-withheld
 
   it("a reply without the placeholder is cut at 4000 as before", async () => {
     expect(await lastResort("z".repeat(5000))).toBe("z".repeat(4000));
+  });
+});
+
+describe("TelegramStreamController: one outbound send counted per finalized reply", () => {
+  beforeEach(() => {
+    recordOutboundSend.mockReset();
+  });
+
+  const threeChunks = Array.from(
+    { length: 150 },
+    (_, i) => `Línea ${i}: ` + "palabra ".repeat(8),
+  ).join("\n");
+
+  function controller(bot: ReturnType<typeof fakeBot>["bot"]) {
+    return new TelegramStreamController(
+      bot as unknown as ConstructorParameters<typeof TelegramStreamController>[0],
+      "12345",
+    );
+  }
+
+  /** Placeholder, then finalize, with the failing paths' log lines silenced. */
+  async function reply(
+    bot: ReturnType<typeof fakeBot>["bot"],
+    text: string,
+  ): Promise<void> {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const ctl = controller(bot);
+      await ctl.sendPlaceholder("⏳");
+      await expect(ctl.finalize(text)).resolves.toBeUndefined();
+    } finally {
+      errSpy.mockRestore();
+    }
+  }
+
+  function expectCountedOnce(outcome: "sent" | "failed"): void {
+    expect(recordOutboundSend).toHaveBeenCalledTimes(1);
+    expect(recordOutboundSend).toHaveBeenCalledWith("telegram", outcome);
+  }
+
+  it("a short reply over the placeholder: sent", async () => {
+    const { bot } = fakeBot();
+    await reply(bot, "Publicado.");
+    expectCountedOnce("sent");
+  });
+
+  it("a reply of three chunks: sent once, not once per chunk", async () => {
+    const { bot, edits } = fakeBot();
+    await reply(bot, threeChunks);
+    expect(edits).toHaveLength(1);
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(3); // placeholder + 2 chunks
+    expectCountedOnce("sent");
+  });
+
+  it("no placeholder, the fresh send works: sent", async () => {
+    const { bot, edits } = fakeBot();
+    bot.api.sendMessage.mockRejectedValueOnce(new Error("placeholder down"));
+    await reply(bot, "Publicado.");
+    expect(edits).toHaveLength(0);
+    expectCountedOnce("sent");
+  });
+
+  it("no placeholder, a fresh reply of three chunks: sent once, not once per chunk", async () => {
+    const { bot, edits } = fakeBot();
+    bot.api.sendMessage.mockRejectedValueOnce(new Error("placeholder down"));
+    await reply(bot, threeChunks);
+    expect(edits).toHaveLength(0);
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(4); // placeholder + 3 chunks
+    expectCountedOnce("sent");
+  });
+
+  it("no placeholder and every send rejects: resolves, failed", async () => {
+    const { bot } = fakeBot();
+    bot.api.sendMessage.mockRejectedValue(new Error("network down"));
+    await reply(bot, "Publicado.");
+    expectCountedOnce("failed");
+  });
+
+  it("the final edit rejects twice, the last-resort send works: sent", async () => {
+    const { bot } = fakeBot();
+    bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
+    await reply(bot, "Publicado.");
+    expect(bot.api.editMessageText).toHaveBeenCalledTimes(2);
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2); // placeholder + last resort
+    expectCountedOnce("sent");
+  });
+
+  it("the final edit and the last-resort send reject: resolves, failed", async () => {
+    const { bot } = fakeBot();
+    bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
+    bot.api.sendMessage
+      .mockResolvedValueOnce({ message_id: 777 })
+      .mockRejectedValue(new Error("network down"));
+    await reply(bot, "Publicado.");
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2);
+    expectCountedOnce("failed");
+  });
+
+  it("the formatted edit rejects, the plain edit works: sent", async () => {
+    const { bot, edits } = fakeBot();
+    bot.api.editMessageText.mockRejectedValueOnce(
+      new Error("400 can't parse entities"),
+    );
+    await reply(bot, "Publicado.");
+    expect(edits).toHaveLength(1);
+    expectCountedOnce("sent");
+  });
+
+  it.each([
+    { lastResort: "works", outcome: "sent" },
+    { lastResort: "rejects", outcome: "failed" },
+  ] as const)(
+    "the last chunk rejects both ways and the last-resort send $lastResort: $outcome",
+    async ({ lastResort, outcome }) => {
+      const { bot } = fakeBot();
+      bot.api.sendMessage
+        .mockResolvedValueOnce({ message_id: 777 }) // placeholder
+        .mockResolvedValueOnce({ message_id: 778 }) // second chunk
+        .mockRejectedValueOnce(new Error("400 can't parse entities"))
+        .mockRejectedValueOnce(new Error("429 Too Many Requests"));
+      if (lastResort === "rejects")
+        bot.api.sendMessage.mockRejectedValueOnce(new Error("network down"));
+      await reply(bot, threeChunks);
+      expect(bot.api.sendMessage).toHaveBeenCalledTimes(5);
+      expectCountedOnce(outcome);
+    },
+  );
+
+  it("a second finalize() adds nothing to the first one's count", async () => {
+    const { bot } = fakeBot();
+    const ctl = controller(bot);
+    await ctl.sendPlaceholder("⏳");
+    await ctl.finalize("uno");
+    await ctl.finalize("dos");
+    expectCountedOnce("sent");
+  });
+
+  it("placeholder, progressive edits and reset() without finalize(): nothing counted", async () => {
+    const { bot, edits } = fakeBot();
+    const ctl = controller(bot);
+    await ctl.sendPlaceholder("⏳");
+    ctl.appendChunk("uno ");
+    ctl.appendChunk("dos ");
+    ctl.appendChunk("tres");
+    ctl.reset("⏳");
+    await Promise.resolve();
+    expect(edits.at(-1)).toBe("⏳");
+    expect(recordOutboundSend).not.toHaveBeenCalled();
   });
 });

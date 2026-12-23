@@ -8,6 +8,7 @@
 
 import type { Bot } from "grammy";
 import { cutKeepingWithheldLine } from "../../lib/v8-4/password-gate.js";
+import { recordOutboundSend } from "../../observability/outcome-counters.js";
 import { formatForTelegram } from "../formatter.js";
 
 const EDIT_THROTTLE_MS = 1_500;
@@ -53,6 +54,7 @@ export class TelegramStreamController {
    * Finalize with the complete response text (from task result).
    * Applies HTML formatting. This is the last edit — uses the guard-modified
    * text if hallucination guard fired.
+   * The reply is counted once as an outbound send, however many chunks it has.
    */
   async finalize(fullText: string): Promise<void> {
     // Once only: with no placeholder a second call would send a second copy.
@@ -74,8 +76,10 @@ export class TelegramStreamController {
         console.log(
           `[telegram-stream] Placeholder missing — sent ${chunks.length} chunk(s) fresh to ${this.chatId}`,
         );
+        recordOutboundSend("telegram", "sent");
       } catch (err) {
         console.error("[telegram-stream] Fresh send failed:", err);
+        recordOutboundSend("telegram", "failed");
       }
       return;
     }
@@ -105,6 +109,8 @@ export class TelegramStreamController {
       console.log(
         `[telegram-stream] Finalized ${chunks.length} chunk(s) to ${this.chatId} (msgId=${this.messageId}${plainFallbacks ? `, ${plainFallbacks} HTML→plain fallback` : ""})`,
       );
+      // Last statement of the try: a throw before it is counted below instead.
+      recordOutboundSend("telegram", "sent");
     } catch (err) {
       console.error("[telegram-stream] Finalize failed:", err);
       // Last resort: send as new message
@@ -116,8 +122,9 @@ export class TelegramStreamController {
             t.slice(0, 4000 - room),
           ),
         );
+        recordOutboundSend("telegram", "sent");
       } catch {
-        /* give up */
+        recordOutboundSend("telegram", "failed");
       }
     }
   }
