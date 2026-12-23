@@ -487,6 +487,59 @@ else
   fi
 fi
 
+# --- Check 12: Daily routines that did not run (alert-only) ---
+# Compares "should have run" with "did run" from outside the service, over the last 26 hours.
+# Nothing is started late. Each routine has its own state file, so its own quiet period. A
+# failed query is told apart from an empty answer by the exit status, and is only logged.
+if JANITOR_STATE=$(kb_janitor_running); then
+  echo "$LOG_PREFIX kb-janitor $JANITOR_STATE — skipping daily-routine check (janitor holds mc.db)"
+elif [ -f "$MC_DB" ]; then
+  # 12a. Active stored schedules, older than the window, without a run in it. One line per
+  # schedule: short id, cron and name, with a | between them. The name is last and may hold a |.
+  if ROUTINES=$(sqlite3 -readonly "$MC_DB" "
+    SELECT substr(s.schedule_id, 1, 8) || '|'
+           || replace(replace(s.cron_expr, char(10), ' '), '|', ' ') || '|' || replace(s.name, char(10), '')
+    FROM scheduled_tasks s
+    WHERE s.active = 1
+      AND s.created_at < datetime('now', '-26 hours')
+      AND NOT EXISTS (SELECT 1 FROM schedule_runs r WHERE r.schedule_id = s.schedule_id
+        AND r.spawned_at >= datetime('now', '-26 hours'));" 2>/dev/null); then
+    while IFS='|' read -r ROUTINE_ID ROUTINE_CRON ROUTINE_NAME; do
+      # Day of month, month and day of week all open: the schedule fires every day.
+      read -ra CRON_FIELDS <<< "$ROUTINE_CRON"
+      [ "${CRON_FIELDS[*]: -3}" = "* * *" ] || continue
+      # Id, cron and name are free text in the store; only plain characters of them are used.
+      ROUTINE_ID=${ROUTINE_ID//[^A-Za-z0-9-]/}
+      ROUTINE_CRON=$(printf '%s' "${CRON_FIELDS[*]}" | tr -cd 'A-Za-z0-9*/, -')
+      ROUTINE_NAME=$(printf '%s' "$ROUTINE_NAME" | tr -cd 'A-Za-z0-9 ._-' | cut -c1-40)
+      maybe_alert "/var/lib/mc-watchdog-routine-${ROUTINE_ID}-alert" \
+        "Daily routine did not run: \"${ROUTINE_NAME:-unnamed}\" (${ROUTINE_ID}, cron ${ROUTINE_CRON}) has no run in the last 26 hours — nothing was started late; a routine switched on again within the last day shows up here once"
+    done <<< "$ROUTINES"
+  else
+    echo "$LOG_PREFIX daily-routine check skipped (schedules): store not readable"
+  fi
+
+  # 12b. The nightly close, unless it is paused. The first answer is "<seen>|<controls table
+  # exists>"; without that table nothing is paused.
+  NIGHTLY_PAUSED=0
+  if NIGHTLY=$(sqlite3 -readonly "$MC_DB" "
+    SELECT EXISTS (SELECT 1 FROM ritual_deliveries
+             WHERE ritual_id = 'nightly-close'
+               AND created_at >= datetime('now', '-26 hours')),
+           EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ritual_controls');" 2>/dev/null) \
+    && { [ "$NIGHTLY" != "0|1" ] || NIGHTLY_PAUSED=$(sqlite3 -readonly "$MC_DB" "
+    SELECT EXISTS (SELECT 1 FROM ritual_controls
+             WHERE ritual_id = 'nightly-close'
+               AND paused = 1);" 2>/dev/null); }; then
+    if [ "${NIGHTLY%|*}" = 0 ] && [ "$NIGHTLY_PAUSED" = 0 ]; then
+      maybe_alert /var/lib/mc-watchdog-routine-nightly-close-alert \
+        "Daily routine did not run: the nightly close has no finished run in the last 26 hours — nothing was started late"
+    fi
+  else
+    echo "$LOG_PREFIX daily-routine check skipped (nightly close): store not readable"
+  fi
+fi
+
 # --- Summary ---
 if [ ${#ACTIONS[@]} -eq 0 ]; then
   echo "$LOG_PREFIX OK: all checks passed"
