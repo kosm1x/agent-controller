@@ -416,6 +416,8 @@ interface PendingReply {
    * executed for it, so a further confirmation continues the same request.
    */
   confirmResume?: { originalRequest: string; confirmed: string[] };
+  /** Set when a stop written in chat cancels this task; the stop's own reply is then the only message. */
+  stoppedFromChat?: true;
 }
 
 /**
@@ -1687,6 +1689,14 @@ export class MessageRouter {
             "No hay agentes activos para cancelar.",
           );
         } else {
+          const pending = this.pendingReplies.get(agent.task_id);
+          if (
+            pending &&
+            pending.channel === msg.channel &&
+            pending.to === msg.from
+          ) {
+            pending.stoppedFromChat = true;
+          }
           cancelTask(agent.task_id);
           this.pendingReplies.delete(agent.task_id);
           this.sendToChannel(
@@ -1769,6 +1779,7 @@ export class MessageRouter {
             pending.abortController.abort();
           }
           // Cancel in the DB (cascades to subtasks)
+          pending.stoppedFromChat = true;
           cancelTask(taskId);
           // Clean up timers
           clearTimeout(pending.interimTimer);
@@ -4065,7 +4076,11 @@ export class MessageRouter {
     // tailored message so the operator isn't left wondering why their
     // request went silent. User-initiated cancels (e.g. /cancel command)
     // already produced their own UX so we stay quiet there.
-    if (data.cancelled_by && data.cancelled_by !== "user") {
+    if (
+      data.cancelled_by &&
+      data.cancelled_by !== "user" &&
+      !pending.stoppedFromChat
+    ) {
       const cancelMsg = `Tarea cancelada (${data.reason ?? data.cancelled_by}).`;
       this.sendToChannel(pending.channel, pending.to, cancelMsg);
     }
