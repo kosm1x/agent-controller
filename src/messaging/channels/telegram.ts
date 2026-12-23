@@ -42,6 +42,11 @@ const DOWNLOADS_DIR = "/tmp/jarvis-downloads"; // same root gdrive_download uses
 const TELEGRAM_API_TIMEOUT_SECONDS = 45;
 /** Inbound lag (receipt − message.date) above which the receipt line warns. */
 const INBOUND_LAG_WARN_SECONDS = 30;
+const VOICE_NOT_SET_UP_LINE =
+  "No puedo procesar audios en este momento. Escríbeme el mensaje, por favor.";
+const VOICE_FAILED_LINE =
+  "No pude procesar tu audio. Reenvíalo o escríbeme el mensaje, por favor.";
+const FILE_FAILED_LINE = "No pude procesar tu archivo. Reenvíalo, por favor.";
 
 /**
  * One journal line + gauge per inbound: lag = now − message.date, so a stalled
@@ -802,6 +807,7 @@ export class TelegramAdapter implements ChannelAdapter {
           "[telegram] File handler error:",
           redactBotToken(errMsg(err)),
         );
+        await this.tellSender(chatId, FILE_FAILED_LINE);
       }
     });
 
@@ -816,6 +822,7 @@ export class TelegramAdapter implements ChannelAdapter {
         console.warn(
           "[telegram] Voice message received but WHISPER_API_URL/KEY not configured",
         );
+        await this.tellSender(chatId, VOICE_NOT_SET_UP_LINE);
         return;
       }
 
@@ -839,6 +846,7 @@ export class TelegramAdapter implements ChannelAdapter {
           console.error(
             `[telegram] Voice download failed: HTTP ${response.status}`,
           );
+          await this.tellSender(chatId, VOICE_FAILED_LINE);
           return;
         }
         const buffer = Buffer.from(await response.arrayBuffer());
@@ -876,6 +884,7 @@ export class TelegramAdapter implements ChannelAdapter {
           "[telegram] Voice handler error:",
           redactBotToken(errMsg(err)),
         );
+        await this.tellSender(chatId, VOICE_FAILED_LINE);
       }
     });
 
@@ -883,6 +892,21 @@ export class TelegramAdapter implements ChannelAdapter {
       console.error("[telegram] Bot error:", err.message);
       // A handler error leaves polling running: there is nothing to restart.
     });
+  }
+
+  /**
+   * Sends one fixed line to the chat whose message could not be processed.
+   * Goes through `this.send` so the line is counted like every other send.
+   * Never throws: a failed send leaves one warning.
+   */
+  private async tellSender(chatId: string, line: string): Promise<void> {
+    try {
+      await this.send({ channel: "telegram", to: chatId, text: line });
+    } catch {
+      log.warn(
+        "[telegram] Could not tell the sender that a message was not processed",
+      );
+    }
   }
 
   async send(msg: OutgoingMessage): Promise<string> {
