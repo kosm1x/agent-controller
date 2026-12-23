@@ -48,6 +48,7 @@ vi.mock("../../observability/prometheus.js", () => ({
   recordTelegramInboundLag: vi.fn(),
   recordTelegramPollSuccess: vi.fn(),
   recordTelegramPollFailure: vi.fn(),
+  startTelegramPollClock: vi.fn(),
 }));
 // The real module loggers, kept by module name so a case can spy on one.
 const moduleLogs = vi.hoisted(
@@ -70,6 +71,7 @@ import {
   recordTelegramInboundLag,
   recordTelegramPollFailure,
   recordTelegramPollSuccess,
+  startTelegramPollClock,
 } from "../../observability/prometheus.js";
 import { TelegramAdapter } from "./telegram.js";
 import {
@@ -781,6 +783,7 @@ describe("getUpdates observer: poll failures are counted and warned (queue 4ar)"
   function reset() {
     vi.mocked(recordTelegramPollSuccess).mockClear();
     vi.mocked(recordTelegramPollFailure).mockClear();
+    vi.mocked(startTelegramPollClock).mockClear();
   }
 
   it("is installed on the bot's API client right after construction", async () => {
@@ -793,8 +796,20 @@ describe("getUpdates observer: poll failures are counted and warned (queue 4ar)"
       api: { config: { use: ReturnType<typeof vi.fn> } };
     };
     expect(bot.api.config.use).toHaveBeenCalledWith(observeGetUpdates);
-    // start() stamps once up front so MCTelegramPollStalled has a clock.
-    expect(recordTelegramPollSuccess).toHaveBeenCalledTimes(1);
+    // start() starts the MCTelegramPollStalled clock and reports no poll.
+    expect(startTelegramPollClock).toHaveBeenCalledTimes(1);
+    expect(recordTelegramPollSuccess).not.toHaveBeenCalled();
+  });
+
+  it("starts the clock once per adapter and never reports a poll", async () => {
+    reset();
+    for (const calls of [1, 2]) {
+      await expect(new TelegramAdapter().start()).rejects.toThrow(
+        "stop after construct",
+      );
+      expect(startTelegramPollClock).toHaveBeenCalledTimes(calls);
+    }
+    expect(recordTelegramPollSuccess).not.toHaveBeenCalled();
   });
 
   it("passes other methods straight through and records nothing", async () => {

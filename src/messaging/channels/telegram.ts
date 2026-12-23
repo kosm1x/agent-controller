@@ -27,6 +27,7 @@ import {
   recordTelegramInboundLag,
   recordTelegramPollFailure,
   recordTelegramPollSuccess,
+  startTelegramPollClock,
 } from "../../observability/prometheus.js";
 
 const log = createLogger("telegram");
@@ -586,7 +587,7 @@ export class TelegramAdapter implements ChannelAdapter {
 
   async start(): Promise<void> {
     // Starts the MCTelegramPollStalled clock: a poll that never succeeds alerts.
-    recordTelegramPollSuccess();
+    startTelegramPollClock();
     if (!BOT_TOKEN) {
       throw new Error(
         "TELEGRAM_BOT_TOKEN is required when TELEGRAM_ENABLED=true",

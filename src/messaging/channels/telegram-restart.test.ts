@@ -64,6 +64,7 @@ vi.mock("../../observability/prometheus.js", () => ({
   recordTelegramInboundLag: vi.fn(),
   recordTelegramPollSuccess: vi.fn(),
   recordTelegramPollFailure: vi.fn(),
+  startTelegramPollClock: vi.fn(),
 }));
 vi.mock("../../inference/transcription.js", () => ({
   isTranscriptionConfigured: () => false,

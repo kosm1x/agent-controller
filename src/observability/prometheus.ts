@@ -984,8 +984,16 @@ const telegramPollFailuresTotal = new client.Counter({
   labelNames: ["kind"] as const,
 });
 
+let telegramPollClockStarted = false;
+
 export function recordTelegramPollSuccess(nowMs = Date.now()): void {
+  telegramPollClockStarted = true;
   telegramPollLastSuccessTimestamp.set(nowMs / 1000);
+}
+
+/** Stamps the last-success gauge once per process, so its age counts from the first start attempt. */
+export function startTelegramPollClock(nowMs = Date.now()): void {
+  if (!telegramPollClockStarted) recordTelegramPollSuccess(nowMs);
 }
 
 export function recordTelegramPollFailure(kind: string): void {

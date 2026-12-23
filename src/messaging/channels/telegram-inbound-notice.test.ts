@@ -35,6 +35,7 @@ vi.mock("../../observability/prometheus.js", () => ({
   recordTelegramInboundLag: vi.fn(),
   recordTelegramPollSuccess: vi.fn(),
   recordTelegramPollFailure: vi.fn(),
+  startTelegramPollClock: vi.fn(),
 }));
 // The real module loggers, kept by module name so a case can spy on one.
 const moduleLogs = vi.hoisted(
