@@ -2297,3 +2297,376 @@ describe.each(["openai", "claude-sdk"])("executeGoal — the goal's time limit e
     expect(meter.read()).toEqual(spend);
   });
 });
+
+describe.each(["openai", "claude-sdk"])("a stop ordered from outside ends a goal at its next check (%s)", (branch) => {
+  type Mock = ReturnType<typeof vi.fn>;
+  type Opts = { signal?: AbortSignal };
+  const loop = (branch === "openai" ? mockInferWithTools : sdk.asInferWithTools) as unknown as Mock;
+  const assess = (branch === "openai" ? mockInfer : sdk.asInfer) as unknown as Mock;
+  // The condensing call has one leg, whatever the branch.
+  const condense = mockInfer as unknown as Mock;
+  let stop: AbortController;
+
+  const spend = (promptTokens: number, completionTokens: number) => ({ promptTokens, completionTokens });
+  const loopSignal = (i: number) => (loop.mock.calls[i][3] as Opts).signal;
+  const assessSignal = (i: number) => (assess.mock.calls[i][1] as Opts | undefined)?.signal;
+  const reply = (prompt: number, completion: number, messages?: unknown[]) => ({
+    content: "Output zz",
+    messages: [...(messages ?? []), { role: "assistant", content: "Output zz" }],
+    toolRepairs: [],
+    exitReason: "natural",
+    roundsCompleted: 1,
+    contextPressure: 0,
+    totalUsage: { prompt_tokens: prompt, completion_tokens: completion },
+  });
+  const infers = (content: string, prompt: number, completion: number) => ({
+    content,
+    usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion },
+    provider: "mock",
+    latency_ms: 0,
+  });
+  const verdict = (met: boolean, prompt: number, completion: number) =>
+    infers(
+      JSON.stringify({ met, unmetCriteria: met ? [] : ["criterion 1"], reasoning: "zz" }),
+      prompt,
+      completion,
+    );
+  /** Three searches, enough for the condensing call. */
+  const searches = () =>
+    ["zz one", "zz two", "zz three"].flatMap((query, i) => [
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: `call-zz-${i}`, type: "function", function: { name: "web_search", arguments: JSON.stringify({ query }) } },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: `call-zz-${i}`,
+        content: JSON.stringify({ results: [{ url: `https://zz.example/${i}`, description: `found ${i}` }] }),
+      },
+    ]);
+  const aborted = (tokenUsage: object) => ({
+    goalId: "g-1",
+    ok: false,
+    error: "Aborted",
+    durationMs: expect.any(Number),
+    toolCalls: 0,
+    toolNames: [],
+    toolFailures: 0,
+    tokenUsage,
+  });
+  const run = (over: { goal?: Goal; signal?: AbortSignal; stop?: AbortSignal }) =>
+    executeGoal(over.goal ?? makeGoal(), "", undefined, undefined, undefined, over.signal, true, undefined, undefined, over.stop);
+  const runGraph = (graph: GoalGraph, signal: AbortSignal) =>
+    executeGraph(graph, undefined, undefined, undefined, undefined, true, undefined, undefined, signal);
+  /** What the run has returned while the fake clock stands still; undefined when it is still waiting. */
+  const settledNow = async (pending: Promise<unknown>): Promise<unknown> => {
+    let out: unknown;
+    void pending.then((value) => {
+      out = value;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    return out;
+  };
+
+  beforeEach(() => {
+    provider.value = branch;
+    stop = new AbortController();
+    loop.mockReset();
+    assess.mockReset();
+    condense.mockReset();
+    loop.mockResolvedValue(reply(100, 10));
+    assess.mockResolvedValue(verdict(true, 30, 3));
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    provider.value = "openai";
+  });
+
+  it("a stop that fired before the goal starts: aborted, nothing spent, no tool loop", async () => {
+    stop.abort();
+    expect(await run({ stop: stop.signal })).toEqual(aborted(spend(0, 0)));
+    expect(loop).not.toHaveBeenCalled();
+  });
+
+  it("a stop that fired before the goal starts consumes no budget iteration and prepares no messages", async () => {
+    const getDefinitions = vi.mocked(toolRegistry.getDefinitions);
+    getDefinitions.mockClear();
+    const budget = new IterationBudget(5);
+    stop.abort();
+    const result = await executeGoal(
+      makeGoal(), "", undefined, budget, undefined, undefined, true, undefined, undefined, stop.signal,
+    );
+    expect(result).toEqual(aborted(spend(0, 0)));
+    expect(budget.remaining).toBe(5);
+    expect(getDefinitions).not.toHaveBeenCalled();
+    expect(loop).not.toHaveBeenCalled();
+  });
+
+  it("a stop while the messages are being prepared: aborted, nothing spent, no tool loop", async () => {
+    const getDefinitions = vi.mocked(toolRegistry.getDefinitions);
+    getDefinitions.mockImplementationOnce(() => {
+      stop.abort();
+      return [];
+    });
+    expect(await run({ stop: stop.signal })).toEqual(aborted(spend(0, 0)));
+    expect(stop.signal.aborted).toBe(true);
+    expect(loop).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["replies", spend(100, 10)],
+    ["rejects", spend(0, 0)],
+  ])("a stop while the first tool loop is pending cuts the loop, which then %s", async (how, paid) => {
+    loop.mockImplementation(
+      (_m: unknown, _d: unknown, _e: unknown, { signal }: Opts) =>
+        new Promise((resolve, reject) => {
+          signal?.addEventListener("abort", () =>
+            how === "rejects" ? reject(new Error("zz cut")) : resolve(reply(100, 10)),
+          );
+        }),
+    );
+    const pending = run({ stop: stop.signal });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(loopSignal(0)?.aborted).toBe(false);
+    stop.abort();
+    expect(loopSignal(0)?.aborted).toBe(true);
+    expect(await settledNow(pending)).toEqual(aborted(paid));
+    expect(loop).toHaveBeenCalledTimes(1);
+    expect(assess).not.toHaveBeenCalled();
+  });
+
+  it("a first tool loop that returns a normal reply after the stop: aborted with that reply's usage, not assessed", async () => {
+    loop.mockImplementation(async () => {
+      stop.abort();
+      return reply(100, 10);
+    });
+    expect(await run({ stop: stop.signal })).toEqual(aborted(spend(100, 10)));
+    expect(assess).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["returns met", spend(130, 13)],
+    ["returns not met", spend(130, 13)],
+    ["throws", spend(100, 10)],
+  ])("a stop inside the self-assessment, which then %s: aborted, no reflection retry", async (how, paid) => {
+    assess.mockImplementation(async () => {
+      stop.abort();
+      if (how === "throws") throw new Error("zz cut");
+      return verdict(how === "returns met", 30, 3);
+    });
+    expect(await run({ stop: stop.signal })).toEqual(aborted(paid));
+    expect(assess).toHaveBeenCalledTimes(1);
+    expect(loop).toHaveBeenCalledTimes(1);
+  });
+
+  it("a stop inside the reflection retry, which returns normally: aborted with all three replies' usage, not assessed again", async () => {
+    loop.mockResolvedValueOnce(reply(100, 10)).mockImplementationOnce(async () => {
+      stop.abort();
+      return reply(200, 20);
+    });
+    assess.mockResolvedValueOnce(verdict(false, 30, 3));
+    expect(await run({ stop: stop.signal })).toEqual(aborted(spend(330, 33)));
+    expect(loop).toHaveBeenCalledTimes(2);
+    expect(assess).toHaveBeenCalledTimes(1);
+  });
+
+  it("a stop inside the condensing call: aborted with the call's usage booked", async () => {
+    loop.mockResolvedValue(reply(100, 10, searches()));
+    condense.mockImplementationOnce(async () => {
+      stop.abort();
+      return infers("condensed zz", 60, 6);
+    });
+    const goal = makeGoal({ completionCriteria: [] });
+    expect(await run({ goal, stop: stop.signal })).toEqual(aborted(spend(160, 16)));
+    expect(condense).toHaveBeenCalledTimes(1);
+  });
+
+  it("the condensing call receives the stop itself", async () => {
+    loop.mockResolvedValue(reply(100, 10, searches()));
+    condense.mockResolvedValueOnce(infers("condensed zz", 60, 6));
+    const goal = makeGoal({ completionCriteria: [] });
+    const result = await run({ goal, stop: stop.signal });
+    expect(result).toMatchObject({ ok: true, provenanceSummary: "condensed zz", tokenUsage: spend(160, 16) });
+    expect(condense).toHaveBeenCalledTimes(1);
+    expect((condense.mock.calls[0][1] as Opts | undefined)?.signal).toBe(stop.signal);
+  });
+
+  it.each(["throws", "returns null"])("a stop inside the condensing call, which then %s: aborted with the spend paid so far", async (how) => {
+    loop.mockResolvedValue(reply(100, 10, searches()));
+    condense.mockImplementationOnce(async () => {
+      stop.abort();
+      if (how === "throws") throw new Error("zz cut");
+      return null;
+    });
+    const goal = makeGoal({ completionCriteria: [] });
+    expect(await run({ goal, stop: stop.signal })).toEqual(aborted(spend(100, 10)));
+    expect(condense).toHaveBeenCalledTimes(1);
+  });
+
+  it("a stop inside the self-assessment, which returns met: the condensing call never starts", async () => {
+    loop.mockResolvedValue(reply(100, 10, searches()));
+    assess.mockImplementationOnce(async () => {
+      stop.abort();
+      return verdict(true, 30, 3);
+    });
+    expect(await run({ stop: stop.signal })).toEqual(aborted(spend(130, 13)));
+    // On the openai branch both calls share one stand-in: its one call is the assessment itself.
+    expect(condense).toHaveBeenCalledTimes(condense === assess ? 1 : 0);
+  });
+
+  it("a stop during the back-off ends the wait at once: aborted, no second attempt, no timer left", async () => {
+    loop.mockRejectedValueOnce(new Error("zz transient"));
+    const pending = run({ stop: stop.signal });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(loop).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+    stop.abort();
+    expect(await settledNow(pending)).toEqual(aborted(spend(0, 0)));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(loop).toHaveBeenCalledTimes(1);
+  });
+
+  it("a back-off that runs its course leaves no listener on the stop", async () => {
+    const added = vi.spyOn(stop.signal, "addEventListener");
+    const removed = vi.spyOn(stop.signal, "removeEventListener");
+    loop.mockRejectedValueOnce(new Error("zz transient"));
+    const pending = run({ stop: stop.signal });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await pending).toMatchObject({ ok: true });
+    expect(loop).toHaveBeenCalledTimes(2);
+    expect(added).toHaveBeenCalledTimes(1);
+    expect(removed.mock.calls.map((call) => call[1])).toEqual(added.mock.calls.map((call) => call[1]));
+  });
+
+  it.each([
+    ["a retryable error", "zz transient"],
+    ["an error that is not retried", "Goal g-1 timed out after 100ms"],
+  ])("a tool loop that throws %s after the stop: aborted, no back-off announced or waited", async (_name, message) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    loop.mockImplementation(async () => {
+      stop.abort();
+      throw new Error(message);
+    });
+    expect(await settledNow(run({ stop: stop.signal }))).toEqual(aborted(spend(0, 0)));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(loop).toHaveBeenCalledTimes(1);
+    // Only the back-off's own line counts: the memory recall warns here too.
+    expect(warn.mock.calls.filter(([text]) => String(text).includes("retry 1/3"))).toEqual([]);
+  });
+
+  it.each(["the stop", "the run's signal"])("both tool loops follow the stop and the run's signal: %s fires", async (which) => {
+    const runAbort = new AbortController();
+    assess.mockResolvedValueOnce(verdict(false, 30, 3));
+    expect((await run({ signal: runAbort.signal, stop: stop.signal })).selfAssessRounds).toBe(1);
+    expect([loopSignal(0)?.aborted, loopSignal(1)?.aborted]).toEqual([false, false]);
+    (which === "the stop" ? stop : runAbort).abort();
+    expect([loopSignal(0)?.aborted, loopSignal(1)?.aborted]).toEqual([true, true]);
+  });
+
+  it("the self-assessment receives the stop itself, not the run's signal", async () => {
+    await run({ signal: new AbortController().signal, stop: stop.signal });
+    expect(assess).toHaveBeenCalledTimes(1);
+    expect(assessSignal(0)).toBe(stop.signal);
+  });
+
+  it("without a stop and a run signal the calls carry no signal beyond the goal's own limit", async () => {
+    assess.mockResolvedValueOnce(verdict(false, 30, 3));
+    expect((await run({})).selfAssessRounds).toBe(1);
+    expect(loopSignal(0)?.aborted).toBe(false);
+    expect(loopSignal(1)).toBeUndefined();
+    expect(assess.mock.calls[0][1]).toStrictEqual(
+      branch === "openai" ? undefined : { model: "model-test", costLedger: false },
+    );
+  });
+
+  it("a graph whose stop has already fired starts no goal", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal zz" });
+    stop.abort();
+    expect((await runGraph(graph, stop.signal)).goalResults).toEqual({});
+    expect(loop).not.toHaveBeenCalled();
+  });
+
+  it("a stop during a graph's first batch: the second batch never starts", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-done", description: "Quick goal zz" });
+    graph.addGoal({ id: "g-1", description: "Slow goal zz" });
+    graph.addGoal({ id: "g-next", description: "Next goal zz", dependsOn: ["g-done"] });
+    loop.mockImplementation(async (messages: Array<{ content: string }>) => {
+      if (messages.at(-1)?.content.includes("Slow goal zz")) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        stop.abort();
+      }
+      return reply(100, 10);
+    });
+    const pending = runGraph(graph, stop.signal);
+    await vi.advanceTimersByTimeAsync(200);
+    expect((await pending).goalResults).toEqual({
+      "g-done": expect.objectContaining({ ok: true }),
+      "g-1": aborted(spend(100, 10)),
+    });
+    expect(loop).toHaveBeenCalledTimes(2);
+  });
+
+  it("the run's own signal during a graph's first batch, without a stop: the second batch never starts", async () => {
+    const runAbort = new AbortController();
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "First goal zz" });
+    graph.addGoal({ id: "g-2", description: "Second goal zz", dependsOn: ["g-1"] });
+    loop.mockImplementation(async () => {
+      runAbort.abort();
+      return reply(100, 10);
+    });
+    const { goalResults } = await executeGraph(graph, undefined, undefined, undefined, runAbort.signal, true);
+    expect(goalResults).toEqual({ "g-1": expect.objectContaining({ ok: true }) });
+    expect(loop).toHaveBeenCalledTimes(1);
+  });
+
+  it("a graph hands its stop to its goals", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal zz", completionCriteria: ["criterion 1"] });
+    assess.mockResolvedValueOnce(verdict(false, 30, 3));
+    expect((await runGraph(graph, stop.signal)).goalResults["g-1"]?.selfAssessRounds).toBe(1);
+    expect(assessSignal(0)).toBe(stop.signal);
+    expect(loopSignal(1)).toBe(stop.signal);
+  });
+
+  it("without a stop the flow is unchanged when the run signal has fired", async () => {
+    const runAbort = new AbortController();
+    loop.mockImplementation(async () => {
+      runAbort.abort();
+      return reply(100, 10);
+    });
+    expect(await run({ signal: runAbort.signal })).toEqual({
+      goalId: "g-1",
+      ok: true,
+      result: "Output zz",
+      durationMs: expect.any(Number),
+      toolCalls: 0,
+      toolNames: [],
+      toolFailures: 0,
+      selfAssessRounds: 0,
+      criteriaMet: true,
+      toolRepairs: [],
+      tokenUsage: spend(130, 13),
+    });
+    expect(assess).toHaveBeenCalledTimes(1);
+    expect(assessSignal(0)).toBeUndefined();
+  });
+
+  it("a stop that never fires leaves the result as it is without one", async () => {
+    const outcome = async (signal?: AbortSignal) => {
+      loop.mockResolvedValueOnce(reply(100, 10)).mockResolvedValueOnce(reply(200, 20));
+      assess.mockResolvedValueOnce(verdict(false, 30, 3));
+      return { ...(await run({ stop: signal })), durationMs: 0 };
+    };
+    const without = await outcome();
+    expect(without).toMatchObject({ ok: true, selfAssessRounds: 1, tokenUsage: spend(360, 36) });
+    expect(await outcome(stop.signal)).toEqual(without);
+  });
+});

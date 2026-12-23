@@ -268,6 +268,7 @@ export async function selfAssess(
   resultText: string,
   toolCallAudit: readonly ToolCallAudit[] = [],
   useOpus = true,
+  signal?: AbortSignal,
 ): Promise<SelfAssessResult> {
   if (goal.completionCriteria.length === 0) {
     return {
@@ -292,9 +293,16 @@ export async function selfAssess(
     ];
     const response = useSdkPath()
       ? await queryClaudeSdkTiered(useOpus, (model) =>
-          queryClaudeSdkAsInfer(selfAssessMessages, { model, costLedger: false }),
+          queryClaudeSdkAsInfer(selfAssessMessages, {
+            model,
+            costLedger: false,
+            ...(signal && { signal }),
+          }),
         )
-      : await infer({ messages: selfAssessMessages, temperature: 0.1 });
+      : await infer(
+          { messages: selfAssessMessages, temperature: 0.1 },
+          signal ? { signal } : undefined,
+        );
     usage = {
       promptTokens: response.usage.prompt_tokens,
       completionTokens: response.usage.completion_tokens,
@@ -458,6 +466,24 @@ function buildContextFromResults(results: Record<string, GoalResult>): string {
 // Single goal execution
 // ---------------------------------------------------------------------------
 
+/** The result of a goal ended by an abort: not ok, carrying what its paid replies cost so far. */
+function abortedResult(
+  goal: Goal,
+  start: number,
+  spentSoFar: () => TokenUsage,
+): GoalResult {
+  return {
+    goalId: goal.id,
+    ok: false,
+    error: "Aborted",
+    durationMs: Date.now() - start,
+    toolCalls: 0,
+    toolNames: [],
+    toolFailures: 0,
+    tokenUsage: spentSoFar(),
+  };
+}
+
 /** The result that ends the goal before an attempt (aborted, or no iteration budget left); undefined when the attempt may run. */
 function stopBeforeAttempt(
   goal: Goal,
@@ -467,18 +493,7 @@ function stopBeforeAttempt(
   spentSoFar: () => TokenUsage,
 ): GoalResult | undefined {
   // Check abort signal
-  if (signal?.aborted) {
-    return {
-      goalId: goal.id,
-      ok: false,
-      error: "Aborted",
-      durationMs: Date.now() - start,
-      toolCalls: 0,
-      toolNames: [],
-      toolFailures: 0,
-      tokenUsage: spentSoFar(),
-    };
-  }
+  if (signal?.aborted) return abortedResult(goal, start, spentSoFar);
 
   // Check budget before each attempt
   if (budget && !budget.consume()) {
@@ -760,6 +775,7 @@ async function extractGoalProvenance(
   goal: Goal,
   currentMessages: ChatMessage[],
   finalContent: string,
+  stop?: AbortSignal,
 ): Promise<{
   provenanceRecords: GoalResult["provenanceRecords"];
   provenanceSummary: string | undefined;
@@ -783,6 +799,7 @@ async function extractGoalProvenance(
       condensed = await condenseSearchResults(
         extraction,
         currentMessages,
+        stop,
       );
       if (condensed) {
         provenanceSummary = condensed.summary;
@@ -796,11 +813,12 @@ async function extractGoalProvenance(
   return { provenanceRecords, provenanceSummary, condensed };
 }
 
-/** Wait out the back-off before the goal's next attempt: the breaker's cool-down when it is open, else exponential. */
+/** Wait out the back-off before the goal's next attempt: the breaker's cool-down when it is open, else exponential. A stop ends the wait. */
 async function waitBeforeRetry(
   goal: Goal,
   errorMsg: string,
   attempt: number,
+  stop?: AbortSignal,
 ): Promise<void> {
   // Dim-4 round-2 C-RES-4 fix: when the breaker is OPEN and this throw
   // is from allowRequest()===false, the provider literally can't be
@@ -816,7 +834,16 @@ async function waitBeforeRetry(
   console.warn(
     `[executor] Goal ${goal.id} retry ${attempt + 1}/${MAX_RETRIES} in ${delay}ms: ${errorMsg}`,
   );
-  await new Promise((r) => setTimeout(r, delay));
+  if (stop?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const end = (): void => {
+      clearTimeout(timer);
+      stop?.removeEventListener("abort", end);
+      resolve();
+    };
+    const timer = setTimeout(end, delay);
+    stop?.addEventListener("abort", end);
+  });
 }
 
 /** A tool-loop reply's usage in the `TokenUsage` shape: its tokens, the model that ran and the cost it reported. */
@@ -844,6 +871,93 @@ function replySpend(reply: {
   };
 }
 
+/** Assess the goal's reply against its criteria and re-run it with the unmet ones fed back; returns the last reply and the verdict. */
+async function runSelfAssessLoop(
+  goal: Goal,
+  result: { content: string; messages: ChatMessage[] },
+  tcNames: string[],
+  tcAudit: ToolCallAudit[],
+  allRepairs: Array<{ original: string; repaired: string }>,
+  toolNames: string[] | undefined,
+  definitions: ToolDefinition[],
+  loopOptions: GoalLoopOptions,
+  pay: (usage: TokenUsage) => void,
+  stop: AbortSignal | undefined,
+): Promise<{
+  finalContent: string;
+  currentMessages: ChatMessage[];
+  selfAssessRounds: number;
+  criteriaMet: boolean | null;
+  stopped: boolean;
+}> {
+  const { useOpus } = loopOptions;
+  // --- Self-assessment loop (ACE-inspired) ---
+  // Check if the result satisfies completion criteria. If not,
+  // inject reflection and re-run with the existing conversation.
+  let finalContent = result.content;
+  let currentMessages = result.messages;
+  let selfAssessRounds = 0;
+
+  // criteriaMet tracks the loop's verdict. Stays null (= "not assessed")
+  // until selfAssess yields a verdict. When the loop exhausts MAX_SELF_ASSESS
+  // without met=true, criteriaMet ends up `false` — the goal still returns
+  // ok=true (best-effort) but the reflector reads this field to penalize.
+  let criteriaMet: boolean | null = null;
+  for (let round = 0; round < MAX_SELF_ASSESS; round++) {
+    const { assessment, usage: assessUsage } = await selfAssess(
+      goal,
+      finalContent,
+      tcAudit,
+      useOpus,
+      stop,
+    );
+    // selfAssess's model counts too, so a Sonnet fallback inside it
+    // (Opus→Sonnet wrapper) updates the goal's attribution.
+    pay(assessUsage);
+    if (stop?.aborted)
+      return { finalContent, currentMessages, selfAssessRounds, criteriaMet, stopped: true };
+    // null = no criteria to check (leave criteriaMet undefined so the
+    // reflector treats it as "not assessed", not "verified met" — only
+    // explicit met=true should claim verification). met = passed.
+    if (!assessment) break;
+    if (assessment.met) {
+      criteriaMet = true;
+      break;
+    }
+    criteriaMet = false; // verdict so far — loop continues to retry
+
+    // The last round's retry would never be assessed (the loop exits
+    // right after it): its output was returned but its verdict was
+    // recorded as "not met" regardless (logic audit F11). Stop here —
+    // this trades one unjudged content attempt for an honest verdict.
+    if (round === MAX_SELF_ASSESS - 1) break;
+
+    selfAssessRounds++;
+    console.log(
+      `[executor] Goal ${goal.id} self-assessment round ${selfAssessRounds}: ` +
+        `criteria not met — ${assessment.unmetCriteria.join("; ")}`,
+    );
+
+    const retryResult = await runReflectionRetry(
+      assessment,
+      toolNames,
+      currentMessages,
+      definitions,
+      loopOptions,
+    );
+
+    pay(replySpend(retryResult));
+    if (stop?.aborted)
+      return { finalContent, currentMessages, selfAssessRounds, criteriaMet, stopped: true };
+    finalContent = retryResult.content;
+    currentMessages = retryResult.messages;
+    allRepairs.push(...retryResult.toolRepairs);
+
+    appendRetryToolCalls(retryResult, selfAssessRounds, tcNames, tcAudit);
+  }
+  return { finalContent, currentMessages, selfAssessRounds, criteriaMet, stopped: false };
+}
+
 /**
  * Execute a single goal using LLM + tools with retry logic.
  */
@@ -860,6 +974,8 @@ export async function executeGoal(
   trace?: { taskId: string; runId?: string },
   // The run's meter: each paid reply is fed to it too, the moment it returns.
   meter?: SpendMeter,
+  // A stop ordered from outside the run: the goal ends as aborted at its next check.
+  stop?: AbortSignal,
 ): Promise<GoalResult> {
   const start = Date.now();
 
@@ -873,8 +989,12 @@ export async function executeGoal(
   };
   const spentSoFar = (): TokenUsage => goalSpend.read();
 
+  // The tool loops end when either the run's own signal or the stop fires.
+  const runSignal =
+    signal && stop ? AbortSignal.any([signal, stop]) : (signal ?? stop);
+
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-    const stopped = stopBeforeAttempt(goal, start, budget, signal, spentSoFar);
+    const stopped = stopBeforeAttempt(goal, start, budget, runSignal, spentSoFar);
     if (stopped) return stopped;
 
     try {
@@ -884,6 +1004,7 @@ export async function executeGoal(
         toolNames,
         trace,
       );
+      if (stop?.aborted) return abortedResult(goal, start, spentSoFar);
 
       const TOKEN_BUDGET_HEAVY = 80_000;
       const compressionContext = [
@@ -891,7 +1012,7 @@ export async function executeGoal(
         `Criteria: ${goal.completionCriteria.join("; ")}`,
       ].join("\n");
       const loopOptions: GoalLoopOptions = {
-        signal,
+        signal: runSignal,
         TOKEN_BUDGET_HEAVY,
         compressionContext,
         useOpus,
@@ -915,78 +1036,41 @@ export async function executeGoal(
       // is attributed); the openai path reports no model and no cost, so the
       // dispatcher falls back to calculateCost.
       pay(replySpend(result));
+      // A cut model call can return like a normal reply, so the stop is read again.
+      if (stop?.aborted) return abortedResult(goal, start, spentSoFar);
 
       // Collect tool repairs from inference
       const allRepairs = [...result.toolRepairs];
 
       const { tcNames, tcAudit } = collectToolCalls(result);
 
-      // --- Self-assessment loop (ACE-inspired) ---
-      // Check if the result satisfies completion criteria. If not,
-      // inject reflection and re-run with the existing conversation.
-      let finalContent = result.content;
-      let currentMessages = result.messages;
-      let selfAssessRounds = 0;
-
-      // criteriaMet tracks the loop's verdict. Stays null (= "not assessed")
-      // until selfAssess yields a verdict. When the loop exhausts MAX_SELF_ASSESS
-      // without met=true, criteriaMet ends up `false` — the goal still returns
-      // ok=true (best-effort) but the reflector reads this field to penalize.
-      let criteriaMet: boolean | null = null;
-      for (let round = 0; round < MAX_SELF_ASSESS; round++) {
-        const { assessment, usage: assessUsage } = await selfAssess(
-          goal,
-          finalContent,
-          tcAudit,
-          useOpus,
-        );
-        // selfAssess's model counts too, so a Sonnet fallback inside it
-        // (Opus→Sonnet wrapper) updates the goal's attribution.
-        pay(assessUsage);
-        // null = no criteria to check (leave criteriaMet undefined so the
-        // reflector treats it as "not assessed", not "verified met" — only
-        // explicit met=true should claim verification). met = passed.
-        if (!assessment) break;
-        if (assessment.met) {
-          criteriaMet = true;
-          break;
-        }
-        criteriaMet = false; // verdict so far — loop continues to retry
-
-        // The last round's retry would never be assessed (the loop exits
-        // right after it): its output was returned but its verdict was
-        // recorded as "not met" regardless (logic audit F11). Stop here —
-        // this trades one unjudged content attempt for an honest verdict.
-        if (round === MAX_SELF_ASSESS - 1) break;
-
-        selfAssessRounds++;
-        console.log(
-          `[executor] Goal ${goal.id} self-assessment round ${selfAssessRounds}: ` +
-            `criteria not met — ${assessment.unmetCriteria.join("; ")}`,
-        );
-
-        const retryResult = await runReflectionRetry(
-          assessment,
-          toolNames,
-          currentMessages,
-          definitions,
-          loopOptions,
-        );
-
-        pay(replySpend(retryResult));
-        finalContent = retryResult.content;
-        currentMessages = retryResult.messages;
-        allRepairs.push(...retryResult.toolRepairs);
-
-        appendRetryToolCalls(retryResult, selfAssessRounds, tcNames, tcAudit);
-      }
+      const {
+        finalContent,
+        currentMessages,
+        selfAssessRounds,
+        criteriaMet,
+        stopped: stoppedInLoop,
+      } = await runSelfAssessLoop(
+        goal,
+        result,
+        tcNames,
+        tcAudit,
+        allRepairs,
+        toolNames,
+        definitions,
+        loopOptions,
+        pay,
+        stop,
+      );
+      if (stoppedInLoop) return abortedResult(goal, start, spentSoFar);
 
       logSelfAssessOutcome(goal, selfAssessRounds, criteriaMet);
 
       // --- Provenance extraction (S5c) ---
       const { provenanceRecords, provenanceSummary, condensed } =
-        await extractGoalProvenance(goal, currentMessages, finalContent);
+        await extractGoalProvenance(goal, currentMessages, finalContent, stop);
       if (condensed) pay(condensed.usage);
+      if (stop?.aborted) return abortedResult(goal, start, spentSoFar);
 
       return {
         goalId: goal.id,
@@ -1008,11 +1092,12 @@ export async function executeGoal(
         tokenUsage: spentSoFar(),
       };
     } catch (err) {
+      if (stop?.aborted) return abortedResult(goal, start, spentSoFar);
       const errorMsg = errMsg(err);
       const strategy = classifyError(errorMsg, attempt, MAX_RETRIES);
 
       if (strategy === ErrorStrategy.RETRY) {
-        await waitBeforeRetry(goal, errorMsg, attempt);
+        await waitBeforeRetry(goal, errorMsg, attempt, stop);
         continue;
       }
 
@@ -1135,6 +1220,8 @@ export async function executeGraph(
   // The run's meter, handed to every goal: each paid reply is fed to it as
   // it returns. The returned `tokenUsage` roll-up is this pass's own figure.
   meter?: SpendMeter,
+  // A stop ordered from outside the run: no further batch starts, and each running goal ends.
+  stop?: AbortSignal,
 ): Promise<ExecutionResult> {
   const results: Record<string, GoalResult> = {};
   let totalToolCalls = 0;
@@ -1168,7 +1255,7 @@ export async function executeGraph(
 
     // Check budget or abort before executing batch
     if (budget && budget.remaining === 0) break;
-    if (signal?.aborted) break;
+    if (signal?.aborted || stop?.aborted) break;
 
     // Execute concurrently
     const settled = await Promise.allSettled(
@@ -1183,6 +1270,7 @@ export async function executeGraph(
           useOpus,
           trace,
           meter,
+          stop,
         ),
       ),
     );
