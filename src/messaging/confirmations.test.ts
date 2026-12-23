@@ -2060,3 +2060,287 @@ describe("confirmation card: the readable line", () => {
     }).toEqual({ joined120: 120, joined121: 121, whole120: true, total121: true });
   });
 });
+
+import { emitTraceEvent } from "../observability/task-trace.js";
+
+describe("a decided card never comes back", () => {
+  const tk = "telegram:7777";
+  const args = { to: "user5@example.com", subject: "Hola" };
+  const SIX_MINUTES = 6 * 60 * 1000;
+  const FIRST_WRITE = "SET decision = ?, approver";
+
+  beforeEach(() => {
+    initDatabase(":memory:");
+    _resetPendingConfirmationsForTests();
+  });
+  afterEach(() => {
+    _resetPendingConfirmationsForTests();
+    closeDatabase();
+    vi.restoreAllMocks();
+  });
+
+  const storeOne = () => storePendingConfirmation(tk, "gmail_send", args, "s");
+  const storeTwo = () =>
+    storePendingConfirmationList(
+      tk,
+      [
+        { toolName: "gmail_send", args, summary: "a" },
+        { toolName: "wp_delete", args: { id: 1 }, summary: "b" },
+      ],
+      undefined,
+      "task-x",
+    );
+  const restart = () => _resetPendingConfirmationsForTests();
+  const quiet = () => vi.spyOn(console, "warn").mockImplementation(() => {});
+  const decisions = () =>
+    getDatabase()
+      .prepare("SELECT decision, approver FROM tool_approvals WHERE thread_key = ? ORDER BY id")
+      .all(tk) as Array<{ decision: string; approver: string | null }>;
+  const ids = () =>
+    (
+      getDatabase()
+        .prepare("SELECT id FROM tool_approvals WHERE thread_key = ? ORDER BY id")
+        .all(tk) as Array<{ id: number }>
+    ).map((r) => r.id);
+  type EventName = Parameters<typeof emitTraceEvent>[0]["name"];
+  const started = (approvalId: number, name: EventName = "confirmation.action_started") =>
+    emitTraceEvent({
+      taskId: "task-x",
+      name,
+      tool: "gmail_send",
+      attrs: { approval_id: approvalId, item: 1, items: 1 },
+    });
+  /** The store throws for an SQL text that contains `match`; every other text runs. */
+  const failWrites = (match: string) => {
+    const db = getDatabase();
+    const real = db.prepare.bind(db);
+    return vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.includes(match)) throw new Error("store busy");
+      return real(sql);
+    }) as typeof db.prepare);
+  };
+  const age = (ms: number) =>
+    getDatabase()
+      .prepare("UPDATE tool_approvals SET requested_at = ? WHERE thread_key = ?")
+      .run(new Date(Date.now() - ms).toISOString(), tk);
+
+  it("a yes whose row write failed: the next read finds no card and the row is written then", () => {
+    quiet();
+    storeOne();
+    const spy = failWrites(FIRST_WRITE);
+    expect(resolvePendingConfirmation(tk, "confirmed", "op")?.args).toEqual(args);
+    spy.mockRestore();
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([{ decision: "confirmed", approver: "op" }]);
+    expect(resolvePendingConfirmation(tk, "confirmed", "op")).toBeNull();
+  });
+
+  it("a no whose row write failed: the next read finds no card and the row reads declined", () => {
+    quiet();
+    storeOne();
+    const spy = failWrites(FIRST_WRITE);
+    expect(resolvePendingConfirmation(tk, "declined", "op")).toBeNull();
+    spy.mockRestore();
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([{ decision: "declined", approver: "op" }]);
+    expect(resolvePendingConfirmation(tk, "confirmed", "op")).toBeNull();
+  });
+
+  it("the second write fails too: still no card, the row stays pending until a write works", () => {
+    quiet();
+    storeOne();
+    const spy = failWrites(FIRST_WRITE);
+    expect(resolvePendingConfirmation(tk, "confirmed", "op")).not.toBeNull();
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+    spy.mockRestore();
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([{ decision: "confirmed", approver: "op" }]);
+  });
+
+  it("a two-item card whose yes was not written: both rows are written on the next read", () => {
+    quiet();
+    storeTwo();
+    const spy = failWrites(FIRST_WRITE);
+    expect(resolvePendingConfirmation(tk, "confirmed", "op")?.items).toHaveLength(2);
+    spy.mockRestore();
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([
+      { decision: "confirmed", approver: "op" },
+      { decision: "confirmed", approver: "op" },
+    ]);
+  });
+
+  it("after a restart a card with a start record is not re-created and its rows read confirmed", () => {
+    storeTwo();
+    restart();
+    started(ids()[0]);
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([
+      { decision: "confirmed", approver: null },
+      { decision: "confirmed", approver: null },
+    ]);
+    expect(resolvePendingConfirmation(tk, "confirmed", "op")).toBeNull();
+  });
+
+  it("a start record for the second item alone is enough", () => {
+    storeTwo();
+    restart();
+    started(ids()[1]);
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([
+      { decision: "confirmed", approver: null },
+      { decision: "confirmed", approver: null },
+    ]);
+    expect(resolvePendingConfirmation(tk, "confirmed", "op")).toBeNull();
+  });
+
+  it("after a restart the boot sweep leaves a started card alone: not armed, not lapsed, no notice", () => {
+    storeOne();
+    restart();
+    started(ids()[0]);
+    const notify = vi.fn();
+    const resolver = vi.fn(() => notify);
+    expect(rearmPendingConfirmationsAtBoot(resolver)).toEqual({ armed: 0, lapsed: 0 });
+    expect(resolver).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(decisions()).toEqual([{ decision: "confirmed", approver: null }]);
+    expect(getPendingConfirmation(tk)).toBeNull();
+  });
+
+  it("the same six minutes later: no expiry notice, the row reads confirmed", () => {
+    storeOne();
+    restart();
+    started(ids()[0]);
+    age(SIX_MINUTES);
+    const notify = vi.fn();
+    const resolver = vi.fn(() => notify);
+    expect(rearmPendingConfirmationsAtBoot(resolver)).toEqual({ armed: 0, lapsed: 0 });
+    expect(resolver).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(decisions()).toEqual([{ decision: "confirmed", approver: null }]);
+    expect(getPendingConfirmation(tk)).toBeNull();
+  });
+
+  it.each<[string, number, EventName]>([
+    ["a start record of another approval", 1000, "confirmation.action_started"],
+    ["an end record alone", 0, "confirmation.action_ended"],
+    ["an expiry record that names the approval", 0, "confirmation.expired"],
+  ])("%s changes nothing: the card comes back", (_title, offset, name) => {
+    storeOne();
+    restart();
+    started(ids()[0] + offset, name);
+    expect(getPendingConfirmation(tk)?.args).toEqual(args);
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+  });
+
+  it("the boot sweep arms a card without a start record as before", () => {
+    storeOne();
+    restart();
+    expect(rearmPendingConfirmationsAtBoot(() => vi.fn())).toEqual({ armed: 1, lapsed: 0 });
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+  });
+
+  it("the lookup fails: no card on that read, nothing is marked, and the card is back when the store answers", () => {
+    quiet();
+    storeOne();
+    restart();
+    const spy = failWrites("task_trace_events");
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+    spy.mockRestore();
+    expect(getPendingConfirmation(tk)?.args).toEqual(args);
+  });
+
+  it("a restart clears what the process remembered", () => {
+    quiet();
+    storeOne();
+    const spy = failWrites(FIRST_WRITE);
+    expect(resolvePendingConfirmation(tk, "confirmed", "op")).not.toBeNull();
+    spy.mockRestore();
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+    restart();
+    expect(getPendingConfirmation(tk)?.args).toEqual(args);
+  });
+
+  it("a read six minutes later: no card, and the row reads confirmed, not expired", () => {
+    storeOne();
+    restart();
+    started(ids()[0]);
+    age(SIX_MINUTES);
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([{ decision: "confirmed", approver: null }]);
+  });
+
+  const otherThread = "telegram:8888";
+  /** The store throws ONCE, for the first SQL text that contains `match`. */
+  const failOnce = (match: string) => {
+    const db = getDatabase();
+    const real = db.prepare.bind(db);
+    let failed = false;
+    return vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (!failed && sql.includes(match)) {
+        failed = true;
+        throw new Error("store busy");
+      }
+      return real(sql);
+    }) as typeof db.prepare);
+  };
+
+  it("the sweep goes on when one card's lookup fails: that card stays unarmed, the next thread is armed", () => {
+    quiet();
+    storePendingConfirmation(otherThread, "gmail_send", args, "o");
+    storeOne(); // the newest row: the sweep looks this thread up first
+    restart();
+    failOnce("FROM task_trace_events");
+    const resolver = vi.fn((_threadKey: string) => vi.fn());
+    expect(rearmPendingConfirmationsAtBoot(resolver)).toEqual({ armed: 1, lapsed: 0 });
+    expect(resolver.mock.calls).toEqual([[otherThread]]);
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+  });
+
+  it("the sweep goes on when a started card cannot be marked: the next thread is armed and the mark is written on the next read", () => {
+    quiet();
+    storePendingConfirmation(otherThread, "gmail_send", args, "o");
+    storeOne(); // the newest row: the sweep handles this thread first
+    restart();
+    started(ids()[0]);
+    failOnce(FIRST_WRITE);
+    const resolver = vi.fn((_threadKey: string) => vi.fn());
+    expect(rearmPendingConfirmationsAtBoot(resolver)).toEqual({ armed: 1, lapsed: 0 });
+    expect(resolver.mock.calls).toEqual([[otherThread]]);
+    expect(decisions()).toEqual([{ decision: "pending", approver: null }]);
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([{ decision: "confirmed", approver: null }]);
+  });
+
+  it("marking a started card keeps an approver already on the row", () => {
+    getDatabase()
+      .prepare(
+        "INSERT INTO tool_approvals (thread_key, tool, args_sha256, args_json, summary, approver) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(tk, "gmail_send", argsSha256(args), JSON.stringify(args), "s", "sender-7");
+    restart();
+    started(ids()[0]);
+    expect(getPendingConfirmation(tk)).toBeNull();
+    expect(decisions()).toEqual([{ decision: "confirmed", approver: "sender-7" }]);
+  });
+
+  it("the boot sweep marks every row of a started two-item card", () => {
+    quiet();
+    storeTwo();
+    restart();
+    started(ids()[0]);
+    const resolver = vi.fn((_threadKey: string) => vi.fn());
+    expect(rearmPendingConfirmationsAtBoot(resolver)).toEqual({ armed: 0, lapsed: 0 });
+    expect(resolver).not.toHaveBeenCalled();
+    // Asserted before any read of the thread: a read marks the rows itself.
+    expect(decisions()).toEqual([
+      { decision: "confirmed", approver: null },
+      { decision: "confirmed", approver: null },
+    ]);
+    expect(getPendingConfirmation(tk)).toBeNull();
+  });
+});

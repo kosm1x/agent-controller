@@ -96,6 +96,15 @@ const CONFIRMATION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 /** In-memory store of pending confirmations, keyed by thread key. */
 const pendingConfirmations = new Map<string, PendingConfirmation>();
 
+/**
+ * Decisions whose row write did not reach the store, by approval id. The next
+ * read of the thread writes them again and does not re-create the card.
+ */
+const unwrittenDecisions = new Map<
+  number,
+  { decision: ApprovalDecision; approver: string }
+>();
+
 /** Timers for auto-expiry. */
 const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -734,10 +743,63 @@ function itemsFromRows(rows: ApprovalRow[]): PendingConfirmationItem[] | null {
   return items;
 }
 
-/** Restart recovery: the thread's newest card, if still inside the TTL. */
+/**
+ * Whether the run of a confirmed action is on record for any of these
+ * approvals. Throws on a DB failure (callers wrap it).
+ */
+function hasStartRecord(ids: readonly number[]): boolean {
+  const found = getDatabase()
+    .prepare(
+      `SELECT 1 FROM task_trace_events
+       WHERE name = 'confirmation.action_started'
+         AND json_extract(attrs, '$.approval_id') IN (${marks(ids.length)})
+       LIMIT 1`,
+    )
+    .get(...ids);
+  return found !== undefined;
+}
+
+/**
+ * Write a decision on the still-pending rows among `ids`; a null `approver`
+ * keeps the stored one. Returns the number of rows written. Throws on a DB
+ * failure (callers wrap it).
+ */
+function writeDecision(
+  ids: readonly number[],
+  decision: ApprovalDecision,
+  approver: string | null,
+): number {
+  return getDatabase()
+    .prepare(
+      `UPDATE tool_approvals SET decision = ?, approver = COALESCE(?, approver), decided_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+       WHERE id IN (${marks(ids.length)}) AND decision = 'pending'`,
+    )
+    .run(decision, approver, ...ids).changes;
+}
+
+/**
+ * Restart recovery: the thread's newest card, if still inside the TTL. A card
+ * that is already decided (its decision is held in memory, or its action has a
+ * start record) gets that decision on its rows and is not re-created; when the
+ * start record cannot be looked up, this read returns no card.
+ */
 function rehydrateFromDb(threadKey: string): PendingConfirmation | null {
   const rows = dbWrite(() => loadCardRows(threadKey));
   if (!rows || rows.length === 0) return null;
+  const ids = rows.map((r) => r.id);
+  const held = ids.filter((id) => unwrittenDecisions.has(id));
+  if (held.length > 0) {
+    const { decision, approver } = unwrittenDecisions.get(held[0])!;
+    const written = dbWrite(() => writeDecision(held, decision, approver));
+    if (written !== undefined) held.forEach((id) => unwrittenDecisions.delete(id));
+    return null;
+  }
+  const started = dbWrite(() => hasStartRecord(ids));
+  if (started === undefined) return null;
+  if (started) {
+    dbWrite(() => writeDecision(ids, "confirmed", null));
+    return null;
+  }
   const requestedAt = Date.parse(rows[0].requested_at);
   if (!Number.isFinite(requestedAt) || Date.now() - requestedAt > CONFIRMATION_TTL_MS) {
     markThreadRows(threadKey, "expired");
@@ -811,6 +873,7 @@ interface SweepRow extends ApprovalRow {
  * boot (bounded by `maxRows`, newest first, one row per thread) re-arms
  * every still-pending approval: past its TTL it lapses at once, otherwise a
  * timer runs for the remainder — both through `lapsePendingConfirmation`.
+ * A card whose action has a start record is marked confirmed instead.
  * Audit A2 — at most one notice per approval, never a stale one:
  * - expired while the service was down, within `BOOT_NOTICE_GRACE_MS` past
  *   its TTL: lapses now with the ONE notice it never got;
@@ -848,6 +911,15 @@ export function rearmPendingConfirmationsAtBoot(
       const items = cardRows.length > 0 ? itemsFromRows(cardRows) : null;
       if (!items) {
         markThreadRows(row.thread_key, "superseded");
+        continue;
+      }
+      // A card whose action has a start record is decided: neither armed nor
+      // lapsed. When the lookup fails the card stays unarmed; its next read decides.
+      const ids = cardRows.map((r) => r.id);
+      const started = dbWrite(() => hasStartRecord(ids));
+      if (started === undefined) continue;
+      if (started) {
+        dbWrite(() => writeDecision(ids, "confirmed", null));
         continue;
       }
       const requestedAt = Date.parse(cardRows[0].requested_at);
@@ -932,7 +1004,7 @@ export function resolvePendingConfirmation(
   // saw when an earlier supersede write was lost). Thread fallback only when
   // the durable insert itself failed and there is no id.
   const ids = approvalIdsOf(pending);
-  dbWrite(() =>
+  const written = dbWrite(() =>
     ids.length > 0
       ? getDatabase()
           .prepare(
@@ -947,6 +1019,13 @@ export function resolvePendingConfirmation(
           )
           .run(decision, approver.slice(0, 200), threadKey),
   );
+  // A decision that did not reach its rows is held for the next read (`ids` is
+  // empty for a card without rows, so nothing is held for it).
+  if (written === undefined) {
+    for (const id of ids) {
+      unwrittenDecisions.set(id, { decision, approver: approver.slice(0, 200) });
+    }
+  }
   clearInMemory(threadKey);
   return decision === "confirmed" ? pending : null;
 }
@@ -999,6 +1078,7 @@ export function _resetPendingConfirmationsForTests(): void {
   noticeGenerations.clear();
   expiryNotifiers.clear();
   pendingConfirmations.clear();
+  unwrittenDecisions.clear();
   bootNotifierResolver = null;
 }
 
