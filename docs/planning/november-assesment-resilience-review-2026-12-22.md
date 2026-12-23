@@ -85,7 +85,7 @@ All seven were answered by the operator on 2026-12-23 (03:12 to 03:15 UTC), one 
 | 1 | Yes | Built in batch R5. |
 | 2 | Yes | Built in batch R4, item 1. |
 | 3 | Yes | Built in batch R4, item 2. The notice for a run that failed or was not delivered is sent even when the day's message budget is used up; ordinary content stays under the budget. |
-| 4 | Yes | Built in batch R1 as a fifth item; the operator installs its schedule line. |
+| 4 | Yes | Built in batch R1 as a fifth item, inside the outside watchdog; it needs no schedule line. |
 | 5 | Yes | Built in batch R6; the operator handles the copy. |
 | 6 | Yes | Built in batch R7, with the threshold check due 2026-12-26; the operator reloads the monitoring. |
 | 7 | Don't build | Not built. Asked again only if a host outage recurs. |
