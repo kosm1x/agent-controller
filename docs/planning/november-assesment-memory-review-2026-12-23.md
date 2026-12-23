@@ -47,6 +47,7 @@ Eight findings carry the review.
    - The row is written before the recalled block is cut to size, dropped for lack of room or lost to a time limit, so a recall the model never received can still be marked used.
    - It is checked only within 60 seconds of the recall. Every one of the 1,090 checked rows was checked inside that minute; of the 43 chat turns that ran longer (11 % of 378), exactly one has a recall row attached. The longest, most tool-heavy turns are outside the number.
    - Past similar cases are logged but never shown to the model, and still score 42 % "used" (by item). That figure measures how much a new reply resembles an old one on the same topic, which is also what it measures for the sources that are shown.
+   - Measured on 2026-12-23 (see Measurement records): the number is far above random chance for three of the four sources, so "coincidence" was too strong a word; it still cannot show use for any of them.
    - 174 recalls from the operational bank were never checked at all; by their size they come from the planner and the heavy runner (an inference, the caller is not recorded). 131 of them, with 28 others, fall in one nightly hour, 05 UTC. The notes route and the key-facts block leave no row.
    - So the assessment's sentence "most of what is recalled is not used, so it is prompt noise" is not supported, and neither is "the precedents source has the best use rate".
 4. **Nothing measures a miss.** There is no count of things Jarvis should have remembered and did not. The feedback record for the window holds 1 negative and 2 rephrased messages among 369. The only measure of misses is a synthetic bench that runs outside production and was last run in early November.
@@ -113,17 +114,43 @@ Considered and **not** recommended: a new memory product or a second store (reac
 
 (Empty until the operator answers; one at a time.)
 
+## Measurement records
+
+### 2026-12-23 — Batch M1 item 1: what the "used" number is worth
+
+Offline, over a private copy of the store, counts only. Built by one agent and audited by a separate one, which reproduced every figure and showed the instrument can fail: with replies shuffled across turns the number collapses to chance. The replay uses the service's own matching rule and agrees with the stored flag on 99.89 % of 8,978 checked recall rows (late September to 23 December). Each row was scored against four replies: the turn's own; twenty replies of similar length from other days; the turn's own with the question's words removed; and, where they exist, replies of other turns that recalled one of the same items ("same subject").
+
+| Source | Rows | Own reply | Random reply | Own reply without the question's words | Same subject (own reply on those rows) | By the mark written first | After the audit |
+|---|---|---|---|---|---|---|---|
+| Main chat bank | 2,454 | 42.3 % | 2.8 % | 30.0 % | 39.9 % (53.0 %) | keep | weak, unstable |
+| Facts | 2,523 | 17.5 % | 2.2 % | 6.2 % | 12.3 % (16.0 %) | weak | retire |
+| Operational bank | 2,478 | 2.9 % | 0.3 % | 0.6 % | 5.5 % (6.3 %) | retire | retire |
+| Past similar cases (never shown to the model) | 1,523 | 53.4 % | 4.9 % | 44.1 % | 48.8 % (70.0 %) | keep | weak |
+
+What it settles:
+
+1. **The number is not chance.** For three sources the own reply matches eight to fifteen times as often as a random reply. Finding 3 said a reply could score "by resemblance alone"; against random text that is wrong, and it is corrected here.
+2. **The number cannot show use.** The source the model never sees passed the mark, with the largest margin. The mark, written before the run, had no rule for that case; that is a flaw in the mark, reported as such and not repaired after the fact. The audit then found that one query, repeated 370 times over three days of September, makes that margin: without it the source stands 4.1 points above a same-subject reply. What the number measures is "recall found text on the reply's subject".
+3. **Operational lessons almost never match a chat reply** (2.9 %; 0.3 % by chance), and where they do it is no more than a same-subject reply would (0.7 points apart, interval includes zero). This is the firmest result and it supports the third part of ruling 2.
+4. **For facts, most of what counted as "used" is the question's own wording**: 17.5 % falls to 6.2 % once the question's words are set aside.
+5. **For the main chat bank the margin over a same-subject reply is unstable**: 13.1 points on the 17 % of rows where it can be computed, 0.7 when only earlier replies are taken and 24.0 when only later ones are (later replies were themselves shown related text).
+6. **The old number describes fast replies only**: 5,230 of all 17,060 recall rows were never checked, because the reply came more than a minute after the recall.
+
+Limits: the same-subject comparison exists for 17 to 28 % of rows of three sources (recalled items are recorded only since 8 November); intervals widen when days, not rows, are resampled; 2,852 older rows were left out because their turn is no longer stored.
+
+Consequences: no decision rests on this number as a measure of use. As a coarse sign of relevance it ranks the operational rows last by a wide margin and says nothing finer. Rulings 2 and 6 stand as written. Batch M1 item 5 changes its condition (below).
+
 ## Work ahead
 
 Each piece: builder → separate auditor → commit → (deploy where needed) → proof on the real system or, for an offline piece, on a copy of the store. Pieces that change wording the model reads go through the paid check: one run for the dates, labels and notes wording of rulings 3 and 8, and very likely a second, later run for the tool of ruling 5 and for the carry-over. Each batch names its ruling.
 
 ### Batch M1 — Measure first
 
-1. (measurement, waits for no ruling) Offline baseline for the "used" number, over a copy: each stored fingerprint scored against the turn's own reply, against replies of other days of similar length, and against the own reply minus the question's words. Pass mark written first: where the difference from chance includes zero, the number is retired for that source. This also settles the precedents source, for which nothing else is proposed.
+1. (measurement, waits for no ruling) Offline baseline for the "used" number, over a copy: each stored fingerprint scored against the turn's own reply, against replies of other days of similar length, and against the own reply minus the question's words. Pass mark written first: where the difference from chance includes zero, the number is retired for that source. This also settles the precedents source, for which nothing else is proposed. **Done 2026-12-23: see Measurement records; the source is settled as "measures resemblance, decides nothing".**
 2. (measurement, waits for no ruling) Offline replay of stored recalls over a copy: with the floor and the tombstones off and on, with the wider reach of ruling 2, and with and without the operational rows. It counts rows lost, rows gained, recalls newly empty and search time. Pass marks written first.
 3. (ruling 6) A count of misses, over a copy: later messages that restate an older stored fact which was not among that turn's recalled items; turns where the model searched its memory itself; the feedback signals. The operator labels a sample once.
 4. (ruling 6; one deploy, nothing the model reads) Counters inside the service: which caller made each recall; a record for the notes route and the key-facts block; a trace line when the recalled block is dropped for lack of room or times out (today only a log line and a counter); the size of the thread; labels on the model calls that write memory.
-5. (ruling 6, and only if item 1 shows the number has signal; core) The recall check is bound to its task and to the turn's real length. It breaks the trend line of the old number, which is why it waits.
+5. (ruling 6, and only together with the count of misses of item 3, since item 1 showed the number measures relevance and not use; core) The recall check is bound to its task and to the turn's real length. It breaks the trend line of the old number, which is why it waits.
 6. (ruling 7) One count on the hosted search table, run by the operator.
 
 ### Batch M2 — Nothing is lost for age (ruling 1)
@@ -193,4 +220,4 @@ Each piece: builder → separate auditor → commit → (deploy where needed) �
 
 ## Next
 
-The two measurements of batch M1 (items 1 and 2) start now; they read a copy, change nothing and decide nothing by themselves. The eight rulings go to the operator one at a time, ruling 1 first, because facts run out every night: its first build is batch M2 item 1. The Memory score is not restated here: its old basis (28.2 % used) does not hold, and the re-score waits for the baseline and the first proofs.
+The two measurements of batch M1 (items 1 and 2) start now; they read a copy, change nothing and decide nothing by themselves. Item 1 is done (record of 2026-12-23). The eight rulings go to the operator one at a time, ruling 1 first, because facts run out every night: its first build is batch M2 item 1. The Memory score is not restated here: its old basis (28.2 % used) does not hold, and the re-score waits for the baseline and the first proofs.
