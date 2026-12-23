@@ -34,7 +34,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 /** Real tools linked into the child's PATH; a command missing from it is not found. */
-const REAL_TOOLS = ["bash", "cat", "cp", "cut", "date", "du", "find", "grep", "gzip", "hostname", "mkdir", "mktemp", "rm"];
+const REAL_TOOLS = ["bash", "cat", "cp", "cut", "date", "du", "find", "grep", "gzip", "hostname", "mkdir", "mktemp", "mv", "rm"];
 /** A transformed copy is refused when a line outside its comments still names one of these. */
 const HOST_PREFIXES = ["/root/", "/opt/", "/var/", "/etc/", "/home/"];
 
@@ -636,6 +636,245 @@ echo "  + jarvis-v8-work" && exit 97 # a stand-in that does not fail proves noth
     expect(out).not.toMatch(/^(!!| {2}[+-]) jarvis-v8-work/m);
     expect(kind(workNames(dest)), "work archives left").toEqual(left);
     expect(kind(existsSync(seen) ? readFileSync(seen, "utf8").trimEnd().split("\n") : []), "work archives at the alert").toEqual(atAlert);
+  });
+
+  /** Today's primary archive in the cases below: the child's date is fixed, so midnight cannot split a case. */
+  const PRIMARY = "mission-control-20300102.tar.gz";
+  function fixDate(): void {
+    replaceTool("date", `if [ "$*" = "-u +%Y%m%d" ]; then echo 20300102; exit 0; fi\nexec "${which("date")}" "$@"\n`);
+  }
+
+  /** As onWorkArchive, for the primary archive under its final or its temporary name. */
+  function onPrimaryArchive(body: string): void {
+    replaceTool(
+      "tar",
+      `create=; primary=
+for a in "$@"; do
+  case "$a" in -czf) create=1 ;; */mission-control-*.tar.gz*) primary=$a ;; esac
+done
+if [ -n "$create" ] && [ -n "$primary" ]; then
+${body}
+fi
+exec "${realTar}" "$@"
+`,
+    );
+  }
+  /** Packing stops part way: a cut-off file is left and the archive tool exits 2. */
+  const failPacking = (): void => onPrimaryArchive(`echo 'cut off' > "$primary"; exit 2`);
+
+  /** Lets the script send notices to a stand-in with the given exit status; returns a reader of its calls. */
+  function acceptNotices(status: number): () => string[] {
+    writeFileSync(join(root, "work", "repo", ".env"), "TELEGRAM_BOT_TOKEN=made-up-token\nTELEGRAM_OWNER_CHAT_ID=made-up-chat\n");
+    const sent = join(root, "sent");
+    writeFileSync(join(bin, "curl"), `#!${bash}\n{ printf '[%s]' "$@"; echo; } >> "${sent}"\nexit ${status}\n`, { flag: "wx" });
+    chmodSync(join(bin, "curl"), 0o755);
+    return () => (existsSync(sent) ? readFileSync(sent, "utf8").trimEnd().split("\n") : []);
+  }
+
+  /** Runs the copy, checks it ended with the given status and left no staging folder, and returns its alert lines. */
+  const failedRun = (copy: string, status: number, prelude = ""): string[] => failedAlerts(run(copy, prelude), status);
+  /** The same checks on a run that has already been made. */
+  function failedAlerts(r: { status: number | null; out: string }, status: number): string[] {
+    expect(r.status, r.out).toBe(status);
+    expect(r.out).not.toMatch(/command not found/);
+    expect(r.out).not.toContain("bundle done");
+    expect(readdirSync(join(root, "tmp")).filter((n) => n.startsWith("mc-bundle-")), "staging folders left").toEqual([]);
+    return r.out.match(/^!! .*$/gm) ?? [];
+  }
+
+  // Every row ends the script before the archive has its final name.
+  it.each<[string, number, () => void]>([
+    ["staging folder", 1, () => replaceTool("mktemp", "exit 1\n")],
+    ["store snapshot", 5, () => replaceTool("sqlite3", "exit 5\n")],
+    ["state folders", 1, () => failTool("cp", "*/data/archive")],
+    ["settings files", 1, () => failTool("cp", "*/mcp-servers.json")],
+    ["evolution log", 1, () => failTool("cp", "*/docs/EVOLUTION-LOG.md")],
+    ["manifest", 1, () => replaceTool("cat", "exit 1\n")],
+    ["packing", 2, failPacking],
+    ["rename", 1, () => failTool("mv", "*/mission-control-*")],
+  ])("alerts once, keeps the status and leaves no archive when the run ends at: %s", (step, status, make) => {
+    const { dest, copy } = prepareBundle("link");
+    make();
+    expect(failedRun(copy, status)).toEqual([`!! FAILED at ${step} (exit ${status}) — no archive tonight`]);
+    expect(readdirSync(dest), "files in the destination folder").toEqual([]);
+  });
+
+  it("keeps today's earlier archive byte for byte when packing fails", () => {
+    const { dest, copy } = prepareBundle("link");
+    fixDate();
+    writeFileSync(join(dest, PRIMARY), "an earlier good archive\n");
+    failPacking();
+    const r = run(copy);
+    // First, so that no other check can hide it.
+    expect(readFileSync(join(dest, PRIMARY), "utf8")).toBe("an earlier good archive\n");
+    expect(readdirSync(dest), "files in the destination folder").toEqual([PRIMARY]);
+    const alerts = failedAlerts(r, 2);
+    expect(alerts).toEqual(["!! FAILED at packing (exit 2) — an earlier archive of today is kept"]);
+    expect(alerts[0]).not.toContain("in place");
+  });
+
+  // The size line itself fails: a failing `du` inside it does not end the script.
+  it("alerts once and says the archive is in place when its size line fails after the rename", () => {
+    const { dest, copy } = prepareBundle("link");
+    fixDate();
+    const alerts = failedRun(
+      copy,
+      1,
+      `echo() { case "\${1:-}" in "  = "*/mission-control-*.tar.gz*) return 1 ;; esac; builtin echo "$@"; }\nexport -f echo`,
+    );
+    expect(alerts).toEqual(["!! FAILED at rename (exit 1) — tonight's archive is in place"]);
+    expect(readdirSync(dest), "files in the destination folder").toEqual([PRIMARY]);
+    expect(members(join(dest, PRIMARY)).has("./mc.db")).toBe(true);
+  });
+
+  it("alerts once, removes the temporary file and keeps today's earlier archive when the new one does not list", () => {
+    const { dest, copy } = prepareBundle("link");
+    fixDate();
+    writeFileSync(join(dest, PRIMARY), "an earlier good archive\n");
+    onPrimaryArchive(`echo 'not an archive' > "$primary"; exit 0`);
+    // Records each removal: the abort removes the file itself, before the exit handler starts with the staging folder.
+    const removed = join(root, "removed");
+    const alerts = failedRun(copy, 1, `rm() { builtin echo "\${@: -1}" >> "${removed}"; command rm "$@"; }\nexport -f rm`);
+    expect(alerts).toEqual([
+      `!! archive ${join(dest, PRIMARY)} failed tar -tzf listing — archive corrupt, removed and aborting`,
+    ]);
+    expect(readdirSync(dest), "files in the destination folder").toEqual([PRIMARY]);
+    expect(readFileSync(join(dest, PRIMARY), "utf8")).toBe("an earlier good archive\n");
+    const calls = readFileSync(removed, "utf8").trimEnd().split("\n");
+    const part = join(dest, `${PRIMARY}.part`);
+    expect(calls.slice(0, calls.findIndex((c) => c.includes("mc-bundle-"))), "removals before the exit handler").toEqual([part, part]);
+  });
+
+  it("alerts once, with the check's own text, when the snapshot is corrupt", () => {
+    const { dest, copy } = prepareBundle("link");
+    replaceTool("sqlite3", "echo malformed\n");
+    expect(failedRun(copy, 1)).toEqual([expect.stringContaining("mc.db snapshot FAILED PRAGMA integrity_check")]);
+    expect(readdirSync(dest), "files in the destination folder").toEqual([]);
+  });
+
+  it("replaces a temporary file left by an earlier run and ends with only the finished archive, mode 600", () => {
+    const { dest, copy } = prepareBundle("link");
+    fixDate();
+    writeFileSync(join(dest, `${PRIMARY}.part`), "left behind\n");
+    chmodSync(join(dest, `${PRIMARY}.part`), 0o644);
+    const { out, archive } = runBundle(dest, copy);
+    expect(archive).toBe(join(dest, PRIMARY));
+    expect(mode(archive), "the archive").toBe("600");
+    expect(memberText(archive, "./mc.db")).toBe("synthetic\n");
+    expect(out).toContain(`  = ${archive} `);
+  });
+
+  it("says which state folders and settings files are absent, and still lists the present ones", () => {
+    const { dest, copy } = prepareBundle("link");
+    rmSync(join(root, "work", "repo", "mcp-servers.json"));
+    const { out } = runBundle(dest, copy);
+    for (const name of ["whatsapp-session", "jarvis", "graphify", "reflections", "mcp-servers.json", ".env"]) {
+      expect(out.split("\n"), name).toContain(`  - ${name} missing, not bundled`);
+    }
+    for (const name of ["archive", "evolution-log-snapshots"]) {
+      expect(out, name).toMatch(new RegExp(`^ {2}\\+ ${name} \\S+$`, "m"));
+      expect(out, name).not.toContain(`- ${name} missing`);
+    }
+  });
+
+  it("alerts once and still archives the work folder when the prune of old primary archives fails", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    failTool("find", '"mission-control-*.tar.gz"');
+    const { alerts, work } = runWithWork(dest, copy);
+    expect(alerts).toEqual(["!! prune of old archives FAILED — tonight's archive is in place"]);
+    expect(work && memberText(work, "./notes/deep/plan.md")).toBe("synthetic notes/deep/plan.md\n");
+  });
+
+  it("removes only the primary archive's temporary files that are older than two hours", () => {
+    const { dest, copy } = prepareBundle("link");
+    const [cutOff, inProgress, other] = ["mission-control-20200101.tar.gz.part", "mission-control-20200102.tar.gz.part", "other-20200101.tar.gz.part"];
+    const minutes = (n: number): number => n / (24 * 60);
+    const subFolder = join(dest, "kept");
+    mkdirSync(subFolder);
+    addAgedFiles(dest, minutes(130), cutOff);
+    addAgedFiles(dest, minutes(110), inProgress);
+    addAgedFiles(subFolder, minutes(180), cutOff);
+    addOldFiles(dest, other);
+    const { alerts } = runWithWork(dest, copy);
+    expect(alerts, "alert lines").toEqual([]);
+    expect(readdirSync(dest).filter((n) => n.endsWith(".part")).sort()).toEqual([inProgress, other]);
+    expect(readdirSync(subFolder), "files in the sub-folder").toEqual([cutOff]);
+  });
+
+  it("alerts once and still archives the work folder when removing leftover temporary files fails", () => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    failTool("find", '"mission-control-*.tar.gz.part"');
+    const { alerts, work } = runWithWork(dest, copy);
+    expect(alerts).toEqual(["!! removing leftover temporary files FAILED — tonight's archive is in place"]);
+    expect(work && memberText(work, "./notes/deep/plan.md")).toBe("synthetic notes/deep/plan.md\n");
+  });
+
+  /** An exported `echo` that fails for alert lines, as a write to a full disk does, and counts them in a file. */
+  const failAlertLines = (failed: string): string =>
+    `echo() { case "\${1:-}" in "!! "*) builtin echo "$1" >> "${failed}"; return 1 ;; esac; builtin echo "$@"; }\nexport -f echo`;
+
+  it.each([
+    ["the prune of old primary archives", '"mission-control-*.tar.gz"', "!! prune of old archives FAILED"],
+    ["removing leftover temporary files", '"mission-control-*.tar.gz.part"', "!! removing leftover temporary files FAILED"],
+  ])("finishes and archives the work folder when %s fails and its alert line cannot be written", (_name, pattern, line) => {
+    const { dest, copy } = prepareBundle("link");
+    makeWorkFolder();
+    failTool("find", pattern);
+    const failed = join(root, "failed-lines");
+    const { work } = runWithWork(dest, copy, failAlertLines(failed));
+    expect(readFileSync(failed, "utf8").trimEnd().split("\n"), "alert lines that failed").toEqual([expect.stringContaining(line)]);
+    expect(work && memberText(work, "./notes/deep/plan.md")).toBe("synthetic notes/deep/plan.md\n");
+  });
+
+  it("still sends one notice when the new archive does not list and the abort's alert line cannot be written", () => {
+    const { dest, copy } = prepareBundle("link");
+    onPrimaryArchive(`echo 'not an archive' > "$primary"; exit 0`);
+    const calls = acceptNotices(0);
+    const failed = join(root, "failed-lines");
+    expect(failedRun(copy, 1, failAlertLines(failed)), "alert lines written").toEqual([]);
+    expect(readFileSync(failed, "utf8"), "the abort's own line was tried first").toMatch(/^!! archive .* failed tar -tzf listing/);
+    expect(calls(), "calls of the transfer program").toHaveLength(1);
+    expect(calls()[0]).toContain("FAILED at check (exit 1) — no archive tonight]");
+    expect(readdirSync(dest), "files in the destination folder").toEqual([]);
+  });
+
+  it("alerts once and moves nothing into a folder that has the archive's final name", () => {
+    const { dest, copy } = prepareBundle("link");
+    fixDate();
+    mkdirSync(join(dest, PRIMARY));
+    expect(failedRun(copy, 1)).toEqual(["!! FAILED at rename (exit 1) — no archive tonight"]);
+    expect(readdirSync(join(dest, PRIMARY)), "entries of the folder").toEqual([]);
+    expect(readdirSync(dest), "entries of the destination folder").toEqual([PRIMARY]);
+  });
+
+  it.each([
+    ["is accepted", 0],
+    ["cannot be sent", 22],
+  ])("asks for one notice and keeps the original status when a run fails and the notice %s", (_name, curlStatus) => {
+    const { copy } = prepareBundle("link");
+    failPacking();
+    const calls = acceptNotices(curlStatus);
+    expect(failedRun(copy, 2)).toEqual(["!! FAILED at packing (exit 2) — no archive tonight"]);
+    expect(calls(), "calls of the transfer program").toHaveLength(1);
+    expect(calls()[0]).toContain("FAILED at packing (exit 2) — no archive tonight]");
+  });
+
+  // An exported `echo` that fails for some lines, as a write to a full disk does.
+  it("still sends the notice, with the archive in place, when neither the log line nor the alert line can be written", () => {
+    const { dest, copy } = prepareBundle("link");
+    fixDate();
+    const calls = acceptNotices(0);
+    const alerts = failedRun(
+      copy,
+      1,
+      `echo() { case "\${1:-}" in "!! "* | "  = archive verified"*) return 1 ;; esac; builtin echo "$@"; }\nexport -f echo`,
+    );
+    expect(alerts, "the alert line was not written").toEqual([]);
+    expect(calls(), "calls of the transfer program").toHaveLength(1);
+    expect(calls()[0]).toContain("FAILED at rename (exit 1) — tonight's archive is in place]");
+    expect(members(join(dest, PRIMARY)).has("./mc.db")).toBe(true);
   });
 
   it("writes the archive 600 with its new members 600, keeps a copied file's mode, and removes its staging folder", () => {
