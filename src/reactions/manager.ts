@@ -8,7 +8,7 @@
 
 import type Database from "better-sqlite3";
 import { getEventBus } from "../lib/event-bus.js";
-import { getTask, submitTask } from "../dispatch/dispatcher.js";
+import { endHungRun, getTask, submitTask } from "../dispatch/dispatcher.js";
 import { getRouter } from "../messaging/index.js";
 import { watchScheduleRetry } from "../rituals/dynamic.js";
 import { toolRegistry } from "../tools/registry.js";
@@ -140,6 +140,7 @@ export class ReactionManager {
   private stmtStuckTasks!: Database.Statement;
   private stmtMarkStuck!: Database.Statement;
   private stmtMarkStuckRun!: Database.Statement;
+  private stmtTaskStatus!: Database.Statement;
   private stmtTouchProgress!: Database.Statement;
 
   constructor(private readonly db: Database.Database) {}
@@ -172,6 +173,9 @@ export class ReactionManager {
     this.stmtMarkStuckRun = this.db.prepare(
       `UPDATE runs SET status = 'failed', error = ?, completed_at = datetime('now')
        WHERE task_id = ? AND status = 'running'`,
+    );
+    this.stmtTaskStatus = this.db.prepare(
+      "SELECT status FROM tasks WHERE task_id = ?",
     );
     // Progress heartbeat — the only mid-run writer of tasks.progress. Scoped
     // to 'running' so a late event can never touch a terminal row. A NULL
@@ -597,9 +601,19 @@ export class ReactionManager {
       }[];
 
       for (const stuck of stuckTasks) {
+        // An earlier task of this pass may already have ended this one.
+        const current = this.stmtTaskStatus.get(stuck.task_id) as
+          | { status: string }
+          | undefined;
+        if (current?.status !== "running") continue;
         console.log(
           `[reactions] Stuck task detected: ${stuck.task_id} ("${stuck.title}")`,
         );
+        try {
+          endHungRun(stuck.task_id);
+        } catch (err) {
+          log.warn(`[reactions] hung run could not be ended: ${errMsg(err)}`);
+        }
         // Mark as failed — this triggers a task.failed event which handleTaskFailed picks up
         this.stmtMarkStuck.run(
           `Stuck task detected (no progress for ${STUCK_THRESHOLD_MINUTES} minutes)`,

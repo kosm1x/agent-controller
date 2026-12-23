@@ -22,6 +22,7 @@ import type Database from "better-sqlite3";
 import { initDatabase, closeDatabase } from "../db/index.js";
 
 vi.mock("../dispatch/dispatcher.js", () => ({
+  endHungRun: vi.fn(() => false),
   getTask: vi.fn(() => undefined),
   submitTask: vi.fn(),
 }));

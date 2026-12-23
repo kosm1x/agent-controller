@@ -127,6 +127,7 @@ import {
   getTask,
   listTasks,
   cancelTask,
+  endHungRun,
   extractPersistText,
   isPhantomZeroCostRow,
   registerRunner,
@@ -136,6 +137,7 @@ import {
   LONG_ANSWER_PERSIST_MIN_CHARS,
   _announcedCancelCountForTests,
   _activeAbortCountForTests,
+  _endedRunCountForTests,
   SCHEDULE_TEXT_SQL,
 } from "./dispatcher.js";
 import { RUN_TEXT_HASH_SQL } from "../rituals/complaints-proposals.js";
@@ -2028,6 +2030,452 @@ describe("dispatchTask: a cancel that lands after the first runner returned", ()
       expect(traceAt).toBeLessThan(busAt);
     },
   );
+});
+
+// The hung-run check ends a run and then marks its task failed itself. What the
+// runner hands back afterwards closes the run row and books the spend; no
+// second end is reported.
+describe("dispatchTask: a run that the hung-run check ended", () => {
+  const STATUS_SQL = "SELECT status FROM tasks WHERE task_id = ?";
+  let ended = false;
+  let writes: Array<{ sql: string; args: unknown[] }> = [];
+  const childRows = vi.fn(() => [] as unknown[]);
+
+  beforeEach(() => {
+    ended = false;
+    writes = [];
+    childRows.mockReset().mockReturnValue([]);
+    mockGet.mockReset();
+    // The task row reads running until the end, and failed after it.
+    const statusRow = vi.fn();
+    statusRow.mockImplementation(() => ({ status: ended ? "failed" : "running" }));
+    mockPrepare.mockImplementation((sql: string) => {
+      const run = vi.fn();
+      run.mockImplementation((...args: unknown[]) => {
+        writes.push({ sql, args });
+        return mockRun(...args);
+      });
+      return {
+        run,
+        get: sql === STATUS_SQL ? statusRow : mockGet,
+        all: sql.includes("parent_task_id = ?") ? childRows : mockAll,
+      };
+    });
+  });
+  afterEach(() => {
+    ledgerHook.before = undefined;
+    mockGet.mockReset();
+    mockPrepare.mockImplementation((_sql: string) => ({
+      run: mockRun,
+      get: mockGet,
+      all: mockAll,
+    }));
+  });
+
+  const LATE_SUCCESS: RunnerOutput = {
+    success: true,
+    status: "DONE",
+    output: "Example Corp has three offices",
+    toolCalls: ["file_read", "file_write"],
+    tokenUsage: { promptTokens: 70, completionTokens: 8 },
+    durationMs: 1,
+  };
+
+  const end = (taskId: string): boolean => {
+    const answer = endHungRun(taskId);
+    ended = true;
+    return answer;
+  };
+  /**
+   * Registers a runner whose first run works until its signal is aborted, then
+   * answers; any further run answers at once, so none outlives its case.
+   */
+  const holdRunner = (type: "fast" | "nanoclaw", answer: () => RunnerOutput) => {
+    const seen: { signal?: AbortSignal } = {};
+    registerRunner({
+      type,
+      execute: async (input) => {
+        if (seen.signal) return answer();
+        seen.signal = input.signal;
+        await new Promise<void>((resolve) => {
+          input.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return answer();
+      },
+    });
+    return seen;
+  };
+  const started = (seen: { signal?: AbortSignal }) =>
+    vi.waitFor(() => {
+      if (!seen.signal) throw new Error("runner not started yet");
+    });
+  const dispatchOver = () =>
+    vi.waitFor(() => {
+      if (_activeAbortCountForTests() !== 0) throw new Error("dispatch not over yet");
+    });
+  const classifyAsNanoclaw = () =>
+    vi.mocked(classify).mockReturnValueOnce({
+      agentType: "nanoclaw",
+      score: 5,
+      reason: "coding",
+      explicit: false,
+      modelTier: "standard",
+    } as unknown as ReturnType<typeof classify>);
+
+  const busNames = () => emitEventMock.mock.calls.map((c) => c[0] as string);
+  const endTraces = () =>
+    emitTraceMock.mock.calls
+      .map((c) => c[0].name as string)
+      .filter((n) => ["task.completed", "task.failed", "task.cancelled"].includes(n));
+  const runRowWrites = () =>
+    writes.filter((w) => /UPDATE runs SET/.test(w.sql) && /run_id = @runId/.test(w.sql));
+  const taskEndWrites = () =>
+    writes.filter((w) => /UPDATE tasks SET status = '(completed|failed|cancelled)/.test(w.sql));
+  const taskInserts = () => writes.filter((w) => w.sql.includes("INSERT INTO tasks"));
+  const expectNoEndReported = () => {
+    expect(busNames()).toEqual(["task.created"]);
+    expect(endTraces()).toEqual([]);
+  };
+  /** The write that keeps the usage and leaves the check's own columns alone. */
+  const expectEndedClose = (
+    write: { sql: string; args: unknown[] } | undefined,
+    out: RunnerOutput,
+  ) => {
+    expect(write?.sql).toMatch(/SET\s+status = 'failed'/);
+    expect(write?.sql).not.toMatch(/\b(error|output|completed_at)\b/);
+    expect(write?.args).toEqual([
+      {
+        runId: expect.any(String),
+        tokenUsage: JSON.stringify(out.tokenUsage),
+        toolCalls: JSON.stringify(out.toolCalls),
+        durationMs: expect.any(Number),
+      },
+    ]);
+  };
+
+  it("endHungRun aborts the run in flight and returns true", async () => {
+    const seen = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({ title: "slow", description: "d" });
+    await started(seen);
+    expect(seen.signal!.aborted).toBe(false);
+    const before = writes.length;
+
+    expect(end(taskId)).toBe(true);
+
+    expect(seen.signal!.aborted).toBe(true);
+    // The rows and the event of the task itself are the caller's.
+    expect(writes).toHaveLength(before);
+    expect(busNames()).toEqual(["task.created"]);
+    await dispatchOver();
+  });
+
+  it("endHungRun returns false and remembers nothing when no run is in flight", () => {
+    expect(endHungRun("t-unknown")).toBe(false);
+    expect(_endedRunCountForTests()).toBe(0);
+    expect(childRows).not.toHaveBeenCalled();
+  });
+
+  it("a late success closes the run row as failed and sends no end event", async () => {
+    const seen = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({ title: "slow", description: "d" });
+    await started(seen);
+    end(taskId);
+    await dispatchOver();
+
+    expect(runRowWrites()).toHaveLength(1);
+    expectEndedClose(runRowWrites()[0], LATE_SUCCESS);
+    expect(taskEndWrites()).toEqual([]);
+    expectNoEndReported();
+  });
+
+  it("a late failure result: the same, and no second task.failed", async () => {
+    const late: RunnerOutput = {
+      success: false,
+      error: "aborted",
+      toolCalls: ["file_read"],
+      tokenUsage: { promptTokens: 30, completionTokens: 2 },
+      durationMs: 1,
+    };
+    const seen = holdRunner("fast", () => late);
+    const { taskId } = await submitTask({ title: "slow", description: "d" });
+    await started(seen);
+    end(taskId);
+    await dispatchOver();
+
+    expect(runRowWrites()).toHaveLength(1);
+    expectEndedClose(runRowWrites()[0], late);
+    expect(taskEndWrites()).toEqual([]);
+    expectNoEndReported();
+  });
+
+  it("the cost of the late result is booked once", async () => {
+    const seen = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({ title: "slow", description: "d" });
+    await started(seen);
+    end(taskId);
+    await dispatchOver();
+
+    expect(recordCost).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(recordCost).mock.calls[0][0]).toMatchObject({
+      taskId,
+      promptTokens: 70,
+      completionTokens: 8,
+    });
+  });
+
+  it("a runner that throws after the end writes nothing more and sends nothing", async () => {
+    const seen = holdRunner("fast", () => {
+      throw new Error("This operation was aborted");
+    });
+    const { taskId } = await submitTask({ title: "slow", description: "d" });
+    await started(seen);
+    end(taskId);
+    const before = writes.length;
+    await dispatchOver();
+
+    expect(writes.slice(before)).toEqual([]);
+    expect(recordCost).not.toHaveBeenCalled();
+    expectNoEndReported();
+  });
+
+  it("an ended run starts no fast fallback", async () => {
+    classifyAsNanoclaw();
+    // No error on the result: it qualifies for the fallback.
+    const seen = holdRunner("nanoclaw", () => ({ success: false }) as RunnerOutput);
+    const fastExecute = vi.fn();
+    fastExecute.mockResolvedValue(LATE_SUCCESS);
+    registerRunner({ type: "fast", execute: fastExecute });
+    const { taskId } = await submitTask({
+      title: "misrouted chat",
+      description: "d",
+      tags: ["messaging"],
+    });
+    await started(seen);
+    end(taskId);
+    await dispatchOver();
+
+    expect(fastExecute).not.toHaveBeenCalled();
+    expect(runRowWrites()).toHaveLength(1);
+    expectNoEndReported();
+  });
+
+  it("an ended run starts no required-tools retry", async () => {
+    const seen = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({
+      title: "needs a search",
+      description: "d",
+      requiredTools: ["web_search"],
+    });
+    await started(seen);
+    end(taskId);
+    await dispatchOver();
+
+    expect(taskInserts()).toHaveLength(1); // the task itself, no retry task
+    expectNoEndReported();
+  });
+
+  it.each([
+    ["returns", false],
+    ["throws", true],
+  ])(
+    "an end that lands while the fast fallback runs is closed quietly too (the fallback %s)",
+    async (_label, throws) => {
+      classifyAsNanoclaw();
+      const first = {
+        success: false,
+        toolCalls: ["file_read"],
+        tokenUsage: { promptTokens: 10, completionTokens: 5 },
+      } as RunnerOutput;
+      registerRunner({ type: "nanoclaw", execute: async () => first });
+      const seen = holdRunner("fast", () => {
+        if (throws) throw new Error("This operation was aborted");
+        return LATE_SUCCESS;
+      });
+      const { taskId } = await submitTask({
+        title: "misrouted chat",
+        description: "d",
+        tags: ["messaging"],
+      });
+      await started(seen);
+      end(taskId);
+      await dispatchOver();
+
+      expect(runRowWrites()).toHaveLength(1);
+      expectEndedClose(runRowWrites()[0], throws ? first : LATE_SUCCESS);
+      // Each attempt's spend is booked once.
+      expect(
+        vi.mocked(recordCost).mock.calls.map((c) => [c[0].agentType, c[0].promptTokens]),
+      ).toEqual(throws ? [["nanoclaw", 10]] : [["nanoclaw", 10], ["fast", 70]]);
+      expectNoEndReported();
+    },
+  );
+
+  it("an end that lands while the completion ledger runs is closed quietly too", async () => {
+    registerRunner({ type: "fast", execute: async () => ({ ...LATE_SUCCESS }) });
+    let answer: boolean | undefined;
+    ledgerHook.before = async ({ taskId }) => {
+      answer = end(taskId);
+    };
+    await submitTask({ title: "answer me", description: "d" });
+    await vi.waitFor(() => {
+      if (answer === undefined) throw new Error("ledger not reached yet");
+    });
+    await dispatchOver();
+
+    expect(answer).toBe(true);
+    expectEndedClose(runRowWrites().at(-1), LATE_SUCCESS);
+    expect(recordCost).toHaveBeenCalledTimes(1);
+    expectNoEndReported();
+  });
+
+  const FIRST_ATTEMPT = {
+    success: false,
+    toolCalls: ["file_read"],
+    tokenUsage: { promptTokens: 10, completionTokens: 5 },
+  } as RunnerOutput;
+  const FAILED_FALLBACK = {
+    success: false,
+    toolCalls: ["web_search"],
+    tokenUsage: { promptTokens: 30, completionTokens: 2 },
+  } as RunnerOutput;
+
+  it("a fast fallback that returns a failed result after the end is closed with the fallback's own usage", async () => {
+    classifyAsNanoclaw();
+    registerRunner({ type: "nanoclaw", execute: async () => ({ ...FIRST_ATTEMPT }) });
+    const seen = holdRunner("fast", () => ({ ...FAILED_FALLBACK }));
+    const { taskId } = await submitTask({
+      title: "misrouted chat",
+      description: "d",
+      tags: ["messaging"],
+    });
+    await started(seen);
+    end(taskId);
+    await dispatchOver();
+
+    expect(runRowWrites()).toHaveLength(1);
+    expectEndedClose(runRowWrites()[0], FAILED_FALLBACK);
+    expectNoEndReported();
+  });
+
+  it("spend that was already booked is not booked again when the end lands in the completion ledger", async () => {
+    registerRunner({ type: "nanoclaw", execute: async () => ({ ...FIRST_ATTEMPT }) });
+    // A failed re-run: both attempts are booked before the ledger is reached.
+    registerRunner({ type: "fast", execute: async () => ({ ...FAILED_FALLBACK }) });
+    const booked = () =>
+      vi.mocked(recordCost).mock.calls.map((c) => [c[0].agentType, c[0].promptTokens]);
+    const chat = { title: "misrouted chat", description: "d", tags: ["messaging"] };
+
+    // The same path without an end.
+    classifyAsNanoclaw();
+    await submitTask(chat);
+    await vi.waitFor(() => {
+      if (!busNames().includes("task.failed")) throw new Error("no end event yet");
+    });
+    await dispatchOver();
+    const withoutEnd = booked();
+    expect(withoutEnd).toEqual([["nanoclaw", 10], ["fast", 30]]);
+
+    vi.mocked(recordCost).mockClear();
+    emitEventMock.mockClear();
+    emitTraceMock.mockClear();
+    let answer: boolean | undefined;
+    ledgerHook.before = async ({ taskId }) => {
+      answer = end(taskId);
+    };
+    classifyAsNanoclaw();
+    await submitTask(chat);
+    await vi.waitFor(() => {
+      if (answer === undefined) throw new Error("ledger not reached yet");
+    });
+    await dispatchOver();
+
+    expect(answer).toBe(true);
+    expect(booked()).toEqual(withoutEnd);
+    expectNoEndReported();
+  });
+
+  it("an ended run that throws is logged", async () => {
+    const seen = holdRunner("fast", () => {
+      throw new Error("This operation was aborted");
+    });
+    const { taskId } = await submitTask({ title: "slow", description: "d" });
+    await started(seen);
+    end(taskId);
+    await dispatchOver();
+
+    expect(logMock.warn).toHaveBeenCalledWith(
+      { taskId, runId: expect.any(String), err: "This operation was aborted" },
+      "ended run threw, nothing more is written",
+    );
+  });
+
+  it("the children of the ended run are cancelled", async () => {
+    const seen = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({ title: "parent", description: "d" });
+    await started(seen);
+    childRows.mockReturnValueOnce([{ task_id: "child-1" }, { task_id: "child-2" }]);
+    mockGet.mockReturnValueOnce({ task_id: "child-1", status: "running" });
+    mockGet.mockReturnValueOnce({ task_id: "child-2", status: "queued" });
+
+    expect(end(taskId)).toBe(true);
+
+    expect(childRows.mock.calls[0]).toEqual([taskId]);
+    expect(taskEndWrites().map((w) => [/'cancelled'/.test(w.sql), w.args])).toEqual([
+      [true, ["child-1"]],
+      [true, ["child-2"]],
+    ]);
+    expect(
+      emitEventMock.mock.calls
+        .filter((c) => c[0] === "task.cancelled")
+        .map((c) => c[1].task_id),
+    ).toEqual(["child-1", "child-2"]);
+    await dispatchOver();
+  });
+
+  it("a failing child query is logged and the end still counts", async () => {
+    const seen = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({ title: "parent", description: "d" });
+    await started(seen);
+    childRows.mockImplementationOnce(() => {
+      throw new Error("SQLITE_BUSY");
+    });
+
+    expect(end(taskId)).toBe(true);
+
+    expect(seen.signal!.aborted).toBe(true);
+    expect(logMock.warn).toHaveBeenCalledWith(
+      { taskId, err: "SQLITE_BUSY" },
+      "hung run ended, its children could not be cancelled",
+    );
+    await dispatchOver();
+    expectNoEndReported();
+  });
+
+  it("the id is forgotten when the dispatch ends", async () => {
+    const seen = holdRunner("fast", () => LATE_SUCCESS);
+    const { taskId } = await submitTask({ title: "slow", description: "d" });
+    await started(seen);
+    end(taskId);
+    expect(_endedRunCountForTests()).toBe(1);
+    await dispatchOver();
+
+    expect(_endedRunCountForTests()).toBe(0);
+  });
+
+  it("a run that nobody ended is closed as before", async () => {
+    registerRunner({ type: "fast", execute: async () => ({ ...LATE_SUCCESS }) });
+    await submitTask({ title: "answer me", description: "d" });
+    await vi.waitFor(() => {
+      if (!busNames().includes("task.completed")) throw new Error("no end event yet");
+    });
+
+    expect(runRowWrites().map((w) => (w.args[0] as { status?: string }).status)).toEqual([
+      "completed",
+    ]);
+    expect(endTraces()).toEqual(["task.completed"]);
+    expect(busNames()).toEqual(["task.created", "task.completed"]);
+    expect(recordCost).toHaveBeenCalledTimes(1);
+  });
 });
 
 // 2026-09-29: the fast runner's DENUE guard reads ONLY the text the user (or

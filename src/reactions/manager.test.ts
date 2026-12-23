@@ -65,7 +65,9 @@ vi.mock("../db/reflector-gap.js", () => ({
   getLatestGoalSnapshot: (...args: unknown[]) => mockGoalSnapshot(...args),
 }));
 
+const mockEndHungRun = vi.hoisted(() => vi.fn((_taskId: string) => false));
 vi.mock("../dispatch/dispatcher.js", () => ({
+  endHungRun: mockEndHungRun,
   getTask: vi.fn((taskId: string) => {
     if (taskId === "task-jarvis-pull") {
       return {
@@ -660,6 +662,115 @@ describe("ReactionManager", () => {
       ).status;
     expect(status("live-long")).toBe("running");
     expect(status("silent-long")).toBe("failed");
+  });
+
+  describe("a stuck task's run is ended by the check that marks it", () => {
+    beforeEach(() => {
+      mockEndHungRun.mockReset().mockReturnValue(false);
+      mockEmitEvent.mockReset();
+    });
+    afterEach(() => {
+      mockEndHungRun.mockReset().mockReturnValue(false);
+      mockEmitEvent.mockReset();
+    });
+
+    const addRunning = (id: string, idleMinutes: number) => {
+      db.prepare(
+        `INSERT INTO tasks (task_id, description, status, title, started_at, updated_at) VALUES (?, 'd', 'running', ?, datetime('now','-40 minutes'), datetime('now', ?))`,
+      ).run(id, `Title ${id}`, `-${idleMinutes} minutes`);
+      db.prepare(
+        `INSERT INTO runs (run_id, task_id, agent_type, input, status) VALUES (?, ?, 'fast', 'in', 'running')`,
+      ).run(`run-${id}`, id);
+    };
+    const statuses = (id: string) =>
+      db
+        .prepare(
+          "SELECT t.status AS task, r.status AS run FROM tasks t JOIN runs r ON r.task_id = t.task_id WHERE t.task_id = ?",
+        )
+        .get(id);
+    const check = () =>
+      (manager as unknown as { checkStuckTasks(): void }).checkStuckTasks();
+    const failedEvents = () =>
+      mockEmitEvent.mock.calls
+        .filter((c) => c[0] === "task.failed")
+        .map((c) => (c[1] as { task_id: string }).task_id);
+
+    it("a stuck task's run is ended before the task is marked failed", () => {
+      addRunning("hung-1", 20);
+      const steps: unknown[] = [];
+      mockEndHungRun.mockImplementation((id: string) => {
+        steps.push(["end", id, statuses(id)]);
+        return true;
+      });
+      mockEmitEvent.mockImplementation((type: string) => {
+        steps.push([type, "hung-1", statuses("hung-1")]);
+      });
+
+      check();
+
+      expect(steps).toEqual([
+        ["end", "hung-1", { task: "running", run: "running" }],
+        ["task.failed", "hung-1", { task: "failed", run: "failed" }],
+      ]);
+    });
+
+    it("a stuck task with no run in flight is still marked and reported", () => {
+      addRunning("hung-1", 20);
+
+      check();
+
+      expect(statuses("hung-1")).toEqual({ task: "failed", run: "failed" });
+      expect(failedEvents()).toEqual(["hung-1"]);
+    });
+
+    it("a throw while ending the run does not stop the marking, the event, or the next stuck task", () => {
+      addRunning("hung-1", 20);
+      addRunning("hung-2", 20);
+      mockEndHungRun.mockImplementationOnce(() => {
+        throw new Error("end refused");
+      });
+
+      check();
+
+      expect(mockEndHungRun).toHaveBeenCalledTimes(2);
+      expect(statuses("hung-1")).toEqual({ task: "failed", run: "failed" });
+      expect(statuses("hung-2")).toEqual({ task: "failed", run: "failed" });
+      expect(failedEvents().sort()).toEqual(["hung-1", "hung-2"]);
+    });
+
+    it("a task that an earlier task of the same pass already ended is skipped", () => {
+      addRunning("hung-1", 20);
+      addRunning("hung-2", 20);
+      // The list has no order: whichever comes first ends the other one.
+      const otherOf = (id: string) => (id === "hung-1" ? "hung-2" : "hung-1");
+      mockEndHungRun.mockImplementationOnce((id: string) => {
+        db.prepare("UPDATE tasks SET status = 'cancelled' WHERE task_id = ?").run(
+          otherOf(id),
+        );
+        return true;
+      });
+
+      check();
+
+      expect(mockEndHungRun).toHaveBeenCalledTimes(1);
+      const first = mockEndHungRun.mock.calls[0][0];
+      expect(failedEvents()).toEqual([first]);
+      expect(
+        db.prepare("SELECT task_id, name FROM task_trace_events ORDER BY id").all(),
+      ).toEqual([{ task_id: first, name: "task.watchdog_failed" }]);
+      expect(statuses(otherOf(first))).toMatchObject({ task: "cancelled" });
+      expect(statuses(first)).toMatchObject({ task: "failed" });
+    });
+
+    it("a healthy task's run is not ended", () => {
+      addRunning("healthy-1", 1);
+
+      check();
+
+      expect(mockEndHungRun).not.toHaveBeenCalled();
+      expect(statuses("healthy-1")).toEqual({ task: "running", run: "running" });
+      expect(failedEvents()).toEqual([]);
+    });
   });
 
   it("task.progress persists progress and refreshes the liveness stamp — only while running", () => {

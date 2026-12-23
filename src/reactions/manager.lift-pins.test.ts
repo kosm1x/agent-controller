@@ -103,6 +103,7 @@ vi.mock("../db/reflector-gap.js", () => ({
 }));
 
 vi.mock("../dispatch/dispatcher.js", () => ({
+  endHungRun: vi.fn(() => false),
   getTask: vi.fn((taskId: string) => {
     // Every forwarded field set, thread id and ritual id different.
     if (taskId === "task-zz-fwd") {

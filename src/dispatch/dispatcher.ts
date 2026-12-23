@@ -316,6 +316,9 @@ const activeAborts = new Map<string, AbortController>();
  */
 const announcedCancels = new Set<string>();
 
+/** Runs that the hung-run check has ended; their late result is closed quietly. */
+const endedRuns = new Set<string>();
+
 /** @internal Test seam only: how many runs hold a registered abort controller. */
 export function _activeAbortCountForTests(): number {
   return activeAborts.size;
@@ -324,6 +327,11 @@ export function _activeAbortCountForTests(): number {
 /** @internal Test seam only: how many announced-cancel records are held. */
 export function _announcedCancelCountForTests(): number {
   return announcedCancels.size;
+}
+
+/** @internal Test seam only: how many ended-run records are held. */
+export function _endedRunCountForTests(): number {
+  return endedRuns.size;
 }
 
 /**
@@ -1013,6 +1021,7 @@ async function dispatchWithSlot(
     taskIsCancelled(db, taskId, abortController);
   const announceCancelUnlessRecorded = (): void =>
     announceUnrecordedCancel(taskId, abortController);
+  const isEnded = (): boolean => endedRuns.has(taskId);
   // Registered on the line before the try whose finally removes it: a throw
   // above must not leave an entry (or a cancel record) behind.
   activeAborts.set(taskId, abortController);
@@ -1058,8 +1067,23 @@ async function dispatchWithSlot(
         effectiveAgentType,
         announceCancelUnlessRecorded,
       );
+    const closeEnded = (out: RunnerOutput, spendBooked = false): void =>
+      closeEndedRun(
+        out,
+        spendBooked,
+        db,
+        runId,
+        taskId,
+        start,
+        agentType,
+        effectiveAgentType,
+      );
 
     // After the first runner.
+    if (isEnded()) {
+      closeEnded(result);
+      return;
+    }
     if (isCancelled()) {
       closeCancelled(result);
       return;
@@ -1105,6 +1129,10 @@ async function dispatchWithSlot(
         // After the fallback re-run: the row carries the re-run's own usage,
         // or the first attempt's when the re-run threw; the fallback already
         // booked that usage in every case but a re-run that succeeded.
+        if (isEnded()) {
+          closeEnded(fb ?? result, resultSpendBooked);
+          return;
+        }
         if (isCancelled()) {
           closeCancelled(fb ?? result, resultSpendBooked);
           return;
@@ -1239,6 +1267,10 @@ async function dispatchWithSlot(
     // After the post-run awaits (completion ledger, result persistence) and
     // before the cost, the terminal timeline row and the bus event: nothing
     // below awaits, so no cancel can land between this check and the emit.
+    if (isEnded()) {
+      closeEnded(result, resultSpendBooked);
+      return;
+    }
     if (isCancelled()) {
       closeCancelled(result, resultSpendBooked);
       return;
@@ -1255,17 +1287,25 @@ async function dispatchWithSlot(
       spendBooked: resultSpendBooked,
     });
   } catch (err) {
-    closeThrownRun(
-      err,
-      isCancelled,
-      db,
-      runId,
-      taskId,
-      announceCancelUnlessRecorded,
-    );
+    if (!isEnded()) {
+      closeThrownRun(
+        err,
+        isCancelled,
+        db,
+        runId,
+        taskId,
+        announceCancelUnlessRecorded,
+      );
+    } else {
+      log.warn(
+        { taskId, runId, err: errMsg(err) },
+        "ended run threw, nothing more is written",
+      );
+    }
   } finally {
     activeAborts.delete(taskId);
     announcedCancels.delete(taskId);
+    endedRuns.delete(taskId);
     taskCompleted(agentType);
     // V8.4: free the numbers-provenance corpus on every exit path (the
     // consumer already took it on the normal path; this covers early returns
@@ -1435,6 +1475,40 @@ function closeCancelledRun(
     },
   });
   announceCancelUnlessRecorded();
+}
+
+/**
+ * Closes the run row of a run the hung-run check ended: the usage the runner reports is kept,
+ * the row reads failed, its error and output columns stay as they are, and no event is sent.
+ */
+function closeEndedRun(
+  out: RunnerOutput,
+  spendBooked: boolean,
+  db: ReturnType<typeof getDatabase>,
+  runId: string,
+  taskId: string,
+  start: number,
+  agentType: AgentType,
+  effectiveAgentType: AgentType,
+): void {
+  db.prepare(
+    `
+      UPDATE runs SET
+        status = 'failed',
+        token_usage = @tokenUsage,
+        tool_calls = @toolCalls,
+        duration_ms = @durationMs
+      WHERE run_id = @runId
+    `,
+  ).run({
+    runId,
+    tokenUsage: out.tokenUsage ? JSON.stringify(out.tokenUsage) : null,
+    toolCalls: out.toolCalls ? JSON.stringify(out.toolCalls) : "[]",
+    durationMs: Date.now() - start,
+  });
+  if (!spendBooked) {
+    recordRunCost(out, runId, taskId, agentType, effectiveAgentType);
+  }
 }
 
 /**
@@ -2407,6 +2481,32 @@ export function getTaskWithRuns(
     .all(taskId) as TaskRow[];
 
   return { task, runs, subtasks };
+}
+
+/**
+ * Ends the run of a task that the hung-run check is about to mark failed.
+ * Writes no row and sends no event for the task itself: the caller does both.
+ * Returns false when no run of the task is in flight in this process.
+ */
+export function endHungRun(taskId: string): boolean {
+  const inFlight = activeAborts.get(taskId);
+  if (!inFlight) return false;
+  endedRuns.add(taskId);
+  inFlight.abort();
+  try {
+    const children = getDatabase()
+      .prepare(
+        "SELECT task_id FROM tasks WHERE parent_task_id = ? AND status NOT IN ('completed', 'completed_with_concerns', 'failed', 'cancelled')",
+      )
+      .all(taskId) as { task_id: string }[];
+    for (const child of children) cancelTask(child.task_id);
+  } catch (err) {
+    log.warn(
+      { taskId, err: errMsg(err) },
+      "hung run ended, its children could not be cancelled",
+    );
+  }
+  return true;
 }
 
 /**
