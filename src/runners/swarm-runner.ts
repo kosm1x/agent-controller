@@ -724,6 +724,22 @@ function swarmFailure(
   };
 }
 
+/** The result of a run whose stop signal has fired, with the plan graph and the spend already paid when there are any. */
+function stoppedResult(
+  start: number,
+  graph?: GoalGraph,
+  spent?: TokenUsage,
+): RunnerOutput {
+  return {
+    success: false,
+    error: "cancelled",
+    terminationReason: "aborted",
+    durationMs: Date.now() - start,
+    ...(graph && { goalGraph: graph.toJSON() }),
+    ...(spent && { tokenUsage: spent }),
+  };
+}
+
 /**
  * The output of a swarm whose planning threw. A plan reply that did not parse
  * was still paid for: its usage rides on the error and is booked here.
@@ -783,6 +799,7 @@ async function demoteChainToHeavy(
       TERMINAL,
       demotedStart,
     );
+    if (input.signal?.aborted) return stoppedResult(start, graph, parentUsage);
     return demotedChildOutcome(
       input,
       child,
@@ -802,7 +819,7 @@ async function demoteChainToHeavy(
   return undefined;
 }
 
-/** Poll the demoted child until it is terminal or the hard ceiling passes, stamping liveness on each poll. */
+/** Poll the demoted child until it is terminal, the run is stopped or the hard ceiling passes, stamping liveness on each poll. */
 async function pollDemotedChild(
   input: RunnerInput,
   demoted: { taskId: string },
@@ -813,6 +830,7 @@ async function pollDemotedChild(
   while (
     child &&
     !TERMINAL.has(child.status ?? "") &&
+    !input.signal?.aborted &&
     Date.now() - demotedStart < SWARM_HARD_CEILING_MS
   ) {
     await sleep(POLL_INTERVAL_MS);
@@ -928,7 +946,7 @@ function mirrorDemotedChild(
   };
 }
 
-/** Submit each ready goal as a child task; a goal whose submit throws is marked failed. */
+/** Submit each ready goal as a child task until the run is stopped; a goal whose submit throws is marked failed. */
 async function submitReadyGoals(
   toSubmit: Goal[],
   input: RunnerInput,
@@ -937,6 +955,7 @@ async function submitReadyGoals(
   goalTaskMap: GoalTaskMap,
 ): Promise<void> {
   for (const goal of toSubmit) {
+    if (input.signal?.aborted) return;
     graph.updateStatus(goal.id, GoalStatus.IN_PROGRESS);
 
     try {
@@ -1063,7 +1082,7 @@ function abandonedChildrenNote(
   return abandonedNote;
 }
 
-/** Re-run each completed child's ledger from the parent; in enforce mode a failed verdict fails the goal. */
+/** Re-run each completed child's ledger from the parent until the run is stopped; in enforce mode a failed verdict fails the goal. */
 async function reverifyFinishedChildren(
   input: RunnerInput,
   graph: GoalGraph,
@@ -1074,6 +1093,7 @@ async function reverifyFinishedChildren(
   // the goal to FAILED before reflection scores it; in shadow it only
   // records `gates.parent_reverified`. Children without a ledger: no-op.
   for (const [goalId, tracker] of trackers) {
+    if (input.signal?.aborted) return;
     if (tracker.status !== "completed" || !tracker.taskId) continue;
     try {
       const verdict = await reverifyChildLedger(
@@ -1116,6 +1136,7 @@ async function reflectOnSwarm(
       executionResults,
       undefined,
       useOpus,
+      input.signal,
     );
     reflectionResult = result;
     parentUsage = sumSpend(parentUsage, usage);
@@ -1306,15 +1327,20 @@ async function swarmRun(
     let graph: GoalGraph;
     let parentUsage: TokenUsage;
     try {
-      const planResult = await plan(taskDescription, useOpus);
+      const planResult = await plan(taskDescription, useOpus, input.signal);
       graph = planResult.graph;
       // plan()/reflect() opt out of the SDK ledger seam (costLedger: false);
       // the runner books their spend via tokenUsage, like heavy does.
       parentUsage = planResult.usage;
     } catch (err) {
+      if (input.signal?.aborted) {
+        const spent = (err as Partial<PlanningSpend> | null)?.planningUsage;
+        return stoppedResult(start, undefined, spent);
+      }
       return planningFailure(err, start);
     }
     paid.usage = parentUsage;
+    if (input.signal?.aborted) return stoppedResult(start, graph, parentUsage);
 
     // Empty graph — nothing to do
     if (graph.size === 0) {
@@ -1379,6 +1405,9 @@ async function swarmRun(
       ((countActive(trackers) > 0 || graph.getReady().length > 0) &&
         Date.now() - pollStart < SWARM_HARD_CEILING_MS)
     ) {
+      // Checked before the sync below, which can start a retry child.
+      if (input.signal?.aborted) break;
+
       // Update blocked statuses
       graph.getBlocked();
 
@@ -1430,10 +1459,12 @@ async function swarmRun(
       await sleep(POLL_INTERVAL_MS);
     }
 
+    if (input.signal?.aborted) return stoppedResult(start, graph, parentUsage);
     const abandonedNote = abandonedChildrenNote(input, trackers);
 
     // --- PHASE 2.5: PARENT RE-VERIFY (V8.4) ---
     await reverifyFinishedChildren(input, graph, trackers);
+    if (input.signal?.aborted) return stoppedResult(start, graph, parentUsage);
 
     // --- PHASE 3: REFLECT ---
     const executionResults = buildExecutionResults(graph, trackers);
@@ -1448,6 +1479,7 @@ async function swarmRun(
     );
     parentUsage = reflected.parentUsage;
     paid.usage = parentUsage;
+    if (input.signal?.aborted) return stoppedResult(start, graph, parentUsage);
 
     return buildSwarmResult(
       input,
