@@ -1208,6 +1208,7 @@ function markGoalStatus(
 /**
  * Execute all goals in dependency order.
  * Ready goals run concurrently via Promise.allSettled.
+ * `onGoalSettled` is called once as each goal's work ends, before its batch is over; it must not throw.
  */
 export async function executeGraph(
   graph: GoalGraph,
@@ -1222,6 +1223,7 @@ export async function executeGraph(
   meter?: SpendMeter,
   // A stop ordered from outside the run: no further batch starts, and each running goal ends.
   stop?: AbortSignal,
+  onGoalSettled?: () => void,
 ): Promise<ExecutionResult> {
   const results: Record<string, GoalResult> = {};
   let totalToolCalls = 0;
@@ -1271,7 +1273,7 @@ export async function executeGraph(
           trace,
           meter,
           stop,
-        ),
+        ).finally(() => onGoalSettled?.()),
       ),
     );
 

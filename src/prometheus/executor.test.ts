@@ -2670,3 +2670,182 @@ describe.each(["openai", "claude-sdk"])("a stop ordered from outside ends a goal
     expect(await outcome(stop.signal)).toEqual(without);
   });
 });
+
+describe("executeGraph reports each goal as it ends", () => {
+  const reporter = vi.fn<() => void>();
+
+  beforeEach(() => {
+    reporter.mockReset();
+    mockInferWithTools.mockReset();
+    mockInferWithTools.mockImplementation(async () => fullReply());
+  });
+
+  function fullReply() {
+    return {
+      content: "Output zz",
+      messages: [{ role: "assistant" as const, content: "Output zz" }],
+      toolRepairs: [],
+      exitReason: "natural" as const,
+      roundsCompleted: 1,
+      contextPressure: 0,
+      totalUsage: { prompt_tokens: 50, completion_tokens: 25 },
+    };
+  }
+
+  function chain(): GoalGraph {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Alpha zz" });
+    graph.addGoal({ id: "g-2", description: "Beta zz", dependsOn: ["g-1"] });
+    return graph;
+  }
+
+  function pass(graph: GoalGraph, onGoalSettled?: () => void, budget?: IterationBudget) {
+    return executeGraph(
+      graph,
+      undefined,
+      budget,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      onGoalSettled,
+    );
+  }
+
+  it("three goals in one batch: the reporter is called once per goal, the first time while another goal is still running", async () => {
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockInferWithTools.mockImplementation(async (messages) => {
+      if (!(messages[1]?.content as string).includes("Alpha zz")) await held;
+      return fullReply();
+    });
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Alpha zz" });
+    graph.addGoal({ id: "g-2", description: "Beta zz" });
+    graph.addGoal({ id: "g-3", description: "Gamma zz" });
+    let over = false;
+
+    const pending = pass(graph, reporter).then((result) => {
+      over = true;
+      return result;
+    });
+    await vi.waitFor(() => expect(reporter).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(mockInferWithTools).toHaveBeenCalledTimes(3);
+    expect(reporter).toHaveBeenCalledTimes(1);
+    expect(over).toBe(false);
+
+    release();
+    const result = await pending;
+    expect(reporter).toHaveBeenCalledTimes(3);
+    expect(Object.values(result.goalResults).map((r) => r.ok)).toEqual([true, true, true]);
+  });
+
+  it("a goal whose work rejects is reported too", async () => {
+    const broken = {
+      remaining: 3,
+      consume: () => {
+        throw new Error("zz budget broken");
+      },
+    } as unknown as IterationBudget;
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Alpha zz" });
+
+    const result = await pass(graph, reporter, broken);
+
+    expect(result.goalResults["g-1"]?.error).toBe("Error: zz budget broken");
+    expect(reporter).toHaveBeenCalledTimes(1);
+  });
+
+  it("two goals in a chain: one call per executed goal; a goal that never starts is not reported", async () => {
+    await pass(chain(), reporter);
+    expect(reporter).toHaveBeenCalledTimes(2);
+
+    reporter.mockClear();
+    mockInferWithTools.mockRejectedValue(new Error("fatal error"));
+    const graph = chain();
+    const result = await withFakeTime(2_000 + 4_000, () => pass(graph, reporter));
+    expect(graph.getGoal("g-2").status).toBe(GoalStatus.BLOCKED);
+    expect(Object.keys(result.goalResults)).toEqual(["g-1"]);
+    expect(reporter).toHaveBeenCalledTimes(1);
+  });
+
+  it("no batch starts (budget used up before the pass): the reporter is never called", async () => {
+    const budget = new IterationBudget(1);
+    budget.consume();
+    expect(budget.remaining).toBe(0);
+
+    const result = await pass(chain(), reporter, budget);
+
+    expect(result.goalResults).toEqual({});
+    expect(mockInferWithTools).not.toHaveBeenCalled();
+    expect(reporter).not.toHaveBeenCalled();
+  });
+
+  it("without a reporter the pass returns the same result", async () => {
+    const timeless = async (onGoalSettled?: () => void) => {
+      const graph = chain();
+      graph.addGoal({ id: "g-3", description: "Gamma zz" });
+      const result = await pass(graph, onGoalSettled);
+      for (const goalResult of Object.values(result.goalResults)) goalResult.durationMs = 0;
+      return result;
+    };
+
+    const without = await timeless();
+
+    expect(Object.keys(without.goalResults).sort()).toEqual(["g-1", "g-2", "g-3"]);
+    expect(without.summary.completed).toBe(3);
+    expect(await timeless(reporter)).toEqual(without);
+  });
+
+  it("a goal that a stop ends while its batch runs is still reported", async () => {
+    const stop = new AbortController();
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-done", description: "Quick goal zz" });
+    graph.addGoal({ id: "g-1", description: "Slow goal zz" });
+    graph.addGoal({ id: "g-next", description: "Next goal zz", dependsOn: ["g-done"] });
+    mockInferWithTools.mockImplementation(async (messages) => {
+      if ((messages.at(-1)?.content as string).includes("Slow goal zz")) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        stop.abort();
+      }
+      return fullReply();
+    });
+
+    const { goalResults } = await withFakeTime(200, () =>
+      executeGraph(
+        graph,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        true,
+        undefined,
+        undefined,
+        stop.signal,
+        reporter,
+      ),
+    );
+
+    expect(goalResults).toEqual({
+      "g-done": expect.objectContaining({ ok: true }),
+      "g-1": {
+        goalId: "g-1",
+        ok: false,
+        error: "Aborted",
+        durationMs: expect.any(Number),
+        toolCalls: 0,
+        toolNames: [],
+        toolFailures: 0,
+        tokenUsage: { promptTokens: 50, completionTokens: 25 },
+      },
+    });
+    expect(mockInferWithTools).toHaveBeenCalledTimes(2);
+    expect(reporter).toHaveBeenCalledTimes(2);
+  });
+});

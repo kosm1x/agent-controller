@@ -230,7 +230,8 @@ describe("orchestrate", () => {
       await orchestrate("t-1", "Test task", config);
 
       expect(mockExecuteGraph).toHaveBeenCalledTimes(1);
-      expect(mockExecuteGraph.mock.calls[0]).toHaveLength(9);
+      expect(mockExecuteGraph.mock.calls[0]).toHaveLength(10);
+      expect(mockExecuteGraph.mock.calls[0][9]).toBeInstanceOf(Function);
       expect(mockExecuteGraph.mock.calls[0][8]).toBeUndefined();
       expect(mockExecuteGraph.mock.calls[0][6]).toStrictEqual(expected);
       // The run's meter, fed by the goals as their replies arrive.
@@ -1934,14 +1935,15 @@ describe("a stop ordered from outside ends the run at the next check", () => {
     expect(cleared).not.toHaveBeenCalled();
   });
 
-  it("a quiet stop is the last argument of the plan, the pass, the replan and the reflection; the pass keeps the run's own signal as its fifth", async () => {
+  it("a quiet stop is handed to the plan, the pass, the replan and the reflection; the pass keeps the run's own signal as its fifth", async () => {
     firstPassAsksForReplan();
     await run(controller.signal);
     expect(mockExecuteGraph).toHaveBeenCalledTimes(2);
     expect(mockPlan.mock.calls[0]).toHaveLength(3);
     expect(mockPlan.mock.calls[0]![2]).toBe(controller.signal);
     for (const call of mockExecuteGraph.mock.calls) {
-      expect(call).toHaveLength(9);
+      expect(call).toHaveLength(10);
+      expect(call[9]).toBeInstanceOf(Function);
       expect(call[8]).toBe(controller.signal);
       expect(call[4]).toBeInstanceOf(AbortSignal);
       expect(call[4]).not.toBe(controller.signal);
@@ -2042,5 +2044,120 @@ describe("a stop ordered from outside ends the run at the next check", () => {
       promptTokens: 1007,
       completionTokens: 103,
     });
+  });
+});
+
+describe("a pass reports each goal that ends", () => {
+  const usage = { promptTokens: 0, completionTokens: 0 };
+
+  beforeEach(async () => {
+    const driftModule = await import("./drift.js");
+    vi.spyOn(driftModule, "checkAndRecordDrift").mockReturnValue({
+      taskType: "zz",
+      currentScore: 1,
+      rollingAvg: 1,
+      stdDev: 0,
+      drifting: false,
+    });
+    vi.spyOn(driftModule, "pruneBaselines").mockReturnValue(undefined as never);
+    mockEmitEvent.mockReset();
+    mockPlan.mockReset();
+    mockPlan.mockImplementation(async () => ({ graph: makeGraph(), usage }));
+    mockExecuteGraph.mockReset();
+    mockReplan.mockReset();
+    mockReplan.mockImplementation(async () => ({ graph: makeGraph(), usage }));
+    mockReflect.mockReset();
+    mockReflect.mockImplementation(async () => ({
+      result: makeReflection(),
+      usage,
+    }));
+  });
+
+  afterEach(() => {
+    mockEmitEvent.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  /** One pass in which `goals` goals end. */
+  function passReporting(goals: number, exec = makeExecResult()): void {
+    mockExecuteGraph.mockImplementationOnce(async (...args) => {
+      for (let i = 0; i < goals; i++) args[9]!();
+      return exec;
+    });
+  }
+
+  function progressEvents() {
+    return mockEmitEvent.mock.calls
+      .filter((call) => call[0] === "task.progress")
+      .map((call) => call[1] as { phase: string; progress: number; message: string });
+  }
+
+  it("the tenth argument of the pass is a reporter; each call emits one execute event at 50 with its count", async () => {
+    passReporting(2);
+
+    await orchestrate("task-zz-report", "Report task");
+
+    const events = progressEvents();
+    expect(events.map((e) => [e.phase, e.progress])).toEqual([
+      ["plan", 10],
+      ["plan", 25],
+      ["execute", 30],
+      ["execute", 50],
+      ["execute", 50],
+      ["execute", 70],
+      ["reflect", 85],
+      ["reflect", 100],
+    ]);
+    expect(events[3]).toMatchObject({ task_id: "task-zz-report", agent_id: "heavy" });
+    expect(events[3]!.message).toMatch(/^1 /);
+    expect(events[4]!.message).toMatch(/^2 /);
+  });
+
+  it("the count starts again in the next pass", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "Goal 1", status: GoalStatus.COMPLETED });
+    graph.addGoal({ id: "g-2", description: "Goal 2", status: GoalStatus.FAILED });
+    mockPlan.mockImplementationOnce(async () => ({ graph, usage }));
+    const failed = makeExecResult();
+    failed.goalResults["g-2"] = {
+      ...failed.goalResults["g-2"]!,
+      ok: false,
+      result: undefined,
+      error: "Goal g-2 timed out after 120000ms",
+    };
+    failed.summary = { ...failed.summary, completed: 1, failed: 1 };
+    passReporting(2, failed);
+    passReporting(1);
+
+    await orchestrate("task-zz-report", "Report task");
+
+    expect(mockReplan).toHaveBeenCalledTimes(1);
+    expect(mockExecuteGraph).toHaveBeenCalledTimes(2);
+    const counts = progressEvents()
+      .filter((e) => e.phase === "execute" && e.progress === 50)
+      .map((e) => e.message.slice(0, 2));
+    expect(counts).toEqual(["1 ", "2 ", "1 "]);
+    const [first, second] = mockExecuteGraph.mock.calls.map((call) => call[9]);
+    expect(first).toBeInstanceOf(Function);
+    expect(second).toBeInstanceOf(Function);
+    expect(second).not.toBe(first);
+  });
+
+  it("a failing event bus does not reach the pass", async () => {
+    mockEmitEvent.mockImplementation(() => {
+      throw new Error("bus zz");
+    });
+    mockExecuteGraph.mockImplementationOnce(async (...args) => {
+      expect(args[9]).toBeInstanceOf(Function);
+      expect(() => args[9]!()).not.toThrow();
+      return makeExecResult();
+    });
+
+    const result = await orchestrate("task-zz-report", "Report task");
+
+    expect(progressEvents().filter((e) => e.progress === 50)).toHaveLength(1);
+    expect(result.success).toBe(true);
+    expect(result.exitReason).toBeUndefined();
+    expect(mockReflect).toHaveBeenCalledTimes(1);
   });
 });

@@ -251,6 +251,7 @@ async function runOrchestration(
       // `tokenUsage` roll-up is not added again.
       meter,
       stop,
+      goalSettledReporter(taskId),
     );
     // Merge: keep prior snapshot results + add newly executed results
     executionResults = {
@@ -1049,6 +1050,20 @@ function checkReplan(
 // ---------------------------------------------------------------------------
 // Progress events (best-effort)
 // ---------------------------------------------------------------------------
+
+/** A reporter for one pass: each goal that ends emits one progress event. */
+function goalSettledReporter(taskId: string): () => void {
+  let settled = 0;
+  return () => {
+    settled += 1;
+    emitProgress(
+      taskId,
+      Phase.EXECUTE,
+      50,
+      `${settled} goal(s) settled in this pass`,
+    );
+  };
+}
 
 function emitProgress(
   taskId: string,
