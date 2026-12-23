@@ -6,7 +6,7 @@
  */
 
 import { Bot } from "grammy";
-import type { Transformer } from "grammy";
+import type { Context, NextFunction, Transformer } from "grammy";
 import type {
   ChannelAdapter,
   IncomingMessage,
@@ -23,6 +23,7 @@ import {
 import { errMsg } from "../../lib/err-msg.js";
 import { createLogger } from "../../lib/logger.js";
 import { EXTRACTED_FILE_MARKER } from "../extracted-file.js";
+import { createHandledUpdates } from "./handled-updates.js";
 import {
   recordTelegramInboundLag,
   recordTelegramPollFailure,
@@ -48,6 +49,10 @@ const VOICE_NOT_SET_UP_LINE =
 const VOICE_FAILED_LINE =
   "No pude procesar tu audio. Reenvíalo o escríbeme el mensaje, por favor.";
 const FILE_FAILED_LINE = "No pude procesar tu archivo. Reenvíalo, por favor.";
+const LATE_MESSAGE_LINE =
+  "Uno o más mensajes tuyos me llegaron con más de diez minutos de retraso porque el servicio no estaba disponible, y no los atendí. Reenvía lo que todavía necesites, por favor.";
+/** Age above which a message is not acted on; also the gap between two late lines. */
+const LATE_MESSAGE_SECONDS = 600;
 
 /**
  * One journal line + gauge per inbound: lag = now − message.date, so a stalled
@@ -546,13 +551,12 @@ export class TelegramAdapter implements ChannelAdapter {
       this.restartScheduled = false;
       if (!this.bot) return; // Shutdown happened during delay — abort restart
       try {
-        await this.bot.api.deleteWebhook({ drop_pending_updates: true });
+        await this.bot.api.deleteWebhook();
         // Attach .catch for the same reason as the initial start() —
         // polling-infra errors reject the promise and would otherwise go
         // unhandled. Route them back into restartPolling() via backoff.
         this.bot
           .start({
-            drop_pending_updates: true,
             onStart: () => {
               if (!this.lastFailureWas409) {
                 console.log("[telegram] Polling restarted successfully");
@@ -603,6 +607,7 @@ export class TelegramAdapter implements ChannelAdapter {
       client: { timeoutSeconds: TELEGRAM_API_TIMEOUT_SECONDS },
     });
     this.bot.api.config.use(observeGetUpdates);
+    this.bot.use((ctx, next) => this.admit(ctx, next));
     this.setupHandlers();
 
     // Initialize bot info (getMe) without starting polling
@@ -610,7 +615,7 @@ export class TelegramAdapter implements ChannelAdapter {
     console.log(`[telegram] Bot initialized: @${this.bot.botInfo.username}`);
 
     // Clear any stale polling sessions
-    await this.bot.api.deleteWebhook({ drop_pending_updates: true });
+    await this.bot.api.deleteWebhook();
 
     // Start polling in background — don't await (it resolves only on stop).
     // The .catch below is load-bearing: grammy's `bot.catch(...)` handles
@@ -622,7 +627,6 @@ export class TelegramAdapter implements ChannelAdapter {
     // restartPolling().
     this.bot
       .start({
-        drop_pending_updates: true,
         onStart: () => {
           console.log("[telegram] Polling started");
           this.pollingActive = true;
@@ -644,6 +648,42 @@ export class TelegramAdapter implements ChannelAdapter {
 
     // Give polling a moment to confirm no 409
     await new Promise((r) => setTimeout(r, 2000));
+  }
+
+  private readonly handledUpdates = createHandledUpdates();
+  /** When the late line was last attempted, in ms; 0 before the first one. */
+  private lateLineAt = 0;
+
+  /**
+   * Runs before every handler. An owner update is handed on once, and only while
+   * its message is at most ten minutes old; an older one gets the late line, at
+   * most one line per ten minutes. Updates of other chats pass through untouched.
+   */
+  private async admit(ctx: Context, next: NextFunction): Promise<void> {
+    const chatId = String(ctx.chat?.id);
+    if (chatId !== OWNER_CHAT_ID) {
+      await next();
+      return;
+    }
+    // Remembered before anything acts on the update.
+    const updateId = ctx.update.update_id;
+    if (!this.handledUpdates.firstSight(updateId)) {
+      log.info(`[telegram] Update ${updateId} is already taken on: skipped`);
+      return;
+    }
+    const now = Date.now();
+    const ageS = ctx.message ? now / 1000 - ctx.message.date : 0;
+    if (ctx.message && ageS > LATE_MESSAGE_SECONDS) {
+      log.warn(
+        `[telegram] Late message not acted on: msgId=${ctx.message.message_id} age_s=${Math.floor(ageS)}`,
+      );
+      if (now - this.lateLineAt >= LATE_MESSAGE_SECONDS * 1000) {
+        this.lateLineAt = now;
+        await this.tellSender(chatId, LATE_MESSAGE_LINE);
+      }
+      return;
+    }
+    await next();
   }
 
   /** Register command and message handlers on the bot instance. */

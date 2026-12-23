@@ -34,6 +34,7 @@ vi.mock("fs/promises", async (importOriginal) => ({
 vi.mock("grammy", () => ({
   Bot: vi.fn(function () {
     return {
+      use: vi.fn(),
       command: vi.fn(),
       on: vi.fn(),
       catch: vi.fn(),

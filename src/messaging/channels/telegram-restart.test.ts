@@ -17,6 +17,7 @@ vi.hoisted(() => {
 });
 
 type StartOptions = { drop_pending_updates?: boolean; onStart?: () => void };
+type Check = (ctx: unknown, next: () => Promise<void>) => Promise<void>;
 
 /** What the stand-in library does next, and what the adapter asked of it. */
 const lib = vi.hoisted(() => ({
@@ -26,6 +27,8 @@ const lib = vi.hoisted(() => ({
   startOptions: [] as StartOptions[],
   webhooks: [] as number[],
   webhookOptions: [] as unknown[],
+  registered: [] as string[],
+  check: null as Check | null,
   endPolling: (_err: Error): void => {},
   handlerErrors: (_err: { message: string }): void => {},
 }));
@@ -34,8 +37,12 @@ const logWarnings = vi.hoisted(() => [] as unknown[][]);
 vi.mock("grammy", () => ({
   Bot: class {
     botInfo = { username: "fixture_bot" };
-    command = vi.fn();
-    on = vi.fn();
+    use = vi.fn((check: Check) => {
+      lib.check = check;
+      lib.registered.push("use");
+    });
+    command = vi.fn(() => lib.registered.push("command"));
+    on = vi.fn(() => lib.registered.push("on"));
     init = vi.fn(async () => undefined);
     stop = vi.fn(async () => undefined);
     catch = (handler: (err: { message: string }) => void): void => {
@@ -117,6 +124,11 @@ async function expectNextAfter(
   expect(times.slice(before), `one attempt at ${gap} ms`).toEqual([from + gap]);
 }
 
+/** Whether the options of a webhook or start call ask to drop pending messages. */
+function asksToDrop(options: unknown): boolean {
+  return Boolean((options as StartOptions | undefined)?.drop_pending_updates);
+}
+
 /** Console lines of one level whose first argument contains `text`. */
 function consoleLines(level: "warn" | "error", text: string): unknown[][] {
   return vi
@@ -132,6 +144,8 @@ beforeEach(() => {
   lib.startOptions.length = 0;
   lib.webhooks.length = 0;
   lib.webhookOptions.length = 0;
+  lib.registered.length = 0;
+  lib.check = null;
   logWarnings.length = 0;
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -154,12 +168,10 @@ describe("TelegramAdapter polling restart", () => {
 
     // Each attempt clears the webhook first, at the same moment.
     expect(lib.webhooks).toEqual(lib.starts);
-    for (const options of lib.webhookOptions) {
-      expect(options).toEqual({ drop_pending_updates: true });
-    }
-    for (const options of lib.startOptions) {
-      expect(options.drop_pending_updates).toBe(true);
-    }
+    // No call asks to drop pending messages: the first start and every restart.
+    const never = Array(1 + QUICK_GAPS.length).fill(false);
+    expect(lib.webhookOptions.map(asksToDrop), "webhook calls").toEqual(never);
+    expect(lib.startOptions.map(asksToDrop), "start options").toEqual(never);
   });
 
   it("2: keeps retrying every 300 seconds once the quick attempts are used up", async () => {
@@ -337,5 +349,59 @@ describe("TelegramAdapter polling restart", () => {
     } finally {
       timers.mockRestore();
     }
+  });
+
+  it("13: the check that runs before the handlers is registered once, first, and not again by a restart", async () => {
+    await startAdapter();
+    const registered = [...lib.registered];
+    expect(registered[0]).toBe("use");
+    expect(registered.filter((name) => name === "use")).toHaveLength(1);
+    expect(registered).toContain("command");
+    expect(registered).toContain("on");
+
+    const diedAt = Date.now();
+    lib.endPolling(new Error(POLLING_ERROR));
+    await vi.advanceTimersByTimeAsync(0);
+    await expectNextAfter(lib.starts, 5_000, diedAt);
+    expect(lib.registered).toEqual(registered);
+  });
+
+  it("14: what is registered before the handlers is the check: an old owner message is not handed on, a fresh one is, once", async () => {
+    const adapter = await startAdapter();
+    const send = vi.spyOn(adapter, "send").mockResolvedValue("99");
+    const next = vi.fn(async () => undefined);
+    const owner = process.env.TELEGRAM_OWNER_CHAT_ID;
+    const deliver = (id: number, ageS: number) =>
+      lib.check!(
+        {
+          chat: { id: owner },
+          update: { update_id: id },
+          message: { date: Date.now() / 1000 - ageS, message_id: 7 },
+        },
+        next,
+      );
+
+    await deliver(1, 601);
+    expect(next).not.toHaveBeenCalled();
+    expect(send.mock.calls).toEqual([
+      [
+        {
+          channel: "telegram",
+          to: owner,
+          text: expect.stringContaining("más de diez minutos de retraso"),
+        },
+      ],
+    ]);
+
+    await deliver(2, 5);
+    expect(next).toHaveBeenCalledTimes(1);
+    await deliver(2, 5);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    // No store is set up here: the ids are kept in memory, with one warning.
+    expect(logWarnings).toEqual([
+      [expect.stringContaining("[handled-updates]")],
+      [expect.stringContaining("Late message not acted on")],
+    ]);
   });
 });
