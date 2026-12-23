@@ -1469,28 +1469,13 @@ async function swarmRun(
       });
 
       const ready = graph.getReady();
-      const summary = graph.summary();
-
-      // Check if we're done (all goals terminal)
-      const allTerminal =
-        summary.completed + summary.failed + summary.blocked === summary.total;
-      if (allTerminal && ready.length === 0 && countActive(trackers) === 0) {
-        break;
-      }
-
-      // If nothing is ready and nothing is active, but not all terminal — blocked state
+      // Nothing is ready and no child is active: no goal can become ready any
+      // more, so the fan-out is over. The call below marks the dependents of a
+      // goal that failed in this round. A retry child being submitted keeps its
+      // tracker pending, which counts as active.
       if (ready.length === 0 && countActive(trackers) === 0) {
-        // Re-check blocked
         graph.getBlocked();
-        const updatedSummary = graph.summary();
-        if (
-          updatedSummary.completed +
-            updatedSummary.failed +
-            updatedSummary.blocked ===
-          updatedSummary.total
-        ) {
-          break;
-        }
+        break;
       }
 
       // Submit ready goals as sub-tasks (respect concurrency limit)

@@ -69,6 +69,8 @@ interface Scenario {
   goals: string[][];
   /** Status of a goal's first child; a goal not listed completes. */
   children?: Record<string, "failed" | "cancelled" | "running">;
+  /** A goal's first child reads as running for this many status reads, then completes, or takes its status in `children` when listed there. */
+  runsFor?: Record<string, number>;
   /** Goals whose submit throws. */
   refused?: string[];
   /** Whether goals carry a runnable gate (no ungated footer then). */
@@ -104,8 +106,15 @@ async function runSwarm(s: Scenario): Promise<Result> {
     const suffix = task.title.startsWith("[Swarm-retry]") ? "-retry" : "";
     return { taskId: `child-${n}${suffix}`, agentType: "fast" } as never;
   });
+  const reads = new Map<string, number>();
   mockGetTask.mockImplementation((id: string) => {
-    const status = s.children?.[id.replace("child-", "g-")] ?? "completed";
+    const goalId = id.replace("child-", "g-");
+    const read = (reads.get(id) ?? 0) + 1;
+    reads.set(id, read);
+    const status =
+      read <= (s.runsFor?.[goalId] ?? 0)
+        ? "running"
+        : (s.children?.[goalId] ?? "completed");
     return {
       task_id: id,
       status,
@@ -484,5 +493,104 @@ describe("runs that carry no note", () => {
     expect(result.error).toBe("Swarm run judged unsuccessful");
     expect(goalStatuses(result)["g-3"]).toBe("failed");
     expectNoNote(result);
+  });
+});
+
+describe("when the fan-out ends", () => {
+  /** The fan-out's thirty-minute ceiling. */
+  const CEILING = 1_800_000;
+
+  function expectPrompt(result: Result): void {
+    expect(result.durationMs).toBeLessThan(60_000);
+  }
+
+  it("a goal two steps behind a failed goal → the run ends promptly", async () => {
+    const result = await runSwarm({
+      goals: [[], [], ["g-1"], ["g-3"]],
+      children: { "g-1": "failed" },
+    });
+
+    expectPrompt(result);
+    expect(goalStatuses(result)).toEqual({
+      "g-1": "failed",
+      "g-2": "completed",
+      "g-3": "blocked",
+      "g-4": "pending",
+    });
+    expectIncomplete(
+      result,
+      "[swarm] incompleto: 1 de 4 objetivos fallaron (g-1); 2 de 4 sin ejecutar (g-4, g-3)",
+      "Swarm incomplete: 1 of 4 goal(s) failed (g-1); 2 of 4 goal(s) never ran (g-4, g-3)",
+    );
+  });
+
+  it("a chain of four behind a failed goal, beside an unrelated goal → the run ends promptly, one blocked, two pending", async () => {
+    const result = await runSwarm({
+      goals: [[], ["g-1"], ["g-2"], ["g-3"], []],
+      children: { "g-1": "failed" },
+    });
+
+    expectPrompt(result);
+    expect(goalStatuses(result)).toEqual({
+      "g-1": "failed",
+      "g-2": "blocked",
+      "g-3": "pending",
+      "g-4": "pending",
+      "g-5": "completed",
+    });
+    expectIncomplete(
+      result,
+      "[swarm] incompleto: 1 de 5 objetivos fallaron (g-1); 3 de 5 sin ejecutar (g-3, g-4, g-2)",
+      "Swarm incomplete: 1 of 5 goal(s) failed (g-1); 3 of 5 goal(s) never ran (g-3, g-4, g-2)",
+    );
+  });
+
+  it("a child that runs on while nothing is ready → the run waits for it", async () => {
+    const result = await runSwarm({
+      goals: [[], ["g-1"], []],
+      runsFor: { "g-1": 5 },
+    });
+
+    expect(goalStatuses(result)).toEqual({
+      "g-1": "completed",
+      "g-2": "completed",
+      "g-3": "completed",
+    });
+    expectNoNote(result);
+    expect(mockSubmitTask).toHaveBeenCalledTimes(3);
+    expect(result.durationMs).toBeGreaterThanOrEqual(12_000);
+    expectPrompt(result);
+  });
+
+  it("a failed goal with a dependent, and an unrelated child that runs on → the run waits for that child, then ends", async () => {
+    const result = await runSwarm({
+      goals: [[], ["g-1"], []],
+      children: { "g-1": "failed" },
+      runsFor: { "g-3": 5 },
+    });
+
+    expect(goalStatuses(result)).toEqual({
+      "g-1": "failed",
+      "g-2": "blocked",
+      "g-3": "completed",
+    });
+    expectIncomplete(
+      result,
+      "[swarm] incompleto: 1 de 3 objetivos fallaron (g-1); 1 de 3 sin ejecutar (g-2)",
+      "Swarm incomplete: 1 of 3 goal(s) failed (g-1); 1 of 3 goal(s) never ran (g-2)",
+    );
+    expect(result.durationMs).toBeGreaterThanOrEqual(12_000);
+    expectPrompt(result);
+  });
+
+  it("a child still running at the ceiling → the run does not end early", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await runSwarm({
+      goals: [[], []],
+      children: { "g-2": "running" },
+    });
+
+    expect(result.durationMs).toBeGreaterThanOrEqual(CEILING);
+    expect(result.concerns![0]).toMatch(/^Swarm hard ceiling \(30 min\) /);
   });
 });
