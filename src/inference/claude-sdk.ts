@@ -55,7 +55,11 @@ import { traceScrubUnavailable } from "../lib/secret-ref-trace.js";
 import { errMsg } from "../lib/err-msg.js";
 import { isEvictedPath } from "../lib/eviction.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
-import { noteWriteFailure } from "../observability/failure-counters.js";
+import {
+  noteWriteFailure,
+  noteZeroContentFailure,
+  type ZeroContentFailureKind,
+} from "../observability/failure-counters.js";
 import {
   makeGatesStopHook,
   STOP_HOOK_SDK_TIMEOUT_S,
@@ -1499,6 +1503,7 @@ export async function queryClaudeSdk(
               resultText,
               providerOutcome,
             },
+            metrics,
           ));
         } else {
           // SDK reported a non-success terminal result (error_max_turns,
@@ -1525,6 +1530,7 @@ export async function queryClaudeSdk(
               providerOutcome,
               resultText,
             },
+            metrics,
           ));
         }
       }
@@ -1595,6 +1601,13 @@ export async function queryClaudeSdk(
     providerOutcome,
     usage: metrics.usage,
     actualModel: metrics.actualModel,
+  });
+
+  settleZeroContent(metrics, opts, turnEndedByGate, streamingText, {
+    sawRefusal,
+    timedOut,
+    crashedWithoutContent,
+    noResult: providerOutcome === null,
   });
   emitSdkRunTrace(opts, metrics, assistantTurns);
 
@@ -2040,6 +2053,7 @@ function emitSdkRunTrace(
       }),
       ...(metrics.resultSubtype && { result_subtype: metrics.resultSubtype }),
       ...(metrics.refusalNotice && { refusal_notice: metrics.refusalNotice }),
+      ...(metrics.zeroContent && { zero_content: metrics.zeroContent }),
     },
   });
 }
@@ -2060,6 +2074,8 @@ interface SdkRunMetrics {
   resultSubtype?: string;
   /** The SDK's refusal notice seen in the stream; `no_fallback` wins over `fallback`. */
   refusalNotice?: "fallback" | "no_fallback";
+  /** How the run failed without producing any content; unset otherwise. */
+  zeroContent?: ZeroContentFailureKind;
 }
 
 /** Writes how a terminal result says the run stopped into `metrics`; a null, missing or empty value is left unset. */
@@ -2131,6 +2147,7 @@ function sdkSuccessApiError(
     resultText: string;
     providerOutcome: "success" | "failure" | null;
   },
+  metrics: SdkRunMetrics,
 ) {
   // `subtype: "success"` + `is_error: true` is the SDK's shape for a
   // turn that ENDED on an API error (dead login, 401/403, overload
@@ -2156,6 +2173,7 @@ function sdkSuccessApiError(
         `${marker} Partial response below — the turn ended on an API error.\n\n${partial}\n\n` +
         `STATUS: DONE_WITH_CONCERNS — SDK reported an API error; content above is partial and the task did not formally complete.`;
     } else {
+      metrics.zeroContent = "api_error";
       // Request-shaped classes say nothing about provider health —
       // one bad caller must not open the shared breaker (same
       // reasoning as the refusal override below).
@@ -2238,6 +2256,7 @@ function sdkErrorOutcome(
     providerOutcome: "success" | "failure" | null;
     resultText: string;
   },
+  metrics: SdkRunMetrics,
 ) {
   if (
     streamingText ||
@@ -2264,6 +2283,7 @@ function sdkErrorOutcome(
       `${marker} Partial response below — turn/budget limit hit before completion.\n\n${streamingText}\n\n` +
       `STATUS: DONE_WITH_CONCERNS — SDK reported ${error.subtype}; content above is partial and the task did not formally complete.`;
   } else {
+    metrics.zeroContent = "sdk_error";
     // Zero streamed text + non-success terminal = provider-side
     // failure (auth, quota, or outage masquerading as error_during_execution).
     providerOutcome = "failure";
@@ -2330,6 +2350,35 @@ function applySdkRefusalOverride(
     }
   }
   return { providerOutcome, errorClass, resultText };
+}
+
+/** Decides whether and how the run failed without content, writes it into `metrics` and counts it once. */
+function settleZeroContent(
+  metrics: SdkRunMetrics,
+  opts: ClaudeSdkQueryOptions,
+  turnEndedByGate: () => boolean,
+  streamingText: string,
+  {
+    sawRefusal,
+    timedOut,
+    crashedWithoutContent,
+    noResult,
+  }: {
+    sawRefusal: boolean;
+    timedOut: boolean;
+    crashedWithoutContent: boolean;
+    noResult: boolean;
+  },
+): void {
+  let kind = metrics.zeroContent;
+  if (turnEndedByGate()) kind = undefined;
+  else if (opts.abortSignal?.aborted) kind = undefined;
+  else if (timedOut && !streamingText) kind = "timeout";
+  else if (crashedWithoutContent) kind = "crash";
+  else if (sawRefusal) kind = undefined;
+  else if (!kind && noResult && !streamingText) kind = "no_result";
+  metrics.zeroContent = kind;
+  if (kind) noteZeroContentFailure(kind);
 }
 
 /** Records the run's outcome on the circuit breaker, or hands back its probe on a caller abort. */

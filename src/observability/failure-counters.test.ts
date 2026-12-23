@@ -5,10 +5,12 @@ import {
   notePromptBlockDropped,
   noteSendFailure,
   noteWriteFailure,
+  noteZeroContentFailure,
   writeFailuresTotal,
   _resetWriteFailureThrottle,
   type JobFailureId,
   type WriteFailureSite,
+  type ZeroContentFailureKind,
 } from "./failure-counters.js";
 
 async function count(site: WriteFailureSite): Promise<number> {
@@ -453,5 +455,47 @@ describe("notePromptBlockDropped", () => {
       throw new Error("stderr closed");
     });
     expect(() => notePromptBlockDropped("kb", "error", new Error("x"))).not.toThrow();
+  });
+});
+
+describe("noteZeroContentFailure", () => {
+  const NAME = "mc_inference_zero_content_failures_total";
+  const KINDS: ZeroContentFailureKind[] = [
+    "api_error",
+    "sdk_error",
+    "crash",
+    "timeout",
+    "no_result",
+  ];
+  const zeroContentCount = async (kind: ZeroContentFailureKind): Promise<number> => {
+    const metric = client.register.getSingleMetric(NAME);
+    if (!metric) return 0;
+    const { values } = await metric.get();
+    return values.find((v) => v.labels.kind === kind)?.value ?? 0;
+  };
+
+  it.each(KINDS)("increments its own kind and no other, and logs nothing: %s", async (kind) => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const before = await Promise.all(KINDS.map(zeroContentCount));
+      noteZeroContentFailure(kind);
+      expect(await Promise.all(KINDS.map(zeroContentCount))).toEqual(
+        before.map((n, i) => (KINDS[i] === kind ? n + 1 : n)),
+      );
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("a second module identity reuses the registered counter", async () => {
+    const registered = client.register.getSingleMetric(NAME);
+    expect(registered).toBeDefined();
+    const before = await zeroContentCount("crash");
+    vi.resetModules();
+    const again = await import("./failure-counters.js");
+    again.noteZeroContentFailure("crash");
+    expect(client.register.getSingleMetric(NAME)).toBe(registered);
+    expect(await zeroContentCount("crash")).toBe(before + 1);
   });
 });

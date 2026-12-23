@@ -5,6 +5,7 @@
  * Before this, the SDK path (`permissionMode: "dontAsk"`) never asked.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import promClient from "prom-client";
 
 vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
   tool: (name: string, desc: string, shape: unknown, handler: unknown) => ({
@@ -1845,6 +1846,76 @@ describe("3r: a call after a pending confirmation ends the SDK loop", () => {
     expect(during).toEqual([1, 1]);
     expect(pendingSetListenerCount(ctx)).toBe(0);
     expect(ctx.getPendingConfirmation()).toEqual(WP_DELETE_CARD);
+  });
+
+  it("a turn the gate ended is not a zero-content failure, even when the SDK closes it with an error result", async () => {
+    const metric = promClient.register.getSingleMetric(
+      "mc_inference_zero_content_failures_total",
+    );
+    metric?.reset();
+    const seen: Seen = {};
+    scripted(seen, null, async function* (ac) {
+      await call("web_search", { q: "x" });
+      seen.reason = ac.signal.reason;
+      yield {
+        type: "result",
+        subtype: "error_during_execution",
+        errors: ["aborted"],
+      };
+    });
+    await inRun(OPERATOR, fastChatRoot("t-3r-zero-content"), () =>
+      queryClaudeSdk({
+        prompt: "x",
+        systemPrompt: "sys",
+        toolNames: [],
+        costLedger: false,
+        trace: { taskId: "t-3r-zero-content", runId: "run-zc" },
+      }),
+    );
+    expect(seen.reason).toBe(PENDING_TURN_ENDED_ABORT_REASON);
+    const rows = emitTraceMock.mock.calls
+      .map(([e]) => e as { name: string; attrs: Record<string, unknown> })
+      .filter((e) => e.name === "inference.completed");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].attrs).not.toHaveProperty("zero_content");
+    expect(metric).toBeDefined();
+    const values = (await metric?.get())?.values ?? [];
+    expect(values.filter((v) => v.value > 0)).toEqual([]);
+  });
+
+  // "Gate ended the turn" and "own timer fired" cannot both hold: the gate check reads the abort's first reason.
+  it("the call's own timer coming due after the gate has ended the turn is not counted as a zero-content failure", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const metric = promClient.register.getSingleMetric(
+        "mc_inference_zero_content_failures_total",
+      );
+      metric?.reset();
+      const seen: Seen = {};
+      twoTurns(seen, "", null, {
+        onAbort: () => vi.advanceTimersByTime(15 * 60_000),
+      });
+      await inRun(OPERATOR, fastChatRoot("t-3r-zero-content-timer"), () =>
+        queryClaudeSdk({
+          prompt: "x",
+          systemPrompt: "sys",
+          toolNames: [],
+          costLedger: false,
+          trace: { taskId: "t-3r-zero-content-timer", runId: "run-zc-timer" },
+        }),
+      );
+      expect(seen.reason).toBe(PENDING_TURN_ENDED_ABORT_REASON);
+      const rows = emitTraceMock.mock.calls
+        .map(([e]) => e as { name: string; attrs: Record<string, unknown> })
+        .filter((e) => e.name === "inference.completed");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].attrs).not.toHaveProperty("zero_content");
+      expect(metric).toBeDefined();
+      const values = (await metric?.get())?.values ?? [];
+      expect(values.filter((v) => v.value > 0)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("an abort that is not ours keeps the abort classification (regression lock)", async () => {

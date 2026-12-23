@@ -5658,3 +5658,184 @@ describe("task_mutations on the SDK tool path (queue 4t)", () => {
     expect(after).toBe(before);
   });
 });
+
+describe("zero-content failures are counted and marked on the run's trace row", () => {
+  const SDK_TIMEOUT_MS = 15 * 60_000;
+  const zeroContentMetric = () =>
+    promClient.register.getSingleMetric("mc_inference_zero_content_failures_total");
+
+  beforeEach(async () => {
+    const { circuitRegistry } = await import("../lib/circuit-breaker.js");
+    circuitRegistry.reset();
+    zeroContentMetric()?.reset();
+  });
+  afterEach(async () => {
+    vi.useRealTimers();
+    const { circuitRegistry } = await import("../lib/circuit-breaker.js");
+    circuitRegistry.reset();
+  });
+
+  /** Every kind with a count above 0; empty when the metric does not exist. */
+  const counts = async (): Promise<Record<string, number>> => {
+    const { values } = (await zeroContentMetric()?.get()) ?? { values: [] };
+    return Object.fromEntries(
+      values.filter((v) => v.value > 0).map((v) => [v.labels.kind, v.value]),
+    );
+  };
+  const run = async (
+    messages: MockMessage[],
+    opts: { throws?: boolean; abortSignal?: AbortSignal } = {},
+  ): Promise<string> => {
+    mockMessages.value = messages;
+    if (opts.throws) mockThrowAfterYield.value = new Error("stream broke");
+    const result = await queryClaudeSdk({
+      prompt: "t",
+      systemPrompt: "s",
+      toolNames: [],
+      trace: { taskId: "task-zc", runId: "run-zc" },
+      ...(opts.abortSignal && { abortSignal: opts.abortSignal }),
+    });
+    return result.text;
+  };
+  const expectKind = async (kind: string) => {
+    expect(await counts()).toEqual({ [kind]: 1 });
+    expect(completedAttrs()).toMatchObject({ zero_content: kind });
+  };
+  const expectNone = async () => {
+    expect(await counts()).toEqual({});
+    expect(completedAttrs()).not.toHaveProperty("zero_content");
+  };
+  const completedAttrs = () => {
+    const rows = emitTraceMock.mock.calls
+      .map((c) => c[0])
+      .filter((e) => e.name === "inference.completed");
+    expect(rows).toHaveLength(1);
+    return rows[0].attrs;
+  };
+  /** The call's own timer fires after `afterMessages` messages, before the next one (or the throw). */
+  const fireOwnTimer = (afterMessages = 0) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    mockOnYield.value = (i) => {
+      if (i === afterMessages) vi.advanceTimersByTime(SDK_TIMEOUT_MS);
+    };
+  };
+
+  const text = (value: string, error?: string): MockMessage => ({
+    type: "assistant",
+    ...(error && { error }),
+    message: { content: [{ type: "text", text: value }] },
+  });
+  const apiError = (result: string): MockMessage => ({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    result,
+    num_turns: 1,
+  });
+  const errorResult: MockMessage = {
+    type: "result",
+    subtype: "error_during_execution",
+    errors: ["boom"],
+  };
+  const success = (result: string): MockMessage => ({
+    type: "result",
+    subtype: "success",
+    result,
+    num_turns: 1,
+  });
+  const refusal: MockMessage = {
+    type: "assistant",
+    message: { stop_reason: "refusal", content: [] },
+  };
+
+  it.each([
+    ["the error text copied into the stream", "overloaded", [text("API Error: 529", "overloaded")]],
+    ["nothing streamed at all", "unknown", []],
+    ["a request-fault class", "invalid_request", [text("API Error: 529", "invalid_request")]],
+  ])("an API error with no content counts api_error: %s", async (_name, cls, streamed) => {
+    const out = await run([...streamed, apiError("API Error: 529")]);
+    expect(out).toContain(`[error_api_response — ${cls}, status n/a: API Error: 529]`);
+    expect(out).toContain("STATUS: BLOCKED");
+    await expectKind("api_error");
+  });
+
+  it("an error result with no text and no tool calls counts sdk_error", async () => {
+    const out = await run([errorResult]);
+    expect(out).toContain("[error_during_execution");
+    expect(out).toContain("STATUS: BLOCKED");
+    await expectKind("sdk_error");
+  });
+
+  it.each([
+    ["with nothing streamed", []],
+    ["after a refused turn", [refusal]],
+  ])("a stream that throws %s counts crash", async (_name, messages) => {
+    const out = await run(messages, { throws: true });
+    expect(out).toContain("query aborted — stream broke");
+    await expectKind("crash");
+  });
+
+  it.each([
+    ["the stream then throws", [], true, "query aborted — stream broke"],
+    ["an error result then arrives", [errorResult], false, "STATUS: BLOCKED"],
+  ])(
+    "the call's own timer firing with nothing streamed counts timeout: %s",
+    async (_name, messages, throws, expected) => {
+      fireOwnTimer();
+      const out = await run(messages, { throws });
+      expect(out).toContain("[timeout after");
+      expect(out).toContain(expected);
+      await expectKind("timeout");
+    },
+  );
+
+  it("an API error result followed by a throwing stream counts once", async () => {
+    const out = await run([apiError("API Error: 529")], { throws: true });
+    expect(out).toContain("STATUS: BLOCKED");
+    await expectKind("api_error");
+  });
+
+  it.each([
+    ["a refusal ended by an error result", [refusal, errorResult]],
+    ["a refusal ended by an API error", [refusal, apiError("API Error: 400")]],
+    ["a plain empty success", [success("")]],
+    [
+      "an API error after partial content",
+      [text("Hallazgos parciales."), text("API Error: 529", "overloaded"), apiError("API Error: 529")],
+    ],
+    ["an error result after streamed text", [text("partial"), errorResult]],
+    ["an ordinary reply", [text("ok"), success("ok")]],
+    ["streamed text with no result message", [text("partial")]],
+  ])("not counted: %s", async (_name, messages) => {
+    await run(messages);
+    await expectNone();
+  });
+
+  it("a stream that ends normally with no result and no text counts no_result", async () => {
+    expect(await run([])).toBe("");
+    await expectKind("no_result");
+  });
+
+  it("not counted: the call's own timer firing after streamed text", async () => {
+    fireOwnTimer(1);
+    const out = await run([text("partial")], { throws: true });
+    expect(out).toContain("[timeout after");
+    await expectNone();
+  });
+
+  it("not counted: a stream that throws after streamed text", async () => {
+    await run([text("partial")], { throws: true });
+    await expectNone();
+  });
+
+  it.each([
+    ["an error result", [errorResult], false],
+    ["a throwing stream", [], true],
+    ["a normal end with no result", [], false],
+  ])("not counted: the caller's signal fired, then %s", async (_name, messages, throws) => {
+    const ac = new AbortController();
+    mockOnYield.value = () => ac.abort();
+    await run(messages, { throws, abortSignal: ac.signal });
+    await expectNone();
+  });
+});

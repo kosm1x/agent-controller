@@ -7,6 +7,7 @@
  * id (`noteJobFailure`), and so do outbound messages whose send failed, by
  * channel and kind of send (`noteSendFailure`), and so do optional prompt
  * blocks left out because building them failed (`notePromptBlockDropped`).
+ * Model calls that fail with no content are counted (`noteZeroContentFailure`).
  *
  * Leaf module: called from catch blocks, so it imports nothing that tests
  * mock with partial factories, and it never throws.
@@ -233,4 +234,33 @@ export function notePromptBlockDropped(
     // counting is best-effort too
   }
   logThrottled("prompt-block", `${block} dropped (${reason})`, err);
+}
+
+const ZERO_CONTENT_NAME = "mc_inference_zero_content_failures_total";
+
+const zeroContentFailuresTotal =
+  (client.register.getSingleMetric(ZERO_CONTENT_NAME) as
+    | client.Counter<"kind">
+    | undefined) ??
+  new client.Counter({
+    name: ZERO_CONTENT_NAME,
+    help: "Model calls that failed without producing any content, by kind of failure",
+    labelNames: ["kind"] as const,
+  });
+
+/**
+ * `api_error` = a success result flagged as an API error; `sdk_error` = an
+ * error result; `crash` = the stream threw; `timeout` = the call's own time
+ * limit; `no_result` = the stream ended normally with no result.
+ */
+export type ZeroContentFailureKind =
+  | "api_error"
+  | "sdk_error"
+  | "crash"
+  | "timeout"
+  | "no_result";
+
+/** Counts one model call that failed without producing any content; logs nothing. */
+export function noteZeroContentFailure(kind: ZeroContentFailureKind): void {
+  zeroContentFailuresTotal.inc({ kind });
 }
