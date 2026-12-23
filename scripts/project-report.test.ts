@@ -181,8 +181,8 @@ describe("project-report", () => {
     expect(text).toContain("repos: /srv/work/acme (primary)");
     expect(text).toContain("schedules: sched-a, sched-gone");
     expect(text).toContain("kb_readme: projects/acme/README.md");
-    expect(text).toMatch(/sched-a: active · runs=3 failed=1 delivery_miss=1 · last run=\d{4}-\d{2}-\d{2} /);
-    expect(text).toContain("sched-gone: MISSING from scheduled_tasks · runs=0 failed=0 delivery_miss=0 · last run=never");
+    expect(text).toMatch(/sched-a: active · runs=3 failed=1 delivery_miss=1 not_delivered=0 empty=0 · last run=\d{4}-\d{2}-\d{2} /);
+    expect(text).toContain("sched-gone: MISSING from scheduled_tasks · runs=0 failed=0 delivery_miss=0 not_delivered=0 empty=0 · last run=never");
     expect(out).toContain("  completed: 2 · 2");
     expect(out).toContain("  completed_with_concerns: 1 · 1");
     expect(out).toContain("  failed: 0 · 1");
@@ -320,6 +320,23 @@ describe("project-report", () => {
     expect(u).toContain("  scope group: no");
     expect(run(["syn-paused"]).out).toContain("  scope group: no");
     expect(run(["syn-summary"]).out).toContain("  scope group: yes");
+  });
+
+  it("counts the runs that were not delivered and the runs that were empty", () => {
+    initDatabase(dbPath);
+    try {
+      const ins = getDatabase().prepare(
+        `INSERT INTO schedule_runs (schedule_id, task_id, spawned_at, status) VALUES ('sched-a', ?, datetime('now', '-1 days'), ?)`,
+      );
+      ins.run("t-nd", "not_delivered");
+      ins.run("t-e1", "empty");
+      ins.run("t-e2", "empty");
+    } finally {
+      closeDatabase();
+    }
+    expect(run(["acme-radar"]).out.join("\n")).toContain(
+      "sched-a: active · runs=6 failed=1 delivery_miss=1 not_delivered=1 empty=2 · last run=",
+    );
   });
 
   it("--days narrows the window", () => {

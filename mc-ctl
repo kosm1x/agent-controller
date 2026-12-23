@@ -2394,7 +2394,7 @@ cmd_validation() {
       local rituals_expected=0 rituals_completed=0
       # Check cron-scheduled rituals from schedule_runs in last 24h
       rituals_expected=$(sql_raw "SELECT COUNT(DISTINCT schedule_id) FROM schedule_runs WHERE spawned_at >= datetime('now', '-24 hours');")
-      rituals_completed=$(sql_raw "SELECT COUNT(DISTINCT schedule_id) FROM schedule_runs WHERE spawned_at >= datetime('now', '-24 hours') AND status = 'completed';")
+      rituals_completed=$(sql_raw "SELECT COUNT(DISTINCT schedule_id) FROM schedule_runs WHERE spawned_at >= datetime('now', '-24 hours') AND status IN ('completed','completed_with_concerns');")
       local rituals_missed=$((rituals_expected - rituals_completed))
       if [ "$rituals_missed" -eq 0 ] && [ "$rituals_expected" -gt 0 ]; then
         echo -e "  ${GREEN}[PASS]${NC} Rituals: ${rituals_completed}/${rituals_expected} completed (24h)"

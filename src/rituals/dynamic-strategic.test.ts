@@ -224,7 +224,8 @@ describe("handleScheduledTaskResult strategic delivery", () => {
     handleScheduledTaskResult("task-2", "Narrativa.");
     await flush();
 
-    expect(broadcastToAll).toHaveBeenCalledTimes(1);
+    expect(broadcastToAll).toHaveBeenCalledTimes(2);
+    expect(broadcastToAll.mock.calls[1]!.slice(1)).toEqual([undefined, { raw: true }]);
     expect(mocks.markJudgmentSurfaced).not.toHaveBeenCalled();
   });
 

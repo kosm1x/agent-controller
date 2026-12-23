@@ -392,7 +392,7 @@ describe("mailbox-password store rule on the run summary row", () => {
     startRun("t-run-done");
     handleScheduledTaskResult("t-run-done", `entré con ${pw}`, "completed", []);
     expect(summary("t-run-done")).toEqual({
-      status: "completed",
+      status: "not_delivered",
       result_summary: `entré con ${PASSWORD_WITHHELD_PLACEHOLDER}`,
     });
   });

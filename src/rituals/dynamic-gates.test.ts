@@ -307,9 +307,9 @@ describe("inFlightScheduleRun reaps a dead entry (dead-owner reclaim)", () => {
     seedRun("t-fresh", "completed", 30);
     expect(inFlightScheduleRun("s-dead")).toBe("t-fresh");
     expect(runStatus()).toBe("running");
-    // The bus-driven result still finds its entry and delivers.
+    // The bus-driven result still finds its entry and settles its row.
     handleScheduledTaskResult("t-fresh", "ok", "completed", []);
-    expect(runStatus()).toBe("completed");
+    expect(runStatus()).toBe("not_delivered");
   });
 
   it("(d) completed past the grace with the entry still pending → reaped; undelivered run recorded failed", () => {

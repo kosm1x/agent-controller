@@ -856,8 +856,17 @@ export function handleScheduledTaskResult(
     return;
   }
 
-  // Delivery verified — mark as completed in audit trail (after delivery check, audit C2)
-  updateScheduleRun(taskId, "completed", result);
+  // Before any send, the row holds the task's own outcome, or that the chat gets nothing.
+  const chatDue = meta.delivery === "telegram" || meta.delivery === "both";
+  const empty = chatDue && !result?.trim();
+  const outcome =
+    status === "completed_with_concerns" ? status : "completed";
+  const unreachable = chatDue && !empty && !router;
+  updateScheduleRun(taskId, empty ? "empty" : unreachable ? "not_delivered" : outcome, result);
+  if (empty) alertNothingDelivered(meta.name, "empty");
+  if (unreachable) {
+    log.warn(`[schedules] "${meta.name}" not delivered: no router`);
+  }
 
   // Phase 0.3 (operator ruling 1, 2026-08-22): a schedule whose prompt
   // decides it has repeated unanswered too often ends its text with
@@ -886,11 +895,7 @@ export function handleScheduledTaskResult(
   }
 
   // Broadcast result via Telegram if needed
-  if (
-    (meta.delivery === "telegram" || meta.delivery === "both") &&
-    router &&
-    result
-  ) {
+  if (chatDue && router && !empty) {
     // Sync-surfacing: the strategic line is appended DETERMINISTICALLY (the
     // prompt block is flavor; this is the delivery contract), and the consent
     // stamp is written only when ≥1 channel actually delivered — a resolved
@@ -917,6 +922,7 @@ export function handleScheduledTaskResult(
     router
       .broadcastToAll(outbound)
       .then((tally) => {
+        if (tally.sent === 0) settleNotDelivered(taskId, meta.name, result);
         // Phase 5.6 (R2 W5 / R3 W2): the deferrals folded into this Morning
         // Sync are consumed only once it was delivered AND only those whose
         // handle the delivered text actually carries — a dropped fold stays
@@ -955,6 +961,7 @@ export function handleScheduledTaskResult(
       })
       .catch((err) => {
         console.error(`[schedules] Broadcast failed: ${err}`);
+        settleNotDelivered(taskId, meta.name, result);
       });
     console.log(`[schedules] Broadcast scheduled task result: ${taskId}`);
   }
@@ -986,6 +993,34 @@ function alertScheduleFailed(name: string, error: string): void {
       console.error(`[schedules] Failure alert broadcast failed: ${err}`);
     });
   }
+}
+
+/** Operator notice for a run that brought nothing to the chat — fire-and-catch, never awaited. */
+function alertNothingDelivered(
+  name: string,
+  why: "empty" | "not_delivered",
+): void {
+  log.warn(`[schedules] run of "${name}" brought nothing to the chat (${why})`);
+  const notice =
+    why === "empty"
+      ? `⚠️ Scheduled task "${name}" ended with nothing to send to the chat.`
+      : `⚠️ Scheduled task "${name}" ended, but its result reached no chat channel.`;
+  const router = getRouter();
+  if (router) {
+    router.broadcastToAll(notice, undefined, { raw: true }).catch((err) => {
+      log.warn(`[schedules] Run notice broadcast failed: ${errMsg(err)}`);
+    });
+  }
+}
+
+/** Settles a run whose send reached no channel; the notice goes out even when the row cannot be written. */
+function settleNotDelivered(taskId: string, name: string, result: string): void {
+  try {
+    updateScheduleRun(taskId, "not_delivered", result);
+  } catch (err) {
+    log.warn(`[schedules] run row of "${name}" not updated: ${errMsg(err)}`);
+  }
+  alertNothingDelivered(name, "not_delivered");
 }
 
 /**
