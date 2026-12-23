@@ -12,6 +12,9 @@ vi.mock("../../observability/outcome-counters.js", () => ({
   recordOutboundSend,
 }));
 
+/** The one text finalize() rejects with when the reply was not delivered in full. */
+const NOT_DELIVERED = "streamed reply was not delivered";
+
 function fakeBot() {
   const edits: string[] = [];
   const bot = {
@@ -170,7 +173,7 @@ describe("TelegramStreamController.finalize()", () => {
     expect(String(bot.api.sendMessage.mock.calls[3][1])).toContain("Línea 149:");
   });
 
-  it("with no placeholder and Telegram down, finalize resolves (logged) instead of throwing into the router", async () => {
+  it("with no placeholder and Telegram down, finalize rejects with the fixed text", async () => {
     const { bot } = fakeBot();
     bot.api.sendMessage.mockRejectedValue(new Error("network down"));
     const ctl = new TelegramStreamController(
@@ -178,7 +181,9 @@ describe("TelegramStreamController.finalize()", () => {
       "12345",
     );
     await ctl.sendPlaceholder("⏳");
-    await expect(ctl.finalize("hola")).resolves.toBeUndefined();
+    await expect(ctl.finalize("hola")).rejects.toMatchObject({
+      message: NOT_DELIVERED,
+    });
   });
 
   it("finalize runs once (qa-audit R2 W2): a second call sends nothing", async () => {
@@ -295,6 +300,29 @@ describe("TelegramStreamController: one outbound send counted per finalized repl
     }
   }
 
+  /** The same for a reply not delivered in full: finalize() must reject with the
+   *  fixed text and no cause. Returns the controller and the rejection. */
+  async function undelivered(
+    bot: ReturnType<typeof fakeBot>["bot"],
+    text: string,
+  ): Promise<{ ctl: TelegramStreamController; error: unknown }> {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const ctl = controller(bot);
+      await ctl.sendPlaceholder("⏳");
+      const error: unknown = await ctl.finalize(text).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(NOT_DELIVERED);
+      expect((error as Error).cause).toBeUndefined();
+      return { ctl, error };
+    } finally {
+      errSpy.mockRestore();
+    }
+  }
+
   function expectCountedOnce(outcome: "sent" | "failed"): void {
     expect(recordOutboundSend).toHaveBeenCalledTimes(1);
     expect(recordOutboundSend).toHaveBeenCalledWith("telegram", outcome);
@@ -331,10 +359,25 @@ describe("TelegramStreamController: one outbound send counted per finalized repl
     expectCountedOnce("sent");
   });
 
-  it("no placeholder and every send rejects: resolves, failed", async () => {
+  it("no placeholder and every send rejects: rejects, failed", async () => {
     const { bot } = fakeBot();
     bot.api.sendMessage.mockRejectedValue(new Error("network down"));
-    await reply(bot, "Publicado.");
+    await undelivered(bot, "Publicado.");
+    expectCountedOnce("failed");
+  });
+
+  it("no placeholder, the second of three chunks rejects both ways: rejects, failed, the first chunk sent once", async () => {
+    const { bot } = fakeBot();
+    bot.api.sendMessage
+      .mockRejectedValueOnce(new Error("placeholder down"))
+      .mockResolvedValueOnce({ message_id: 778 }) // first chunk
+      .mockRejectedValueOnce(new Error("400 can't parse entities"))
+      .mockRejectedValueOnce(new Error("429 Too Many Requests"));
+    await undelivered(bot, threeChunks);
+    // placeholder + first chunk + second chunk both ways; the third never goes out
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(4);
+    const sent = bot.api.sendMessage.mock.calls.map((c) => String(c[1]));
+    expect(sent.filter((t) => t.includes("Línea 0:"))).toHaveLength(1);
     expectCountedOnce("failed");
   });
 
@@ -347,13 +390,66 @@ describe("TelegramStreamController: one outbound send counted per finalized repl
     expectCountedOnce("sent");
   });
 
-  it("the final edit and the last-resort send reject: resolves, failed", async () => {
+  it("the final edit and the last-resort send reject: rejects, failed", async () => {
     const { bot } = fakeBot();
     bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
     bot.api.sendMessage
       .mockResolvedValueOnce({ message_id: 777 })
       .mockRejectedValue(new Error("network down"));
-    await reply(bot, "Publicado.");
+    await undelivered(bot, "Publicado.");
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2);
+    expectCountedOnce("failed");
+  });
+
+  it("the rejection carries no part of the underlying error", async () => {
+    const { bot } = fakeBot();
+    bot.api.editMessageText.mockRejectedValue(new Error("MARKER edit refused"));
+    bot.api.sendMessage
+      .mockResolvedValueOnce({ message_id: 777 })
+      .mockRejectedValue(new Error("MARKER network down"));
+    const { error } = await undelivered(bot, "Publicado.");
+    expect(String(error)).not.toContain("MARKER");
+    expect((error as Error).cause).toBeUndefined();
+  });
+
+  it("a caller's catch handler runs once when the reply was not delivered in full", async () => {
+    const { bot } = fakeBot();
+    bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
+    bot.api.sendMessage
+      .mockResolvedValueOnce({ message_id: 777 })
+      .mockRejectedValue(new Error("network down"));
+    const ctl = controller(bot);
+    await ctl.sendPlaceholder("⏳");
+    const handler = vi.fn();
+    await ctl.finalize("Publicado.").catch(handler);
+    expect(handler).toHaveBeenCalledTimes(1);
+    const error: unknown = handler.mock.calls[0][0];
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(NOT_DELIVERED);
+  });
+
+  it("after a rejected finalize() a second one resolves, sends nothing and counts nothing", async () => {
+    const { bot } = fakeBot();
+    bot.api.sendMessage.mockRejectedValue(new Error("network down"));
+    const { ctl } = await undelivered(bot, "uno");
+    const calls = bot.api.sendMessage.mock.calls.length;
+    await expect(ctl.finalize("dos")).resolves.toBeUndefined();
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(calls);
+    expect(bot.api.editMessageText).not.toHaveBeenCalled();
+    expectCountedOnce("failed");
+  });
+
+  it("over a placeholder, after a rejected finalize() a second one resolves, sends nothing and counts nothing", async () => {
+    const { bot } = fakeBot();
+    bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
+    bot.api.sendMessage
+      .mockResolvedValueOnce({ message_id: 777 })
+      .mockRejectedValue(new Error("network down"));
+    const { ctl } = await undelivered(bot, "uno");
+    expect(bot.api.editMessageText).toHaveBeenCalledTimes(2); // HTML + plain
+    expect(bot.api.sendMessage).toHaveBeenCalledTimes(2); // placeholder + last resort
+    await expect(ctl.finalize("dos")).resolves.toBeUndefined();
+    expect(bot.api.editMessageText).toHaveBeenCalledTimes(2);
     expect(bot.api.sendMessage).toHaveBeenCalledTimes(2);
     expectCountedOnce("failed");
   });
@@ -382,7 +478,8 @@ describe("TelegramStreamController: one outbound send counted per finalized repl
         .mockRejectedValueOnce(new Error("429 Too Many Requests"));
       if (lastResort === "rejects")
         bot.api.sendMessage.mockRejectedValueOnce(new Error("network down"));
-      await reply(bot, threeChunks);
+      if (outcome === "failed") await undelivered(bot, threeChunks);
+      else await reply(bot, threeChunks);
       expect(bot.api.sendMessage).toHaveBeenCalledTimes(5);
       expectCountedOnce(outcome);
     },

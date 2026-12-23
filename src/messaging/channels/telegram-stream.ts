@@ -14,6 +14,7 @@ import { formatForTelegram } from "../formatter.js";
 const EDIT_THROTTLE_MS = 1_500;
 const MAX_MSG_LENGTH = 4_000; // leave margin below Telegram's 4096 limit
 const TYPING_INDICATOR = "▍";
+const NOT_DELIVERED = "streamed reply was not delivered";
 
 export class TelegramStreamController {
   private bot: Bot;
@@ -55,6 +56,8 @@ export class TelegramStreamController {
    * Applies HTML formatting. This is the last edit — uses the guard-modified
    * text if hallucination guard fired.
    * The reply is counted once as an outbound send, however many chunks it has.
+   * The promise rejects when the reply was not delivered in full, so that the
+   * caller can send it another way; part of it may already be in the chat.
    */
   async finalize(fullText: string): Promise<void> {
     // Once only: with no placeholder a second call would send a second copy.
@@ -80,6 +83,7 @@ export class TelegramStreamController {
       } catch (err) {
         console.error("[telegram-stream] Fresh send failed:", err);
         recordOutboundSend("telegram", "failed");
+        throw new Error(NOT_DELIVERED);
       }
       return;
     }
@@ -125,6 +129,7 @@ export class TelegramStreamController {
         recordOutboundSend("telegram", "sent");
       } catch {
         recordOutboundSend("telegram", "failed");
+        throw new Error(NOT_DELIVERED);
       }
     }
   }
