@@ -113,6 +113,19 @@ function applyJmeSchema(db: Database.Database): void {
       expires_at  INTEGER,
       confidence  REAL NOT NULL DEFAULT 1.0
     );
+    CREATE TABLE IF NOT EXISTS jme_facts_archive (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      fact_id     INTEGER NOT NULL,
+      source_task TEXT NOT NULL,
+      ts          INTEGER NOT NULL,
+      fact_text   TEXT NOT NULL,
+      category    TEXT NOT NULL,
+      embedding   BLOB,
+      expires_at  INTEGER,
+      confidence  REAL NOT NULL,
+      archived_at INTEGER NOT NULL,
+      reason      TEXT NOT NULL CHECK(reason IN ('expired','weak','superseded'))
+    );
     CREATE INDEX IF NOT EXISTS idx_jme_facts_task     ON jme_facts(source_task);
     CREATE INDEX IF NOT EXISTS idx_jme_facts_ts       ON jme_facts(ts DESC);
     CREATE INDEX IF NOT EXISTS idx_jme_facts_category ON jme_facts(category);
@@ -621,6 +634,233 @@ describe("JME — lifecycle", () => {
       .prepare(`SELECT COUNT(*) AS n FROM jme_facts_fts WHERE jme_facts_fts MATCH 'clampedzero'`)
       .get() as { n: number };
     expect(fts.n).toBe(0);
+  });
+
+  describe("pruneExpiredFacts archives what it removes (real schema)", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const prevMode = process.env.MEMORY_TOMBSTONES;
+    let real: typeof import("../db/index.js");
+
+    // A fresh database set up by initDatabase, so every case runs on the migrated table.
+    beforeEach(async () => {
+      real = await vi.importActual<typeof import("../db/index.js")>("../db/index.js");
+      mockDb = real.initDatabase(":memory:");
+      delete process.env.MEMORY_TOMBSTONES;
+    });
+    afterEach(() => {
+      real.closeDatabase();
+      if (prevMode === undefined) delete process.env.MEMORY_TOMBSTONES;
+      else process.env.MEMORY_TOMBSTONES = prevMode;
+    });
+
+    type Seed = {
+      text?: string;
+      category?: string;
+      ts?: number;
+      expiresAt?: number | null;
+      confidence?: number;
+      embedding?: Buffer | null;
+    };
+    const seedFact = (f: Seed): number =>
+      Number(
+        mockDb
+          .prepare(
+            "INSERT INTO jme_facts (source_task, ts, fact_text, category, embedding, expires_at, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run(
+            "t-arch",
+            f.ts ?? Date.now() - DAY,
+            f.text ?? "a fact",
+            f.category ?? "event",
+            f.embedding ?? null,
+            f.expiresAt ?? null,
+            f.confidence ?? 0.9,
+          ).lastInsertRowid,
+      );
+    const factIds = () =>
+      (mockDb.prepare("SELECT id FROM jme_facts ORDER BY id").all() as Array<{ id: number }>).map((r) => r.id);
+    const archive = () =>
+      mockDb.prepare("SELECT * FROM jme_facts_archive ORDER BY fact_id, id").all() as Array<Record<string, unknown>>;
+    const reasons = () => archive().map((r) => [r.fact_id, r.reason]);
+
+    it("an expired fact leaves jme_facts and one archive row holds its values, embedding bytes included", async () => {
+      const { pruneExpiredFacts } = await getJme();
+      const ts = Date.now() - 40 * DAY;
+      const expiresAt = Date.now() - 1000;
+      const embedding = Buffer.from([0, 1, 2, 250, 255, 0, 7, 8]);
+      // A kept fact first, so an archived fact_id differs from the archive row's own id.
+      const kept = seedFact({ text: "kept" });
+      const withVec = seedFact({ text: "with a vector", ts, expiresAt, confidence: 0.8, embedding });
+      const noVec = seedFact({ text: "without a vector", category: "decision", ts: ts + 1, expiresAt: expiresAt - 1 });
+
+      const before = Date.now();
+      expect(pruneExpiredFacts()).toBe(2);
+      const after = Date.now();
+
+      expect(factIds()).toEqual([kept]);
+      const rows = archive();
+      const common = { id: expect.any(Number), source_task: "t-arch", archived_at: expect.any(Number), reason: "expired" };
+      expect(rows).toEqual([
+        { ...common, fact_id: withVec, ts, fact_text: "with a vector", category: "event", embedding, expires_at: expiresAt, confidence: 0.8 },
+        { ...common, fact_id: noVec, ts: ts + 1, fact_text: "without a vector", category: "decision", embedding: null, expires_at: expiresAt - 1, confidence: 0.9 },
+      ]);
+      for (const r of rows) {
+        expect(r.archived_at).toBeGreaterThanOrEqual(before);
+        expect(r.archived_at).toBeLessThanOrEqual(after);
+      }
+    });
+
+    it("a weak fact older than 30 days is archived with reason weak", async () => {
+      const { pruneExpiredFacts } = await getJme();
+      const noExpiry = seedFact({ confidence: 0.3, ts: Date.now() - 31 * DAY });
+      const laterExpiry = seedFact({ confidence: 0.3, ts: Date.now() - 31 * DAY, expiresAt: Date.now() + DAY });
+      expect(pruneExpiredFacts()).toBe(2);
+      expect(factIds()).toEqual([]);
+      expect(reasons()).toEqual([[noExpiry, "weak"], [laterExpiry, "weak"]]);
+    });
+
+    it("a fact that is both expired and weak gets one archive row with reason expired", async () => {
+      const { pruneExpiredFacts } = await getJme();
+      const id = seedFact({ confidence: 0.3, ts: Date.now() - 31 * DAY, expiresAt: Date.now() - 1000 });
+      expect(pruneExpiredFacts()).toBe(1);
+      expect(reasons()).toEqual([[id, "expired"]]);
+    });
+
+    it("a live fact, a rejected preference and a weak fact younger than 30 days stay, with no archive row", async () => {
+      const { pruneExpiredFacts } = await getJme();
+      const ids = [
+        seedFact({ expiresAt: Date.now() + DAY }),
+        seedFact({ category: "preference", confidence: 0, ts: Date.now() - 60 * DAY, expiresAt: Date.now() - 1000 }),
+        seedFact({ confidence: 0.3, ts: Date.now() - 29 * DAY }),
+      ];
+      expect(pruneExpiredFacts()).toBe(0);
+      expect(factIds()).toEqual(ids);
+      expect(archive()).toEqual([]);
+    });
+
+    it("the return value is the number of archive rows the call wrote; a second call writes none and returns 0", async () => {
+      const { pruneExpiredFacts } = await getJme();
+      seedFact({ expiresAt: Date.now() - 1000 });
+      seedFact({ expiresAt: Date.now() - 2000 });
+      seedFact({ confidence: 0.3, ts: Date.now() - 31 * DAY });
+      expect(pruneExpiredFacts()).toBe(3);
+      expect(archive()).toHaveLength(3);
+      expect(pruneExpiredFacts()).toBe(0);
+      expect(archive()).toHaveLength(3);
+    });
+
+    it("when the archive takes no row the call throws with both counts, and facts, archive and tombstones are unchanged", async () => {
+      process.env.MEMORY_TOMBSTONES = "on";
+      const { pruneExpiredFacts } = await getJme();
+      mockDb
+        .prepare(
+          "INSERT INTO conversations (bank, tags, content, trust_tier, source, created_at) VALUES ('mc-jarvis', '[]', 'Usuario: 5821', 2, 'agent', '2026-01-01 00:00:00')",
+        )
+        .run();
+      const ids = [
+        seedFact({ text: "On Day 3 the gate code is 5821.", expiresAt: Date.now() - 1000 }),
+        seedFact({ expiresAt: Date.now() - 1000 }),
+      ];
+      const tombstones = () => (mockDb.prepare("SELECT COUNT(*) AS n FROM memory_tombstones").get() as { n: number }).n;
+      mockDb.exec("CREATE TRIGGER archive_ignores BEFORE INSERT ON jme_facts_archive BEGIN SELECT RAISE(IGNORE); END");
+
+      expect(() => pruneExpiredFacts()).toThrow("0 archived, 2 deleted");
+      expect(factIds()).toEqual(ids);
+      expect(archive()).toEqual([]);
+      expect(tombstones()).toBe(0);
+
+      // With the trigger gone the same facts are archived, and the first one does write a tombstone.
+      mockDb.exec("DROP TRIGGER archive_ignores");
+      expect(pruneExpiredFacts()).toBe(2);
+      expect(reasons()).toEqual(ids.map((id) => [id, "expired"]));
+      expect(tombstones()).toBe(1);
+    });
+
+    it("when the DELETE takes no row the call throws with both counts, the fact stays and the archive is empty", async () => {
+      const { pruneExpiredFacts } = await getJme();
+      const id = seedFact({ expiresAt: Date.now() - 1000 });
+      mockDb.exec("CREATE TRIGGER facts_keep BEFORE DELETE ON jme_facts BEGIN SELECT RAISE(IGNORE); END");
+      expect(() => pruneExpiredFacts()).toThrow("1 archived, 0 deleted");
+      expect(factIds()).toEqual([id]);
+      expect(archive()).toEqual([]);
+    });
+
+    const seedMarker = (factId: number, reason: string) =>
+      mockDb
+        .prepare("INSERT INTO memory_tombstones (fact_id, reason, terms, new_terms) VALUES (?, ?, '[]', '[]')")
+        .run(factId, reason);
+
+    it.each(["record", "on"])("%s: an expired fact with a superseded tombstone gets one archive row with reason superseded", async (mode) => {
+      process.env.MEMORY_TOMBSTONES = mode;
+      const { pruneExpiredFacts } = await getJme();
+      const replaced = seedFact({ expiresAt: Date.now() - 1000 });
+      const agedOut = seedFact({ expiresAt: Date.now() - 1000 });
+      seedMarker(replaced, "superseded");
+      expect(pruneExpiredFacts()).toBe(2);
+      expect(reasons()).toEqual([[replaced, "superseded"], [agedOut, "expired"]]);
+    });
+
+    it("an expired fact with a tombstone of another reason is archived with reason expired", async () => {
+      process.env.MEMORY_TOMBSTONES = "on";
+      const { pruneExpiredFacts } = await getJme();
+      const id = seedFact({ expiresAt: Date.now() - 1000 });
+      seedMarker(id, "reworded");
+      expect(pruneExpiredFacts()).toBe(1);
+      expect(reasons()).toEqual([[id, "expired"]]);
+    });
+
+    it("off: a fact with a superseded tombstone is archived with reason expired, and no statement names the tombstone table", async () => {
+      process.env.MEMORY_TOMBSTONES = "off";
+      const { pruneExpiredFacts } = await getJme();
+      const id = seedFact({ expiresAt: Date.now() - 1000 });
+      seedMarker(id, "superseded");
+      const prepare = vi.spyOn(mockDb, "prepare");
+      try {
+        expect(pruneExpiredFacts()).toBe(1);
+        const sql = prepare.mock.calls.map(([q]) => String(q));
+        expect(sql.some((q) => q.includes("INSERT INTO jme_facts_archive"))).toBe(true);
+        expect(sql.some((q) => q.includes("memory_tombstones"))).toBe(false);
+      } finally {
+        prepare.mockRestore();
+      }
+      expect(reasons()).toEqual([[id, "expired"]]);
+    });
+
+    it("queryMemory returns nothing for a fact held only by the archive, and returns it once jme_facts holds it", async () => {
+      const { queryMemory } = await getJme();
+      await useRealVectors();
+      try {
+        const text = "The harbor lantern schedule changed";
+        const embedding = Buffer.from(at(0).buffer);
+        // An unrelated live fact has the archive row's id: a leg that scored the archive row would return this fact.
+        // The archive row is older, so a scan over both tables (newest first) scores it last.
+        const sharedId = seedFact({ text: "Breakfast was porridge", ts: Date.now(), embedding: Buffer.from(at(90).buffer) });
+        mockDb
+          .prepare(
+            "INSERT INTO jme_facts_archive (id, fact_id, source_task, ts, fact_text, category, embedding, expires_at, confidence, archived_at, reason) VALUES (?, 999, 't-arch', ?, ?, 'event', ?, NULL, 0.9, ?, 'expired')",
+          )
+          .run(sharedId, Date.now() - DAY, text, embedding, Date.now());
+        const recalled = async () => ({
+          vector: (await queryMemory("zzz yyy", { queryVec: at(0) })).map((r) => r.factText),
+          hybrid: (await queryMemory("harbor lantern", { queryVec: at(0) })).map((r) => r.factText),
+          keyword: (await queryMemory("harbor lantern")).map((r) => r.factText),
+        });
+        expect(await recalled()).toEqual({ vector: [], hybrid: [], keyword: [] });
+
+        expect(seedFact({ text, embedding })).not.toBe(sharedId);
+        expect(await recalled()).toEqual({ vector: [text], hybrid: [text], keyword: [text] });
+      } finally {
+        await restoreVectors();
+      }
+    });
+
+    it("without the archive table the call throws and the expired fact stays", async () => {
+      const { pruneExpiredFacts } = await getJme();
+      const id = seedFact({ expiresAt: Date.now() - 1000 });
+      mockDb.exec("DROP TABLE jme_facts_archive");
+      expect(() => pruneExpiredFacts()).toThrow(/no such table/);
+      expect(factIds()).toEqual([id]);
+    });
   });
 });
 

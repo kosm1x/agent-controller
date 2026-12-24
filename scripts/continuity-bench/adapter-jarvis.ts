@@ -653,7 +653,7 @@ export function idealCategory(fact: PersonFactEvent): JmeFactCategory {
   return fact.durable ? "preference" : "event";
 }
 
-const RESET_TABLES = ["conversation_embeddings", "conversations", "jme_facts", "user_facts", "recall_audit", "jme_turns", "memory_tombstones"];
+const RESET_TABLES = ["conversation_embeddings", "conversations", "jme_facts", "jme_facts_archive", "user_facts", "recall_audit", "jme_turns", "memory_tombstones"];
 
 /**
  * Process-wide: the router module keeps hydrated threads in module state, so

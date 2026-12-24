@@ -2004,7 +2004,7 @@ describe("store table and safety net", () => {
       "memory_tombstones.terms memory_tombstones.new_terms",
       "general_events.title general_events.summary",
       "tool_approvals.args_json tool_approvals.summary",
-      "jme_turns.content jme_facts.fact_text jme_signals.snippet",
+      "jme_turns.content jme_facts.fact_text jme_facts_archive.fact_text jme_signals.snippet",
       "user_facts.value learnings.content strategy_bullets.content project_log.details",
       "scope_telemetry.message task_provenance.snippet",
       "prometheus_snapshots.goal_results prometheus_snapshots.execution_state prometheus_snapshots.task_description",
@@ -2086,6 +2086,17 @@ describe("store table and safety net", () => {
     exec(`UPDATE general_events SET summary_embedding = x'0102'`);
     exec(`INSERT INTO jme_facts (source_task, ts, fact_text, category, embedding) VALUES ('t1', 1, 'buzón password ${W}', 'event', x'01')`);
     exec(`INSERT INTO jme_facts (source_task, ts, fact_text, category, embedding) VALUES ('t1', 1, 'sin nada', 'event', x'01')`);
+    // Archive ids no live fact has, and another count: each table answers for its own label only.
+    for (const [id, text, blob] of [
+      [101, `buzón password ${W}`, "x'01'"],
+      [102, `buzón password ${W}`, "x'01'"],
+      [103, `buzón password ${W}`, "NULL"],
+      [104, "sin nada", "x'01'"],
+    ]) {
+      exec(
+        `INSERT INTO jme_facts_archive (id, fact_id, source_task, ts, fact_text, category, embedding, confidence, archived_at, reason) VALUES (${id}, 9, 't1', 1, '${text}', 'event', ${blob}, 0.9, 2, 'expired')`,
+      );
+    }
     exec(`INSERT INTO conversation_embeddings (conversation_id, embedding) VALUES (1, x'01'), (3, x'01')`);
     const dry = pruneLogged(false);
     const { r, lines } = pruneLogged(true);
@@ -2093,6 +2104,7 @@ describe("store table and safety net", () => {
       expect([...x.derived]).toEqual([
         ["general_events.summary_embedding", 1],
         ["jme_facts.embedding", 1],
+        ["jme_facts_archive.embedding", 2],
         ["conversation_embeddings.embedding", 1],
       ]);
     }

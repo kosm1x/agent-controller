@@ -1698,6 +1698,29 @@ function claimTables(_db: Database.Database): void {
         }
       },
     },
+    {
+      version: 25,
+      description:
+        "jme_facts_archive — a fact the nightly prune removes from jme_facts is copied here first; recall does not read this table",
+      // reason: `superseded` is written only while tombstones are recorded and the marker row exists at the
+      // prune; a corrected fact can also read `expired`, so `expired` does not mean "never corrected".
+      up: (db) =>
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS jme_facts_archive (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            fact_id     INTEGER NOT NULL,
+            source_task TEXT NOT NULL,
+            ts          INTEGER NOT NULL,
+            fact_text   TEXT NOT NULL,
+            category    TEXT NOT NULL,
+            embedding   BLOB,
+            expires_at  INTEGER,
+            confidence  REAL NOT NULL,
+            archived_at INTEGER NOT NULL,
+            reason      TEXT NOT NULL CHECK(reason IN ('expired','weak','superseded'))
+          );
+        `),
+    },
   ];
 
 /** Runs every SCHEMA_MIGRATIONS entry newer than the database's version, in order. */
@@ -1791,7 +1814,7 @@ function setUpDatabase(_db: Database.Database): void {
  * database this code has fully set up. Bump it with every appended migration
  * (index-readonly.test.ts pins it against a fresh initDatabase).
  */
-export const SCHEMA_MIGRATION_HEAD = 24;
+export const SCHEMA_MIGRATION_HEAD = 25;
 
 /**
  * Opens an EXISTING database read-only for an operator script that runs next to

@@ -320,6 +320,7 @@ export const DB_STORES: ReadonlyArray<DbStore> = [
   { table: "tool_approvals", key: R, columns: ["args_json", "summary"] },
   { table: "jme_turns", key: R, columns: ["content"] },
   { table: "jme_facts", key: R, columns: ["fact_text"] },
+  { table: "jme_facts_archive", key: R, columns: ["fact_text"] },
   { table: "jme_signals", key: R, columns: ["snippet"] },
   { table: "user_facts", key: R, columns: ["value"] },
   { table: "learnings", key: R, columns: ["content"] },
@@ -364,6 +365,11 @@ export const DERIVED_BLOBS: ReadonlyArray<{ store: string; label: string; sql: s
     sql: "SELECT 1 FROM general_events WHERE rowid = ? AND summary_embedding IS NOT NULL",
   },
   { store: "jme_facts", label: "jme_facts.embedding", sql: "SELECT 1 FROM jme_facts WHERE rowid = ? AND embedding IS NOT NULL" },
+  {
+    store: "jme_facts_archive",
+    label: "jme_facts_archive.embedding",
+    sql: "SELECT 1 FROM jme_facts_archive WHERE rowid = ? AND embedding IS NOT NULL",
+  },
   {
     store: "conversations",
     label: "conversation_embeddings.embedding",

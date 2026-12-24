@@ -112,7 +112,11 @@ Considered and **not** recommended: a new memory product or a second store (reac
 
 ## Rulings
 
-(Empty until the operator answers; one at a time.)
+One at a time, in the operator's words.
+
+| # | Date | Answer | What follows |
+| --- | --- | --- | --- |
+| 1 | 2026-12-23 (evening, Mexico time) | "Yes" | Batch M2 is in work: the facts archive first, the conversation rows second. |
 
 ## Measurement records
 

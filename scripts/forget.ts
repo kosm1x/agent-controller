@@ -95,6 +95,7 @@ export const POLICY: Record<string, Policy> = {
   knowledge_triples: { kind: "delete", columns: ["subject", "predicate", "object", "source"] },
   jme_turns: { kind: "delete", columns: ["content"] },
   jme_facts: { kind: "delete", columns: ["fact_text"] },
+  jme_facts_archive: { kind: "delete", columns: ["fact_text"] },
   jme_signals: { kind: "delete", columns: ["snippet"] },
   memory_tombstones: { kind: "delete", columns: ["terms", "new_terms"] },
   recall_audit: { kind: "delete", columns: ["query", "result_snippets"] },

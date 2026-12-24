@@ -171,7 +171,8 @@ let witnessMemo: { db: object; map: Map<number, number> } | null = null;
  * tombstone lives until what it silences is gone. It is deleted when both hold:
  *
  *   - its jme_facts row (fact_id) no longer exists: while the row exists the
- *     tombstone may be the `superseded` marker recordTombstone reads;
+ *     tombstone may be the `superseded` marker that recordTombstone and the
+ *     archive copy of the nightly prune (pruneExpiredFacts) read;
  *   - no TOMBSTONE_BANK row it silences is left, judged by silencedBy itself
  *     (the recall predicate): a row created after the tombstone is never
  *     silenced, so once the older rows that carry the stale value are deleted

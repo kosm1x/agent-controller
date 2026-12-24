@@ -82,6 +82,7 @@ const FIXED: Record<string, Record<string, unknown>> = {
   sycophancy_probes: { concession_kind: "held_position" },
   jme_turns: { role: "user" },
   jme_facts: { category: "event" },
+  jme_facts_archive: { reason: "expired" },
   jme_signals: { kind: "length" },
   jev_shadow: { consumer: "kb" },
   memory_tombstones: { reason: "expired" },
@@ -647,6 +648,27 @@ describe("scripts/forget.ts", () => {
       placesSame: true,
       noTermText: true,
     });
+  });
+
+  it("a matching archived fact is listed by the dry run and deleted by the apply run", async () => {
+    const c = freshCase();
+    const archived = (): number[] =>
+      readOnly(c.db, (db) =>
+        (db.prepare("SELECT id FROM jme_facts_archive ORDER BY id").all() as Array<{ id: number }>).map((x) => x.id),
+      );
+    const id = seeded.get("jme_facts_archive");
+
+    const dry = await run(["--db", c.db, ...termArgs], c);
+    expect(dry.out).toContain("[forget] store=jme_facts_archive kind=delete rows=1");
+    expect(archived()).toEqual([id]);
+
+    const asked = await run(["--db", c.db, ...termArgs, "--apply"], c);
+    const r = await run(["--db", c.db, ...termArgs, "--apply"], c, {
+      readLine: async () => `forget ${promptTotal(asked)}`,
+    });
+    expect(r.code).toBe(0);
+    expect(archived()).toEqual([]);
+    expect(noTermText(dry) && noTermText(r)).toBe(true);
   });
 
   it("apply exits 1 when the recount still finds a match", async () => {

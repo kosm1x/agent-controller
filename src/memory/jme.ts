@@ -732,11 +732,24 @@ export async function queryMemory(
  * stop rule read. The marker is preference-scoped on purpose — `upsertFact`
  * clamps the extractor's confidence to [0, 1], so a non-preference row at 0
  * is an extractor artefact and is pruned like any other (qa R1 W2).
+ * Every pruned row is first copied to the archive table, which recall does not
+ * read. The copy and the DELETE share one transaction: when the two row counts
+ * differ or the copy fails, the call throws and nothing changes. When tombstones
+ * are recorded, a fact with a `superseded` one is archived under that reason.
  */
 export function pruneExpiredFacts(): number {
   const db = getDatabase();
   const now = Date.now();
   const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+  // The rows to prune, for the archive copy and the DELETE alike; takes now, thirtyDaysAgo.
+  const prunedWhere = `NOT (confidence = 0 AND category = 'preference')
+           AND ((expires_at IS NOT NULL AND expires_at < ?)
+             OR (confidence < 0.4 AND ts < ?))`;
+  // Mode off runs no statement that names the tombstone table.
+  const supersededBranch =
+    tombstoneMode() === "off"
+      ? ""
+      : `WHEN EXISTS (SELECT 1 FROM memory_tombstones t WHERE t.fact_id = jme_facts.id AND t.reason = 'superseded') THEN 'superseded'`;
 
   // MEMORY_TOMBSTONES record|on: only a transient fact (category 'event' or
   // 'project' matching TRANSIENT_FACT_RE, the 30 d snapshot kind) stops
@@ -767,14 +780,23 @@ export function pruneExpiredFacts(): number {
       }
     }
 
-    const result = db
+    const archived = db
       .prepare(
-        `DELETE FROM jme_facts
-         WHERE NOT (confidence = 0 AND category = 'preference')
-           AND ((expires_at IS NOT NULL AND expires_at < ?)
-             OR (confidence < 0.4 AND ts < ?))`,
+        `INSERT INTO jme_facts_archive
+           (fact_id, source_task, ts, fact_text, category, embedding, expires_at, confidence, archived_at, reason)
+         SELECT id, source_task, ts, fact_text, category, embedding, expires_at, confidence, ?,
+                CASE ${supersededBranch}
+                     WHEN expires_at IS NOT NULL AND expires_at < ? THEN 'expired' ELSE 'weak' END
+         FROM jme_facts
+         WHERE ${prunedWhere}`,
       )
+      .run(now, now, now, thirtyDaysAgo);
+    const result = db
+      .prepare(`DELETE FROM jme_facts WHERE ${prunedWhere}`)
       .run(now, thirtyDaysAgo);
+    if (archived.changes !== result.changes) {
+      throw new Error(`fact prune: ${archived.changes} archived, ${result.changes} deleted`);
+    }
     pruneTombstones();
 
     return result.changes;

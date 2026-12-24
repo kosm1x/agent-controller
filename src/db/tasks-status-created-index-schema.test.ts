@@ -52,22 +52,22 @@ const plan = (db: Database.Database, sql: string, ...params: unknown[]): string 
 const COVER_COLS = ["status", "created_at", "priority", "title", "task_id"];
 
 describe("migration v23 — idx_tasks_status_created_cover (decompose task retrieval)", () => {
-  it("fresh DB: head is v24 with the index on (status, created_at, priority, title, task_id)", () => {
+  it("fresh DB: head is v25 with the index on (status, created_at, priority, title, task_id)", () => {
     initDatabase(":memory:");
     const db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(24);
-    expect(SCHEMA_MIGRATION_HEAD).toBe(24);
+    expect(db.pragma("user_version", { simple: true })).toBe(25);
+    expect(SCHEMA_MIGRATION_HEAD).toBe(25);
     expect(indexCols(db, "idx_tasks_status_created_cover")).toEqual(COVER_COLS);
   });
 
-  it("fresh DB: the migrations apply as v1..v24, each version once and in order", () => {
+  it("fresh DB: the migrations apply as v1..v25, each version once and in order", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     initDatabase(":memory:");
     const applied = log.mock.calls
       .map((c) => /^\[db\] schema migration v(\d+) applied:/.exec(String(c[0])))
       .filter((m): m is RegExpExecArray => m !== null)
       .map((m) => Number(m[1]));
-    expect(applied).toEqual(Array.from({ length: 24 }, (_, i) => i + 1));
+    expect(applied).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
   });
 
   it("existing v22 DB without the index: v23 builds it; a re-run pinned to 22 is a no-op", () => {
@@ -89,14 +89,14 @@ describe("migration v23 — idx_tasks_status_created_cover (decompose task retri
 
     initDatabase(tmpDbPath);
     expect(indexCols(getDatabase(), "idx_tasks_status_created_cover")).toEqual(COVER_COLS);
-    expect(getDatabase().pragma("user_version", { simple: true })).toBe(24);
+    expect(getDatabase().pragma("user_version", { simple: true })).toBe(25);
     closeDatabase();
 
     const pin = new Database(tmpDbPath);
     pin.exec("PRAGMA user_version = 22;");
     pin.close();
     expect(() => initDatabase(tmpDbPath!)).not.toThrow();
-    expect(getDatabase().pragma("user_version", { simple: true })).toBe(24);
+    expect(getDatabase().pragma("user_version", { simple: true })).toBe(25);
     expect(indexCols(getDatabase(), "idx_tasks_status_created_cover")).toEqual(COVER_COLS);
   });
 });
