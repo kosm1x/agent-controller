@@ -9,7 +9,8 @@
  * 1. Orient — count entries by bank/tier/age
  * 2. Gather — find stale candidates (tier 2-4, old)
  * 3. Consolidate — remove exact copies (same bank + same whole content)
- * 4. Prune — delete aged-out entries (no VACUUM — it stalls the event loop)
+ * 4. Prune — delete aged-out entries (no VACUUM — it stalls the event loop).
+ *    The rows are copied to the archive table first.
  *
  * Safety: trust_tier 1 is the most trusted tier. The age-based prune never
  * deletes tier-1 (verified); tier-2 (inferred) goes after 365 days, tier 3
@@ -97,7 +98,9 @@ function consolidateDuplicates(): number {
  * Phase 4: Prune — delete aged-out entries by tier.
  * Tier 4 (unverified): > 60 days. Tier 3 (provisional): > 180 days.
  * Tier 2 (inferred): > 365 days. Never touches tier 1. Never touches
- * protected banks.
+ * protected banks. Each tier's rows are copied to the archive table with
+ * their vectors first, in the transaction that deletes them; when the two row
+ * counts differ, the call throws and that tier's rows stay.
  */
 function pruneStale(): number {
   const db = getDatabase();
@@ -105,15 +108,32 @@ function pruneStale(): number {
 
   for (const [tier, maxAgeDays] of Object.entries(PRUNE_AGE)) {
     const bankExclusions = [...PROTECTED_BANKS].map(() => "?").join(",");
+    // The rows to prune, for the archive copy and the DELETE alike; takes tier, cutoff, protected banks.
+    const prunedWhere = `trust_tier = ? AND created_at < ? AND bank NOT IN (${bankExclusions})`;
     const result = writeWithRetry(() =>
-      db
-        .prepare(
-          `DELETE FROM conversations
-           WHERE trust_tier = ?
-             AND created_at < datetime('now', '-' || ? || ' days')
-             AND bank NOT IN (${bankExclusions})`,
-        )
-        .run(Number(tier), maxAgeDays, ...PROTECTED_BANKS),
+      db.transaction(() => {
+        const { cutoff } = db
+          .prepare("SELECT datetime('now', '-' || ? || ' days') AS cutoff")
+          .get(maxAgeDays) as { cutoff: string };
+        const archived = db
+          .prepare(
+            `INSERT INTO conversations_archive
+               (conversation_id, bank, tags, content, trust_tier, source, created_at, embedding, max_age_days)
+             SELECT c.id, c.bank, c.tags, c.content, c.trust_tier, c.source, c.created_at, e.embedding, ?
+             FROM conversations c LEFT JOIN conversation_embeddings e ON e.conversation_id = c.id
+             WHERE ${prunedWhere}`,
+          )
+          .run(maxAgeDays, Number(tier), cutoff, ...PROTECTED_BANKS);
+        const deleted = db
+          .prepare(`DELETE FROM conversations WHERE ${prunedWhere}`)
+          .run(Number(tier), cutoff, ...PROTECTED_BANKS);
+        if (archived.changes !== deleted.changes) {
+          throw new Error(
+            `conversation prune tier ${tier}: ${archived.changes} archived, ${deleted.changes} deleted`,
+          );
+        }
+        return deleted;
+      })(),
     );
     if (result.changes > 0) {
       console.log(
@@ -174,7 +194,14 @@ export async function runConsolidation(): Promise<ConsolidationReport> {
   ).cnt;
 
   // Phase 4: Prune
-  const pruned = pruneStale();
+  let pruned: number;
+  try {
+    pruned = pruneStale();
+  } catch (err) {
+    // Rows deleted earlier in this run are gone for good: drop their cached vectors too.
+    clearVectorCache();
+    throw err;
+  }
 
   // Deleted conversation ids can be reused by SQLite (no AUTOINCREMENT) —
   // drop the recall vector cache so a reused id can't serve a stale vector.

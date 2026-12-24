@@ -60,11 +60,11 @@ function v23Db(toV23: string): string {
 }
 
 describe("migration v24 — mined_test_cases.source_task_id", () => {
-  it("fresh DB: head is v25 and the table has a nullable TEXT source_task_id with no default", () => {
-    expect(SCHEMA_MIGRATION_HEAD).toBe(25);
+  it("fresh DB: head is v26 and the table has a nullable TEXT source_task_id with no default", () => {
+    expect(SCHEMA_MIGRATION_HEAD).toBe(26);
     initDatabase(":memory:");
     const db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(25);
+    expect(db.pragma("user_version", { simple: true })).toBe(26);
     expect(cols(db).find((c) => c.name === "source_task_id")).toEqual(
       expect.objectContaining({ type: "TEXT", notnull: 0, dflt_value: null }),
     );
@@ -85,7 +85,7 @@ describe("migration v24 — mined_test_cases.source_task_id", () => {
 
     initDatabase(path);
     let db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(25);
+    expect(db.pragma("user_version", { simple: true })).toBe(26);
     const after = db.prepare("SELECT * FROM mined_test_cases").all() as Array<Record<string, unknown>>;
     expect(after).toEqual(before.map((r) => ({ ...(r as object), source_task_id: null })));
     // The migrated table ends with the same columns as a fresh one.
@@ -100,7 +100,7 @@ describe("migration v24 — mined_test_cases.source_task_id", () => {
     pin.close();
     expect(() => initDatabase(path)).not.toThrow();
     db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(25);
+    expect(db.pragma("user_version", { simple: true })).toBe(26);
     expect(cols(db).filter((c) => c.name === "source_task_id")).toHaveLength(1);
     expect(db.prepare("SELECT * FROM mined_test_cases").all()).toEqual(after);
   });
@@ -109,7 +109,7 @@ describe("migration v24 — mined_test_cases.source_task_id", () => {
     const path = v23Db("DROP TABLE mined_test_cases;");
     expect(() => initDatabase(path)).not.toThrow();
     const db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(25);
+    expect(db.pragma("user_version", { simple: true })).toBe(26);
     expect(cols(db).filter((c) => c.name === "source_task_id")).toHaveLength(1);
   });
 });

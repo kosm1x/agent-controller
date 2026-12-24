@@ -1994,7 +1994,7 @@ describe("store table and safety net", () => {
 
   it("the store table holds exactly the ruled columns; the credential column is never one of them", () => {
     const ruled = [
-      "conversations.content",
+      "conversations.content conversations_archive.content",
       "tasks.title tasks.description tasks.input tasks.output tasks.error tasks.metadata",
       "runs.input runs.output runs.trace runs.error runs.goal_graph",
       "task_outcomes.concern_detail task_completion_facts.concern_detail",
@@ -2098,6 +2098,18 @@ describe("store table and safety net", () => {
       );
     }
     exec(`INSERT INTO conversation_embeddings (conversation_id, embedding) VALUES (1, x'01'), (3, x'01')`);
+    // Archive ids no live conversation has, holding vectors conversation_embeddings does not, and another count.
+    for (const [id, text, blob] of [
+      [201, `buzón password ${W}`, "x'01'"],
+      [202, `buzón password ${W}`, "x'01'"],
+      [203, `buzón password ${W}`, "x'01'"],
+      [204, `buzón password ${W}`, "NULL"],
+      [205, "sin nada", "x'01'"],
+    ]) {
+      exec(
+        `INSERT INTO conversations_archive (id, conversation_id, bank, content, trust_tier, embedding, max_age_days) VALUES (${id}, 9, 'mc-jarvis', '${text}', 3, ${blob}, 180)`,
+      );
+    }
     const dry = pruneLogged(false);
     const { r, lines } = pruneLogged(true);
     for (const x of [dry.r, r]) {
@@ -2106,6 +2118,7 @@ describe("store table and safety net", () => {
         ["jme_facts.embedding", 1],
         ["jme_facts_archive.embedding", 2],
         ["conversation_embeddings.embedding", 1],
+        ["conversations_archive.embedding", 3],
       ]);
     }
     expect(lines).toContain(`${TAG} derived_blob=conversation_embeddings.embedding pruned_rows_with_blob=1 (left as they are)`);

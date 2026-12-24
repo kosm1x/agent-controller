@@ -58,11 +58,11 @@ const listing = (db: Database.Database) =>
   db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").all();
 
 describe("migration v25 — jme_facts_archive", () => {
-  it("fresh DB: head is v25 with the table and its eleven columns, no index and no trigger", () => {
+  it("fresh DB: head is v26 with the table and its eleven columns, no index and no trigger", () => {
     initDatabase(":memory:");
     const db = getDatabase();
-    expect(SCHEMA_MIGRATION_HEAD).toBe(25);
-    expect(db.pragma("user_version", { simple: true })).toBe(25);
+    expect(SCHEMA_MIGRATION_HEAD).toBe(26);
+    expect(db.pragma("user_version", { simple: true })).toBe(26);
     expect(columns(db)).toEqual(COLUMNS);
     expect(db.prepare("SELECT type, name FROM sqlite_master WHERE tbl_name = 'jme_facts_archive'").all()).toEqual([
       { type: "table", name: "jme_facts_archive" },
@@ -87,7 +87,7 @@ describe("migration v25 — jme_facts_archive", () => {
 
     initDatabase(tmpDbPath);
     let db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(25);
+    expect(db.pragma("user_version", { simple: true })).toBe(26);
     expect(columns(db)).toEqual(COLUMNS);
     expect(db.prepare("SELECT COUNT(*) AS n FROM jme_facts").get()).toEqual({ n: 1 });
     insert(db, "weak");
@@ -97,7 +97,7 @@ describe("migration v25 — jme_facts_archive", () => {
     closeDatabase();
     initDatabase(tmpDbPath);
     db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(25);
+    expect(db.pragma("user_version", { simple: true })).toBe(26);
     expect(listing(db)).toEqual(shape);
     expect(db.prepare("SELECT * FROM jme_facts_archive").all()).toEqual(rows);
   });

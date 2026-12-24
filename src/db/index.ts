@@ -1721,6 +1721,27 @@ function claimTables(_db: Database.Database): void {
           );
         `),
     },
+    {
+      version: 26,
+      description:
+        "conversations_archive — a conversation row the age prune removes is copied here first, with its vector; recall does not read this table",
+      up: (db) =>
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS conversations_archive (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL,
+            bank            TEXT NOT NULL,
+            tags            TEXT,
+            content         TEXT NOT NULL,
+            trust_tier      INTEGER NOT NULL,
+            source          TEXT,
+            created_at      TEXT,
+            embedding       BLOB,
+            archived_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            max_age_days    INTEGER NOT NULL
+          );
+        `),
+    },
   ];
 
 /** Runs every SCHEMA_MIGRATIONS entry newer than the database's version, in order. */
@@ -1814,7 +1835,7 @@ function setUpDatabase(_db: Database.Database): void {
  * database this code has fully set up. Bump it with every appended migration
  * (index-readonly.test.ts pins it against a fresh initDatabase).
  */
-export const SCHEMA_MIGRATION_HEAD = 25;
+export const SCHEMA_MIGRATION_HEAD = 26;
 
 /**
  * Opens an EXISTING database read-only for an operator script that runs next to

@@ -91,6 +91,7 @@ const listed = (names: string[], p: Policy = LIST): Record<string, Policy> =>
 export const POLICY: Record<string, Policy> = {
   // Memory: the row goes.
   conversations: { kind: "delete", columns: ["content", "tags"], keep: "bank = 'mc-system'" },
+  conversations_archive: { kind: "delete", columns: ["content", "tags"] },
   user_facts: { kind: "delete", columns: ["category", "key", "value"] },
   knowledge_triples: { kind: "delete", columns: ["subject", "predicate", "object", "source"] },
   jme_turns: { kind: "delete", columns: ["content"] },

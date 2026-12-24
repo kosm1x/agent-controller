@@ -1,10 +1,13 @@
 /**
- * Lock test: the archive of pruned facts (jme_facts_archive) is written by the
- * nightly prune and read by no code under src/. Its name occurs in the schema
- * file, which creates it, and in jme.ts inside INSERT statements.
+ * Lock test: the archives of pruned rows (jme_facts_archive, written by the
+ * nightly fact prune, and conversations_archive, written by the consolidation
+ * age prune) are read by no code under src/. Each name occurs in the schema
+ * file, which creates the table, and in its one writer (jme.ts,
+ * consolidation.ts); each writer names its table only inside INSERT statements.
  * The lock does not see a table name built at run time, files outside src/, or
- * files that are not .ts. That recall returns no archived fact is covered by
- * the queryMemory case in jme.test.ts.
+ * files that are not .ts. That recall returns no archived row is covered by
+ * the queryMemory case in jme.test.ts and the recall case in
+ * conversations-archive.test.ts.
  */
 import { describe, expect, it } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
@@ -13,6 +16,11 @@ import { fileURLToPath } from "node:url";
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const NAME = "jme_facts_archive";
+/** Each archive table and its one writer, relative to src/. */
+const ARCHIVES: Array<[table: string, writer: string]> = [
+  [NAME, join("memory", "jme.ts")],
+  ["conversations_archive", join("memory", "consolidation.ts")],
+];
 
 /** Every .ts file under `dir` that is not a test file; node_modules, dist and symlinks are skipped. */
 function sourceFiles(dir: string): string[] {
@@ -28,14 +36,14 @@ function sourceFiles(dir: string): string[] {
 
 const files = sourceFiles(SRC).map((f) => ({ path: relative(SRC, f), text: readFileSync(f, "utf8") }));
 
-describe("recall code does not read the archive table", () => {
+describe("recall code does not read the archive tables", () => {
   it("the scan covers the source tree", () => {
     expect(files.length).toBeGreaterThan(300);
   });
 
-  it("only the schema file and jme.ts name the archive table", () => {
-    const naming = files.filter((f) => f.text.includes(NAME)).map((f) => f.path);
-    expect(naming.sort()).toEqual([join("db", "index.ts"), join("memory", "jme.ts")]);
+  it.each(ARCHIVES)("%s is named only by the schema file and %s", (name, writer) => {
+    const naming = files.filter((f) => f.text.includes(name)).map((f) => f.path);
+    expect(naming.sort()).toEqual([join("db", "index.ts"), writer]);
   });
 
   it("jme.ts names the archive table only as the target of an INSERT", () => {
@@ -46,8 +54,16 @@ describe("recall code does not read the archive table", () => {
     expect(inserts).toHaveLength(uses);
   });
 
-  it("no statement under src/ selects from or joins the archive table", () => {
-    const read = new RegExp(`\\b(?:FROM|JOIN)\\s+["\`]?${NAME}\\b`, "i");
+  it("consolidation.ts names the archive table only as the target of an INSERT", () => {
+    const text = files.find((f) => f.path === join("memory", "consolidation.ts"))!.text;
+    const uses = text.split("conversations_archive").length - 1;
+    const inserts = text.match(/INSERT\s+INTO\s+conversations_archive\b/g) ?? [];
+    expect(uses).toBeGreaterThan(0);
+    expect(inserts).toHaveLength(uses);
+  });
+
+  it.each(ARCHIVES)("no statement under src/ selects from or joins %s", (name) => {
+    const read = new RegExp(`\\b(?:FROM|JOIN)\\s+["\`]?${name}\\b`, "i");
     expect(files.filter((f) => read.test(f.text)).map((f) => f.path)).toEqual([]);
   });
 });

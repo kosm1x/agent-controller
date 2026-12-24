@@ -671,6 +671,41 @@ describe("scripts/forget.ts", () => {
     expect(noTermText(dry) && noTermText(r)).toBe(true);
   });
 
+  it("an archived conversation row matching in tags or in content is listed by the dry run and deleted by the apply run; a clean one stays", async () => {
+    const c = freshCase();
+    const archived = (): number[] =>
+      readOnly(c.db, (db) =>
+        (db.prepare("SELECT id FROM conversations_archive ORDER BY id").all() as Array<{ id: number }>).map((x) => x.id),
+      );
+    const id = seeded.get("conversations_archive");
+    // Next to the template's row: the term only in tags, the term only in content, and a clean row.
+    initDatabase(c.db);
+    const add = (tags: string, content: string): number =>
+      Number(
+        getDatabase()
+          .prepare(
+            "INSERT INTO conversations_archive (conversation_id, bank, tags, content, trust_tier, max_age_days) VALUES (1, 'b1', ?, ?, 3, 180)",
+          )
+          .run(tags, content).lastInsertRowid,
+      );
+    const inTags = add(JSON.stringify([said(++seq)]), "a clean text");
+    const inContent = add("[]", said(++seq));
+    const clean = add("[]", "another clean text");
+    closeDatabase();
+
+    const dry = await run(["--db", c.db, ...termArgs], c);
+    expect(dry.out).toContain("[forget] store=conversations_archive kind=delete rows=3");
+    expect(archived()).toEqual([id, inTags, inContent, clean]);
+
+    const asked = await run(["--db", c.db, ...termArgs, "--apply"], c);
+    const r = await run(["--db", c.db, ...termArgs, "--apply"], c, {
+      readLine: async () => `forget ${promptTotal(asked)}`,
+    });
+    expect(r.code).toBe(0);
+    expect(archived()).toEqual([clean]);
+    expect(noTermText(dry) && noTermText(r)).toBe(true);
+  });
+
   it("apply exits 1 when the recount still finds a match", async () => {
     const c = freshCase();
     const dry = await run(["--db", c.db, ...termArgs, "--apply"], c);

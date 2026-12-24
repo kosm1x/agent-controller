@@ -308,6 +308,7 @@ const R = ["rowid"] as const;
  */
 export const DB_STORES: ReadonlyArray<DbStore> = [
   { table: "conversations", key: R, columns: ["content"] },
+  { table: "conversations_archive", key: R, columns: ["content"] },
   { table: "tasks", key: R, columns: ["title", "description", "input", "output", "error", "metadata"] },
   { table: "runs", key: R, columns: ["input", "output", "trace", "error", "goal_graph"] },
   { table: "task_outcomes", key: R, columns: ["concern_detail"] },
@@ -374,6 +375,11 @@ export const DERIVED_BLOBS: ReadonlyArray<{ store: string; label: string; sql: s
     store: "conversations",
     label: "conversation_embeddings.embedding",
     sql: "SELECT 1 FROM conversation_embeddings WHERE conversation_id = ? AND embedding IS NOT NULL",
+  },
+  {
+    store: "conversations_archive",
+    label: "conversations_archive.embedding",
+    sql: "SELECT 1 FROM conversations_archive WHERE rowid = ? AND embedding IS NOT NULL",
   },
 ];
 

@@ -12,6 +12,7 @@ const mockDb = {
     run: vi.fn().mockReturnValue({ changes: 0 }),
   }),
   exec: vi.fn(),
+  transaction: (fn: () => unknown) => fn,
 };
 
 vi.mock("../db/index.js", () => ({
@@ -70,6 +71,8 @@ describe("runConsolidation", () => {
     allFn.mockReturnValueOnce([{ bank: "mc-operational", cnt: 5 }]);
     // stale count
     getFn.mockReturnValueOnce({ cnt: 3 });
+    // prune cutoff, one per tier
+    for (let i = 0; i < 3; i++) getFn.mockReturnValueOnce({ cutoff: "2026-01-01 00:00:00" });
     // remaining
     getFn.mockReturnValueOnce({ cnt: 2 });
 

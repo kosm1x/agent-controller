@@ -77,24 +77,24 @@ const REGISTRY_PLAN = "SCAN jarvis_files USING COVERING INDEX idx_jarvis_files_p
 const RECENT_PLAN = "SEARCH signals USING INDEX idx_signals_collected_at (collected_at>?)";
 
 describe("migrations v20–v22 — maintenance statement indexes", () => {
-  it("fresh DB: head is v25 with the three indexes on the expected columns", () => {
+  it("fresh DB: head is v26 with the three indexes on the expected columns", () => {
     initDatabase(":memory:");
     const db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(25);
-    expect(SCHEMA_MIGRATION_HEAD).toBe(25);
+    expect(db.pragma("user_version", { simple: true })).toBe(26);
+    expect(SCHEMA_MIGRATION_HEAD).toBe(26);
     expect(indexCols(db, "idx_tasks_status_completed_updated")).toEqual(TASKS_COLS);
     expect(indexCols(db, "idx_signals_collected_at")).toEqual(SIGNALS_COLS);
     expect(indexCols(db, "idx_jarvis_files_path_updated")).toEqual(FILES_COLS);
   });
 
-  it("fresh DB: the migrations apply as v1..v25, each version once and in order", () => {
+  it("fresh DB: the migrations apply as v1..v26, each version once and in order", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     initDatabase(":memory:");
     const applied = log.mock.calls
       .map((c) => /^\[db\] schema migration v(\d+) applied:/.exec(String(c[0])))
       .filter((m): m is RegExpExecArray => m !== null)
       .map((m) => Number(m[1]));
-    expect(applied).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+    expect(applied).toEqual(Array.from({ length: 26 }, (_, i) => i + 1));
   });
 
   it("the evolution-log task count is answered from the covering index alone", () => {
@@ -220,7 +220,7 @@ describe("migrations v20–v22 — maintenance statement indexes", () => {
     raw.close();
 
     initDatabase(tmpDbPath);
-    expect(getDatabase().pragma("user_version", { simple: true })).toBe(25);
+    expect(getDatabase().pragma("user_version", { simple: true })).toBe(26);
     expect(indexCols(getDatabase(), "idx_tasks_status_completed_updated")).toEqual(TASKS_COLS);
     expect(indexCols(getDatabase(), "idx_signals_collected_at")).toEqual(SIGNALS_COLS);
     expect(indexCols(getDatabase(), "idx_jarvis_files_path_updated")).toEqual(FILES_COLS);
@@ -230,7 +230,7 @@ describe("migrations v20–v22 — maintenance statement indexes", () => {
     pin.exec("PRAGMA user_version = 19;");
     pin.close();
     expect(() => initDatabase(tmpDbPath!)).not.toThrow();
-    expect(getDatabase().pragma("user_version", { simple: true })).toBe(25);
+    expect(getDatabase().pragma("user_version", { simple: true })).toBe(26);
     expect(indexCols(getDatabase(), "idx_tasks_status_completed_updated")).toEqual(TASKS_COLS);
     expect(indexCols(getDatabase(), "idx_signals_collected_at")).toEqual(SIGNALS_COLS);
     expect(indexCols(getDatabase(), "idx_jarvis_files_path_updated")).toEqual(FILES_COLS);
