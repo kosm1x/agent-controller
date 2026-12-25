@@ -163,39 +163,41 @@ export async function runConsolidation(): Promise<ConsolidationReport> {
 
   // Phase 2+3: Consolidate duplicates
   const duplicatesRemoved = consolidateDuplicates();
-  if (duplicatesRemoved > 0) {
-    console.log(
-      `[consolidation] Deduplicated: ${duplicatesRemoved} exact-copy entries removed`,
-    );
-  }
-
-  // Count stale candidates (for reporting — before prune). Built from
-  // PRUNE_AGE with the prune's date rule and protected-bank exclusion, so the
-  // figure is what the prune can act on.
-  const db = getDatabase();
-  const staleRules = Object.entries(PRUNE_AGE);
-  const staleWhere = staleRules
-    .map(
-      () => "(trust_tier = ? AND created_at < datetime('now', '-' || ? || ' days'))",
-    )
-    .join(" OR ");
-  const staleBankExclusions = [...PROTECTED_BANKS].map(() => "?").join(",");
-  const staleCount = (
-    db
-      .prepare(
-        `SELECT COUNT(*) as cnt FROM conversations
-         WHERE (${staleWhere})
-           AND bank NOT IN (${staleBankExclusions})`,
-      )
-      .get(
-        ...staleRules.flatMap(([tier, maxAgeDays]) => [Number(tier), maxAgeDays]),
-        ...PROTECTED_BANKS,
-      ) as { cnt: number }
-  ).cnt;
-
-  // Phase 4: Prune
+  let db: ReturnType<typeof getDatabase>;
+  let staleCount: number;
   let pruned: number;
   try {
+    if (duplicatesRemoved > 0) {
+      console.log(
+        `[consolidation] Deduplicated: ${duplicatesRemoved} exact-copy entries removed`,
+      );
+    }
+
+    // Count stale candidates (for reporting — before prune). Built from
+    // PRUNE_AGE with the prune's date rule and protected-bank exclusion, so the
+    // figure is what the prune can act on.
+    db = getDatabase();
+    const staleRules = Object.entries(PRUNE_AGE);
+    const staleWhere = staleRules
+      .map(
+        () => "(trust_tier = ? AND created_at < datetime('now', '-' || ? || ' days'))",
+      )
+      .join(" OR ");
+    const staleBankExclusions = [...PROTECTED_BANKS].map(() => "?").join(",");
+    staleCount = (
+      db
+        .prepare(
+          `SELECT COUNT(*) as cnt FROM conversations
+         WHERE (${staleWhere})
+           AND bank NOT IN (${staleBankExclusions})`,
+        )
+        .get(
+          ...staleRules.flatMap(([tier, maxAgeDays]) => [Number(tier), maxAgeDays]),
+          ...PROTECTED_BANKS,
+        ) as { cnt: number }
+    ).cnt;
+
+    // Phase 4: Prune
     pruned = pruneStale();
   } catch (err) {
     // Rows deleted earlier in this run are gone for good: drop their cached vectors too.

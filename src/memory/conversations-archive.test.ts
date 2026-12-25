@@ -254,4 +254,32 @@ describe("conversation recall and the archive", () => {
     expect(await recall("zzzz yyyy", at(90))).toEqual(["a new row"]);
     expect(await recall("zzzz yyyy", at(0))).toEqual(["a kept row"]);
   });
+
+  it("a failure after the duplicate clean-up leaves no cached vector for a removed row", async () => {
+    // Near at(0) and far from at(90), so a recall with at(0) has a live result and does not list the newest rows.
+    const kept = seed({ content: "a kept row", embedding: serializeEmbedding(at(10)) });
+    // The more trusted copy survives; it has no vector, so the first recall finds the text through the other copy's.
+    const survivor = seed({ content: "a doubled row", tier: 2 });
+    const id = seed({ id: 500, content: "a doubled row", tier: 3, embedding: serializeEmbedding(at(0)) });
+    expect(await recall("zzzz yyyy", at(0))).toEqual(["a doubled row", "a kept row"]);
+
+    // The count of stale candidates is the first database statement after the duplicate phase; only it throws.
+    const db = getDatabase();
+    const prepare = db.prepare.bind(db);
+    const failure = new Error("the stale count failed");
+    const prepareSpy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+      if (sql.startsWith("SELECT COUNT(*) as cnt FROM conversations") && sql.includes("trust_tier = ?")) throw failure;
+      return prepare(sql);
+    });
+    try {
+      await expect(runConsolidation()).rejects.toBe(failure);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+    expect(liveIds()).toEqual([kept, survivor]);
+
+    seed({ id, content: "a new row", embedding: serializeEmbedding(at(90)) });
+    expect(await recall("zzzz yyyy", at(90))).toEqual(["a new row"]);
+    expect(await recall("zzzz yyyy", at(0))).toEqual(["a kept row"]);
+  });
 });
