@@ -34,6 +34,7 @@ import type { RecallCaller } from "./types.js";
 import { REDACTION_PLACEHOLDER_SOURCE } from "../lib/redact-secrets.js";
 import { maskLabelledDigits, maskOtherEmails } from "../lib/pii-mask.js";
 import { pruneTombstones, recordTombstone, tombstoneMode, traceTombstoneSkipped } from "./tombstones.js";
+import { emitTraceEvent } from "../observability/task-trace.js";
 import { infer } from "../inference/adapter.js";
 import { HAIKU_MODEL_ID } from "../inference/claude-sdk.js";
 import {
@@ -942,6 +943,39 @@ function isMostlyPlaceholders(text: string): boolean {
   return placeholderChars > text.length * REDACTED_FACT_MAX_PLACEHOLDER_SHARE;
 }
 
+/** task_trace_events key of the said-again events: no task writes them. */
+const SAID_AGAIN_TRACE_KEY = "memory-said-again";
+
+/**
+ * Trace that the stored row `stored` was said again by `fact`: repeated (the
+ * incoming fact was skipped) or replaced. `statedAt` is the said time, with
+ * prepareFactRow's test for a usable one, else `now`. Never the text.
+ * Raw material, not a verdict: a retried night repeats an event, and a fact can
+ * repeat the row its own insert just created (two alike facts in one reply, or a
+ * retry). A reader counts distinct (factId, statedAt) pairs and drops events
+ * whose statedAt equals the stored row's ts.
+ */
+function traceSaidAgain(
+  fact: JmeFact,
+  stored: { id: number; sim: number },
+  kind: "repeat" | "replace",
+  now: number,
+): void {
+  const { statedAt } = fact;
+  const usable =
+    statedAt !== undefined && Number.isFinite(statedAt) && statedAt > 0;
+  emitTraceEvent({
+    taskId: SAID_AGAIN_TRACE_KEY,
+    name: "memory.said_again",
+    attrs: {
+      factId: stored.id,
+      kind,
+      similarity: Math.round(stored.sim * 1000) / 1000,
+      statedAt: usable ? statedAt : now,
+    },
+  });
+}
+
 /**
  * Upsert a fact with dedup. Decision metric: TRUE cosine similarity between
  * the incoming fact's embedding and the STORED embedding of EVERY live
@@ -1086,6 +1120,7 @@ export async function upsertFact(
       // MEMORY_TOMBSTONES: a reword restates the fact, its value stands (qa R1 W3).
       if (refreshWording) traceTombstoneSkipped("reworded");
     }
+    traceSaidAgain(fact, best, "repeat", now);
     return "skipped";
   }
 
@@ -1123,11 +1158,13 @@ export async function upsertFact(
     } catch (err) {
       console.warn(`[jme] possible-correction signal write failed: ${errMsg(err)}`);
     }
+    traceSaidAgain(fact, confirmed, "repeat", now);
     return "skipped";
   }
 
   if (cluster.length > 0) {
     await supersedeCluster(clamped, cluster, now);
+    for (const c of cluster) traceSaidAgain(fact, c, "replace", now);
     return "superseded";
   }
 

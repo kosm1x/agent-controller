@@ -142,6 +142,10 @@ export type TraceEventName =
   // returned, wouldDrop|dropped}, or {mode, bank, error: true} when the load
   // failed — counts only, never text
   | "memory.tombstone"
+  // A newly extracted fact repeated or replaced a stored one (jme.ts
+  // upsertFact): {factId: the stored row, kind: repeat | replace, similarity,
+  // statedAt: when it was said again, epoch ms}; never text
+  | "memory.said_again"
   // An optional prompt block was left out because building it failed or the
   // prompt had no room ({block, reason}: closed enums, never prompt text)
   | "prompt.block_dropped"
