@@ -649,7 +649,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2), env:
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  main()
-    .catch((err) => (say(`[${TAG}] ${errMsg(err)}`), 1))
-    .then((code) => process.exit(code));
+  main().then(
+    (code) => process.exit(code),
+    (err) => {
+      say(`[${TAG}] ${errMsg(err)}`);
+      process.exit(1);
+    },
+  );
 }
