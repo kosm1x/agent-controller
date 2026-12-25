@@ -3,7 +3,7 @@
   "scoringVersion": 5,
   "definitionKeyId": "3915888afa86b4d4",
   "epsilon": 4,
-  "capturedAt": "2026-12-22T09:33:38.665Z",
+  "capturedAt": "2026-12-25T20:48:16.764Z",
   "model": "INFERENCE_PRIMARY_PROVIDER=claude-sdk",
   "classifierPromptSha256": "c6dafa59ef488366ad0e18fd5a0299e239ab53a7438b5ac0528f648272f3c96b",
   "classifierJevEnabled": true,
@@ -801,11 +801,11 @@
         "at": "2026-12-17"
       },
       "76987ceba4b44743": {
-        "score": 0,
+        "score": 1,
         "weight": 1,
         "source": "flywheel",
         "def": "9241ba1ae360c60e",
-        "at": "2026-12-22"
+        "at": "2026-12-25"
       },
       "77065cea88378705": {
         "score": 0,
