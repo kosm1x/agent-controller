@@ -170,6 +170,14 @@ describe("extractFacts", () => {
     );
   });
 
+  it("books the call under memory:fact-extraction with no task id", async () => {
+    mockInfer.mockResolvedValueOnce({ content: "NONE" });
+    await extractFacts("test", "response", []);
+    const { costLedger } = mockInfer.mock.calls[0][0] as { costLedger?: object };
+    expect(costLedger).toEqual({ agentType: "memory:fact-extraction" });
+    expect(costLedger).not.toHaveProperty("taskId");
+  });
+
   it("parses multi-line LLM output into fact array", async () => {
     mockInfer.mockResolvedValueOnce({
       content:
@@ -400,5 +408,13 @@ describe("extractLessons (M3)", () => {
     const call = mockInfer.mock.calls[0][0];
     const userMsg = call.messages[1].content;
     expect(userMsg).toContain("Duration: 120s");
+  });
+
+  it("books the call under memory:lesson-extraction with no task id", async () => {
+    mockInfer.mockResolvedValueOnce({ content: "NONE" });
+    await extractLessons("test", "response", ["a", "b", "c"], 120_000);
+    const { costLedger } = mockInfer.mock.calls[0][0] as { costLedger?: object };
+    expect(costLedger).toEqual({ agentType: "memory:lesson-extraction" });
+    expect(costLedger).not.toHaveProperty("taskId");
   });
 });

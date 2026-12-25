@@ -53,6 +53,7 @@ import type {
 import { scrubOutboundText, SecretScrubUnavailableError } from "./adapter.js";
 import { traceScrubUnavailable } from "../lib/secret-ref-trace.js";
 import { errMsg } from "../lib/err-msg.js";
+import { labelOperatorTurn } from "../lib/turn-text.js";
 import { isEvictedPath } from "../lib/eviction.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
 import {
@@ -2933,7 +2934,7 @@ export function flattenMessagesForSdk(messages: ChatMessage[]): {
         systemPrompt = systemPrompt ? `${systemPrompt}\n\n${text}` : text;
       }
     } else if (m.role === "user") {
-      blocks.push(normalizeContent(m.content));
+      blocks.push(labelOperatorTurn(m, normalizeContent(m.content)));
     } else if (m.role === "assistant") {
       const text = normalizeContent(m.content);
       if (text) blocks.push(`[previous assistant response]\n${text}`);

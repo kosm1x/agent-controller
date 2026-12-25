@@ -979,9 +979,9 @@ describe("MessageRouter", () => {
         },
       });
       const exchange = retained();
-      expect(exchange).toContain("[Task failed] ");
+      expect(exchange).toContain("[Petición sin respuesta: terminó con un fallo]");
       expect(fragmentsIn(exchange)).toEqual([]);
-      expect(exchange.split(placeholderHead)).toHaveLength(3);
+      expect(exchange.split(placeholderHead)).toHaveLength(2);
     });
 
     it("cancelled task: the retained user text and reason are cut after the rule", async () => {
@@ -992,9 +992,9 @@ describe("MessageRouter", () => {
         data: { task_id: "test-task-123", cancelled_by: "user", reason: across(500) },
       });
       const exchange = retained();
-      expect(exchange).toContain("[Task cancelled by user] ");
+      expect(exchange).toContain("[Petición sin respuesta: fue cancelada]");
       expect(fragmentsIn(exchange)).toEqual([]);
-      expect(exchange.split(placeholderHead)).toHaveLength(3);
+      expect(exchange.split(placeholderHead)).toHaveLength(2);
     });
 
     it("a thread hydrated from stored conversations holds the placeholder", () => {
@@ -5830,7 +5830,7 @@ describe("MessageRouter", () => {
       expect(memoryRetainSpy).toHaveBeenCalledOnce();
       const [exchange, opts] = memoryRetainSpy.mock.calls[0];
       expect(exchange).toContain("User: what went wrong yesterday");
-      expect(exchange).toContain("[Task failed] DB connection lost");
+      expect(exchange).toContain("[Petición sin respuesta: terminó con un fallo]");
       expect(opts.bank).toBe("mc-jarvis");
       expect(opts.tags).toContain("outcome:failed");
       expect(opts.tags).toContain("whatsapp");
@@ -5976,7 +5976,7 @@ describe("MessageRouter", () => {
       expect(memoryRetainSpy).toHaveBeenCalledOnce();
       const [exchange, opts] = memoryRetainSpy.mock.calls[0];
       expect(exchange).toContain("User: run the long task");
-      expect(exchange).toContain("[Task cancelled by operator] user-requested");
+      expect(exchange).toContain("[Petición sin respuesta: fue cancelada]");
       expect(opts.bank).toBe("mc-jarvis");
       expect(opts.tags).toContain("outcome:failed");
     });
@@ -7193,14 +7193,14 @@ describe("MessageRouter", () => {
           verified: true,
         });
         expect(_testThreadEntries(tk)).toEqual([
-          { text: `User: guarda las notas\nJarvis: ${FIX_A}`, verified: true },
-          { text: `User: resume\nJarvis: ${FIX_B}`, verified: true },
+          { text: `User: guarda las notas\nJarvis: ${FIX_A}`, verified: true, exchangeAt: expect.any(Number) },
+          { text: `User: resume\nJarvis: ${FIX_B}`, verified: true, exchangeAt: expect.any(Number) },
         ]);
         expect(_testThreadTurns(tk)).toEqual([
-          { role: "user", content: "guarda las notas" },
-          { role: "assistant", content: FIX_A },
-          { role: "user", content: "resume" },
-          { role: "assistant", content: FIX_B },
+          { role: "user", content: "guarda las notas", exchangeAt: expect.any(Number) },
+          { role: "assistant", content: FIX_A, exchangeAt: expect.any(Number) },
+          { role: "user", content: "resume", exchangeAt: expect.any(Number) },
+          { role: "assistant", content: FIX_B, exchangeAt: expect.any(Number) },
         ]);
         expect(
           logSpy.mock.calls.flat().join(" "),
@@ -7222,12 +7222,12 @@ describe("MessageRouter", () => {
           verified: true,
         });
         expect(_testThreadEntries(tk)).toEqual([
-          { text: "User: manda el correo\nJarvis: ", verified: true },
-          { text: "User: guarda tres\nJarvis: ", verified: true },
+          { text: "User: manda el correo\nJarvis: ", verified: true, exchangeAt: expect.any(Number) },
+          { text: "User: guarda tres\nJarvis: ", verified: true, exchangeAt: expect.any(Number) },
         ]);
         expect(_testThreadTurns(tk)).toEqual([
-          { role: "user", content: "manda el correo" },
-          { role: "user", content: "guarda tres" },
+          { role: "user", content: "manda el correo", exchangeAt: expect.any(Number) },
+          { role: "user", content: "guarda tres", exchangeAt: expect.any(Number) },
         ]);
       } finally {
         logSpy.mockRestore();
@@ -7252,12 +7252,12 @@ describe("MessageRouter", () => {
         _testPushToThread(tk, `User: actualiza el registro\nJarvis: ${FIX_C}`);
         _testPushToThread(tk, `User: manda el correo\nJarvis: ${FIX_D}`);
         expect(_testThreadEntries(tk)).toEqual([
-          { text: "User: actualiza el registro\nJarvis: " },
-          { text: "User: manda el correo\nJarvis: " },
+          { text: "User: actualiza el registro\nJarvis: ", exchangeAt: expect.any(Number) },
+          { text: "User: manda el correo\nJarvis: ", exchangeAt: expect.any(Number) },
         ]);
         expect(_testThreadTurns(tk)).toEqual([
-          { role: "user", content: "actualiza el registro" },
-          { role: "user", content: "manda el correo" },
+          { role: "user", content: "actualiza el registro", exchangeAt: expect.any(Number) },
+          { role: "user", content: "manda el correo", exchangeAt: expect.any(Number) },
         ]);
         const blocked = logSpy.mock.calls
           .map((c) => String(c[0]))
@@ -7316,13 +7316,13 @@ describe("MessageRouter", () => {
         const tk = "telegram:4g-w4";
         const turns = _testThreadTurns(tk);
         expect(_testThreadEntries(tk)).toEqual([
-          { text: `User: guarda\nJarvis: ${FIX_A}`, verified: true },
-          { text: `User: actualiza\nJarvis: ${FIX_C}` },
+          { text: `User: guarda\nJarvis: ${FIX_A}`, verified: true, exchangeAt: expect.any(Number) },
+          { text: `User: actualiza\nJarvis: ${FIX_C}`, exchangeAt: expect.any(Number) },
         ]);
         expect(turns).toEqual([
-          { role: "user", content: "guarda" },
-          { role: "assistant", content: FIX_A },
-          { role: "user", content: "actualiza" },
+          { role: "user", content: "guarda", exchangeAt: expect.any(Number) },
+          { role: "assistant", content: FIX_A, exchangeAt: expect.any(Number) },
+          { role: "user", content: "actualiza", exchangeAt: expect.any(Number) },
         ]);
       } finally {
         realDb.db = null;
@@ -7660,14 +7660,14 @@ describe("MessageRouter", () => {
       expect(isPoisonedExchange(capThreadReply(reply, 3_000))).toBe(false);
       _testPushToThread(tk, `User: informe\nJarvis: ${reply}`);
       expect(_testThreadEntries(tk)).toEqual([
-        { text: `User: informe\nJarvis: ${reply}` },
+        { text: `User: informe\nJarvis: ${reply}`, exchangeAt: expect.any(Number) },
       ]);
       _testPushToThread(tk, "User: gracias\nJarvis: de nada");
       expect(_testThreadTurns(tk)).toEqual([
-        { role: "user", content: "informe" },
-        { role: "assistant", content: `${reply.slice(0, 3_000)}…` },
-        { role: "user", content: "gracias" },
-        { role: "assistant", content: "de nada" },
+        { role: "user", content: "informe", exchangeAt: expect.any(Number) },
+        { role: "assistant", content: `${reply.slice(0, 3_000)}…`, exchangeAt: expect.any(Number) },
+        { role: "user", content: "gracias", exchangeAt: expect.any(Number) },
+        { role: "assistant", content: "de nada", exchangeAt: expect.any(Number) },
       ]);
     });
 
@@ -7678,13 +7678,14 @@ describe("MessageRouter", () => {
       expect(_testThreadTurns(tk).at(-1)).toEqual({
         role: "assistant",
         content: `${LONG_BODY.slice(0, 12_000)}…\n\n${TAIL}`,
+        exchangeAt: expect.any(Number),
       });
       _testPushToThread(tk, "User: gracias\nJarvis: de nada");
       expect(_testThreadTurns(tk)).toEqual([
-        { role: "user", content: "informe" },
-        { role: "assistant", content: `${LONG_BODY.slice(0, 3_000)}…\n\n${TAIL}` },
-        { role: "user", content: "gracias" },
-        { role: "assistant", content: "de nada" },
+        { role: "user", content: "informe", exchangeAt: expect.any(Number) },
+        { role: "assistant", content: `${LONG_BODY.slice(0, 3_000)}…\n\n${TAIL}`, exchangeAt: expect.any(Number) },
+        { role: "user", content: "gracias", exchangeAt: expect.any(Number) },
+        { role: "assistant", content: "de nada", exchangeAt: expect.any(Number) },
       ]);
     });
 

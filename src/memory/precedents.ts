@@ -283,6 +283,7 @@ export function shadowLogPrecedents(
         latencyMs: Date.now() - start,
         outcomeBreakdown: breakdown,
         topKIds: precedents.map((p) => p.taskId),
+        caller: "precedents",
       });
     } catch (err) {
       console.warn("[precedents] shadow log failed:", errMsg(err));

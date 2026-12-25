@@ -18,6 +18,7 @@ import type { TokenUsage } from "./types.js";
 import { getMemoryService } from "../memory/index.js";
 import { searchMaps, getNodes } from "../db/knowledge-maps.js";
 import { buildKnowledgeBaseSection } from "../messaging/kb-injection.js";
+import { withoutTurnTags } from "../lib/turn-text.js";
 
 // v7.9 Prometheus Sonnet port: route LLM calls through the Claude Agent SDK
 // when the primary provider is claude-sdk. Matches the fast-runner branch in
@@ -191,10 +192,13 @@ export async function plan(
 ): Promise<{ graph: GoalGraph; usage: TokenUsage }> {
   // OR-semantics tag filter; "reflection" is the tag the reflector actually
   // writes (no row has ever carried "planning" — see executor.recallLearnings).
-  const memories = await getMemoryService().recall(taskDescription, {
+  // The searches are asked with the turns' text, not with their times.
+  const query = withoutTurnTags(taskDescription);
+  const memories = await getMemoryService().recall(query, {
     bank: "mc-operational",
     tags: ["planning", "reflection"],
     maxResults: 5,
+    caller: "planner",
   });
   const learnings = memories.map((m) => m.content);
   const learningsBlock =
@@ -205,7 +209,7 @@ export async function plan(
   // Check for existing knowledge maps relevant to this task
   let mapBlock = "";
   try {
-    const maps = searchMaps(taskDescription);
+    const maps = searchMaps(query);
     if (maps.length > 0) {
       const map = maps[0];
       const nodes = getNodes(map.id);

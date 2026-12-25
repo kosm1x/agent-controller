@@ -166,7 +166,8 @@ function legacyRecallAudit(_db: Database.Database, schemaVersion: number): void 
     was_used          INTEGER,
     used_count        INTEGER,
     task_id           TEXT,
-    checked_at        TEXT
+    checked_at        TEXT,
+    caller            TEXT
   )`);
   _db.exec(
     "CREATE INDEX IF NOT EXISTS idx_recall_audit_created ON recall_audit(created_at DESC)",
@@ -1742,6 +1743,19 @@ function claimTables(_db: Database.Database): void {
           );
         `),
     },
+    {
+      version: 27,
+      description:
+        "recall_audit.caller — who asked for the recall (RecallCaller in memory/types.ts); NULL when the caller passes no name",
+      up: (db) => {
+        const cols = db
+          .prepare("PRAGMA table_info(recall_audit)")
+          .all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === "caller")) {
+          db.exec("ALTER TABLE recall_audit ADD COLUMN caller TEXT");
+        }
+      },
+    },
   ];
 
 /** Runs every SCHEMA_MIGRATIONS entry newer than the database's version, in order. */
@@ -1835,7 +1849,7 @@ function setUpDatabase(_db: Database.Database): void {
  * database this code has fully set up. Bump it with every appended migration
  * (index-readonly.test.ts pins it against a fresh initDatabase).
  */
-export const SCHEMA_MIGRATION_HEAD = 26;
+export const SCHEMA_MIGRATION_HEAD = 27;
 
 /**
  * Opens an EXISTING database read-only for an operator script that runs next to

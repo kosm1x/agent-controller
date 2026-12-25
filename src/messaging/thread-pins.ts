@@ -145,6 +145,11 @@ export function getPins(tk: string, now: number = Date.now()): ThreadPin[] {
   return prune(tk, now);
 }
 
+/** Drops every pin of the thread (its clear). Figures bound to a submitted task stay bound to it. */
+export function dropThreadPins(tk: string): void {
+  pinsByThread.delete(tk);
+}
+
 /** The prompt block injected FIRST among the variable-half additions of
  *  every turn in this thread. Empty string when nothing is pinned. */
 export function pinnedThreadSection(

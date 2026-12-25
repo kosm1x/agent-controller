@@ -250,6 +250,7 @@ describe("shadowLogPrecedents", () => {
       source: "precedents-shadow",
       query: QUERY,
       outcomeBreakdown: { success: 1, concerns: 0, failed: 1, unknown: 0 },
+      caller: "precedents",
     });
     expect(input.results).toHaveLength(2);
     expect([...input.topKIds].sort()).toEqual(["a", "f"]);

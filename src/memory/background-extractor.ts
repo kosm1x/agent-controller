@@ -108,6 +108,7 @@ export async function extractFacts(
         ],
         temperature: 0.3,
         max_tokens: 300,
+        costLedger: { agentType: "memory:fact-extraction" },
       },
       { providerName: "fallback" }, // cheapest provider
     );
@@ -306,6 +307,7 @@ export async function extractLessons(
         ],
         temperature: 0.3,
         max_tokens: 300,
+        costLedger: { agentType: "memory:lesson-extraction" },
       },
       { providerName: "fallback" },
     );

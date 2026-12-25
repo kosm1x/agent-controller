@@ -24,6 +24,7 @@ import {
 } from "../../memory/knowledge-graph.js";
 import { defineTool } from "../define-tool.js";
 import { isPgvectorEnabled, pgDelete } from "../../db/pgvector.js";
+import { mexDayTag } from "../../lib/timezone.js";
 
 const BANK_MAP: Record<string, MemoryBank> = {
   operational: "mc-operational",
@@ -115,6 +116,7 @@ BANKS:
     const memories = await getMemoryService().recall(query, {
       bank,
       maxResults,
+      caller: "memory-tool",
     });
 
     if (memories.length === 0) {
@@ -126,7 +128,7 @@ BANKS:
         const relevance = m.relevance
           ? ` (relevance: ${m.relevance.toFixed(2)})`
           : "";
-        return `${i + 1}. ${m.content}${relevance}`;
+        return `${i + 1}. ${mexDayTag(m.createdAt)}${m.content}${relevance}`;
       })
       .join("\n");
   },

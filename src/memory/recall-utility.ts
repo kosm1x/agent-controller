@@ -17,7 +17,7 @@
 
 import { getDatabase, writeWithRetry } from "../db/index.js";
 import type { RecallMode } from "./recall-mode.js";
-import type { MemoryItem } from "./types.js";
+import type { MemoryItem, RecallCaller } from "./types.js";
 import { recordRecallOutcomes } from "../observability/prometheus.js";
 import { errMsg } from "../lib/err-msg.js";
 import { redactSecretText } from "../lib/redact-secrets.js";
@@ -351,6 +351,8 @@ interface LogRecallInput {
    * recall_audit.mode. Omitted → NULL (rows from before the column landed).
    */
   mode?: RecallMode;
+  /** Who asked for the recall — persisted to recall_audit.caller. Omitted → NULL. */
+  caller?: RecallCaller;
 }
 
 /**
@@ -448,8 +450,8 @@ export function logRecall(input: LogRecallInput): void {
       db
         .prepare(
           `INSERT INTO recall_audit
-             (bank, query, source, result_count, result_snippets, latency_ms, excluded_count, outcome_breakdown, top_k_ids, mode, snippet_counts)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (bank, query, source, result_count, result_snippets, latency_ms, excluded_count, outcome_breakdown, top_k_ids, mode, snippet_counts, caller)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.bank,
@@ -463,6 +465,7 @@ export function logRecall(input: LogRecallInput): void {
           topKJson,
           input.mode ?? null,
           snippetCountsJson,
+          input.caller ?? null,
         ),
     );
   } catch (err) {

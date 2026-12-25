@@ -366,19 +366,20 @@ export function appendToFile(path: string, content: string): boolean {
   // Sync appended content to pgvector (re-embeds the full content)
   const meta = db
     .prepare(
-      "SELECT title, qualifier, priority FROM jarvis_files WHERE path = ?",
+      "SELECT title, tags, qualifier, condition, priority FROM jarvis_files WHERE path = ?",
     )
     .get(path) as
-    | { title: string; qualifier: string; priority: number }
+    | { title: string; tags: string; qualifier: string; condition: string | null; priority: number }
     | undefined;
   if (meta) {
     syncToPgvector(
       path,
       meta.title,
       newContent,
-      [],
+      parseTagsSafe(meta.tags),
       meta.qualifier,
       meta.priority,
+      meta.condition === null ? null : withholdForStore(meta.condition),
     );
     syncToDrive(path, meta.title, newContent, driveMetadataFor(path));
   }
@@ -478,6 +479,7 @@ export function moveFile(oldPath: string, newPath: string): boolean {
     parseTagsSafe(existing.tags),
     existing.qualifier,
     existing.priority,
+    existing.condition === null ? null : withholdForStore(existing.condition),
   );
 
   syncMoveToDrive(
@@ -592,19 +594,23 @@ export function listFiles(filters?: {
  * each token to escape FTS5 syntax characters (parens/AND/OR/NEAR), and
  * join with implicit AND. Tokens shorter than 2 chars are dropped to avoid
  * unhelpful matches. Returns null if no usable tokens remain.
+ * `anyWord` joins with OR instead (the softer second try of searchFiles).
  */
-function buildFtsMatch(query: string): string | null {
+function buildFtsMatch(query: string, anyWord: boolean): string | null {
   const tokens = tokenizeQuery(query);
   if (tokens.length === 0) return null;
   // Quote each token so FTS5 treats it as a literal (no operator parsing).
   // Append `*` to enable prefix matching ("uncharted" matches "uncharted_v2").
-  return tokens.map((t) => `"${t}"*`).join(" ");
+  return tokens.map((t) => `"${t}"*`).join(anyWord ? " OR " : " ");
 }
 
 /** Query tokenizer shared by buildFtsMatch and locateMatch, so the cited
- * line is found with exactly the tokens FTS5 matched on. */
+ * line is found with exactly the tokens FTS5 matched on. A dot and a slash
+ * split only beside another word: a lone file name or path stays glued, so
+ * the whole-phrase search answers it, path hits first. */
 export function tokenizeQuery(query: string): string[] {
-  return query
+  const lone = !/\s/.test(query.trim());
+  return (lone ? query : query.replace(/[./]/g, " "))
     .toLowerCase()
     .split(/[\s,;:!?¡¿"'`()[\]{}<>—–\-]+/)
     .map((t) => t.replace(/[^a-z0-9_áéíóúüñ]/gi, ""))
@@ -686,12 +692,84 @@ type SearchResult = {
   section: string | null;
 };
 
+type FtsRow = {
+  path: string;
+  title: string;
+  content: unknown;
+  size: number;
+  snip: string;
+};
+
+/**
+ * Candidates of the any-word search: the indexed rows, those holding more of
+ * the words first, then the notes only their PATH matches (a word of 3+
+ * characters). Order and membership only: every row still goes through
+ * searchFiles' value filter, which places the value-holding ones itself.
+ * Ties go to the bm25 weight WITHOUT its word-rarity factor (FTS5's idf,
+ * divided out below): rarity counts value-holding rows too, so between clean
+ * notes holding different words it would show a hit inside a value.
+ */
+function anyWordRows(rows: FtsRow[], tokens: readonly string[]): FtsRow[] {
+  const db = getDatabase();
+  const paths = (
+    db.prepare("SELECT path FROM jarvis_files ORDER BY path").all() as Array<{
+      path: string;
+    }>
+  ).map(({ path }) => ({ path, folded: foldDiacritics(path.toLowerCase()) }));
+  const inText = db.prepare(
+    `SELECT path, -bm25(jarvis_files_fts, 5.0, 1.0) AS weight
+       FROM jarvis_files_fts WHERE jarvis_files_fts MATCH ?`,
+  );
+  const held = new Map<string, { words: number; weight: number }>();
+  const holds = (path: string) => held.get(path) ?? { words: 0, weight: 0 };
+  for (const word of new Set(tokens)) {
+    const hits = new Map(
+      (
+        inText.all(`"${word}"*`) as Array<{ path: string; weight: number }>
+      ).map((r) => [r.path, r.weight]),
+    );
+    const idf = Math.max(
+      Math.log((paths.length - hits.size + 0.5) / (hits.size + 0.5)),
+      1e-6,
+    );
+    const needle = word.length >= 3 ? foldDiacritics(word) : null;
+    for (const { path, folded } of paths) {
+      const weight = hits.get(path);
+      if (weight === undefined && !(needle && folded.includes(needle))) continue;
+      const h = holds(path);
+      held.set(path, {
+        words: h.words + 1,
+        // Rounded: the division's float noise must not decide a tie.
+        weight: h.weight + Math.round(((weight ?? 0) / idf) * 1e6),
+      });
+    }
+  }
+  const byWordsHeld = (a: { path: string }, b: { path: string }): number =>
+    holds(b.path).words - holds(a.path).words ||
+    holds(b.path).weight - holds(a.path).weight ||
+    a.path.localeCompare(b.path);
+  const indexed = new Set(rows.map((r) => r.path));
+  const byPath = db.prepare(
+    `SELECT path, title, content, LENGTH(content) AS size, '' AS snip
+       FROM jarvis_files WHERE path = ?`,
+  );
+  const pathOnly = paths
+    .filter(({ path }) => held.has(path) && !indexed.has(path))
+    .sort(byWordsHeld)
+    .map(({ path }) => byPath.get(path) as FtsRow);
+  return [...[...rows].sort(byWordsHeld), ...pathOnly];
+}
+
+/** `anyWord`: the softer second try. A note holding ANY of the words, in its
+ * text or its path, is a match; ask for it only after the default search
+ * came back empty. */
 export function searchFiles(
   query: string,
   limit: number = 20,
+  anyWord: boolean = false,
 ): SearchResult[] {
   const db = getDatabase();
-  const match = buildFtsMatch(query);
+  const match = buildFtsMatch(query, anyWord);
   const tokens = tokenizeQuery(query);
   let ftsRows: Array<{
     path: string;
@@ -718,7 +796,7 @@ export function searchFiles(
              FROM jarvis_files_fts
              JOIN jarvis_files f ON f.rowid = jarvis_files_fts.rowid
             WHERE jarvis_files_fts MATCH ?
-            ORDER BY bm25(jarvis_files_fts), f.path ASC
+            ORDER BY bm25(jarvis_files_fts, 5.0, 1.0), f.path ASC
             LIMIT ?`,
         )
         .all(match, FTS_FETCH_CAP) as Array<{
@@ -728,7 +806,8 @@ export function searchFiles(
         size: number;
         snip: string;
       }>;
-      if (rows.length > 0) ftsRows = rows;
+      const found = anyWord ? anyWordRows(rows, tokens) : rows;
+      if (found.length > 0) ftsRows = found;
     } catch {
       // FTS5 may reject tokens that look like operators after sanitization;
       // fall through to LIKE so the caller still gets results.

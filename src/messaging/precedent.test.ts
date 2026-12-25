@@ -3,6 +3,7 @@
  */
 
 import { describe, it, expect } from "vitest";
+import { quotedBlock } from "../lib/turn-text.js";
 import { buildPrecedentBlock } from "./precedent.js";
 
 describe("buildPrecedentBlock", () => {
@@ -19,6 +20,15 @@ describe("buildPrecedentBlock", () => {
     ]);
     expect(block).toContain("registry.ts");
     expect(block).toContain("Files:");
+  });
+
+  it("takes nothing from a quoted message, only from the operator's text after it", () => {
+    const quoted = quotedBlock({ text: "reporte: zz /zz/dir/citado.md", own: false });
+    const block = buildPrecedentBlock([
+      { role: "user", content: `[Hoy: zz]\n\n${quoted}mira /zz/dir/propio.md` },
+    ]);
+    expect(quoted).toContain("citado.md");
+    expect(block.split("\n").slice(1)).toEqual(["Files: /zz/dir/propio.md"]);
   });
 
   it("extracts project names", () => {

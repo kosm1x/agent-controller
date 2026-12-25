@@ -17,18 +17,19 @@
  * swarm subtasks) carry the full instruction in `description` and their
  * prompts are byte-identical to before.
  */
+import { turnLines, turnTagNote } from "../lib/turn-text.js";
 import type { ConversationTurn } from "./types.js";
 
 export function renderConversationContext(
   history: ConversationTurn[] | undefined,
 ): string {
   if (!history || history.length === 0) return "";
-  const lines = history.map(
-    (t) => `${t.role === "user" ? "Usuario" : "Jarvis"}: ${t.content}`,
-  );
+  const tagNote = turnTagNote(history);
   return (
     "\n\n## Conversación del hilo\n" +
-    "(el ÚLTIMO mensaje del Usuario es la instrucción vigente — el título de la tarea puede estar truncado)\n\n" +
-    lines.join("\n")
+    "(el ÚLTIMO mensaje del Usuario es la instrucción vigente — el título de la tarea puede estar truncado)\n" +
+    (tagNote && `${tagNote}\n`) +
+    "\n" +
+    turnLines(history).join("\n")
   );
 }

@@ -48,6 +48,7 @@ import {
   highStakesGuardVariant,
   mentionsDenue,
 } from "./denue-guard.js";
+import { labelOperatorTurn, withoutQuotedBlock, withoutSilenceLine } from "../lib/turn-text.js";
 
 // Defined in modules of their own that never import the fast runner;
 // re-exported here so existing importers keep working.
@@ -472,7 +473,7 @@ function inferenceSettings(
     input.conversationHistory?.filter((t) => t.role === "user").pop()
       ?.content ?? "";
   // Strip group metadata prefix "[Grupo: ..., De: ...]\n" to get actual text
-  const rawUserMsg = rawUserMsgFull
+  const rawUserMsg = withoutSilenceLine(withoutQuotedBlock(rawUserMsgFull))
     .replace(/^\[Grupo:.*?\]\n?/i, "")
     .trim();
   const isConversational =
@@ -556,12 +557,16 @@ function sdkPromptParts(
     if (m.role === "system") continue;
     if (m.role === "user") {
       if (typeof m.content === "string") {
-        userParts.push(m.content);
+        userParts.push(labelOperatorTurn(m, m.content));
       } else if (Array.isArray(m.content)) {
         for (const block of m.content) {
           if (typeof block !== "object" || block === null) continue;
           if ("text" in block && typeof block.text === "string") {
-            userParts.push(block.text);
+            userParts.push(
+              block === m.content[0]
+                ? labelOperatorTurn(m, block.text)
+                : block.text,
+            );
           } else if (
             "type" in block &&
             block.type === "image_url" &&
@@ -1044,7 +1049,7 @@ function guardInputs(
       `[fast-runner] Guard input: failedWriteTools=[${failedWriteTools.join(", ")}], toolsCalled=[${toolsCalled.join(", ")}], contentLen=${parsed.cleanContent.length}`,
     );
   }
-  return { lastUserMessage, failedWriteTools };
+  return { lastUserMessage: withoutQuotedBlock(lastUserMessage), failedWriteTools };
 }
 
 /** Whether the write retry runs: token headroom and the failed writes' error classes. */
@@ -1621,7 +1626,7 @@ function loopCheckpoint({
       writeCheckpoint({
         taskId: input.taskId,
         title: input.title,
-        userMessage: lastUserMsg,
+        userMessage: withoutSilenceLine(withoutQuotedBlock(lastUserMsg)),
         toolsCalled,
         scopeGroups: [], // Re-derived from message on continuation
         exitReason: result.exitReason,

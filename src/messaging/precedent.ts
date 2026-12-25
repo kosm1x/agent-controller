@@ -8,6 +8,8 @@
  * Runs synchronously on conversation turns — no LLM call needed.
  */
 
+import { withoutQuotedBlock } from "../lib/turn-text.js";
+
 /** Entity types we track for precedent resolution. */
 interface PrecedentContext {
   files: string[];
@@ -38,7 +40,8 @@ export function buildPrecedentBlock(
   const recentTurns = conversationHistory.slice(-3);
 
   for (const turn of recentTurns) {
-    const text = turn.content;
+    // This block has no fence: a quoted message stays out of it.
+    const text = withoutQuotedBlock(turn.content);
 
     // File paths
     const filePaths = text.match(

@@ -10,6 +10,9 @@
 /** Maximum number of markdown headings to surface in the outline. */
 const MAX_OUTLINE_HEADINGS = 30;
 
+/** Of those, how many come from the end of the file when it has more. */
+const TAIL_OUTLINE_HEADINGS = 10;
+
 /**
  * Maximum timestamped log entries (`- [HH:MM:SS] **WHO**: …`) surfaced in the
  * outline. Day-logs are flat lists under ONE heading, so a headings-only
@@ -43,9 +46,18 @@ const MAX_LINES_PER_REQUEST = 2_000;
 /** Char count used in the structured "preview" field for large files. */
 const PREVIEW_CHARS = 1_500;
 
+/** Most chars of the end of a large file that `buildTail` returns. */
+export const TAIL_CHARS = 600;
+
 export interface LineRange {
   start: number; // 1-indexed, inclusive
   end: number; // 1-indexed, inclusive
+}
+
+/** A heading's index in the outline and its 1-indexed line in the file. */
+interface HeadingRef {
+  at: number;
+  line: number;
 }
 
 /**
@@ -158,9 +170,10 @@ export function extractLineRanges(
 }
 
 /**
- * Build a markdown outline from a string — first MAX_OUTLINE_HEADINGS h1-h6
- * headings, ordered as they appear, with their 1-indexed line numbers so the
- * model can map directly to a `lines` request.
+ * Build a markdown outline from a string — at most MAX_OUTLINE_HEADINGS h1-h6
+ * headings (the first and the last ones when there are more), ordered as they
+ * appear, with their 1-indexed line numbers so the model can map directly to a
+ * `lines` request.
  *
  * Returns an array of `"L42: # Section title"`-shaped strings — the line
  * number prefix is the load-bearing signal because it tells the model exactly
@@ -175,8 +188,8 @@ export function extractLineRanges(
 export function buildOutline(content: string): string[] {
   const lines = content.split(/\r?\n/);
   const outline: string[] = [];
+  const headings: HeadingRef[] = [];
   let inFence = false;
-  let headings = 0;
   let entries = 0;
   let lastEntryLine = 0;
 
@@ -191,10 +204,8 @@ export function buildOutline(content: string): string[] {
 
     const m = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
     if (m) {
-      if (headings < MAX_OUTLINE_HEADINGS) {
-        outline.push(`L${i + 1}: ${m[1]} ${m[2]}`);
-        headings++;
-      }
+      headings.push({ at: outline.length, line: i + 1 });
+      outline.push(`L${i + 1}: ${m[1]} ${m[2]}`);
       continue;
     }
 
@@ -218,7 +229,53 @@ export function buildOutline(content: string): string[] {
     );
   }
 
-  return outline;
+  return keepBothEnds(outline, headings);
+}
+
+/**
+ * Leave out the middle headings of an outline that has more than
+ * MAX_OUTLINE_HEADINGS. One line at the place of the first one left out says
+ * how many and between which lines; every other outline line stays where it is.
+ */
+function keepBothEnds(outline: string[], headings: HeadingRef[]): string[] {
+  if (headings.length <= MAX_OUTLINE_HEADINGS) return outline;
+  const headCount = MAX_OUTLINE_HEADINGS - TAIL_OUTLINE_HEADINGS;
+  const left = headings.slice(headCount, -TAIL_OUTLINE_HEADINGS);
+  const before = headings[headCount - 1].line;
+  const after = headings[headings.length - TAIL_OUTLINE_HEADINGS].line;
+  const dropped = new Set(left.map((h) => h.at));
+  return outline.flatMap((text, at) => {
+    if (at === left[0].at) {
+      return `… +${left.length} more headings between L${before} and L${after} (read them with lines='${before + 1}-${after - 1}')`;
+    }
+    return dropped.has(at) ? [] : text;
+  });
+}
+
+/**
+ * The last part of `content`: at most TAIL_CHARS chars, starting at a line
+ * start, with that line's 1-indexed number. Trailing blank space is not
+ * counted. When the last line alone is longer than TAIL_CHARS, the text is the
+ * end of that line, with one leading "…" to say it starts mid-line.
+ */
+export function buildTail(content: string): {
+  from_line: number;
+  text: string;
+} {
+  const body = content.trimEnd();
+  const cut = Math.max(0, body.length - TAIL_CHARS);
+  const lastLine = body.lastIndexOf("\n") + 1;
+  if (lastLine < cut) {
+    return {
+      from_line: countLines(body.slice(0, lastLine)),
+      text: `…${body.slice(cut)}`,
+    };
+  }
+  const start = cut === 0 ? 0 : body.indexOf("\n", cut - 1) + 1;
+  return {
+    from_line: countLines(body.slice(0, start)),
+    text: body.slice(start),
+  };
 }
 
 /**

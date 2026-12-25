@@ -22,6 +22,7 @@ import {
   type KbQualifier,
 } from "./pgvector.js";
 import { errMsg } from "../lib/err-msg.js";
+import { noteWriteFailure } from "../observability/failure-counters.js";
 
 /** In-flight fire-and-forget pgvector writes; settlePgvectorSyncs() drains them. */
 const inFlight = new Set<Promise<void>>();
@@ -62,9 +63,9 @@ export function syncToPgvector(
       const hash = contentHash(content);
 
       // M1 dedup: if content hash exists at a DIFFERENT path, reinforce
-      // the existing entry AND still create the new entry (without
-      // regenerating the embedding — reuse the existing one's embedding).
-      // C2 audit fix: no longer skips the new path entirely.
+      // the existing entry, then write this path below with its own embedding
+      // like any other: a row written without a vector keeps the stored one,
+      // which here would belong to the path's previous text.
       // Coerce once at the boundary so both the upsert and the salience
       // map see the same canonical value (audit W3 — pre-fix the two
       // calls received un-coerced raw input which could desync if
@@ -75,21 +76,8 @@ export function syncToPgvector(
       if (existing && existing.path !== path) {
         await pgReinforce(existing.path);
         console.log(
-          `[pgvector-sync] Dedup: ${path} matches ${existing.path}, reinforced. Creating new entry without embedding.`,
+          `[pgvector-sync] Dedup: ${path} matches ${existing.path}, reinforced.`,
         );
-        // Still create the entry but skip embedding generation (cost saving)
-        await pgUpsert({
-          path,
-          title,
-          content,
-          content_hash: hash,
-          qualifier: canonicalQualifier,
-          condition: condition ?? undefined,
-          tags,
-          priority,
-          salience: qualifierToSalience(canonicalQualifier),
-        });
-        return;
       }
 
       // Generate embedding from title + first 8K of content
@@ -119,11 +107,19 @@ export function syncToPgvector(
 
 /**
  * Sync a jarvis_files delete to pgvector (fire-and-forget).
- * Call this after the SQLite deleteFile() succeeds.
+ * Call this after the SQLite deleteFile() succeeds. A refused or failed delete
+ * is counted: the row left behind can still come back through search.
  */
 export function syncDeleteToPgvector(path: string): void {
   if (!isPgvectorEnabled()) return;
-  track(pgDelete(path).then(() => {}, () => {}));
+  track(
+    pgDelete(path).then(
+      (deleted) => {
+        if (!deleted) noteWriteFailure("embedding", new Error("pgvector delete failed"));
+      },
+      (err) => noteWriteFailure("embedding", err),
+    ),
+  );
 }
 
 /**

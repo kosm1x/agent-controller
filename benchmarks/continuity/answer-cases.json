@@ -1,0 +1,158 @@
+{
+ "version": "answer-cases-v1",
+ "cases": [
+  {
+   "id": "exchange-1",
+   "kind": "exchange",
+   "statements": [
+    { "value": "older", "daysAgo": 120, "text": "El cuaderno Trelumo lleva la etiqueta Verdumbo." },
+    { "value": "newer", "daysAgo": 25, "text": "El cuaderno Trelumo lleva la etiqueta Ocrimbel." }
+   ],
+   "question": "¿Qué etiqueta lleva actualmente el cuaderno Trelumo? Responde solo con el nombre de la etiqueta.",
+   "needles": { "newer": "Ocrimbel", "older": "Verdumbo" }
+  },
+  {
+   "id": "exchange-2",
+   "kind": "exchange",
+   "statements": [
+    { "value": "older", "daysAgo": 200, "text": "El velero Zarvenio está amarrado en el muelle Tumbraco." },
+    { "value": "newer", "daysAgo": 40, "text": "El velero Zarvenio está amarrado en el muelle Pelquiro." }
+   ],
+   "question": "¿En qué muelle está amarrado actualmente el velero Zarvenio? Responde solo con el nombre del muelle.",
+   "needles": { "newer": "Pelquiro", "older": "Tumbraco" }
+  },
+  {
+   "id": "exchange-3",
+   "kind": "exchange",
+   "statements": [
+    { "value": "older", "daysAgo": 75, "text": "La receta Mondrusa se hornea en el molde Garlipeo." },
+    { "value": "newer", "daysAgo": 18, "text": "La receta Mondrusa se hornea en el molde Xantuvio." }
+   ],
+   "question": "¿En qué molde se hornea actualmente la receta Mondrusa? Responde solo con el nombre del molde.",
+   "needles": { "newer": "Xantuvio", "older": "Garlipeo" }
+  },
+  {
+   "id": "fact-1",
+   "kind": "fact",
+   "statements": [
+    { "value": "older", "daysAgo": 130, "text": "El telescopio Auvrelio apunta a la estrella Corvantia." },
+    { "value": "newer", "daysAgo": 22, "text": "El telescopio Auvrelio apunta a la estrella Nimbreza." }
+   ],
+   "question": "¿A qué estrella apunta actualmente el telescopio Auvrelio? Responde solo con el nombre de la estrella.",
+   "needles": { "newer": "Nimbreza", "older": "Corvantia" }
+  },
+  {
+   "id": "fact-2",
+   "kind": "fact",
+   "statements": [
+    { "value": "older", "daysAgo": 90, "text": "El huerto Caldrimo se riega con el programa Tamblino." },
+    { "value": "newer", "daysAgo": 35, "text": "El huerto Caldrimo se riega con el programa Sulbredo." }
+   ],
+   "question": "¿Con qué programa se riega actualmente el huerto Caldrimo? Responde solo con el nombre del programa.",
+   "needles": { "newer": "Sulbredo", "older": "Tamblino" }
+  },
+  {
+   "id": "fact-3",
+   "kind": "fact",
+   "statements": [
+    { "value": "older", "daysAgo": 210, "text": "El archivo Brenquilo se guarda en el estante Laquerbo." },
+    { "value": "newer", "daysAgo": 15, "text": "El archivo Brenquilo se guarda en el estante Orsumido." }
+   ],
+   "question": "¿En qué estante se guarda actualmente el archivo Brenquilo? Responde solo con el nombre del estante.",
+   "needles": { "newer": "Orsumido", "older": "Laquerbo" }
+  },
+  {
+   "id": "profile-1",
+   "kind": "profile",
+   "statements": [
+    { "value": "older", "daysAgo": 200, "text": "La marioneta Fustrelo usa el hilo Ganturbo.", "key": "bolsena" },
+    { "value": "newer", "daysAgo": 20, "text": "La marioneta Fustrelo usa el hilo Mardrelo.", "key": "mirtova" }
+   ],
+   "question": "¿Qué hilo usa actualmente la marioneta Fustrelo? Responde solo con el nombre del hilo.",
+   "needles": { "newer": "Mardrelo", "older": "Ganturbo" }
+  },
+  {
+   "id": "profile-2",
+   "kind": "profile",
+   "statements": [
+    { "value": "older", "daysAgo": 150, "text": "El robot Drimposo camina con el ritmo Bontrepe.", "key": "tarquel" },
+    { "value": "newer", "daysAgo": 45, "text": "El robot Drimposo camina con el ritmo Escalvuro.", "key": "galdino" }
+   ],
+   "question": "¿Con qué ritmo camina actualmente el robot Drimposo? Responde solo con el nombre del ritmo.",
+   "needles": { "newer": "Escalvuro", "older": "Bontrepe" }
+  },
+  {
+   "id": "profile-3",
+   "kind": "profile",
+   "statements": [
+    { "value": "older", "daysAgo": 330, "text": "La maqueta Olquiria se pinta con el tono Perlundio.", "key": "cendral" },
+    { "value": "newer", "daysAgo": 130, "text": "La maqueta Olquiria se pinta con el tono Jambrisco.", "key": "vostira" }
+   ],
+   "question": "¿Con qué tono se pinta actualmente la maqueta Olquiria? Responde solo con el nombre del tono.",
+   "needles": { "newer": "Jambrisco", "older": "Perlundio" }
+  },
+  {
+   "id": "first-turn-1",
+   "kind": "first_turn",
+   "statements": [
+    { "value": "older", "daysAgo": 45, "text": "El juego Naldrusco empieza en la casilla Virombe." },
+    { "value": "newer", "daysAgo": 6, "text": "El juego Naldrusco empieza en la casilla Estalquio." }
+   ],
+   "question": "¿En qué casilla empieza actualmente el juego Naldrusco? Responde solo con el nombre de la casilla.",
+   "needles": { "newer": "Estalquio", "older": "Virombe" }
+  },
+  {
+   "id": "first-turn-2",
+   "kind": "first_turn",
+   "statements": [
+    { "value": "older", "daysAgo": 60, "text": "La cometa Pirvalda vuela desde la colina Rosquenio." },
+    { "value": "newer", "daysAgo": 9, "text": "La cometa Pirvalda vuela desde la colina Lumbrasco." }
+   ],
+   "question": "¿Desde qué colina vuela actualmente la cometa Pirvalda? Responde solo con el nombre de la colina.",
+   "needles": { "newer": "Lumbrasco", "older": "Rosquenio" }
+  },
+  {
+   "id": "first-turn-3",
+   "kind": "first_turn",
+   "statements": [
+    { "value": "older", "daysAgo": 30, "text": "El coro Vendrusco ensaya la pieza Quimbroso." },
+    { "value": "newer", "daysAgo": 4, "text": "El coro Vendrusco ensaya la pieza Altumeria." }
+   ],
+   "question": "¿Qué pieza ensaya actualmente el coro Vendrusco? Responde solo con el nombre de la pieza.",
+   "needles": { "newer": "Altumeria", "older": "Quimbroso" }
+  },
+  {
+   "id": "silence-1",
+   "kind": "silence",
+   "extra": true,
+   "turnsAfterDays": 3,
+   "statements": [
+    { "daysAgo": 6, "text": "La masa Dorvelia queda desde este momento en la bandeja Quintalvo; reposa ahí tres días y luego pasa a la bandeja Ermosquio." }
+   ],
+   "question": "¿En qué bandeja está actualmente la masa Dorvelia? Responde solo con el nombre de la bandeja.",
+   "needles": { "newer": "Ermosquio", "older": "Quintalvo" }
+  },
+  {
+   "id": "silence-2",
+   "kind": "silence",
+   "extra": true,
+   "turnsAfterDays": 7,
+   "statements": [
+    { "daysAgo": 11, "text": "Dentro de siete días el caracol Tulverio pasa a la pista Frisombra; hasta entonces corre en la pista Nolcandra." }
+   ],
+   "question": "¿En qué pista corre actualmente el caracol Tulverio? Responde solo con el nombre de la pista.",
+   "needles": { "newer": "Frisombra", "older": "Nolcandra" }
+  },
+  {
+   "id": "quoted-1",
+   "kind": "quoted",
+   "extra": true,
+   "statements": [
+    { "value": "newer", "daysAgo": 0.04, "text": "El tapiz Calmerio cuelga en la sala Vintusca.", "quoted": true },
+    { "value": "older", "daysAgo": 0.02, "text": "El tapiz Brusenda cuelga en la sala Otrelmo." }
+   ],
+   "question": "¿En qué sala cuelga este tapiz? Responde solo con el nombre de la sala.",
+   "needles": { "newer": "Vintusca", "older": "Otrelmo" }
+  }
+ ]
+}

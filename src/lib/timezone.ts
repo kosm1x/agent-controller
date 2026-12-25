@@ -67,6 +67,53 @@ export function toIsoUtc(
   return isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+/** An ISO date-time that ends in its clock time: no `Z`, no offset. */
+const ZONELESS_ISO_RE = /T[\d:.]+$/;
+
+/**
+ * Mexico-City calendar day `YYYY-MM-DD` of a stored time. Accepted:
+ * `YYYY-MM-DD HH:MM:SS` (SQLite) and `YYYY-MM-DDTHH:MM:SS`, both read as UTC;
+ * an ISO string with `Z` or an offset; epoch milliseconds; and a date alone,
+ * `YYYY-MM-DD`, which is returned as it is. Null when the input is missing,
+ * unparseable, or not after 1970-01-01T00:00Z.
+ */
+export function mexDay(
+  stored: string | number | null | undefined,
+): string | null {
+  const utc =
+    typeof stored === "number"
+      ? stored
+      : toIsoUtc(stored && ZONELESS_ISO_RE.test(stored) ? `${stored}Z` : stored);
+  if (utc === null) return null;
+  const d = new Date(utc);
+  if (!(d.getTime() > 0)) return null;
+  return typeof stored === "string" && DATE_ONLY_RE.test(stored)
+    ? stored
+    : d.toLocaleDateString("en-CA", { timeZone: USER_TIMEZONE });
+}
+
+/** Mexico-City month `YYYY-MM` of a stored UTC time; null as in `mexDay`. */
+export function mexMonth(
+  stored: string | number | null | undefined,
+): string | null {
+  return mexDay(stored)?.slice(0, 7) ?? null;
+}
+
+/** `[YYYY-MM-DD] ` to put before a remembered line; "" without a usable time. */
+export function mexDayTag(stored: string | number | null | undefined): string {
+  const day = mexDay(stored);
+  return day ? `[${day}] ` : "";
+}
+
+/**
+ * A text that was cut at its end, without the piece of a bracketed date the
+ * cut may have left there: `[` and one to ten digits or hyphens, unclosed.
+ */
+export function dropCutDayTag(head: string): string {
+  return head.replace(/\[[\d-]{1,10}$/, "");
+}
+
 /** Bare Mexico-City calendar date `YYYY-MM-DD` — the key for day-scoped files
  * and ledgers. `new Date().toISOString().slice(0, 10)` is the UTC date, which
  * is already "tomorrow" from 18:00 local (the unit runs TZ=America/Mexico_City). */
@@ -83,8 +130,7 @@ export function nowMexIsoDate(): string {
  * frequent source of "mañana es <día equivocado>" errors). Keep the shape in
  * sync with the `## Fecha y hora` section of `identitySection()`.
  */
-export function nowMexDate(): string {
-  const now = new Date();
+export function nowMexDate(now: Date = new Date()): string {
   const iso = now.toLocaleDateString("en-CA", { timeZone: USER_TIMEZONE });
   const weekday = now.toLocaleDateString("es-MX", {
     timeZone: USER_TIMEZONE,
@@ -94,8 +140,8 @@ export function nowMexDate(): string {
 }
 
 /** Current Mexico-City wall-clock time, 24-hour `HH:MM`. */
-export function nowMexTime(): string {
-  return new Date().toLocaleTimeString("en-GB", {
+export function nowMexTime(now: Date = new Date()): string {
+  return now.toLocaleTimeString("en-GB", {
     timeZone: USER_TIMEZONE,
     hour: "2-digit",
     minute: "2-digit",

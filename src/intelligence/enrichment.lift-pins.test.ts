@@ -19,6 +19,13 @@ const h = vi.hoisted(() => {
   ];
   const FENCE_ROW = "zz-user-fence\n```zz-code\nzz-inside-fence";
   const OPS_ROWS = ["zz-ops-a", "zz-ops-b"];
+  // Stored times by row; "zz-ops-b" has none.
+  const STORED_AT: Record<string, string> = {
+    [USER_ROWS[0]!]: "2026-03-14 18:00:00",
+    [USER_ROWS[1]!]: "2026-03-15 18:00:00",
+    [FENCE_ROW]: "2026-03-16 18:00:00",
+    "zz-ops-a": "2026-03-17 18:00:00",
+  };
   const PG_ROWS = [
     { combined_score: 0.5, title: "zz-pg-low", content: "zz-pg-c1", path: "zz/a.md", stale: false, source_task_id: "zz-t1" },
     { combined_score: 0.9, title: "zz-pg-top", content: `zz-pg-c2 ${"p".repeat(250)}`, path: "zz/b.md", stale: true, source_task_id: "zz-t1" },
@@ -34,12 +41,12 @@ const h = vi.hoisted(() => {
     pg: "off" as "rows" | "off" | "throw" | "hang",
     outcomes: "none" as "rows" | "none" | "throw",
   };
-  const recall = vi.fn(async (_query: string, opts: { tags?: string[] }) => {
+  const recall = vi.fn(async (_query: string, opts: { tags?: string[]; caller?: string }) => {
     const m = opts.tags ? mode.user : mode.ops;
     if (m === "throw") throw new Error("zz recall down");
     if (m === "none") return [];
     const rows = !opts.tags ? OPS_ROWS : m === "fence" ? [...USER_ROWS, FENCE_ROW] : USER_ROWS;
-    return rows.map((content) => ({ content }));
+    return rows.map((content) => ({ content, createdAt: STORED_AT[content] }));
   });
   const retrieveSkills = vi.fn(async (_text: string, _opts: unknown) => {
     if (mode.skill === "throw") throw new Error("zz skills down");
@@ -166,6 +173,8 @@ const mockInfer = vi.hoisted(() => vi.fn());
 vi.mock("../inference/adapter.js", () => ({ infer: mockInfer }));
 
 import { enrichContext } from "./enrichment.js";
+import { generateEmbedding } from "../inference/embeddings.js";
+import { auditNumbers } from "../lib/v8-4/numbers.js";
 import { closeOpenFence } from "../messaging/kb-injection.js";
 
 // A data question (one tool-first rule matches) with no path in it.
@@ -221,22 +230,24 @@ describe("enrichContext lift pins", () => {
     expect(sIdx.every((i) => i >= 0)).toBe(true);
     expect([...sIdx].sort((a, b) => a - b)).toEqual(sIdx);
 
-    // User block: heading, both rows (the second capped at 400 chars), then
-    // the drift note naming only the missing path.
+    // User block: heading, both rows with their stored day (the second's
+    // content capped at 400 chars, the day not counted), then the drift note
+    // naming only the missing path.
     const u = U.split("\n");
     expect(u).toHaveLength(4);
-    expect(u[0]!.startsWith("## ")).toBe(true);
-    expect(u[1]).toBe(`- ${h.USER_ROWS[0]}`);
-    expect(u[2]).toBe(`- ${h.USER_ROWS[1]!.slice(0, 400)}…`);
+    expect(u[0]).toBe("## Contexto relevante del usuario ([AAAA-MM-DD] = día en que se guardó)");
+    expect(u[1]).toBe(`- [2026-03-14] ${h.USER_ROWS[0]}`);
+    expect(u[2]).toBe(`- [2026-03-15] zz-user-b ${"u".repeat(390)}…`);
     expect(u[3]).toContain(h.GONE);
     expect(u[3]).not.toContain(h.LIVE);
     expect(count(U, h.GONE)).toBe(2);
     expect(count(U, h.LIVE)).toBe(1);
 
-    // Operational block: heading and the two rows.
+    // Operational block: heading and the two rows; the row without a stored
+    // time has no bracket.
     const o = O.split("\n");
-    expect(o[0]!.startsWith("## ")).toBe(true);
-    expect(o.slice(1)).toEqual(["- zz-ops-a", "- zz-ops-b"]);
+    expect(o[0]).toBe("## Aprendizajes previos ([AAAA-MM-DD] = día en que se guardó)");
+    expect(o.slice(1)).toEqual(["- [2026-03-17] zz-ops-a", "- zz-ops-b"]);
 
     // pgvector block: dedupe by path, at most two per source task, the weak
     // row dropped, sorted by score, content cut at 200, stale marked.
@@ -324,6 +335,7 @@ describe("enrichContext lift pins", () => {
     expect(h.recall.mock.calls[0]![1].tags).toEqual([CHANNEL]);
     expect(h.recall.mock.calls[1]![0]).toBe(MSG);
     expect(h.recall.mock.calls[1]![1].tags).toBeUndefined();
+    expect(h.recall.mock.calls.map((c) => c[1].caller)).toEqual(["chat-enrichment", "chat-enrichment"]);
     expect(h.pgSearch.mock.calls[0]![1]).toBe(MSG);
     expect(h.queryOutcomes).toHaveBeenCalledTimes(1);
   });
@@ -346,9 +358,113 @@ describe("enrichContext lift pins", () => {
     expect(tail).not.toContain("```");
   });
 
+  describe("a cut at the cap and the stored day of a row", () => {
+    const CAP = 5000;
+    const FIRST = "zz-cut-row";
+    const FIGURES = "Hay 2,026 clientes, 14 clientes y subió 3%.";
+    /** The block when the cap falls `at` characters into `piece`, which starts the last row's text or is its day. */
+    async function cutAt(piece: string, at: number, stored?: string, opening = "") {
+      const last = { content: stored ? FIRST : piece, createdAt: stored };
+      const block = async (fillers: number[]) => {
+        // `opening` starts the first full filler row, which keeps its length.
+        const rows = [...fillers.map((n, i) => ({ content: (i === 0 && n > 1 ? opening : "").padEnd(n, "k") })), last];
+        h.recall.mockResolvedValueOnce(rows as never);
+        return (await run({}, "zz hola")).contextBlock;
+      };
+      const firstRow = (await block([1])).indexOf("- k");
+      // Twelve full filler rows and a shorter one, each "- " + text + "\n", then the last row's "- ".
+      const rest = CAP - at - firstRow - 12 * 390 - 13 * "- \n".length - "- ".length;
+      expect(rest).toBeGreaterThan(0);
+      expect(rest).toBeLessThan(400);
+      return block([...Array<number>(12).fill(390), rest]);
+    }
+    const NOTE = "\n...(contexto adicional omitido para conservar espacio)";
+
+    it("a day split by the cut is dropped whole: no figure is supported by it", async () => {
+      for (const at of ["[2026".length, "[2026-03".length, "[2026-03-14".length]) {
+        const block = await cutAt("[2026-03-14]", at, "2026-03-14 18:00:00");
+        expect(block.endsWith(`k\n- ${NOTE}`), String(at)).toBe(true);
+        expect(block.length, String(at)).toBe(CAP - at + NOTE.length);
+        expect(auditNumbers(FIGURES, [block]).unverified, String(at)).toEqual(["2,026", "14", "3%"]);
+      }
+    });
+
+    it("with a code fence open at the cut, the split day is dropped and the fence is closed", async () => {
+      for (const at of ["[2026".length, "[2026-03".length, "[2026-03-14".length]) {
+        const block = await cutAt("[2026-03-14]", at, "2026-03-14 18:00:00", "k\n```\n");
+        const head = block.slice(0, CAP - at);
+        expect(head.endsWith("k\n- "), String(at)).toBe(true);
+        expect(head.split("```"), String(at)).toHaveLength(2); // one fence, open
+        expect(closeOpenFence(head), String(at)).not.toBe(head);
+        expect(block, String(at)).toBe(closeOpenFence(head) + NOTE);
+        expect(block.split("```"), String(at)).toHaveLength(3); // opened and closed
+      }
+    });
+
+    it("a cut outside a day keeps the first 5,000 characters as they are", async () => {
+      const whole = await cutAt("[2026-03-14]", "[2026-03-14]".length, "2026-03-14 18:00:00");
+      expect(whole.endsWith(`k\n- [2026-03-14]${NOTE}`)).toBe(true);
+      expect(whole).toHaveLength(CAP + NOTE.length);
+      const note = await cutAt("[nota 14 de marzo]", "[nota 14".length);
+      expect(note.endsWith(`k\n- [nota 14${NOTE}`)).toBe(true);
+      expect(note).toHaveLength(CAP + NOTE.length);
+    });
+  });
+
   it("no source and no data question: empty result", async () => {
     const res = await run({}, "zz hola");
-    expect(res).toEqual({ contextBlock: "", toolHints: [], matchedSkillIds: [], confidence: "low" });
+    expect(res).toEqual({
+      contextBlock: "",
+      toolHints: [],
+      matchedSkillIds: [],
+      confidence: "low",
+      gathered: {
+        chars: 0,
+        cut: false,
+        recallsFailed: 0,
+        notes: { outcome: "switched_off", ms: expect.any(Number) },
+      },
+    });
+  });
+
+  it("the gathered counts name how the notes search ended, with its hits when it answered", async () => {
+    const notesOf = async (m: Partial<Mode>) => (await run(m)).gathered!.notes;
+    const ms = expect.any(Number);
+    expect(await notesOf({ pg: "rows" })).toEqual({ outcome: "shown", raw: 6, shown: 3, ms });
+    h.pgSearch.mockResolvedValueOnce([]);
+    expect(await notesOf({ pg: "rows" })).toEqual({ outcome: "empty", raw: 0, shown: 0, ms });
+    const weak = { combined_score: 0.1, title: "zz", content: "zz", path: "zz/w.md", stale: false, source_task_id: "zz-t9" };
+    h.pgSearch.mockResolvedValueOnce([weak]);
+    expect(await notesOf({ pg: "rows" })).toEqual({ outcome: "empty", raw: 1, shown: 0, ms });
+    expect(await notesOf({ pg: "off" })).toEqual({ outcome: "switched_off", ms });
+    vi.mocked(generateEmbedding).mockResolvedValueOnce([]);
+    expect(await notesOf({ pg: "rows" })).toEqual({ outcome: "no_embedding", ms });
+    expect(await notesOf({ pg: "throw" })).toEqual({ outcome: "error", ms });
+  });
+
+  it("the gathered counts hold the failed recalls, the block's length and whether the cap cut it", async () => {
+    const failed = async (m: Partial<Mode>) => (await run(m)).gathered!.recallsFailed;
+    expect(await failed({ user: "rows", ops: "rows" })).toBe(0);
+    expect(await failed({ user: "throw", ops: "rows" })).toBe(1);
+    expect(await failed({ user: "throw", ops: "throw" })).toBe(2);
+
+    const whole = await run(ALL);
+    expect(whole.gathered).toMatchObject({ chars: whole.contextBlock.length, cut: false });
+    const over = await run({ ...ALL, skill: "long", user: "fence" });
+    expect(over.gathered).toMatchObject({ chars: over.contextBlock.length, cut: true });
+  });
+
+  it("the context block is the pinned string with the counts present on the result", async () => {
+    const { R, S, U, O, P, H } = await pieces();
+    const pinned = "\n\n" + [R, S, U, O, P, H].join("\n\n");
+    const res = await run(ALL);
+    expect(res.gathered).toEqual({
+      chars: pinned.length,
+      cut: false,
+      recallsFailed: 0,
+      notes: { outcome: "shown", raw: 6, shown: 3, ms: expect.any(Number) },
+    });
+    expect(res.contextBlock).toBe(pinned);
   });
 
   it("each block's first line is its own heading", async () => {
@@ -385,7 +501,7 @@ describe("enrichContext pgvector time limit (fake timers)", () => {
   it("a search slower than the limit: returns at the limit without the vector block and never appends late", async () => {
     const { R, S, U, O, H } = await pieces();
     vi.clearAllMocks();
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
 
     let settled = false;
     const pending = run({ ...ALL, pg: "hang" }).then((r) => {
@@ -410,10 +526,13 @@ describe("enrichContext pgvector time limit (fake timers)", () => {
     expect(res.contextBlock).toBe("\n\n" + [R, S, U, O, H].join("\n\n"));
     expect(res.contextBlock).not.toContain("zz-pg-");
     expect(infos("timed out")).toHaveLength(1);
+    const timedOut = { outcome: "timed_out", ms: LIMIT_MS };
+    expect(res.gathered!.notes).toEqual(timedOut);
 
-    // The search answers late: its rows are never rendered or logged.
+    // The search answers late: its rows are never rendered, logged or counted.
     h.late.release!();
     await flush();
+    expect(res.gathered!.notes).toEqual(timedOut);
     expect(h.late.titleReads).toBe(0);
     expect(infos("hits")).toHaveLength(0);
     expect(infos("timed out")).toHaveLength(1);
@@ -421,10 +540,13 @@ describe("enrichContext pgvector time limit (fake timers)", () => {
   });
 
   it("a search inside the limit: block present, no timeout line, no timer left", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const pending = run({ pg: "rows" });
     await flush();
     const res = await pending;
+    expect(res.gathered!.notes.outcome).toBe("shown");
+    expect(res.gathered!.notes.ms).toBeGreaterThanOrEqual(0);
+    expect(res.gathered!.notes.ms).toBeLessThan(10);
     expect(res.contextBlock).toContain("zz-pg-top");
     expect(infos("timed out")).toHaveLength(0);
     expect(infos("hits")).toHaveLength(1);

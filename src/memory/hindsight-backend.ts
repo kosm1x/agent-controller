@@ -32,6 +32,7 @@ import type {
 } from "./types.js";
 import { errMsg } from "../lib/err-msg.js";
 import { scrubSecrets } from "../lib/secret-refs.js";
+import { withoutThreadTask } from "../lib/thread-reply.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
 import { createLogger } from "../lib/logger.js";
 
@@ -93,6 +94,17 @@ function isBankDisabled(bank: string): boolean {
   return getDisabledBanks().has(bank);
 }
 
+let timeBoundWarned = false;
+
+/** Logs, once per process, that a recall's `createdFrom` does not reach the service's rows: they carry no stored time. */
+function warnTimeBoundNotApplied(options: RecallOptions): void {
+  if (options.createdFrom === undefined || timeBoundWarned) return;
+  timeBoundWarned = true;
+  log.warn(
+    "[memory] recall(hindsight) returns rows without a stored time: the createdFrom bound is not applied to them",
+  );
+}
+
 interface CircuitState {
   failures: number;
   lastFailure: number;
@@ -141,7 +153,8 @@ export class HindsightMemoryBackend implements MemoryService {
         // Ruling 3c and the mailbox-password store rule (store-withhold.ts);
         // the fallback applies both to its own copy.
         content: withholdForStore(scrubSecrets(content)),
-        tags: options.tags,
+        // The task tag is for the thread rebuild, which reads the SQLite copy.
+        tags: options.tags && withoutThreadTask(options.tags),
         async: options.async ?? true,
       });
       this.recordSuccess();
@@ -280,6 +293,7 @@ export class HindsightMemoryBackend implements MemoryService {
         tags: options.tags,
       });
       this.recordSuccess();
+      warnTimeBoundNotApplied(options);
       const ms = Date.now() - start;
       log.info(
         `[memory] recall(hindsight) bank=${options.bank} results=${response.results.length} ${ms}ms`,

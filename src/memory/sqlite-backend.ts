@@ -31,6 +31,7 @@ import type {
 } from "./types.js";
 import { errMsg } from "../lib/err-msg.js";
 import { scrubSecrets } from "../lib/secret-refs.js";
+import { withoutThreadTask } from "../lib/thread-reply.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
 import { noteWriteFailure } from "../observability/failure-counters.js";
@@ -287,7 +288,12 @@ function recallTombstones(tombMode: TombstoneMode, options: RecallOptions): read
   return tombs;
 }
 
-/** The tag filter clause of a recall's statements and its parameters (empty when no tag is asked for). */
+/** `clause` for a statement that reads `conversations` without the alias `c`. */
+function withoutAlias(clause: string): string {
+  return clause.replace("c.tags", "tags").replace("c.created_at", "created_at");
+}
+
+/** The tag and time filter clause of a recall's statements and its parameters (empty when neither is asked for). */
 function recallTagFilter(options: RecallOptions): { tagClause: string; tagParams: string[] } {
   // Build tag filter clause
   let tagClause = "";
@@ -296,6 +302,10 @@ function recallTagFilter(options: RecallOptions): { tagClause: string; tagParams
     const placeholders = options.tags.map(() => "?").join(",");
     tagClause = `AND EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value IN (${placeholders}))`;
     tagParams.push(...options.tags);
+  }
+  if (options.createdFrom !== undefined) {
+    tagClause += " AND c.created_at >= ?";
+    tagParams.push(options.createdFrom);
   }
   return { tagClause, tagParams };
 }
@@ -308,7 +318,7 @@ function recallScorers(now: number) {
     try {
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed)
-        ? parsed.filter((t) => typeof t === "string")
+        ? withoutThreadTask(parsed.filter((t) => typeof t === "string"))
         : [];
     } catch {
       return [];
@@ -478,7 +488,7 @@ function recallLikeMatch(ctx: RecallStageCtx): RecallHybridResult | undefined {
             SELECT id, content, created_at, trust_tier, tags,
               (${keywords.map(() => "CASE WHEN content LIKE ? THEN 1 ELSE 0 END").join(" + ")}) AS score
             FROM conversations
-            WHERE bank = ? ${tagClause.replace("c.tags", "tags")}
+            WHERE bank = ? ${withoutAlias(tagClause)}
               AND (${likeConditions})
             ORDER BY score DESC, created_at DESC
             LIMIT ?
@@ -532,7 +542,7 @@ function recallNewestRows(ctx: RecallStageCtx): RecallHybridResult {
   // No matches at all — return recent
   const sql = `
           SELECT id, content, created_at, trust_tier, tags FROM conversations
-          WHERE bank = ? ${tagClause.replace("c.tags", "tags")}
+          WHERE bank = ? ${withoutAlias(tagClause)}
           ORDER BY created_at DESC
           LIMIT ?
         `;
@@ -792,6 +802,7 @@ export class SqliteMemoryBackend implements MemoryService {
       excludedCount: excluded,
       outcomeBreakdown: breakdown,
       mode: resolveRecallMode(options),
+      caller: options.caller,
     });
     if (excluded > 0) {
       log.info(

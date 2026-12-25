@@ -24,6 +24,7 @@ import {
 } from "./prompt-sections.js";
 import { listFirstPartySkills, listSkillsForTools } from "../skills/catalog.js";
 import type { CohortMember } from "../cohort/self-defining.js";
+import * as jarvisFileTools from "../tools/builtin/jarvis-files.js";
 
 // ---------------------------------------------------------------------------
 // detectToolFlags
@@ -139,6 +140,34 @@ describe("conditional prompt sections", () => {
     expect(s).toContain("projects/");
     expect(s).toContain("logs/");
     expect(s).not.toMatch(/northstar/i);
+  });
+
+  it("fileSystemSection names the search tool by its exact name", () => {
+    const named = fileSystemSection().match(/jarvis_file_\w+/g) ?? [];
+    expect(named).toContain("jarvis_file_search");
+  });
+
+  it("every jarvis_file_ tool that fileSystemSection names exists", () => {
+    const existing = Object.values(jarvisFileTools).map((t) => t.name);
+    const named = fileSystemSection().match(/jarvis_file_\w+/g) ?? [];
+    expect(named.length).toBeGreaterThan(0);
+    for (const name of named) expect(existing).toContain(name);
+  });
+
+  it("fileSystemSection holds the rule that places search before the index and the folder list", () => {
+    const search = jarvisFileTools.jarvisFileSearchTool.name;
+    const list = jarvisFileTools.jarvisFileListTool.name;
+    const lines = fileSystemSection().split("\n").filter((l) => l.includes(search));
+    expect(lines.length).toBeGreaterThanOrEqual(2);
+    const rule = lines.find((l) => l.includes("INDEX.md") && l.includes(list)) ?? "";
+    expect(rule).toMatch(/^- /);
+    expect(rule.indexOf(search)).toBeLessThan(rule.indexOf("INDEX.md"));
+    expect(rule.indexOf("INDEX.md")).toBeLessThan(rule.indexOf(list));
+  });
+
+  it("fileSystemSection grew by at most 300 characters when search was named", () => {
+    // 1498 = length before that change; the bound keeps the stable prompt small.
+    expect(fileSystemSection().length).toBeLessThanOrEqual(1498 + 300);
   });
 
   it("no chat prompt section points the model at NorthStar (retired 2026-11-03)", () => {

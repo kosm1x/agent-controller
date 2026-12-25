@@ -6,7 +6,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeDatabase, getDatabase, initDatabase } from "../../db/index.js";
+import { renderConversationContext } from "../../runners/conversation-context.js";
 import type { RunnerOutput } from "../../runners/types.js";
+import { quotedBlock } from "../turn-text.js";
 import {
   LANDING_GATE_ID,
   MAX_CONCURRENT_SHADOW_GRADES,
@@ -409,6 +411,25 @@ describe("applyCompletionLedger — numbers audit", () => {
     expect(stripForwardedSiblingFindings(forwarded)).toBe(
       "Compare Clip vs Kustodia fees for 12 merchants\n\n## Completion Criteria\n- one row per provider",
     );
+  });
+
+  it.each([
+    ["a short quote", ""],
+    ["a quote that is cut", " zz".repeat(2_000)],
+    ["a quote with a sibling heading", "\n## Sibling goals (for coordination, zz)"],
+  ])("a figure of the message the operator answers is NOT evidence in a flattened conversation, the operator's own is (%s)", async (_name, tail) => {
+    const quoted = quotedBlock({ text: `zz con 5,412,891 usuarios${tail}`, own: false });
+    const taskDescription = `zz-title\n\nzz-description${renderConversationContext([
+      { role: "user", content: `[Hoy: zz]\n\n${quoted}compara 436 marcas` },
+    ])}`;
+    expect(taskDescription).toContain("5,412,891");
+    const out = await applyCompletionLedger(
+      base({
+        taskDescription,
+        result: okResult({ text: "Son 5,412,891 usuarios en 436 marcas." }),
+      }),
+    );
+    expect(out.numbers).toMatchObject({ found: ["5,412,891", "436"], unverified: ["5,412,891"] });
   });
 
   it("a figure re-quoted from the runner's injected KB/memory grounding is NOT marked (W3 ruling A (ii)); evidence_chunks counts it", async () => {

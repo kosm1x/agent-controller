@@ -41,7 +41,7 @@ interface Fixture {
   kbDrop: boolean;
   precedent: string;
   recallQuery: string | null;
-  facts: Array<{ category: string; factText: string }>;
+  facts: Array<{ category: string; factText: string; ts: number }>;
   recall: "ok" | "timeout" | "error";
   shadowRecallThrows: boolean;
   guard: "off" | "advisory" | "full" | "none";
@@ -214,6 +214,7 @@ import { fastRunner } from "./fast-runner.js";
 import { inferWithTools } from "../inference/adapter.js";
 import { toolRegistry } from "../tools/registry.js";
 import { CACHE_BREAK_MARKER } from "../messaging/cache-marker.js";
+import { turnTagNote } from "../lib/turn-text.js";
 
 const CATALOG = "[DEFERRED TOOLS] synthetic catalog";
 
@@ -267,11 +268,12 @@ const baseFixture = (): Fixture => ({
 });
 
 const twoFacts = [
-  { category: "preference", factText: "synthetic preference fact" },
-  { category: "project", factText: "synthetic project fact" },
+  { category: "preference", factText: "synthetic preference fact", ts: Date.UTC(2026, 2, 14, 18) },
+  { category: "project", factText: "synthetic project fact", ts: Date.UTC(2026, 2, 15, 18) },
 ];
 const wideFacts = Array.from({ length: 8 }, (_, i) => ({
   category: "note",
+  ts: Date.UTC(2026, 2, 1 + i, 18),
   factText: `synthetic wide fact ${i} ${"lorem ".repeat(170)}`,
 }));
 const oneTurn: ConversationTurn[] = [
@@ -282,6 +284,9 @@ const threeTurns: ConversationTurn[] = [
   { role: "assistant", content: "first synthetic answer" },
   { role: "user", content: "second synthetic question" },
 ];
+const datedTurns: ConversationTurn[] = threeTurns.map((t, i) =>
+  i < 2 ? { ...t, exchangeAt: Date.UTC(2026, 2, 15, 3, 7) } : t,
+);
 const splitDescription = `stable synthetic persona${CACHE_BREAK_MARKER}variable synthetic persona`;
 
 interface Shape {
@@ -294,7 +299,7 @@ interface Shape {
 
 const SHAPES: Shape[] = [
   {
-    name: "chat turn with essentials, both knowledge parts, a precedent, recalled facts and a deferred catalog",
+    name: "chat turn with earlier turns, both knowledge parts, a precedent, recalled facts and a deferred catalog",
     input: {
       description: splitDescription,
       tools: ["read_notes", "write_notes"],
@@ -312,17 +317,49 @@ const SHAPES: Shape[] = [
     calls: [
       "buildKnowledgeBaseSections",
       "emitTraceEvent prompt.block_dropped",
+      "emitTraceEvent memory.fragments",
       "shadowKbRows",
       "queryMemory",
       "withTimeout",
       "recordMemoryInjection",
       "shadowMemoryRecall",
       "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
       "mentionsDenue",
     ],
     digests: [
-      "1e6836d0b2aeef0a28214248d7f818dbba9ba16c0a47275abec464102b2a83c5",
-      "c40ac5eae6bd8cc85426d23d0c951440a1dacf4954a6d8743d8196d22d9fc289",
+      "efd5ef5d20ecaa286c8e7a5ef2a4bf926ce9aded5763c71eb560aee1b265826c",
+      "d4ac755f6907e4e3eb4bb62c59336e5ff94692ee9b9048e93d4460925b8fcefe",
+    ],
+  },
+  {
+    name: "first chat turn with fragments, both knowledge parts and recalled facts",
+    input: {
+      description: splitDescription,
+      tools: ["write_notes"],
+      conversationHistory: oneTurn,
+    },
+    fx: {
+      essentials: "synthetic fragments header\n• [2026-03-13] synthetic fragment",
+      kbSplit: { stable: "synthetic stable rows", variable: "synthetic conditional rows" },
+      recallQuery: "query",
+      facts: twoFacts,
+    },
+    calls: [
+      "buildKnowledgeBaseSections",
+      "emitTraceEvent memory.fragments",
+      "shadowKbRows",
+      "queryMemory",
+      "withTimeout",
+      "recordMemoryInjection",
+      "shadowMemoryRecall",
+      "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
+      "mentionsDenue",
+    ],
+    digests: [
+      "0cd6a9965b50621febb053b283bfc42c3e740870ce9f90bab1335030f262b22a",
+      "8d2b29a4d192ad22a6f59009a51ea81be77e2b025947fa9270ccd583e9439674",
     ],
   },
   {
@@ -335,13 +372,15 @@ const SHAPES: Shape[] = [
     fx: {},
     calls: [
       "buildKnowledgeBaseSections",
+      "emitTraceEvent memory.fragments",
       "shadowKbRows",
       "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
       "mentionsDenue",
     ],
     digests: [
       "e3a474c5f1e88393044baf7000dc91944c4d4e410882e4eb54e715e84f130c61",
-      "3ab21a0f703cf784947ab9d12c5550e8f0b9c7544da87abd534e02b42d467efa",
+      "850994186c4777d203d7583c6f8cdf256a6be994977d32fe7c84b3a82272834a",
     ],
   },
   {
@@ -354,17 +393,19 @@ const SHAPES: Shape[] = [
     fx: { recallQuery: "query", facts: twoFacts, recall: "timeout" },
     calls: [
       "buildKnowledgeBaseSections",
+      "emitTraceEvent memory.fragments",
       "shadowKbRows",
       "queryMemory",
       "withTimeout",
       "notePromptBlockDropped",
       "emitTraceEvent prompt.block_dropped",
       "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
       "mentionsDenue",
     ],
     digests: [
       "7c40adffce247becb4640bb42047219cf754e1c3f99a78261751116c084f6899",
-      "16835b352509df8ba0a7f944f0b0649126219b250eeec49595c77dbfc54528c0",
+      "3e91106eb046d36eebd784623a15cd9f33b6fe5c1123ab66f167aecad59f825c",
     ],
   },
   {
@@ -377,17 +418,19 @@ const SHAPES: Shape[] = [
     fx: { recallQuery: "query", recall: "error" },
     calls: [
       "buildKnowledgeBaseSections",
+      "emitTraceEvent memory.fragments",
       "shadowKbRows",
       "queryMemory",
       "withTimeout",
       "notePromptBlockDropped",
       "emitTraceEvent prompt.block_dropped",
       "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
       "mentionsDenue",
     ],
     digests: [
       "7c40adffce247becb4640bb42047219cf754e1c3f99a78261751116c084f6899",
-      "b993f12b1877d95bf152bb79528d5a314ae672366e615a3ad0977f51356d7261",
+      "a8ff7b29476feb58cf46aaa9727a67dc77381e274167a0ff51429f5940a16c6d",
     ],
   },
   {
@@ -400,17 +443,19 @@ const SHAPES: Shape[] = [
     fx: { recallQuery: "query", facts: twoFacts, shadowRecallThrows: true },
     calls: [
       "buildKnowledgeBaseSections",
+      "emitTraceEvent memory.fragments",
       "shadowKbRows",
       "queryMemory",
       "withTimeout",
       "recordMemoryInjection",
       "shadowMemoryRecall",
       "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
       "mentionsDenue",
     ],
     digests: [
-      "00d4e175ae6d662e2f801f1c28c170743059ea9eaae31f1e7a40b71ce4361570",
-      "9b7822a460a35bdda67111a715cd8a678ec7e791d56f5b7f937cb2a43b9fff2c",
+      "074c56f14745a2823a0c7b74f4817d0ed0af18c596e4532476933b8515ab0718",
+      "11c1f967b40191da2944b3257f378c18b09b11559a86f8e7b090badfc1cd4bec",
     ],
   },
   {
@@ -425,17 +470,19 @@ const SHAPES: Shape[] = [
     fx: { recallQuery: "query", facts: wideFacts },
     calls: [
       "buildKnowledgeBaseSections",
+      "emitTraceEvent memory.fragments",
       "shadowKbRows",
       "queryMemory",
       "withTimeout",
       "recordMemoryInjection",
       "shadowMemoryRecall",
       "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
       "mentionsDenue",
     ],
     digests: [
-      "057aafb9395883382f6f63c26088b8cfc6a872c61de2f938b92a6d6b03c8843b",
-      "64c2ffe6772a5713d257e50faa70ec1330507b22501fde97dda510a9568f8454",
+      "00cdf7a59c342a48ceefb59c4857ef6035a27da619dcd1255b4d6e6264395858",
+      "5da70a6efccacec966d04bf021d06b0a5a93e873938a9bcc03e0515a26b0299c",
     ],
   },
   {
@@ -452,13 +499,15 @@ const SHAPES: Shape[] = [
     fx: { precedent: "synthetic precedent block" },
     calls: [
       "buildKnowledgeBaseSections",
+      "emitTraceEvent memory.fragments",
       "shadowKbRows",
       "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
       "mentionsDenue",
     ],
     digests: [
       "cc16b0d852493d17258c1d062436bb0ccdccef08776d6d85f923ae64dfddcb7e",
-      "db0cb56a2c7d06c8f16ba7c1c4f01d476b3bf4b223c908a140ab9e5f1bdf30db",
+      "4074f45c3a1af404026d801bde6947a405e145428cfb2617aad346afb7cc59d2",
     ],
   },
   {
@@ -475,15 +524,17 @@ const SHAPES: Shape[] = [
     },
     calls: [
       "buildKnowledgeBaseSection",
+      "emitTraceEvent memory.fragments",
       "queryMemory",
       "withTimeout",
       "recordMemoryInjection",
       "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
       "mentionsDenue",
     ],
     digests: [
-      "fb25a6777f6ba09e9f1dff0f1af5a3256f443d0bfb035448d15eb76db3755d4d",
-      "7f25f52482545d7d2159b3162907f1daf10589310ea3a744533fae7a99fffba1",
+      "c7b73871610036fb22cffa4c1277e858780f3b186c14ff8f184b505c63217363",
+      "6287472c1247286adda523115ad54657523bab292f6afd92e0989d165b124497",
     ],
   },
   {
@@ -501,10 +552,56 @@ const SHAPES: Shape[] = [
       recallQuery: "query",
       facts: twoFacts,
     },
-    calls: ["buildKnowledgeBaseSections", "recordInjectedEvidence", "mentionsDenue"],
+    calls: ["buildKnowledgeBaseSections", "recordInjectedEvidence", "emitTraceEvent memory.thread", "mentionsDenue"],
     digests: [
       "fb18bc04ea27a45fdc66c90856547a062b1ed67cf805bd1160dd8a44a09a5314",
-      "43f75f76ccf6215e77717f8df41bb653d5a78d75bd44de5812a39db694d7c6ee",
+      "09078473ad9aa2fd4ec2423f84984a0fdfb6ae31e052c2332d08c47d2165e729",
+    ],
+  },
+  {
+    name: "chat turn with a dated earlier exchange and recalled facts",
+    input: {
+      description: splitDescription,
+      tools: ["write_notes"],
+      conversationHistory: datedTurns,
+    },
+    fx: { recallQuery: "query", facts: twoFacts },
+    calls: [
+      "buildKnowledgeBaseSections",
+      "emitTraceEvent memory.fragments",
+      "shadowKbRows",
+      "queryMemory",
+      "withTimeout",
+      "recordMemoryInjection",
+      "shadowMemoryRecall",
+      "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
+      "mentionsDenue",
+    ],
+    digests: [
+      "48089370c5201b99548571b0e036ef135d065108d7923b88e862040db189b251",
+      "8610547dcf4a728fb0d436420fd4ac9f689b305069697eba138f9f6d3948d987",
+    ],
+  },
+  {
+    name: "chat turn with a dated earlier exchange and no recalled fact",
+    input: {
+      description: splitDescription,
+      tools: ["write_notes"],
+      conversationHistory: datedTurns,
+    },
+    fx: {},
+    calls: [
+      "buildKnowledgeBaseSections",
+      "emitTraceEvent memory.fragments",
+      "shadowKbRows",
+      "recordInjectedEvidence",
+      "emitTraceEvent memory.thread",
+      "mentionsDenue",
+    ],
+    digests: [
+      "5f118867e941fe5c4b0310faa56c411ea15166e5bddadd053ae81564a286ec90",
+      "bb2ceffcfcd24b4948986feaff57406d531704342cb208755f4262b1e1cc2f6f",
     ],
   },
   {
@@ -617,4 +714,112 @@ describe("fast runner — the assembled messages, pinned by digest", () => {
         .toBe(shape.digests[1]);
     });
   }
+});
+
+describe("fast runner — dated blocks of a chat turn", () => {
+  const FRAGMENTS = "synthetic fragments header\n• [2026-03-13] synthetic fragment";
+  /** Runs one chat turn; returns the message texts and the calls seen at the model. */
+  const chat = async (conversationHistory: ConversationTurn[], fx: Partial<Fixture>) => {
+    h.fx = { ...baseFixture(), ...fx };
+    mockGetDefinitions.mockImplementation(() => [def("tool_0")]);
+    await fastRunner.execute({
+      taskId: "task-md",
+      runId: "run-md",
+      title: "Synthetic task title",
+      description: splitDescription,
+      interactive: false,
+      tools: ["write_notes"],
+      conversationHistory,
+    });
+    const seen = atModel[0]!;
+    const texts = (JSON.parse(seen.messages) as Array<{ content: unknown }>).map((m) => m.content);
+    return { texts, calls: seen.calls };
+  };
+
+  it("the facts query is named chat-facts", async () => {
+    const { calls } = await chat(oneTurn, { recallQuery: "query", facts: twoFacts });
+    expect(calls.filter((c) => c.name === "queryMemory").map((c) => c.args)).toEqual([
+      ["query:a synthetic question", { k: 8, minScore: 0.25, caller: "chat-facts" }],
+    ]);
+  });
+
+  it("the shown facts carry their day, the evidence for the numbers audit is the same lines without it", async () => {
+    const { texts, calls } = await chat(oneTurn, { recallQuery: "query", facts: twoFacts });
+    const shown = texts.filter((t) => String(t).includes("synthetic project fact"));
+    expect(shown).toHaveLength(1);
+    expect(String(shown[0]).split("\n").slice(-2)).toEqual([
+      "1. [2026-03-15] [project] synthetic project fact",
+      "2. [2026-03-14] [preference] synthetic preference fact",
+    ]);
+    const evidence = calls.filter((c) => c.name === "recordInjectedEvidence");
+    expect(evidence).toHaveLength(1);
+    const evidenceText = JSON.stringify(evidence[0]!.args);
+    expect(evidenceText).toContain(
+      "1. [project] synthetic project fact\\n2. [preference] synthetic preference fact",
+    );
+    expect(evidenceText).not.toMatch(/\[\d{4}-\d{2}-\d{2}\]/);
+  });
+
+  it("over the budget, the evidence holds exactly the shown lines' text, cut at the same place, without the days", async () => {
+    const words = (name: string) =>
+      Array.from({ length: 250 }, (_, i) => `${name}-${i}`).join(" ");
+    const { texts, calls } = await chat(oneTurn, {
+      recallQuery: "query",
+      facts: [
+        { category: "note", factText: words("ciruela"), ts: Date.UTC(2026, 2, 16, 18) },
+        { category: "note", factText: words("manzana"), ts: Date.UTC(2026, 2, 15, 18) },
+        { category: "note", factText: words("naranja"), ts: Date.UTC(2026, 2, 14, 18) },
+      ],
+    });
+    const message = String(texts.find((t) => String(t).includes("naranja-0")));
+    const shown = message.slice(message.indexOf("1. [2026-03-14] "));
+    expect(shown).toHaveLength(6000);
+    const undated = shown
+      .replace("1. [2026-03-14] ", "1. ")
+      .replace("2. [2026-03-15] ", "2. ")
+      .replace("3. [2026-03-16] ", "3. ");
+    expect(undated).toHaveLength(6000 - 3 * 13);
+    const evidenceText = JSON.stringify(
+      calls.find((c) => c.name === "recordInjectedEvidence")!.args,
+    );
+    expect(evidenceText).toContain(JSON.stringify(undated).slice(1, -1));
+    expect(evidenceText).not.toMatch(/\[\d{4}-\d{2}-\d{2}\]/);
+    const factWords = (text: string) => text.match(/(?:ciruela|manzana|naranja)-\d*/g);
+    expect(factWords(evidenceText)).toEqual(factWords(shown));
+    expect(shown).not.toContain("ciruela-249");
+  });
+
+  it("a fact without a usable time is shown without a bracket", async () => {
+    const { texts } = await chat(oneTurn, {
+      recallQuery: "query",
+      facts: [{ category: "note", factText: "synthetic undatable fact", ts: NaN }],
+    });
+    const shown = texts.filter((t) => String(t).includes("synthetic undatable fact"));
+    expect(shown).toHaveLength(1);
+    expect(String(shown[0]).split("\n").at(-1)).toBe("1. [note] synthetic undatable fact");
+  });
+
+  it("a turn's time adds its explaining line after every other block, the facts block included, and changes none of them", async () => {
+    const fx = { recallQuery: "query", facts: twoFacts };
+    const dated = (await chat(datedTurns, fx)).texts;
+    atModel.length = 0;
+    const plain = (await chat(threeTurns, fx)).texts;
+    const at = plain.length - threeTurns.length;
+    expect(dated.slice(0, at)).toEqual(plain.slice(0, at));
+    expect(String(dated[at - 1])).toContain("synthetic project fact");
+    expect(dated[at]).toBe(turnTagNote(datedTurns));
+    expect(dated).toHaveLength(plain.length + 1);
+  });
+
+  it("a history with one turn gets the dated fragments block", async () => {
+    const { texts } = await chat(oneTurn, { essentials: FRAGMENTS });
+    expect(texts.filter((t) => t === FRAGMENTS)).toHaveLength(1);
+    expect(h.inputs.essentials).toEqual(["mc-jarvis"]);
+  });
+
+  it("a history with earlier turns neither reads nor gets the fragments block", async () => {
+    const { texts } = await chat(threeTurns, { essentials: FRAGMENTS });
+    expect(texts.some((t) => String(t).includes("synthetic fragment"))).toBe(false);
+    expect(h.inputs.essentials).toBeUndefined();
+  });
 });

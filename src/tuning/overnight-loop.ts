@@ -349,9 +349,10 @@ async function runBaseline(
   run: TuneRun,
   cfg: TuningConfig,
   cost: CostTracker,
+  runAt: number,
 ): Promise<EvalResult> {
   console.log("[tuning] Running baseline evaluation...");
-  const baseline = await runEvaluation({}, undefined, cfg.evalInferFn);
+  const baseline = await runEvaluation({}, undefined, cfg.evalInferFn, runAt);
   cost.recordEvaluation(baseline.totalTokens, baseline.estimatedCostUsd);
 
   run.baseline_score = baseline.compositeScore;
@@ -435,16 +436,19 @@ async function runStagedEval(
   sandbox: SandboxConfig,
   baseline: EvalResult,
   cfg: TuningConfig,
+  runAt: number,
 ): Promise<{ cheapCases: CaseScore[]; cheapMerged: EvalResult }> {
   const cheapScope = await runEvaluation(
     sandbox,
     { category: "scope_accuracy" },
     cfg.evalInferFn,
+    runAt,
   );
   const cheapClass = await runEvaluation(
     sandbox,
     { category: "classification" },
     cfg.evalInferFn,
+    runAt,
   );
   const cheapCases = [...cheapScope.perCase, ...cheapClass.perCase];
   const cheapMerged = mergeResults(baseline, {
@@ -493,10 +497,16 @@ async function runTargetedEval(
   sandbox: SandboxConfig,
   affectedCaseIds: string[],
   cfg: TuningConfig,
+  runAt: number,
 ): Promise<EvalResult> {
   let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
   const targeted = await Promise.race([
-    runEvaluation(sandbox, { caseIds: affectedCaseIds }, cfg.evalInferFn),
+    runEvaluation(
+      sandbox,
+      { caseIds: affectedCaseIds },
+      cfg.evalInferFn,
+      runAt,
+    ),
     new Promise<never>((_, reject) => {
       timeoutHandle = setTimeout(
         () =>
@@ -714,7 +724,7 @@ export async function runOvernightTuning(
   const run = startRunRecord(runId, cfg);
 
   // --- Step 1: Baseline evaluation ---
-  const baseline = await runBaseline(runId, run, cfg, cost);
+  const baseline = await runBaseline(runId, run, cfg, cost, startMs);
 
   // --- Step 2: Experiment loop ---
   let bestScore = baseline.compositeScore;
@@ -799,6 +809,7 @@ export async function runOvernightTuning(
           sandbox,
           baseline,
           cfg,
+          startMs,
         );
         if (cheapMerged.compositeScore < bestScore - 1.0) {
           recordStagedRejection(exp, bestScore, cheapMerged, cheapCases);
@@ -814,7 +825,7 @@ export async function runOvernightTuning(
     // Run targeted evaluation with per-experiment timeout
     let targeted: EvalResult;
     try {
-      targeted = await runTargetedEval(sandbox, affectedCaseIds, cfg);
+      targeted = await runTargetedEval(sandbox, affectedCaseIds, cfg, startMs);
     } catch (err) {
       recordEvaluationError(exp, bestScore, err);
       experimentsRun++;

@@ -28,6 +28,16 @@ export interface RetainOptions {
   source?: string;
 }
 
+/** Who asked for a recall, stored in `recall_audit.caller`. */
+export type RecallCaller =
+  | "chat-enrichment"
+  | "memory-tool"
+  | "planner"
+  | "executor"
+  | "external-client"
+  | "chat-facts"
+  | "precedents";
+
 /** Options for searching memories. */
 export interface RecallOptions {
   bank: MemoryBank;
@@ -85,6 +95,15 @@ export interface RecallOptions {
    * `recall_audit.mode` for the weekly correspondence audit.
    */
   recallMode?: "coherence" | "correspondence" | "unfiltered";
+  /** Logged to `recall_audit.caller`; has no effect on the results. Omitted → NULL. */
+  caller?: RecallCaller;
+  /**
+   * First stored time (`created_at` text, UTC) of the rows searched; earlier
+   * rows are left out in the SQL statements. Omitted → no time bound. Rows
+   * recalled from the Hindsight service carry no stored time: the bound does
+   * not reach them, and a warning says so once per process.
+   */
+  createdFrom?: string;
 }
 
 /**

@@ -116,6 +116,21 @@ export type TraceEventName =
   // Session tail notes on the first turn after a gap (MEMORY_OPEN_WORK
   // shadow|on): {mode, reason, notes, chars} — counts only, never note text
   | "memory.open_work"
+  // The context gathered before the task existed (memory-trace.ts): {chars,
+  // cut, recalls_failed: 0-2, notes: shown | empty | timed_out | switched_off |
+  // no_embedding | error, notes_raw?, notes_shown?, notes_ms?}. "shown" = the
+  // notes section joined the block; the cap (cut) may still have cut it.
+  // "empty" also covers a search that failed inside its own code (it returns
+  // an empty list on its own errors); "error" = a failure thrown into the
+  // gathering code
+  | "memory.gathered"
+  // The block of recent fragments: {outcome: shown | empty | thread_loaded
+  // (left out, the thread holds earlier turns), chars}; empty = nothing to
+  // show or the read failed. No event for an external caller
+  | "memory.fragments"
+  // The thread a chat run was given: {turns, chars: the turns before the
+  // current message, images: all user turns}
+  | "memory.thread"
   // Recall floor (MEMORY_RECALL_FLOOR shadow|on), sqlite-backend.ts:
   // {mode, bank, returned, wouldDrop, rareTerms}, or {mode, bank, error: true}
   // when the rare-term lookup failed and the floor was skipped — counts only, never text
@@ -127,8 +142,8 @@ export type TraceEventName =
   // returned, wouldDrop|dropped}, or {mode, bank, error: true} when the load
   // failed — counts only, never text
   | "memory.tombstone"
-  // An optional prompt block was left out because building it failed
-  // ({block, reason}: closed enums, never prompt text)
+  // An optional prompt block was left out because building it failed or the
+  // prompt had no room ({block, reason}: closed enums, never prompt text)
   | "prompt.block_dropped"
   // The run's row could not be read, so whether it carried a confirmation
   // card is unknown; none is shown or stored ({reason}: closed enum)

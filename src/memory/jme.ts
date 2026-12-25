@@ -27,8 +27,10 @@ import {
 } from "./embeddings.js";
 import { errMsg } from "../lib/err-msg.js";
 import { scrubSecrets } from "../lib/secret-refs.js";
+import { mexDay, nowMexIsoDate } from "../lib/timezone.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
 import { logRecall, redactSecrets } from "./recall-utility.js";
+import type { RecallCaller } from "./types.js";
 import { REDACTION_PLACEHOLDER_SOURCE } from "../lib/redact-secrets.js";
 import { maskLabelledDigits, maskOtherEmails } from "../lib/pii-mask.js";
 import { pruneTombstones, recordTombstone, tombstoneMode, traceTombstoneSkipped } from "./tombstones.js";
@@ -87,6 +89,9 @@ export interface JmeFact {
   confidence?: number;
   /** Unix epoch ms. null = permanent */
   expiresAt?: number | null;
+  /** When the statement was made (epoch ms): the stored `ts`, from which the
+   * lifetime counts. Absent or not a positive finite number = the write time. */
+  statedAt?: number;
 }
 
 export interface JmeRecallResult {
@@ -260,12 +265,17 @@ async function prepareFactRow(
   expiresAt: number | null;
   confidence: number;
 }> {
+  const { statedAt } = fact;
+  const ts =
+    statedAt !== undefined && Number.isFinite(statedAt) && statedAt > 0
+      ? statedAt
+      : now;
   const ttl = factTtlMs(fact.category, fact.factText, fact.confidence ?? 1.0);
   const expiresAt =
     fact.expiresAt !== undefined
       ? fact.expiresAt
       : ttl !== null
-        ? now + ttl
+        ? ts + ttl
         : null;
 
   // Embed fact text (best-effort)
@@ -279,7 +289,7 @@ async function prepareFactRow(
 
   return {
     sourceTask: fact.sourceTask,
-    ts: now,
+    ts,
     factText: fact.factText,
     category: fact.category,
     embeddingBlob,
@@ -567,6 +577,8 @@ export async function queryMemory(
     minScore?: number;
     /** Caller-supplied embedding of `query` — skips the embed() call. */
     queryVec?: Float32Array | null;
+    /** Logged to `recall_audit.caller`; has no effect on the results. */
+    caller?: RecallCaller;
   } = {},
 ): Promise<JmeRecallResult[]> {
   const { k = 8, minScore = 0.25 } = options;
@@ -647,6 +659,7 @@ export async function queryMemory(
         // Per-result id:score, so a later calibration of minScore / the
         // cutoff has data (result_snippets carries text only).
         topKIds: results.map((r) => `${r.id}:${r.score.toFixed(3)}`),
+        caller: options.caller,
       });
     } catch {
       // telemetry is best-effort — never fail a recall on an audit-write error
@@ -755,7 +768,7 @@ export function pruneExpiredFacts(): number {
   // 'project' matching TRANSIENT_FACT_RE, the 30 d snapshot kind) stops
   // being true at its expires_at, so its tombstone is dated there. Any other
   // expired fact aged out by its TTL (a plain event's is a flat 30 d from
-  // extraction) and is unconfirmed, not false: a skip trace, no tombstone
+  // the fact's ts) and is unconfirmed, not false: a skip trace, no tombstone
   // (qa R1 W3, qa R2 W2). A
   // low-confidence row pruned before expiry gets none: dropping a weak fact
   // is not evidence that its value changed. The SELECT, the tombstones and
@@ -1319,9 +1332,10 @@ export interface ConsolidateResult {
   factsDropped: number;
 }
 
-/** Upserts each extracted fact, counting outcomes on `result` in place; returns the first upsert error, else null. */
+/** Upserts each extracted fact as stated at `statedAt`, counting outcomes on `result` in place; returns the first upsert error, else null. */
 async function upsertExtractedFacts(
   facts: unknown[],
+  statedAt: number,
   result: ConsolidateResult,
 ): Promise<unknown> {
   let upsertError: unknown = null;
@@ -1370,6 +1384,7 @@ async function upsertExtractedFacts(
         factText: f.factText,
         category,
         confidence,
+        statedAt,
       });
       if (outcome === "inserted") result.factsInserted++;
       else if (outcome === "skipped") result.factsSkipped++;
@@ -1385,6 +1400,127 @@ async function upsertExtractedFacts(
   return upsertError;
 }
 
+/** A settled jme_turns row of the consolidator's window. */
+interface WindowTurn {
+  id: number;
+  ts: number;
+  role: JmeTurnRole;
+  content: string;
+}
+
+/** Splits a window (ordered by ts) into runs of turns written on one Mexico
+ * City calendar day. A turn whose day cannot be computed joins the group before
+ * it; as the first turn of the window it takes the current day. */
+function groupTurnsByDay(
+  turns: readonly WindowTurn[],
+): Array<{ day: string; turns: WindowTurn[] }> {
+  const groups: Array<{ day: string; turns: WindowTurn[] }> = [];
+  for (const turn of turns) {
+    const last = groups.at(-1);
+    const day = mexDay(turn.ts) ?? last?.day ?? nowMexIsoDate();
+    if (last?.day === day) last.turns.push(turn);
+    else groups.push({ day, turns: [turn] });
+  }
+  return groups;
+}
+
+/**
+ * Consolidates one day's turns: ONE Haiku extraction over them with `day` as the
+ * prompt's date, upsert each fact (cosine dedup) as stated at the newest turn's
+ * time, then delete exactly these turns. Adds to the fact counters of `result`.
+ * Returns false after a reported failure; the turns then stay in place.
+ */
+async function consolidateDay(
+  turns: readonly WindowTurn[],
+  day: string,
+  result: ConsolidateResult,
+): Promise<boolean> {
+  // 1. Format the turns for Haiku. Jarvis turns stay as context; the
+  // prompt instructs extraction from the operator's statements ONLY (anti-echo:
+  // Jarvis restating remembered facts must not re-extract them).
+  const conversation = turns
+    .map((t) => transcriptLine(t.role, t.content))
+    .join("\n");
+
+  // 2. ONE extraction call over the day's turns (effort:low — synthesis).
+  // The directive MUST ride as a default-cacheable role:"system" message so
+  // flattenMessagesForSdk promotes it to the SDK systemPrompt — burying it
+  // at the top of the user message left the call on the "You are a helpful
+  // assistant." default and Haiku CONTINUED the transcript's dialogue
+  // instead of extracting (issue #29: 3/3 nightly runs → 0 facts). The
+  // trailing user-side instruction keeps the directive as the last thing
+  // the model reads after a 400-turn transcript. Do NOT mark the system
+  // message cacheable:false — that routes it back into the user prefix.
+  const response = await infer({
+    messages: [
+      { role: "system", content: buildExtractPrompt(day) },
+      {
+        role: "user",
+        content: `${conversation}\n\n---\nExtract the durable facts from the conversation above. Respond with ONLY the JSON array.`,
+      },
+    ],
+    model: HAIKU_MODEL_ID,
+    max_tokens: 1024,
+    effort: "low",
+    costLedger: { agentType: "memory:consolidation" },
+  });
+
+  const rawText = response.content?.trim() ?? "";
+  // An EMPTY completion is a transient failure, not a verdict — the prompt
+  // demands a literal [] for "nothing durable". Retain the turns for the
+  // next run, same as a parse failure (R2 W1, 2026-07-14).
+  if (!rawText) {
+    console.error(
+      "[jme] consolidateAll: empty Haiku response — retrying next run",
+    );
+    reportConsolidateFailure("extract", "empty Haiku response");
+    return false;
+  }
+
+  // 3. Parse JSON — tolerate markdown code fences. A parse failure leaves
+  // the turns in place (retried next night) — do NOT delete unconsumed data.
+  let facts: unknown[] = [];
+  try {
+    const cleaned = rawText
+      .replace(/^```json\s*/i, "")
+      .replace(/```\s*$/, "")
+      .trim();
+    facts = JSON.parse(cleaned) as typeof facts;
+    if (!Array.isArray(facts)) facts = [];
+  } catch {
+    console.error(
+      `[jme] consolidateAll: failed to parse Haiku response: ${rawText.slice(0, 200)}`,
+    );
+    reportConsolidateFailure("extract", "unparseable Haiku response");
+    return false;
+  }
+
+  result.factsExtracted += facts.length;
+
+  // 4. Upsert each fact (cosine dedup inside upsertFact)
+  const statedAt = turns[turns.length - 1].ts;
+  const upsertError = await upsertExtractedFacts(facts, statedAt, result);
+
+  // A failed upsert means a fact from these turns may be lost: keep the
+  // turns so the next night re-extracts them (the ≥ 0.95 skip absorbs the
+  // facts that did land).
+  if (upsertError !== null) {
+    reportConsolidateFailure("upsert", upsertError);
+    return false;
+  }
+
+  // 5. Delete EXACTLY the processed turns (an empty [] extraction is a
+  // valid consumption — the turns held nothing durable).
+  const ids = turns.map((t) => t.id);
+  const placeholders = ids.map(() => "?").join(",");
+  writeWithRetry(() => {
+    getDatabase()
+      .prepare(`DELETE FROM jme_turns WHERE id IN (${placeholders})`)
+      .run(...ids);
+  });
+  return true;
+}
+
 /**
  * NIGHTLY batch consolidation of the episodic buffer into the semantic fact
  * store (operator decision 2026-07-14, audit C3: the previous per-task wiring
@@ -1392,14 +1528,14 @@ async function upsertExtractedFacts(
  * the turns immediately — session-level context was structurally impossible).
  *
  * One run: load up to CONSOLIDATOR_MAX_TURNS turns older than 30 min across
- * ALL tasks (chronological), ONE Haiku extraction over the full window,
- * upsert each fact (cosine dedup), then delete exactly the processed turns.
+ * ALL tasks (chronological) and consolidate them one Mexico City calendar day
+ * at a time (consolidateDay), oldest first, until a day fails.
  * Scheduled by the `jme-consolidate` cron (02:45 MX) in rituals/scheduler.ts.
  *
  * Safe to call fire-and-forget — never throws; failures log + emit
  * `schedule.run_failed` via recordRitualFailure (observability invariant).
  *
- * `opts.today` (YYYY-MM-DD) replaces today's date in the extraction prompt;
+ * `opts.today` (YYYY-MM-DD) replaces the day's date in every extraction prompt;
  * production passes nothing. The continuity bench (2026-11-07) passes the
  * synthetic consolidation night's date, so relative dates resolve against
  * the timeline, not the day the bench ran.
@@ -1422,7 +1558,7 @@ export async function consolidateAll(
     // 1. Load the settled window (oldest first, capped)
     const turns = db
       .prepare(
-        `SELECT id, role, content FROM jme_turns
+        `SELECT id, ts, role, content FROM jme_turns
          WHERE ts < ?
          ORDER BY ts ASC, id ASC
          LIMIT ?`,
@@ -1430,11 +1566,7 @@ export async function consolidateAll(
       .all(
         Date.now() - CONSOLIDATOR_MIN_TURN_AGE_MS,
         CONSOLIDATOR_MAX_TURNS,
-      ) as Array<{
-      id: number;
-      role: JmeTurnRole;
-      content: string;
-    }>;
+      ) as WindowTurn[];
     // Phase 3 Pieza 2: vector ceiling surveillance.
     // When LIVE jme_facts with embeddings approach VECTOR_SCAN_LIMIT in
     // queryMemory(), recall quality degrades (oldest facts get cut off). Warn
@@ -1455,90 +1587,16 @@ export async function consolidateAll(
       );
     }
 
-    // 2. Format the window for Haiku. Jarvis turns stay as context; the
-    // prompt instructs extraction from the operator's statements ONLY (anti-echo:
-    // Jarvis restating remembered facts must not re-extract them).
-    const conversation = turns
-      .map((t) => transcriptLine(t.role, t.content))
-      .join("\n");
-
-    // 3. ONE extraction call over the whole window (effort:low — synthesis).
-    // The directive MUST ride as a default-cacheable role:"system" message so
-    // flattenMessagesForSdk promotes it to the SDK systemPrompt — burying it
-    // at the top of the user message left the call on the "You are a helpful
-    // assistant." default and Haiku CONTINUED the transcript's dialogue
-    // instead of extracting (issue #29: 3/3 nightly runs → 0 facts). The
-    // trailing user-side instruction keeps the directive as the last thing
-    // the model reads after a 400-turn transcript. Do NOT mark the system
-    // message cacheable:false — that routes it back into the user prefix.
-    const response = await infer({
-      messages: [
-        {
-          role: "system",
-          content: buildExtractPrompt(
-            opts.today ?? new Date().toISOString().slice(0, 10),
-          ),
-        },
-        {
-          role: "user",
-          content: `${conversation}\n\n---\nExtract the durable facts from the conversation above. Respond with ONLY the JSON array.`,
-        },
-      ],
-      model: HAIKU_MODEL_ID,
-      max_tokens: 1024,
-      effort: "low",
-    });
-
-    const rawText = response.content?.trim() ?? "";
-    // An EMPTY completion is a transient failure, not a verdict — the prompt
-    // demands a literal [] for "nothing durable". Retain the turns for the
-    // next run, same as a parse failure (R2 W1, 2026-07-14).
-    if (!rawText) {
-      console.error(
-        "[jme] consolidateAll: empty Haiku response — retrying next run",
+    // 2. One extraction per calendar day, oldest first. A failed day ends the
+    // run: its turns and those of the later days stay for the next night.
+    for (const group of groupTurnsByDay(turns)) {
+      const consumed = await consolidateDay(
+        group.turns,
+        opts.today ?? group.day,
+        result,
       );
-      reportConsolidateFailure("extract", "empty Haiku response");
-      return result;
+      if (!consumed) break;
     }
-
-    // 4. Parse JSON — tolerate markdown code fences. A parse failure leaves
-    // the turns in place (retried next night) — do NOT delete unconsumed data.
-    let facts: unknown[] = [];
-    try {
-      const cleaned = rawText
-        .replace(/^```json\s*/i, "")
-        .replace(/```\s*$/, "")
-        .trim();
-      facts = JSON.parse(cleaned) as typeof facts;
-      if (!Array.isArray(facts)) facts = [];
-    } catch {
-      console.error(
-        `[jme] consolidateAll: failed to parse Haiku response: ${rawText.slice(0, 200)}`,
-      );
-      reportConsolidateFailure("extract", "unparseable Haiku response");
-      return result;
-    }
-
-    result.factsExtracted = facts.length;
-
-    // 5. Upsert each fact (cosine dedup inside upsertFact)
-    const upsertError = await upsertExtractedFacts(facts, result);
-
-    // A failed upsert means a fact from this window may be lost: keep the
-    // turns so the next night re-extracts them (the ≥ 0.95 skip absorbs the
-    // facts that did land).
-    if (upsertError !== null) {
-      reportConsolidateFailure("upsert", upsertError);
-      return result;
-    }
-
-    // 6. Delete EXACTLY the processed turns (an empty [] extraction is a
-    // valid consumption — the window held nothing durable).
-    const ids = turns.map((t) => t.id);
-    const placeholders = ids.map(() => "?").join(",");
-    writeWithRetry(() => {
-      db.prepare(`DELETE FROM jme_turns WHERE id IN (${placeholders})`).run(...ids);
-    });
   } catch (err) {
     console.error(`[jme] consolidateAll: unhandled error: ${errMsg(err)}`);
     // Observability invariant: emit schedule.run_failed so a dead consolidator

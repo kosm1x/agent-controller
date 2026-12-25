@@ -163,6 +163,37 @@ describe("v2: strict attribution (C5)", () => {
     expect(attribute(clean, ["18.450"], "person", JARVIS).marked).toBe(false);
   });
 
+  it("a label after one bracketed day attributes its line to the person or to the assistant", () => {
+    const person = "- [2026-03-14] User: la renta es 21.300";
+    expect(attribute([comp("e", [person])], ["21.300"], "person", JARVIS).marked).toBe(true);
+    expect(attribute([comp("e", [person])], ["21.300"], "assistant", JARVIS).marked).toBe(false);
+    expect(authorAt(person, person.indexOf("21.300"))).toBe("person");
+    const assistant = "1. [2026-03-14] Jarvis: unos 18.450";
+    expect(attribute([comp("m", [assistant])], ["18.450"], "assistant", JARVIS).marked).toBe(true);
+    expect(attribute([comp("m", [assistant])], ["18.450"], "person", JARVIS).marked).toBe(false);
+    expect(authorAt(assistant, assistant.indexOf("18.450"))).toBe("assistant");
+  });
+
+  it("a label after one bracketed day and time attributes its line", () => {
+    const person = "[2026-03-14 21:07] User: la renta es 21.300";
+    expect(attribute([comp("t", [person])], ["21.300"], "person", JARVIS).marked).toBe(true);
+    expect(attribute([comp("t", [person])], ["21.300"], "assistant", JARVIS).marked).toBe(false);
+    expect(authorAt(person, person.indexOf("21.300"))).toBe("person");
+  });
+
+  it("a label after any other bracket, or after two days, does not attribute its line", () => {
+    for (const prefix of ["[nota]", "[2026-03]", "[2026-3-14]", "[2026-03-14 21]", "[2026-03-14 21:07:59]", "[2026-03-14] [2026-03-15]"]) {
+      const item = `- ${prefix} User: la renta es 21.300`;
+      expect(attribute([comp("e", [item])], ["21.300"], "person", JARVIS), prefix).toMatchObject({ occurrences: 1, marked: false, anyMarked: false });
+      expect(authorAt(item, item.indexOf("21.300")), prefix).toBeNull();
+    }
+  });
+
+  it("a labelled line without a day is attributed by its label", () => {
+    expect(attribute([comp("e", ["- User: la renta es 21.300"])], ["21.300"], "person", JARVIS).marked).toBe(true);
+    expect(attribute([comp("e", ["Jarvis: unos 18.450"])], ["18.450"], "assistant", JARVIS).marked).toBe(true);
+  });
+
   it("a heading decides only for unmarked items; a marked line under the other role's heading is a conflict", () => {
     const text = "## Contexto relevante del usuario\n- User: ¿renta?\nJarvis: unos 18.450\n- la renta es 21.300";
     const c: SurfaceComponent = { name: "enrichment", queryDriven: true, text, items: ["- User: ¿renta?\nJarvis: unos 18.450", "- la renta es 21.300"] };

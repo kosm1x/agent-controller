@@ -13,6 +13,10 @@
  * writes to `ritual_deliveries.ritual_id`. Text = the latest run's output
  * through `extractDeliverableText` (the extractor `task_history` uses).
  *
+ * By `task_id` it also serves a chat or background task whose
+ * `metadata.threadId` equals the calling run's operator thread
+ * (`currentRunOrigin`); any other id gets the unknown-id answer.
+ *
  * Size: tool results are capped on the way to the model
  * (MAX_TOOL_RESULT_CHARS — the OpenAI-compat adapter evicts anything longer
  * to a file and shows a 30 % preview). Every result here is built to fit
@@ -30,6 +34,7 @@ import {
   mxDay,
 } from "../../rituals/delivery-policy.js";
 import { ensureRitualControlTables } from "../../rituals/ritual-controls.js";
+import { currentRunOrigin } from "../rule-of-two.js";
 
 const DEFAULT_LIST_LIMIT = 10;
 const MAX_LIST_LIMIT = 30;
@@ -113,6 +118,19 @@ function loadTask(taskId: string): CandidateRow | undefined {
   return getDatabase()
     .prepare(candidateSql("t.task_id = @taskId"))
     .get({ taskId }) as CandidateRow | undefined;
+}
+
+/** The task, when it is recorded on the operator thread the calling run answers. */
+function loadThreadTask(taskId: string): Omit<CandidateRow, "ritual_key"> | undefined {
+  const origin = currentRunOrigin();
+  if (origin.source !== "operator" || origin.threadId === "") return undefined;
+  return getDatabase()
+    .prepare(
+      `SELECT task_id, title, status AS task_status, created_at FROM tasks
+       WHERE task_id = @taskId
+         AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.threadId') END = @threadId`,
+    )
+    .get({ taskId, threadId: origin.threadId }) as Omit<CandidateRow, "ritual_key"> | undefined;
 }
 
 function latestRun(
@@ -272,8 +290,34 @@ function fetchRun(
 ): string {
   const run = latestRun(row.task_id);
   const meta = metaFor(row, run?.status);
-  const base = { mode: "fetch", ...meta, otherRunsSameDay };
-  const got = storedText(run?.output);
+  return answerFor({ mode: "fetch", ...meta, otherRunsSameDay }, run?.output, offset);
+}
+
+/** A task of the calling conversation: its own status, and no delivery label. */
+function fetchThreadTask(
+  row: Omit<CandidateRow, "ritual_key">,
+  offset: number,
+): string {
+  const at = asDate(row.created_at);
+  const base = {
+    mode: "fetch",
+    name: clip(row.title, NAME_MAX),
+    day: mxDay(at),
+    time: mxTime(at),
+    taskId: row.task_id,
+    status: row.task_status,
+    deliveryMarks: "not part of the stored text",
+  };
+  return answerFor(base, latestRun(row.task_id)?.output, offset);
+}
+
+/** The page of a stored output at `offset`, or why there is no text to show. */
+function answerFor(
+  base: Record<string, unknown>,
+  output: string | null | undefined,
+  offset: number,
+): string {
+  const got = storedText(output);
   // A run with nothing stored is a result; output that cannot be read is a failure.
   if ("problem" in got) {
     return JSON.stringify(got.unreadable ? { error: got.problem, ...base } : { ...base, error: got.problem });
@@ -307,7 +351,7 @@ USE WHEN:
 - You need the exact text of a report that was shortened, deferred or never pushed
 
 DO NOT USE WHEN:
-- The task was not a ritual or scheduled run — use task_history
+- Not a ritual, scheduled run or this conversation's task (by id): use task_history
 
 List (no ritual/task_id, or list:true): newest first, rows {ritual, name, day, time (Mexico City), taskId, status, delivery, chars}, no text.
 Fetch (ritual or task_id): one run's text + the same fields. Several rituals match → no text; pick an id from candidates. No match → error + the ritual ids seen in the window. Several runs that day → the latest; otherRunsSameDay counts the rest.
@@ -331,7 +375,7 @@ Long texts are paged: while nextOffset is a number, call again with the same tas
       task_id: {
         type: "string",
         description:
-          "Exact task id of one run (from a list row or an earlier result). Takes precedence over ritual; use it when paging.",
+          "Exact task id of one run (from a list row or an earlier result), or of a chat or background task of the current conversation. Takes precedence over ritual; use it when paging.",
       },
       list: {
         type: "boolean",
@@ -379,6 +423,8 @@ Long texts are paged: while nextOffset is a number, call again with the same tas
       if (taskId !== "" && !listFlag) {
         const row = loadTask(taskId);
         if (!row) {
+          const own = loadThreadTask(taskId);
+          if (own) return fetchThreadTask(own, offset);
           return JSON.stringify({
             error: `No ritual or scheduled-task run has task id "${clip(taskId, ECHO_MAX)}". For other tasks use task_history.`,
           });

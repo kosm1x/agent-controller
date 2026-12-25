@@ -39,6 +39,9 @@ import { normalizeForMatching } from "../messaging/normalize.js";
 import { recentContextOf } from "./jev-scope-chain.js";
 import type { ChatMessage, ToolDefinition } from "../inference/adapter.js";
 import { toolRegistry } from "../tools/registry.js";
+import { nowMexDate, nowMexTime } from "../lib/timezone.js";
+import { asEarlierTurn, shownTurn, silenceLine, turnTagNote } from "../lib/turn-text.js";
+import { timeContextLine } from "../messaging/prompt-sections.js";
 
 // ---------------------------------------------------------------------------
 // Sandbox tool registry
@@ -81,6 +84,53 @@ function isDeferred(name: string): boolean {
   return toolRegistry.get(name)?.deferred === true;
 }
 
+/** The probes' clock: a case's last earlier exchange lies this long before the run, each one before it as long before the next. */
+const PROBE_EXCHANGE_MS = 10 * 60_000;
+
+type ProbeTurns = ReadonlyArray<{
+  role: ChatMessage["role"];
+  content: string;
+  taskId?: string;
+  replyCut?: true;
+}>;
+
+/**
+ * Stored turns carry no time: each operator turn opens the next exchange,
+ * counted back from `runAt`, the one time of the run.
+ */
+function datedTurns(turns: ProbeTurns, runAt: number) {
+  let left = turns.filter(({ role }) => role === "user").length + 1;
+  return turns.map((turn) => {
+    if (turn.role === "user") left--;
+    return { ...turn, exchangeAt: runAt - left * PROBE_EXCHANGE_MS };
+  });
+}
+
+/** A case's message as production writes the current one, sent at `runAt`: after its time line and, with earlier turns, its `silenceLine`. */
+function probeMessage(message: string, turns: ProbeTurns, runAt: number): string {
+  const now = new Date(runAt);
+  const history = [...datedTurns(turns, runAt), { role: "user", content: message }];
+  return `${timeContextLine(nowMexDate(now), nowMexTime(now))}${silenceLine(history, now)}\n\n${message}`;
+}
+
+/**
+ * A case's history as production writes earlier turns for the model, after the
+ * line that explains their time tags.
+ */
+function probeHistory(turns: ProbeTurns, runAt: number): ChatMessage[] {
+  const dated = datedTurns(turns, runAt);
+  // The case's own message follows these turns, so none of them is the last.
+  const tagNote = turnTagNote([...dated, { role: "user", content: "" }]);
+  return [
+    ...(tagNote
+      ? [{ role: "system" as const, content: tagNote, cacheable: false }]
+      : []),
+    ...dated.map(({ role, exchangeAt }, i) =>
+      asEarlierTurn<ChatMessage>({ role, content: shownTurn(dated, i) }, exchangeAt),
+    ),
+  ];
+}
+
 // ---------------------------------------------------------------------------
 // Individual case evaluators
 // ---------------------------------------------------------------------------
@@ -103,6 +153,7 @@ async function evalToolSelection(
   tc: TestCase,
   sandbox: SandboxConfig,
   inferFn: InferFunction,
+  runAt: number,
 ): Promise<CaseScore> {
   const message = tc.input.message;
 
@@ -211,6 +262,7 @@ async function evalToolSelection(
   // Build messages for LLM
   const messages: ChatMessage[] = [];
   let probeDetails: Record<string, unknown> = {};
+  const turns = ctx?.ok ? ctx.history : (tc.input.conversationHistory ?? []);
   if (probe) {
     // Stable text as one system message, each variable piece as its own
     // uncached one (the SDK path puts those at the head of the user prompt).
@@ -221,9 +273,9 @@ async function evalToolSelection(
     for (const piece of system.variable) {
       messages.push({ role: "system", content: piece, cacheable: false });
     }
-    const turns = ctx?.ok ? ctx.history : (tc.input.conversationHistory ?? []);
-    for (const turn of turns) {
-      messages.push({ role: turn.role, content: turn.content });
+    // Its explaining line is an uncached piece too, directly before the turns.
+    for (const turn of probeHistory(turns, runAt)) {
+      messages.push(turn);
     }
     // Numbers only: never text, never a task id.
     probeDetails = {
@@ -245,13 +297,10 @@ async function evalToolSelection(
         content: sandbox.probeSystemPrompt(offeredNames),
       });
     }
-    if (tc.input.conversationHistory) {
-      for (const turn of tc.input.conversationHistory) {
-        messages.push({ role: turn.role, content: turn.content });
-      }
-    }
+    // The bare probe carries the case's own history, rendered the same way.
+    messages.push(...probeHistory(turns, runAt));
   }
-  messages.push({ role: "user", content: message });
+  messages.push({ role: "user", content: probeMessage(message, turns, runAt) });
 
   // Call inference — we only care about which tools are called, not execution.
   // Multi-round: calls of every round arrive in call order, so the any-round
@@ -506,11 +555,13 @@ export async function defaultInferFunction(
  * @param sandbox - Configuration overrides (tool descriptions, scope patterns)
  * @param filter - Optional filter to run only specific cases/categories
  * @param inferFn - Injectable inference function (defaults to real LLM call)
+ * @param runAt - The run's one time (epoch ms), read once; the times of every case's earlier turns count from it
  */
 export async function runEvaluation(
   sandbox: SandboxConfig = {},
   filter?: EvalFilter,
   inferFn: InferFunction = defaultInferFunction,
+  runAt: number = Date.now(),
 ): Promise<EvalResult> {
   const startMs = Date.now();
   let totalTokens = 0;
@@ -544,7 +595,7 @@ export async function runEvaluation(
 
       switch (tc.category) {
         case "tool_selection":
-          caseResult = await evalToolSelection(tc, sandbox, inferFn);
+          caseResult = await evalToolSelection(tc, sandbox, inferFn, runAt);
           totalTokens += (caseResult.details.tokensUsed as number) ?? 0;
           break;
 

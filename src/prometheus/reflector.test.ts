@@ -42,6 +42,7 @@ import { queryClaudeSdkAsInfer } from "../inference/claude-sdk.js";
 import * as configModule from "../config.js";
 import { searchMaps, getNodes } from "../db/knowledge-maps.js";
 import { logReflectorGap } from "../db/reflector-gap.js";
+import { renderConversationContext } from "../runners/conversation-context.js";
 
 const mockInfer = vi.mocked(infer);
 const mockSearchMaps = vi.mocked(searchMaps);
@@ -126,6 +127,31 @@ describe("reflect", () => {
     expect(result.summary).toBe("Good execution");
     expect(usage.promptTokens).toBe(200);
     expect(usage.completionTokens).toBe(100);
+  });
+
+  it("searches maps with the turns' text, without their times", async () => {
+    mockInfer.mockResolvedValueOnce({
+      content: "zz",
+      tool_calls: undefined,
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      provider: "test",
+      latency_ms: 1,
+    });
+    const turns = [
+      { role: "user" as const, content: "zz-first" },
+      { role: "assistant" as const, content: "zz-reply" },
+      { role: "user" as const, content: "zz-current" },
+    ];
+    const exchangeAt = Date.UTC(2026, 2, 15, 3, 7);
+    const dated = renderConversationContext(
+      turns.map((t) => ({ ...t, exchangeAt })),
+    );
+    expect(dated).toContain("[2026-03-14 21:07] ");
+    const graph = makeGraph(1, 0);
+    await reflect(`zz-title${dated}`, graph, makeExecResult(graph));
+    expect(mockSearchMaps).toHaveBeenCalledWith(
+      `zz-title${renderConversationContext(turns)}`,
+    );
   });
 
   it("should fall back to heuristic on invalid LLM JSON", async () => {

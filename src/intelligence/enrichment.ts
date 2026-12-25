@@ -15,17 +15,51 @@ import { queryOutcomes } from "../db/task-outcomes.js";
 import { getSkill, type SkillRow } from "../db/skills.js";
 import { retrieveSkills } from "../skills/retrieval.js";
 import { closeOpenFence } from "../messaging/kb-injection.js";
+import { firstTimeAfterClear, readThreadClear } from "../messaging/thread-clear.js";
 import { isNorthStarPath } from "../tools/builtin/immutable-core.js";
 import { getJarvisKbRoot } from "../db/jarvis-fs.js";
 import { createLogger } from "../lib/logger.js";
+import { dropCutDayTag, mexDayTag } from "../lib/timezone.js";
+import type {
+  GatheredContextRecord,
+  NotesOutcome,
+  NotesSearchRecord,
+} from "../observability/memory-trace.js";
 
 const log = createLogger("enrichment");
+
+/** Ends the heading of a section whose rows start with their stored day. */
+const STORED_DAY_NOTE = " ([AAAA-MM-DD] = día en que se guardó)";
+
+/** A recalled row as a list line: its stored day, then its content cut at 400 chars. */
+function recallLine(m: { content: string; createdAt?: string }): string {
+  return `- ${mexDayTag(m.createdAt)}${m.content.slice(0, 400)}${m.content.length > 400 ? "…" : ""}`;
+}
 
 export interface EnrichmentResult {
   contextBlock: string;
   toolHints: string[];
   matchedSkillIds: string[];
   confidence: "high" | "medium" | "low";
+  /** Counts of what was gathered, for the task's trace. */
+  gathered?: GatheredContextRecord;
+}
+
+/** Stores how the notes search ended; the first outcome stays. */
+function settleNotes(
+  notes: NotesSearchRecord,
+  startedAt: number,
+  outcome: NotesOutcome,
+  hits?: { raw: number; shown: number },
+): void {
+  if (notes.outcome !== undefined) return;
+  Object.assign(notes, { outcome, ms: Date.now() - startedAt, ...hits });
+}
+
+/** The recall option that leaves out what a channel stored up to its clear; empty when it has none. */
+function sinceClear(channel: string): { createdFrom?: string } {
+  const clearedAt = readThreadClear(channel, Date.now());
+  return clearedAt === null ? {} : { createdFrom: firstTimeAfterClear(clearedAt) };
 }
 
 /** Starts the user-context recall for the channel; appends its section when rows come back. */
@@ -35,6 +69,7 @@ function pushUserContextRecall(
   messageText: string,
   channel: string,
   sections: string[],
+  gathered: GatheredContextRecord,
 ): void {
   // User context recall (async)
   recallPromises.push(
@@ -43,19 +78,21 @@ function pushUserContextRecall(
         bank: "mc-jarvis",
         tags: [channel],
         maxResults: 5,
+        caller: "chat-enrichment",
+        ...sinceClear(channel),
       })
       .then((results) => {
         if (results.length > 0) {
           // Same per-row cap as the operational bank: 89.7 % of mc-jarvis
           // rows exceed 400 chars, 329 exceed the whole 5,000-char budget
           // (qa R2 W3).
-          const lines = results
-            .map((m) => `- ${m.content.slice(0, 400)}${m.content.length > 400 ? "…" : ""}`)
-            .join("\n");
-          sections.push(`## Contexto relevante del usuario\n${lines}`);
+          const lines = results.map(recallLine).join("\n");
+          sections.push(`## Contexto relevante del usuario${STORED_DAY_NOTE}\n${lines}`);
         }
       })
-      .catch(() => {}),
+      .catch(() => {
+        gathered.recallsFailed++;
+      }),
   );
 }
 
@@ -65,6 +102,7 @@ function pushOperationalRecall(
   memory: ReturnType<typeof getMemoryService>,
   messageText: string,
   sections: string[],
+  gathered: GatheredContextRecord,
 ): void {
   // Operational learnings recall (async). Used to be gated on the Hindsight
   // backend, which has been demoted since 2026-05-15 — the branch never ran
@@ -77,24 +115,25 @@ function pushOperationalRecall(
         .recall(messageText, {
           bank: "mc-operational",
           maxResults: 3,
+          caller: "chat-enrichment",
         })
         .then((results) => {
           if (results.length > 0) {
-            const lines = results
-              .map((m) => `- ${m.content.slice(0, 400)}${m.content.length > 400 ? "…" : ""}`)
-              .join("\n");
-            sections.push(`## Aprendizajes previos\n${lines}`);
+            const lines = results.map(recallLine).join("\n");
+            sections.push(`## Aprendizajes previos${STORED_DAY_NOTE}\n${lines}`);
           }
         })
-        .catch(() => {}),
+        .catch(() => {
+          gathered.recallsFailed++;
+        }),
   );
 }
 
-/** Keeps the relevant pgvector hits, best first, and appends their section. */
+/** Keeps the relevant pgvector hits, best first, appends their section and returns how many it holds. */
 function appendPgvectorSection(
   allResults: { combined_score: number; title: string; content: string; stale: boolean }[],
   sections: string[],
-): void {
+): number {
   // Minimal sufficiency: filter low-relevance results, sort, take top 5
   const PG_MIN_RELEVANCE = 0.15;
   allResults.sort((a, b) => b.combined_score - a.combined_score);
@@ -113,6 +152,7 @@ function appendPgvectorSection(
       `## Contexto semántico (pgvector)\n${lines.join("\n")}`,
     );
   }
+  return topResults.length;
 }
 
 /** Starts the pgvector search raced against its timeout; appends its section when it wins in time. */
@@ -120,6 +160,7 @@ function pushPgvectorRecall(
   recallPromises: Promise<void>[],
   messageText: string,
   sections: string[],
+  notes: NotesSearchRecord,
 ): void {
   // v6.2 M0.5: pgvector semantic search on the raw message, IN PARALLEL with
   // the Hindsight recalls. The v6.4 G1.5 LLM query expansion is gone: the leg
@@ -141,10 +182,10 @@ function pushPgvectorRecall(
           const { generateEmbedding } =
             await import("../inference/embeddings.js");
 
-          if (!isPgvectorEnabled()) return;
+          if (!isPgvectorEnabled()) return settleNotes(notes, pgStart, "switched_off");
 
           const qEmbedding = await generateEmbedding(messageText);
-          if (!qEmbedding || qEmbedding.length === 0) return;
+          if (!qEmbedding || qEmbedding.length === 0) return settleNotes(notes, pgStart, "no_embedding");
           const results = await pgHybridSearch(
             qEmbedding,
             messageText,
@@ -177,9 +218,11 @@ function pushPgvectorRecall(
             `[enrichment] pgvector: ${results.length} hits in ${Date.now() - pgStart} ms`,
           );
 
-          appendPgvectorSection(allResults, sections);
+          const shown = appendPgvectorSection(allResults, sections);
+          settleNotes(notes, pgStart, shown > 0 ? "shown" : "empty", { raw: results.length, shown });
         } catch {
           // Non-fatal — pgvector search is best-effort
+          settleNotes(notes, pgStart, "error");
         } finally {
           pgDone = true;
           // The leg always awaits an import first, so the timer is set.
@@ -189,6 +232,7 @@ function pushPgvectorRecall(
       new Promise<void>((resolve) => {
         pgTimer = setTimeout(() => {
           pgTimedOut = true;
+          settleNotes(notes, pgStart, "timed_out");
           // A dropped section is otherwise silent (qa R1 W2).
           if (!pgDone) {
             log.info(
@@ -246,11 +290,12 @@ export async function enrichContext(
       .catch(() => {}),
   );
 
-  pushUserContextRecall(recallPromises, memory, messageText, channel, sections);
+  const gathered: GatheredContextRecord = { chars: 0, cut: false, recallsFailed: 0, notes: {} };
+  pushUserContextRecall(recallPromises, memory, messageText, channel, sections, gathered);
 
-  pushOperationalRecall(recallPromises, memory, messageText, sections);
+  pushOperationalRecall(recallPromises, memory, messageText, sections, gathered);
 
-  pushPgvectorRecall(recallPromises, messageText, sections);
+  pushPgvectorRecall(recallPromises, messageText, sections, gathered.notes);
 
   // Wait for ALL recalls (Hindsight + pgvector) to complete in parallel
   await Promise.all(recallPromises);
@@ -271,13 +316,14 @@ export async function enrichContext(
     sections.unshift(toolFirstReminder);
   }
 
-  const { contextBlock } = capContextBlock(sections);
+  const { contextBlock, cut } = capContextBlock(sections);
 
   return {
     contextBlock,
     toolHints,
     matchedSkillIds,
     confidence,
+    gathered: { ...gathered, chars: contextBlock.length, cut },
   };
 }
 
@@ -324,8 +370,8 @@ function appendToolHints(sections: string[], toolHints: string[]): void {
   }
 }
 
-/** Joins the sections into the context block, cut to the enrichment cap. */
-function capContextBlock(sections: string[]): { contextBlock: string } {
+/** Joins the sections into the context block, cut to the enrichment cap; `cut` says whether it was. */
+function capContextBlock(sections: string[]): { contextBlock: string; cut: boolean } {
   // Cap total enrichment to prevent prompt bloat — each recalled memory can be
   // 1-2K chars, and with 10 recalls + skills + tool hints, this can hit 10K+.
   // The DashScope ceiling is ~30K tokens total; we need headroom for the actual
@@ -333,14 +379,16 @@ function capContextBlock(sections: string[]): { contextBlock: string } {
   // Raised from 3K (2026-03-31): 3K was too small to recall meaningful analyses.
   const MAX_ENRICHMENT_CHARS = 5_000;
   let contextBlock = sections.length > 0 ? "\n\n" + sections.join("\n\n") : "";
-  if (contextBlock.length > MAX_ENRICHMENT_CHARS) {
+  const cut = contextBlock.length > MAX_ENRICHMENT_CHARS;
+  if (cut) {
     contextBlock =
       // 10.7 % of mc-jarvis rows carry ``` fences: an arbitrary cut can leave
       // one open and swallow the rest of the prompt (qa R2 W4) — close it.
-      closeOpenFence(contextBlock.slice(0, MAX_ENRICHMENT_CHARS)) +
+      // A stored day the cut splits is dropped whole.
+      closeOpenFence(dropCutDayTag(contextBlock.slice(0, MAX_ENRICHMENT_CHARS))) +
       "\n...(contexto adicional omitido para conservar espacio)";
   }
-  return { contextBlock };
+  return { contextBlock, cut };
 }
 
 // ---------------------------------------------------------------------------

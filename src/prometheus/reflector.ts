@@ -27,6 +27,7 @@ import type {
 } from "./types.js";
 import { getMemoryService } from "../memory/index.js";
 import { searchMaps, getNodes } from "../db/knowledge-maps.js";
+import { withoutTurnTags } from "../lib/turn-text.js";
 import { logReflectorGap } from "../db/reflector-gap.js";
 import { errMsg } from "../lib/err-msg.js";
 
@@ -504,7 +505,7 @@ function buildReflectPrompt(
   // Check for domain knowledge map to score against
   let mapSection = "";
   try {
-    const maps = searchMaps(taskDescription);
+    const maps = searchMaps(withoutTurnTags(taskDescription));
     if (maps.length > 0) {
       const nodes = getNodes(maps[0].id);
       const concepts = nodes.filter((n) => n.type === "concept");

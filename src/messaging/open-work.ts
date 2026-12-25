@@ -124,17 +124,19 @@ function jarvisPart(text: string): string {
  * unless the channel's newest row is at least SESSION_IDLE_THRESHOLD_MS old.
  * `bufferTexts` = the thread buffer's entry texts: a session tail the model
  * already sees in the thread is not repeated. Only the rows chosen as
- * candidates are scrubbed.
+ * candidates are scrubbed. `windowStart` = the first stored time read; the
+ * router passes the thread's own, which a clear moves (thread-clear.ts).
  */
 export function selectOpenWork(
   baseChannel: string,
   bufferTexts: readonly string[],
   nowMs: number,
+  windowStart: string = sqliteUtc(nowMs - OPEN_WORK_WINDOW_MS),
 ): OpenWorkSelection {
   const rows = (
     getDatabase()
       .prepare(OPEN_WORK_SQL)
-      .all(sqliteUtc(nowMs - OPEN_WORK_WINDOW_MS), OPEN_WORK_SCAN_LIMIT, baseChannel, OPEN_WORK_ROW_LIMIT) as Array<{
+      .all(windowStart, OPEN_WORK_SCAN_LIMIT, baseChannel, OPEN_WORK_ROW_LIMIT) as Array<{
       content: string;
       created_at: string;
     }>

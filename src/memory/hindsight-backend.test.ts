@@ -6,6 +6,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { HindsightMemoryBackend } from "./hindsight-backend.js";
+import { SqliteMemoryBackend } from "./sqlite-backend.js";
 import {
   PASSWORD_WITHHELD_PLACEHOLDER,
   passwordFingerprint,
@@ -42,6 +43,22 @@ const logRecallSpy = vi.fn();
 vi.mock("./recall-utility.js", () => ({
   logRecall: (...args: unknown[]) => logRecallSpy(...args),
 }));
+
+// The backend's own warnings are recorded; other modules log as usual.
+const logWarnings = vi.hoisted(() => [] as string[]);
+vi.mock("../lib/logger.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/logger.js")>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const child = actual.createLogger(module);
+      if (module === "hindsight-backend") {
+        child.warn = ((line: unknown) => void logWarnings.push(String(line))) as typeof child.warn;
+      }
+      return child;
+    },
+  };
+});
 
 import { HindsightClient } from "./hindsight-client.js";
 
@@ -120,6 +137,13 @@ describe("HindsightMemoryBackend", () => {
       expect(JSON.stringify(mockClient.retain.mock.calls)).not.toContain(pw);
     });
 
+    it("sends the tags in order without the task tag, and an absent list as absent", async () => {
+      const task = "thread-task:0a1b2c3d-1111-4222-8333-abcdefabcdef";
+      await backend.retain("test", { bank: "mc-operational", tags: ["zz-b", task, "zz-a"] });
+      await backend.retain("test", { bank: "mc-operational" });
+      expect(mockClient.retain.mock.calls.map(([, sent]) => sent.tags)).toEqual([["zz-b", "zz-a"], undefined]);
+    });
+
     it("should default async to true", async () => {
       await backend.retain("test", { bank: "mc-operational" });
 
@@ -182,6 +206,29 @@ describe("HindsightMemoryBackend", () => {
       expect(arg.source).toBe("hindsight");
       expect(arg.results).toHaveLength(1);
       expect(typeof arg.latencyMs).toBe("number");
+    });
+
+    it("a createdFrom bound reaches the SQLite routes, and is warned about once when the service answers", async () => {
+      const options = { bank: "mc-jarvis" as const, tags: ["zz-tg"], createdFrom: "2026-01-05 10:00:01" };
+      const sqlite = vi.spyOn(SqliteMemoryBackend.prototype, "recall").mockResolvedValue([]);
+      try {
+        process.env.HINDSIGHT_RECALL_ENABLED = "false";
+        await backend.recall("q", options);
+        process.env.HINDSIGHT_RECALL_ENABLED = "true";
+        mockClient.recall.mockRejectedValueOnce(new Error("transient"));
+        await backend.recall("q", options);
+        expect(sqlite.mock.calls).toEqual([["q", options], ["q", options]]);
+      } finally {
+        sqlite.mockRestore();
+      }
+      await backend.recall("q", { bank: "mc-jarvis", tags: ["zz-tg"] });
+      expect(logWarnings).toEqual([]);
+
+      expect(await backend.recall("q", options)).toHaveLength(1);
+      await backend.recall("q", options);
+      await new HindsightMemoryBackend("http://localhost:8888", "key").recall("q", options);
+      expect(logWarnings).toHaveLength(1);
+      expect(logWarnings[0]).toContain("createdFrom");
     });
 
     it("logs source=sqlite-fallback when Hindsight throws", async () => {

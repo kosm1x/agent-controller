@@ -86,6 +86,11 @@ async function call(args: Record<string, unknown>): Promise<Record<string, any>>
   return JSON.parse(await ritualReadTool.execute(args));
 }
 
+/** Run `fn` as a tool call of a run that answers the operator on `threadId`. */
+function onThread<T>(threadId: string, fn: () => T): T {
+  return enterRunToolContext("t-caller", fn, { source: "operator", threadId });
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
@@ -214,8 +219,8 @@ describe("ritual_read fetch mode", () => {
     expect(r).toMatchObject({ taskId: "t-post", ritual: "schedule:bdb82f0c-post", delivery: "diferido", text: "Texto de t-post" });
   });
 
-  it("task_id of a non-ritual task returns no text and points to task_history", async () => {
-    const r = await call({ task_id: "t-chat" });
+  it("task_id of a non-ritual task outside the calling conversation returns no text and points to task_history", async () => {
+    const r = await onThread("tg:1", () => call({ task_id: "t-chat" }));
     expect(r.error).toMatch(/task_history/);
     expect(r).not.toHaveProperty("text");
     expect(JSON.stringify(r)).not.toContain("Texto de t-chat");
@@ -517,6 +522,162 @@ describe("ritual_read and the numbers audit", () => {
     expect(annotateUnverified(reply, audit).text.split(UNVERIFIED_MARK).length - 1).toBe(3);
     // Control: the same reply against the tool result as corpus marks nothing.
     expect(auditNumbers(reply, [raw]).unverified).toEqual([]);
+  });
+});
+
+describe("ritual_read by task_id — results of the calling conversation", () => {
+  const THREAD = "tg:1";
+
+  /** A task of a conversation; `taskOutput` is the task row's own output column. */
+  function seedTask(
+    taskId: string,
+    o: {
+      metadata?: string | null;
+      status?: string;
+      spawnType?: string;
+      parent?: string;
+      output?: string | null;
+      taskOutput?: string;
+    } = {},
+  ): void {
+    const status = o.status ?? "completed";
+    const db = getDatabase();
+    db.prepare(
+      `INSERT INTO tasks (task_id, parent_task_id, spawn_type, title, description, status, agent_type, metadata, output, created_at)
+       VALUES (?, ?, ?, ?, 'd', ?, 'fast', ?, ?, '2026-11-11 16:00:00')`,
+    ).run(
+      taskId, o.parent ?? null, o.spawnType ?? "root", `Title ${taskId}`, status,
+      o.metadata !== undefined ? o.metadata : JSON.stringify({ tags: ["messaging"], threadId: THREAD }),
+      o.taskOutput ?? null,
+    );
+    db.prepare(
+      `INSERT INTO runs (run_id, task_id, agent_type, input, output, status, created_at)
+       VALUES (?, ?, 'fast', '{}', ?, ?, '2026-11-11 16:00:00')`,
+    ).run(`run-${taskId}`, taskId, o.output !== undefined ? o.output : envelope(`Result of ${taskId}`),
+      status === "completed_with_concerns" ? "completed" : status);
+  }
+
+  const read = (task_id: string, offset?: number): Promise<string> =>
+    onThread(THREAD, () => ritualReadTool.execute({ task_id, ...(offset !== undefined && { offset }) }));
+
+  /** The whole answer an id that exists nowhere gets. */
+  const unknownAnswer = (id: string): string =>
+    `{"error":"No ritual or scheduled-task run has task id \\"${id}\\". For other tasks use task_history."}`;
+
+  it("serves a chat task of the same thread, with its status and no delivery label", async () => {
+    seedTask("c-1", { status: "completed_with_concerns" });
+    expect(JSON.parse(await read("c-1"))).toEqual({
+      mode: "fetch",
+      name: "Title c-1",
+      day: "2026-11-11",
+      time: "10:00",
+      taskId: "c-1",
+      status: "completed_with_concerns",
+      deliveryMarks: "not part of the stored text",
+      totalChars: "Result of c-1".length,
+      offset: 0,
+      nextOffset: null,
+      text: "Result of c-1",
+    });
+  });
+
+  it("serves a background task of the same thread", async () => {
+    seedTask("bg-1", {
+      spawnType: "user-background",
+      metadata: JSON.stringify({ tags: ["background-agent"], threadId: THREAD }),
+    });
+    expect(JSON.parse(await read("bg-1")).text).toBe("Result of bg-1");
+  });
+
+  it("a long text in two pages joins to the exact stored text", async () => {
+    let text = "";
+    for (let i = 0; text.length < 15_000; i++) text += `Line ${i}: "ñ" 🚀\n`;
+    seedTask("c-long", { output: envelope(text) });
+    const first = JSON.parse(await read("c-long"));
+    const second = JSON.parse(await read("c-long", first.nextOffset));
+    expect(second.nextOffset).toBeNull();
+    expect(first.totalChars).toBe(text.length);
+    expect(first.text + second.text).toBe(text);
+  });
+
+  it("the text is the newest run's stored output, not the task row's column", async () => {
+    seedTask("c-two", { output: envelope("Older run text"), taskOutput: envelope("Task row text") });
+    getDatabase()
+      .prepare(
+        `INSERT INTO runs (run_id, task_id, agent_type, input, output, status, created_at)
+         VALUES ('run-c-two-b', 'c-two', 'fast', '{}', ?, 'completed', '2026-11-11 16:05:00')`,
+      )
+      .run(envelope("Newest run text"));
+    expect(JSON.parse(await read("c-two")).text).toBe("Newest run text");
+  });
+
+  it("another thread, no recorded thread, malformed metadata and a sub-task get the unknown-id answer", async () => {
+    seedTask("x-other", { metadata: JSON.stringify({ threadId: "tg:2" }) });
+    seedTask("x-none", { metadata: JSON.stringify({ tags: ["messaging"] }) });
+    seedTask("x-null", { metadata: null });
+    seedTask("x-bad", { metadata: `{"threadId":"${THREAD}"` });
+    seedTask("c-parent");
+    seedTask("x-sub", { spawnType: "subtask", parent: "c-parent", metadata: JSON.stringify({ tools: ["web_search"] }) });
+    for (const id of ["x-nowhere", "x-other", "x-none", "x-null", "x-bad", "x-sub"]) {
+      expect(await read(id)).toBe(unknownAnswer(id));
+      expect(await read(id, 5)).toBe(unknownAnswer(id));
+    }
+  });
+
+  it("threads match only when equal: nested, prefix, other case and trailing space get the unknown-id answer", async () => {
+    for (const [id, caller, recorded] of [
+      ["x-nested", THREAD, `${THREAD}:x`],
+      ["x-prefix", THREAD, "tg"],
+      ["x-case", THREAD, "TG:1"],
+      ["x-space", THREAD, `${THREAD} `],
+      ["x-reverse", `${THREAD}:x`, THREAD],
+    ] as const) {
+      seedTask(id, { metadata: JSON.stringify({ threadId: recorded }) });
+      expect(await onThread(caller, () => ritualReadTool.execute({ task_id: id })), id).toBe(unknownAnswer(id));
+      // The same task is served on its own thread.
+      expect(JSON.parse(await onThread(recorded, () => ritualReadTool.execute({ task_id: id }))).text).toBe(`Result of ${id}`);
+    }
+  });
+
+  it("an operator origin with an empty thread gets the unknown-id answer", async () => {
+    seedTask("x-blank", { metadata: JSON.stringify({ threadId: "" }) });
+    expect(await onThread("", () => ritualReadTool.execute({ task_id: "x-blank" }))).toBe(unknownAnswer("x-blank"));
+  });
+
+  it("a caller without a thread gets the unknown-id answer", async () => {
+    seedTask("c-1");
+    // Same word as the origin label of a run without a thread.
+    seedTask("c-label", { metadata: JSON.stringify({ threadId: "background" }) });
+    for (const id of ["c-1", "c-label"]) {
+      const args = { task_id: id };
+      expect(await ritualReadTool.execute(args)).toBe(unknownAnswer(id));
+      expect(await enterRunToolContext("t-ritual", () => ritualReadTool.execute(args))).toBe(unknownAnswer(id));
+    }
+  });
+
+  it("empty stored output says so for an own task only", async () => {
+    seedTask("c-empty", { output: "", taskOutput: envelope("Task row text") });
+    seedTask("x-empty", { output: "", metadata: JSON.stringify({ threadId: "tg:2" }) });
+    const r = JSON.parse(await read("c-empty"));
+    expect(r).toMatchObject({ mode: "fetch", taskId: "c-empty", error: "This run stored no output." });
+    expect(r).not.toHaveProperty("text");
+    expect(await read("x-empty")).toBe(unknownAnswer("x-empty"));
+  });
+
+  it("failed and cancelled tasks carry their status, with the stored text when there is one", async () => {
+    seedTask("c-failed", { status: "failed" });
+    seedTask("c-cancelled", { status: "cancelled", output: null });
+    expect(JSON.parse(await read("c-failed"))).toMatchObject({ status: "failed", text: "Result of c-failed" });
+    expect(JSON.parse(await read("c-cancelled"))).toMatchObject({ status: "cancelled", error: "This run stored no output." });
+  });
+
+  it("ritual and scheduled runs read the same with and without a calling thread", async () => {
+    for (const id of ["t-nc", "t-sync"]) {
+      const raw = await read(id);
+      expect(raw).toBe(await ritualReadTool.execute({ task_id: id }));
+      expect(JSON.parse(raw)).toMatchObject({ taskId: id, delivery: "enviado", otherRunsSameDay: 0 });
+      expect(JSON.parse(raw)).not.toHaveProperty("deliveryMarks");
+    }
   });
 });
 

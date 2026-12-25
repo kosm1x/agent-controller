@@ -9,6 +9,7 @@ import {
   SONNET_MODEL_ID,
   OPUS_MODEL_ID,
 } from "../inference/claude-sdk.js";
+import { quotedBlock } from "../lib/turn-text.js";
 
 // The exact note nanoclaw-worker appends to coding prompts before orchestrate()
 // sees them — used to prove the keyword heuristic is immune to its ~600 chars.
@@ -94,6 +95,15 @@ describe("assessTaskComplexity", () => {
       "complex",
     );
     expect(assessTaskComplexity("A neutral task" + ENV_NOTE)).toBe("complex");
+  });
+
+  it.each([
+    ["simple words", "fix the typo", "zz-neutral", "complex"],
+    ["complex words", "audit the entire codebase", "fix the typo", "simple"],
+  ])("a quoted message with %s does not move the tier", (_name, text, own, tier) => {
+    const quoted = quotedBlock({ text, own: false });
+    expect(assessTaskComplexity(text)).not.toBe(tier);
+    expect(assessTaskComplexity(`[Hoy: zz]\n\n${quoted}${own}`)).toBe(tier);
   });
 });
 

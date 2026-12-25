@@ -12,6 +12,13 @@ export interface ConversationTurn {
   role: "user" | "assistant";
   content: string;
   imageUrl?: string; // Base64 data URL for vision (user turns only)
+  /** When the exchange was completed (epoch ms), not when its message arrived;
+   *  both turns of an exchange carry it, the current message does not. */
+  exchangeAt?: number;
+  /** Agent turn: the task whose result it is, when the operator thread can read it by id. */
+  taskId?: string;
+  /** Set next to `taskId` when `content` is a cut of the stored reply. */
+  replyCut?: true;
 }
 
 /** Input passed to a runner when executing a task. */

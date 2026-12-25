@@ -328,7 +328,7 @@ describe("constants pinned to the source (audit R1 W3)", () => {
     expect(cap).not.toBeNull();
     expect(FTS_FETCH_CAP).toBe(Number(cap![1]!.replace(/_/g, "")));
     const tool = readFileSync(new URL("../src/tools/builtin/jarvis-files.ts", import.meta.url), "utf8");
-    const lim = /Number\(args\.limit\) \|\| (\d+), 1\), \d+\);\s*const results = searchFiles\(/.exec(tool);
+    const lim = /Number\(args\.limit\) \|\| (\d+), 1\), \d+\);\s*const visible = \([^)]*\) =>\s*searchFiles\(/.exec(tool);
     expect(lim).not.toBeNull();
     expect(KB_TOOL_LIMIT).toBe(Number(lim![1]));
   });

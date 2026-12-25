@@ -28,6 +28,7 @@
  * flagged (`englishLeading`) for the metrics script, not altered.
  */
 
+import { withoutPointerLines } from "../lib/turn-text.js";
 import { isLedgerLine } from "../lib/v8-4/ledger-lines.js";
 
 export type FailureKind =
@@ -176,6 +177,13 @@ function outsideCode(text: string, fn: (seg: string) => string): string {
   return parts.join("");
 }
 
+/** Drops the history's own pointer line, copied into a reply (inside code too): a record, not a failure. */
+function dropPointerLines(text: string, stripped: string[]): string {
+  const kept = withoutPointerLines(text);
+  if (kept !== text) stripped.push("pointer_line");
+  return kept;
+}
+
 /** Drops a ritual run-log preamble glued before the first markdown block. */
 function dropRunLogPreamble(
   text: string,
@@ -272,6 +280,7 @@ export function sanitizeDeliverable(raw: string): SanitizeResult {
   cut(FAILED_PLACEHOLDER_RE, "failed_placeholder", () => {
     failureKind ??= "task_failed";
   });
+  text = dropPointerLines(text, stripped);
   cut(ACK_PLACEHOLDER_RE, "ack_placeholder");
   cut(STATUS_LINE_RE, "status_line");
   cut(GOAL_BANNER_RE, "goal_banner");

@@ -51,11 +51,11 @@ const listing = (db: Database.Database) =>
   db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").all();
 
 describe("migration v26 — conversations_archive", () => {
-  it("fresh DB: head is v26 with the table and its eleven columns, no index and no trigger", () => {
+  it("fresh DB: head is v27 with the table and its eleven columns, no index and no trigger", () => {
     initDatabase(":memory:");
     const db = getDatabase();
-    expect(SCHEMA_MIGRATION_HEAD).toBe(26);
-    expect(db.pragma("user_version", { simple: true })).toBe(26);
+    expect(SCHEMA_MIGRATION_HEAD).toBe(27);
+    expect(db.pragma("user_version", { simple: true })).toBe(27);
     expect(columns(db)).toEqual(COLUMNS);
     expect(db.prepare("SELECT type, name FROM sqlite_master WHERE tbl_name = 'conversations_archive'").all()).toEqual([
       { type: "table", name: "conversations_archive" },
@@ -73,7 +73,7 @@ describe("migration v26 — conversations_archive", () => {
 
     initDatabase(tmpDbPath);
     let db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(26);
+    expect(db.pragma("user_version", { simple: true })).toBe(27);
     expect(columns(db)).toEqual(COLUMNS);
     expect(db.prepare("SELECT COUNT(*) AS n FROM conversations").get()).toEqual({ n: 1 });
     db.prepare(
@@ -86,7 +86,7 @@ describe("migration v26 — conversations_archive", () => {
     closeDatabase();
     initDatabase(tmpDbPath);
     db = getDatabase();
-    expect(db.pragma("user_version", { simple: true })).toBe(26);
+    expect(db.pragma("user_version", { simple: true })).toBe(27);
     expect(listing(db)).toEqual(shape);
     expect(db.prepare("SELECT * FROM conversations_archive").all()).toEqual(rows);
   });

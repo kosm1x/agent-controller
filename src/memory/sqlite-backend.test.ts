@@ -152,6 +152,14 @@ describe("SqliteMemoryBackend — recall instrumentation", () => {
       const row = logRecallSpy.mock.calls[0]![0] as Record<string, unknown>;
       expect(row.mode).toBe("correspondence");
     });
+
+    it("propagates the caller onto the logged row; no caller stays undefined", async () => {
+      const backend = new SqliteMemoryBackend();
+      await backend.recall("q", opts({ caller: "planner" }));
+      await backend.recall("q", opts());
+      const rows = logRecallSpy.mock.calls.map((c) => c[0] as Record<string, unknown>);
+      expect(rows.map((r) => r.caller)).toEqual(["planner", undefined]);
+    });
   });
 
   describe("instrument=false (nested fallback / A/B tool)", () => {

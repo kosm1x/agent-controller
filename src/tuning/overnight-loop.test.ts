@@ -19,6 +19,7 @@ import type {
   TestCase,
   TuningSurface,
 } from "./types.js";
+import * as evalRunner from "./eval-runner.js";
 import type { InferFunction } from "./eval-runner.js";
 import type { MetaInferFunction } from "./meta-agent.js";
 
@@ -212,6 +213,38 @@ describe("runOvernightTuning", () => {
     expect(variants.length).toBeGreaterThanOrEqual(1);
     expect(variants[0].variant_id).toMatch(/^var-tune-/);
     expect(variants[0].generation).toBe(0); // First generation (no parent)
+  });
+
+  it("gives every evaluation of one run the same time", async () => {
+    const evaluation = vi.spyOn(evalRunner, "runEvaluation");
+
+    await runOvernightTuning({
+      maxExperiments: 1,
+      maxCostUsd: 10,
+      surfaces: ["scope_rule"] as TuningSurface[],
+      stagedGate: true,
+      evalInferFn: makeMockEvalInfer(),
+      metaInferFn: makeMockMetaInfer([
+        {
+          surface: "scope_rule",
+          target: "coding",
+          mutation_type: "adjust",
+          mutated_value: "\\b(docker|code|archivos?)",
+          hypothesis: "Add docker to coding scope",
+        },
+      ]),
+    });
+
+    // The baseline, the two staged checks and the targeted re-run
+    expect(evaluation.mock.calls.map((call) => call[1])).toEqual([
+      undefined,
+      { category: "scope_accuracy" },
+      { category: "classification" },
+      { caseIds: ["sc-docker"] },
+    ]);
+    const times = evaluation.mock.calls.map((call) => call[3]);
+    expect(times[0]).toEqual(expect.any(Number));
+    expect(new Set(times).size).toBe(1);
   });
 });
 

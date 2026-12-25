@@ -12,6 +12,7 @@ import { getDatabase } from "./index.js";
 import { redactCredentials } from "../api/mcp-server/redact.js";
 import { factSecretDisplay, invalidateSecretRefs } from "../lib/secret-refs.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
+import { mexDay, mexMonth, nowMexIsoDate } from "../lib/timezone.js";
 
 export interface UserFact {
   category: string;
@@ -745,6 +746,24 @@ function scoreFact(fact: UserFact, messageWords: Set<string>): number {
   return score;
 }
 
+/** A fact last written more than this many calendar days ago shows its month. */
+const FACT_MONTH_AFTER_DAYS = 90;
+
+/** Says in each block's header what the bracketed month of a line is. */
+const FACT_MONTH_NOTE = "[AAAA-MM] = última vez que se registró el dato.\n";
+
+/**
+ * ` [YYYY-MM]` for a fact last written more than FACT_MONTH_AFTER_DAYS
+ * calendar days before today (Mexico City), else "". Days, not clock times:
+ * the text of a line changes at most once per write, on the day it crosses.
+ */
+function factMonthSuffix(updatedAt: string): string {
+  const day = mexDay(updatedAt);
+  if (!day) return "";
+  const ageDays = (Date.parse(nowMexIsoDate()) - Date.parse(day)) / 86_400_000;
+  return ageDays > FACT_MONTH_AFTER_DAYS ? ` [${mexMonth(updatedAt)}]` : "";
+}
+
 /** Group fact lines under `### <category>`, in first-seen category order. */
 function formatFactSections(
   entries: Array<{ category: string; line: string }>,
@@ -767,7 +786,8 @@ function formatFactSections(
  *
  * STABLE — `formatStableUserFactsBlock()`: the ALWAYS_INJECT_CATEGORIES
  * facts (personal, contact, preferences — core identity). Never reads the
- * message, so it is byte-identical across turns until a row changes;
+ * message, so it is byte-identical across turns until a row changes or a
+ * fact crosses the FACT_MONTH_AFTER_DAYS line;
  * `buildJarvisSystemPrompt` places it in the cached (stable) half of the
  * system prompt.
  *
@@ -791,12 +811,13 @@ export function formatStableUserFactsBlock(): string {
     .filter((f) => ALWAYS_INJECT_CATEGORIES.has(f.category))
     .map((f) => ({
       category: f.category,
-      line: `- **${f.key}**: ${factDisplayValue(f)}`,
+      line: `- **${f.key}**: ${factDisplayValue(f)}${factMonthSuffix(f.updated_at)}`,
     }));
   if (entries.length === 0) return "";
 
   return (
     "\n\n## Perfil del usuario (hechos confirmados)\n" +
+    FACT_MONTH_NOTE +
     "Estos datos los proporcionó Fede directamente. NUNCA los olvides ni los contradigas.\n\n" +
     formatFactSections(entries)
   );
@@ -827,7 +848,7 @@ export function formatRelevantUserFactsBlock(currentMessage?: string): string {
   const requireRelevance = currentMessage !== undefined;
   for (const { fact: f, score } of scoredFacts) {
     if (requireRelevance && score === 0) continue;
-    const line = `- **${f.key}**: ${factDisplayValue(f)}`;
+    const line = `- **${f.key}**: ${factDisplayValue(f)}${factMonthSuffix(f.updated_at)}`;
     if (totalChars + line.length > MAX_FACTS_CHARS) continue;
     entries.push({ category: f.category, line });
     totalChars += line.length;
@@ -836,6 +857,7 @@ export function formatRelevantUserFactsBlock(currentMessage?: string): string {
 
   return (
     "\n\n## Hechos del usuario relacionados con este mensaje\n" +
+    FACT_MONTH_NOTE +
     "Estos datos los proporcionó Fede y se relacionan con este mensaje. NUNCA los olvides ni los contradigas.\n\n" +
     formatFactSections(entries)
   );

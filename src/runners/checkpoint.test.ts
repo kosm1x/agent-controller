@@ -13,11 +13,13 @@ vi.mock("../db/jarvis-fs.js", () => ({
   getFile: (...args: unknown[]) => mockGetFile(...args),
 }));
 
+import { closeDatabase, initDatabase } from "../db/index.js";
 import { passwordFingerprint } from "../lib/v8-4/password-gate.js";
 import {
   _resetStoreWithhold,
   setStoreSeenCheck,
 } from "../lib/v8-4/store-withhold.js";
+import { rememberThreadClear } from "../messaging/thread-clear.js";
 import {
   writeCheckpoint,
   findRecentCheckpoint,
@@ -424,6 +426,75 @@ describe("R3 audit W3 — thread-scoped checkpoints", () => {
     });
     const content = mockUpsertFile.mock.calls[0][2] as string;
     expect(content).toContain("**Thread:** telegram");
+  });
+});
+
+describe("findRecentCheckpoint — after the clear of the asking thread", () => {
+  const CLEAR = Date.parse("2026-01-20T12:00:00.500Z");
+  const files = new Map<string, { content: string; updated_at: string }>();
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    files.clear();
+    initDatabase(":memory:");
+    mockUpsertFile.mockImplementation((path: string, _title: string, content: string) =>
+      files.set(path, { content, updated_at: new Date().toISOString() }),
+    );
+    mockListFiles.mockImplementation(() =>
+      [...files].map(([path, f]) => ({ path, updated_at: f.updated_at })),
+    );
+    mockGetFile.mockImplementation((path: string) => files.get(path) ?? null);
+  });
+  afterEach(() => {
+    for (const mock of [mockUpsertFile, mockListFiles, mockGetFile]) mock.mockReset();
+    closeDatabase();
+    vi.useRealTimers();
+  });
+
+  /** Saves a checkpoint `ms` from the clear, by a writer that knows its thread or not. */
+  const save = (taskId: string, ms: number, threadKey?: string, exitReason = "max_rounds") => {
+    vi.setSystemTime(CLEAR + ms);
+    writeCheckpoint({
+      taskId,
+      title: "T",
+      userMessage: "m",
+      toolsCalled: [],
+      scopeGroups: [],
+      exitReason,
+      roundsCompleted: 1,
+      maxRounds: 1,
+      responseText: "x",
+      threadKey,
+    });
+  };
+  const offered = (threadKey: string) => {
+    vi.setSystemTime(CLEAR + 60_000);
+    return findRecentCheckpoint(threadKey)?.taskId ?? null;
+  };
+
+  it.each([
+    ["with its thread", "telegram"],
+    ["without a thread", undefined],
+  ])("one saved %s is offered when saved after the clear and not before it", (_name, stamp) => {
+    save("before", -1, stamp);
+    expect(offered("telegram")).toBe("before");
+    rememberThreadClear("telegram", CLEAR);
+    expect(offered("telegram")).toBeNull();
+    save("after", 1, stamp);
+    expect(offered("telegram")).toBe("after");
+  });
+
+  it("one from a restart before the clear is not offered either", () => {
+    save("orphan", -1, "telegram", "orphaned_restart");
+    rememberThreadClear("telegram", CLEAR);
+    expect(offered("telegram")).toBeNull();
+  });
+
+  it("follows the clear of the asking thread only", () => {
+    save("before", -1);
+    rememberThreadClear("telegram", CLEAR);
+    expect(offered("whatsapp")).toBe("before");
+    expect(findRecentCheckpoint()?.taskId).toBe("before");
   });
 });
 

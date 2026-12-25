@@ -19,6 +19,7 @@
  *   carries both a simple verb (`rename`) and complex scope (`entire`,
  *   `across all`) — it must stay Opus, so complex is checked first.
  */
+import { withoutQuotedBlock } from "../lib/turn-text.js";
 
 /**
  * Signals that a task needs deep reasoning → Opus. Broad scope, architecture,
@@ -89,7 +90,8 @@ const SIMPLE_PATTERNS: RegExp[] = [
 export function assessTaskComplexity(
   taskDescription: string,
 ): "simple" | "complex" {
-  const text = taskDescription ?? "";
+  // Outside text does not move the tier: a quoted message is left out.
+  const text = withoutQuotedBlock(taskDescription ?? "");
   if (COMPLEX_PATTERNS.some((re) => re.test(text))) return "complex";
   if (SIMPLE_PATTERNS.some((re) => re.test(text))) return "simple";
   // No signal either way — default to Opus so quality never silently drops.

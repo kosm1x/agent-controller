@@ -216,6 +216,13 @@ describe("extractPattern status gate (2026-10-26)", () => {
     expect(infer).toHaveBeenCalledTimes(1);
     expect(mocks.upsertFile).toHaveBeenCalledTimes(1);
   });
+
+  it("books the call under memory:pattern-extraction with no task id", async () => {
+    await extractPattern({ ...base, status: "completed" });
+    const { costLedger } = vi.mocked(infer).mock.calls[0]![0];
+    expect(costLedger).toEqual({ agentType: "memory:pattern-extraction" });
+    expect(costLedger).not.toHaveProperty("taskId");
+  });
 });
 
 describe("audit R4 S1: extractPattern never sends or stores a stored value", () => {

@@ -40,6 +40,7 @@ import type {
   IncomingMessage,
   OutgoingMessage,
 } from "./types.js";
+import { clearEssentialsCache } from "../memory/essentials.js";
 import { getMemoryService } from "../memory/index.js";
 import {
   trackTaskOutcome,
@@ -91,13 +92,12 @@ import {
   formatOpenWorkBlock,
   formatOpenWorkNote,
   OPEN_WORK_SCAN_LIMIT,
-  OPEN_WORK_WINDOW_MS,
   openWorkMode,
   selectOpenWork,
-  sqliteUtc,
   type OpenWorkMode,
   type OpenWorkReason,
 } from "./open-work.js";
+import { rememberThreadClear, threadWindowStart } from "./thread-clear.js";
 import { SESSION_IDLE_THRESHOLD_MS } from "./session-summary.js";
 import { TelegramStreamController } from "./channels/telegram-stream.js";
 import {
@@ -113,6 +113,17 @@ import {
 import type { ConversationTurn } from "../runners/types.js";
 import { nowMexDate, nowMexTime } from "../lib/timezone.js";
 import { timeContextLine } from "./prompt-sections.js";
+import {
+  capThreadReply,
+  isTaskId,
+  NO_REPLY_MARKERS,
+  type NoReplyKind,
+  splitLedgerTail,
+  storedThreadTask,
+  threadTaskTags,
+} from "../lib/thread-reply.js";
+import { quotedBlock, silenceLine, withoutPointerLines } from "../lib/turn-text.js";
+import { storedExchangeMs } from "./exchange-time.js";
 import {
   scopeToolsForMessage as scopeToolsPure,
   detectActiveGroups,
@@ -139,7 +150,11 @@ import {
 import { bridgePraisedTaskToEvalCase } from "../tuning/flywheel-bridge.js";
 import { findLatestOutcomeTaskForThread } from "../db/task-outcomes.js";
 import { startCompletionLearning } from "./completion-learning.js";
-import { getOutcomeTag } from "../memory/outcome-tag.js";
+import {
+  getOutcomeTag,
+  statusToOutcomeTag,
+  type OutcomeTag,
+} from "../memory/outcome-tag.js";
 import { errMsg } from "../lib/err-msg.js";
 import {
   extractDeliverableText,
@@ -147,7 +162,6 @@ import {
 } from "../lib/deliverable.js";
 import { sanitizeDeliverable } from "./deliverable-filter.js";
 import { EXTRACTED_FILE_MARKER } from "./extracted-file.js";
-import { isLedgerLine } from "../lib/v8-4/ledger-lines.js";
 import {
   candidateFingerprints,
   cutKeepingWithheldLine,
@@ -174,6 +188,7 @@ import {
   pinConfirmedFigures,
   pinnedThreadSection,
   bindTaskConfirmedFigures,
+  dropThreadPins,
 } from "./thread-pins.js";
 import { applyRitualDeliveryPolicy } from "../rituals/delivery-policy.js";
 import { redactCredentialsForPersist } from "../api/mcp-server/redact.js";
@@ -186,7 +201,12 @@ import {
   noteSendFailure,
   notePromptBlockDropped,
   type PromptBlock,
+  type PromptBlockDropReason,
 } from "../observability/failure-counters.js";
+import {
+  startGatheredContextTrace,
+  type GatheredContextTrace,
+} from "../observability/memory-trace.js";
 import { CACHE_BREAK_MARKER, stripCacheMarker } from "./cache-marker.js";
 import { isPoisonedExchange } from "./poisoned-exchange.js";
 import {
@@ -215,7 +235,7 @@ import {
 
 // Defined in modules of their own that never import the router; re-exported
 // here so existing importers keep working.
-export { CACHE_BREAK_MARKER, stripCacheMarker, isPoisonedExchange };
+export { CACHE_BREAK_MARKER, stripCacheMarker, isPoisonedExchange, capThreadReply };
 export {
   formatConfirmationResult,
   CONFIRM_CARD_MAX,
@@ -352,12 +372,14 @@ const INBOUND_STAGE_EFFECTIVE_DEADLINE_MS = Math.max(
  * rejection after the deadline wins.
  * `onSettled` (2026-12-21) gets the stage's whole ms once it is over, on every
  * path; a throwing callback does not change what is returned.
+ * `onFallback` gets the reason when `fallback` is what is returned.
  */
 async function boundedInboundStage<T>(
   label: string,
   stage: Promise<T>,
   fallback: T,
   onSettled?: (ms: number) => void,
+  onFallback?: (reason: PromptBlockDropReason) => void,
 ): Promise<T> {
   const started = Date.now();
   let stageRejected = false;
@@ -380,6 +402,11 @@ async function boundedInboundStage<T>(
       console.warn(
         `[router] ${label} still pending/failed after ${Date.now() - started} ms → continuing without it: ${errMsg(err)}`,
       );
+    }
+    try {
+      onFallback?.(stageRejected ? "error" : "timeout");
+    } catch {
+      // best-effort: a record callback must not change the stage's result
     }
     return fallback;
   } finally {
@@ -487,9 +514,15 @@ interface ScopeRerunSpec {
    * never replayed from the narrow one.
    */
   buildDescription: (tools: string[]) => string;
+  /** For a re-run: whether the gathering missed, whether the last `buildDescription` had room. */
+  gatherTrace?: GatheredContextTrace;
   detectionText: string;
   /** WITHOUT the time-context line — it is rebuilt at re-run time (R1 audit W8). */
   conversationHistory: ConversationTurn[];
+  /** When the operator's message arrived; a re-run measures the silence before it from here. */
+  arrivedAt: Date;
+  /** The message it answers; a re-run shows it again. */
+  quoted?: IncomingMessage["quoted"];
   /** The original tags incl. `skill:` ids, so attribution survives (W5/W6). */
   tags: string[];
   threadId: string | undefined;
@@ -517,60 +550,27 @@ const THREAD_RESPONSE_CAP = 3000;
  *  see a fact stated later in it. */
 const THREAD_LAST_RESPONSE_CAP = 12_000;
 
-/** `text` split into its body and the trailing run of ledger / blank lines
- *  (plus any trimmed line `alsoTail` accepts). Shared by the
- *  background-notification cap and capThreadReply. */
-function splitLedgerTail(
-  text: string,
-  alsoTail: (trimmedLine: string) => boolean = () => false,
-): { body: string; tail: string } {
-  const lines = text.split("\n");
-  let cut = lines.length;
-  while (
-    cut > 0 &&
-    (isLedgerLine(lines[cut - 1]) ||
-      lines[cut - 1].trim() === "" ||
-      alsoTail(lines[cut - 1].trim()))
-  ) {
-    cut--;
-  }
-  return {
-    body: lines.slice(0, cut).join("\n").trimEnd(),
-    tail: lines.slice(cut).join("\n").trim(),
-  };
-}
-
-/** Queue 4h: the kept ledger tail is bounded like the background notice's —
- *  its LAST chars, since the lines appended last are the ones to keep. */
-const THREAD_TAIL_CAP = 800;
-
-/** Queue 4h: cap a thread reply's HEAD at `limit` chars and always keep its
- *  trailing ledger block (the harness lines appended last — «📄 Reporte
- *  guardado», gates — which a head-only cut lost first), bounded to its last
- *  THREAD_TAIL_CAP chars behind a leading "…". Ledger lines never count
- *  against the limit. Idempotent on its own output: a line starting with "…"
- *  in the tail run is the bounded tail's cut first line. */
-export function capThreadReply(text: string, limit: number): string {
-  const { body, tail } = splitLedgerTail(text, (t) => t.startsWith("…"));
-  if (body.length <= limit) return text;
-  const head = safeSlice(body, limit) + "…";
-  if (!tail) return head;
-  let kept = tail;
-  if (kept.length > THREAD_TAIL_CAP) {
-    kept = kept.slice(-THREAD_TAIL_CAP);
-    // Never start on the low half of a surrogate pair.
-    if (/^[\uDC00-\uDFFF]/.test(kept)) kept = kept.slice(1);
-    kept = "…" + kept;
-  }
-  return `${head}\n\n${kept}`;
-}
-
 interface ThreadEntry {
   text: string; // "User: ...\nJarvis: ..."
   imageUrl?: string; // base64 data URL — preserved so follow-up turns see the image
   /** Queue 4g: the exchange's task ran a tool or met a harness gate, so the
    *  poison filter (written for zero-tool refusals) skips it at push AND load. */
   verified?: boolean;
+  /** Completion time of the exchange (epoch ms), not its message's arrival. */
+  exchangeAt?: number;
+  /** The completed task the reply is the result of, when a later owner turn can read it by id. */
+  taskId?: string;
+}
+
+/**
+ * The task id a completed reply's entry and stored row carry: only an owner
+ * turn whose task was submitted on this thread (the reader tool serves no
+ * other). A background task's pending entry has no re-run spec, so none.
+ */
+function threadTask(pending: PendingReply, taskId: string): { taskId?: string } {
+  const spec = pending.rerunSpec;
+  if (!spec || spec.restricted || !spec.threadId) return {};
+  return isTaskId(taskId) ? { taskId } : {};
 }
 
 /** Queue 4g: conversations tag that carries `verified` across a restart. */
@@ -785,7 +785,7 @@ function pushToThread(
   channel: string,
   exchange: string,
   imageUrl?: string,
-  opts: { verified?: boolean } = {},
+  opts: { verified?: boolean; taskId?: string } = {},
 ): void {
   hydrateThreadIfNeeded(channel);
   // Ruling 3c: a stored credential pasted in chat is not kept in clear. The
@@ -821,7 +821,9 @@ function pushToThread(
   // older base64 data URLs are dead weight — up to 15 per channel held for
   // the thread TTL (audit 2026-09-22). Drop them as a new entry lands.
   for (const entry of thread) delete entry.imageUrl;
-  thread.push({ text: exchange, imageUrl, ...(verified ? { verified } : {}) });
+  const exchangeAt = Date.now();
+  const task = opts.taskId === undefined ? {} : { taskId: opts.taskId };
+  thread.push({ text: exchange, imageUrl, exchangeAt, ...(verified ? { verified } : {}), ...task });
   if (thread.length > THREAD_BUFFER_SIZE) thread.shift();
   // Phase 4.1: every exchange that enters the thread buffer also feeds the
   // pin ledger (URLs created/shared in this thread). Single seam — every
@@ -834,7 +836,7 @@ function pushToThread(
   // Keys created here that never pass through getThreadTurns (e.g. the
   // background-agent spawn path) would otherwise have no lastAccess entry
   // and never be TTL-evicted.
-  threadLastAccess.set(channel, Date.now());
+  threadLastAccess.set(channel, exchangeAt);
 }
 
 /**
@@ -949,7 +951,7 @@ function openWorkTurn(tk: string, nowMs: number, lastActivityMs: number | undefi
   hydrateThreadIfNeeded(tk);
   const baseChannel = isEmailChannel(tk) ? tk : tk.split(":")[0];
   const buffer = (conversationThreads.get(tk) ?? []).map((e) => e.text);
-  const { reason, notes } = selectOpenWork(baseChannel, buffer, nowMs);
+  const { reason, notes } = selectOpenWork(baseChannel, buffer, nowMs, threadWindowStart(tk, nowMs));
   const block = formatOpenWorkBlock(notes, nowMs);
   return {
     mode,
@@ -998,14 +1000,20 @@ function getThreadTurns(channel: string): ConversationTurn[] {
     const liveImage = threadImageLive(i, thread.length)
       ? entry.imageUrl
       : undefined;
+    const { exchangeAt } = entry;
+    const when = exchangeAt === undefined ? {} : { exchangeAt };
 
     const userText = text.slice("User: ".length, jarvisIdx).trim();
     // Queue 4h: read-time cap — the newest entry gets the 12k limit, older
     // ones 3000; hydrated rows (stored full) obey the same rule.
+    const storedReply = text.slice(jarvisIdx + "\nJarvis: ".length).trim();
     const assistantText = capThreadReply(
-      text.slice(jarvisIdx + "\nJarvis: ".length).trim(),
+      storedReply,
       i === thread.length - 1 ? THREAD_LAST_RESPONSE_CAP : THREAD_RESPONSE_CAP,
     );
+    const { taskId } = entry;
+    const cut = assistantText === storedReply ? {} : { replyCut: true as const };
+    const task = taskId === undefined ? {} : { taskId, ...cut };
 
     // Poisoned exchanges: keep the user message (it carries valid scope
     // keywords for follow-up inheritance) but drop the assistant response
@@ -1018,6 +1026,7 @@ function getThreadTurns(channel: string): ConversationTurn[] {
           role: "user",
           content: userText,
           ...(liveImage && { imageUrl: liveImage }),
+          ...when,
         });
       }
       continue;
@@ -1028,9 +1037,10 @@ function getThreadTurns(channel: string): ConversationTurn[] {
         role: "user",
         content: userText,
         ...(liveImage && { imageUrl: liveImage }),
+        ...when,
       });
     if (assistantText)
-      turns.push({ role: "assistant", content: assistantText });
+      turns.push({ role: "assistant", content: assistantText, ...when, ...task });
   }
   if (poisonedCount > 0) {
     console.log(
@@ -1051,7 +1061,7 @@ function getThreadTurns(channel: string): ConversationTurn[] {
  * The outer ORDER BY is the order contract; conversations-hydration-plan.test.ts
  * proves it adds no sort.
  */
-export const THREAD_HYDRATION_SQL = `SELECT content,
+export const THREAD_HYDRATION_SQL = `SELECT content, created_at, tags,
            EXISTS (SELECT 1 FROM json_each(tags) jv WHERE jv.value = ?) AS verified
          FROM (
            SELECT tags, content, created_at FROM conversations
@@ -1086,7 +1096,7 @@ function hydrateThreadIfNeeded(tk: string): void {
 
   try {
     const db = getDatabase();
-    const windowStart = sqliteUtc(Date.now() - OPEN_WORK_WINDOW_MS);
+    const windowStart = threadWindowStart(tk, Date.now());
     const rows = db
       .prepare(THREAD_HYDRATION_SQL)
       .all(
@@ -1097,6 +1107,8 @@ function hydrateThreadIfNeeded(tk: string): void {
         THREAD_BUFFER_SIZE,
       ) as {
       content: string;
+      created_at?: string | null;
+      tags?: string | null;
       verified?: number;
     }[];
 
@@ -1112,6 +1124,8 @@ function hydrateThreadIfNeeded(tk: string): void {
           text: withholdForStore(scrubSecrets(r.content)),
           // Queue 4g: a verified exchange survives a restart unfiltered.
           ...(r.verified === 1 ? { verified: true } : {}),
+          exchangeAt: storedExchangeMs(r.created_at),
+          ...storedThreadTask(r.tags),
         }));
       conversationThreads.set(tk, thread);
     } else {
@@ -1553,16 +1567,23 @@ export class MessageRouter {
    * Context-clear phrase. Returns true when fully handled (no remainder);
    * false when remainder text was left in msg.text (mutated) for the pipeline.
    */
-  private interceptContextClear(msg: IncomingMessage, tk: string): boolean {
+  private interceptContextClear(msg: IncomingMessage, tk: string, nonOwner: boolean): boolean {
     // Context clear: "limpia tu contexto", "clear context", "contexto limpio"
-    // Mechanical: purges in-memory thread buffer + strips poisoned DB entries.
+    // Mechanical: empties the in-memory thread, drops its pins and, on an owner turn,
+    // stores the time of the clear, from which later rebuilds of this thread start (the
+    // thread of a non-owner turn is never rebuilt). Stored rows stay.
     // If the message continues after the phrase, process the rest as a fresh task.
     // Strip WhatsApp group prefix before matching (same pattern as feedback/fast-path)
     const textForClear = msg.text.replace(/^\[Grupo:.*?\]\n?/i, "").trim();
     if (CONTEXT_CLEAR_RE.test(textForClear)) {
-      // Set empty thread AND mark as hydrated — prevents re-hydration from DB
+      // Set empty thread AND mark as hydrated: no rebuild while it is in memory
       conversationThreads.set(tk, []);
       hydratedChannels.add(tk);
+      dropThreadPins(tk);
+      if (!nonOwner) {
+        rememberThreadClear(tk, Date.now());
+        clearEssentialsCache();
+      }
       console.log(
         `[router] Context cleared for ${msg.channel} (thread buffer purged, hydration blocked)`,
       );
@@ -1633,6 +1654,7 @@ export class MessageRouter {
 
         const { tools: scopedTools, requestGroups: agentGroups } =
           scopeToolsForMessage(taskText, []);
+        const gatherTrace = startGatheredContextTrace();
         const enrichment = await boundedInboundStage(
           "enrichment",
           enrichContext(taskText, msg.channel),
@@ -1642,11 +1664,13 @@ export class MessageRouter {
             matchedSkillIds: [],
             confidence: "low",
           },
+          undefined,
+          gatherTrace.missed,
         );
         const mxDate = nowMexDate();
         const mxTime = nowMexTime();
         const spChannel = this.channels.get(msg.channel);
-        const { stable: stableSP, variable: variableSP } =
+        const { stable: stableSP, variable: variableSP, enrichmentDropped } =
           buildJarvisSystemPrompt(
             scopedTools,
             "",
@@ -1693,6 +1717,7 @@ export class MessageRouter {
           interactive: true, // explicit (W-E): a chat turn has an operator
           replyTracked: true, // pendingReplies below — may ask to confirm
         });
+        gatherTrace.emit(result.taskId, enrichment.gathered, enrichmentDropped);
         recordUserEvidence(result.taskId, taskText, undefined);
 
         const agentNotification = `🤖 Agente lanzado: "${taskText.slice(0, 60)}"\nID: ${result.taskId.slice(0, 8)}\nTe aviso cuando termine. Puedes seguir hablando conmigo.`;
@@ -2665,6 +2690,7 @@ export class MessageRouter {
       matchedSkillIds: [],
       confidence: "low",
     };
+    const gatherTrace = startGatheredContextTrace();
     const [enrichment, semanticGroups] = await Promise.all([
       nonOwner
         ? Promise.resolve(noEnrichment)
@@ -2673,6 +2699,7 @@ export class MessageRouter {
             enrichContext(msg.text, msg.channel),
             noEnrichment,
             clock.stage("enrich_ms"),
+            gatherTrace.missed,
           ),
       boundedInboundStage(
         "scope classifier",
@@ -2792,7 +2819,7 @@ export class MessageRouter {
     // Anthropic SDK's prompt cache can hit. Time context is injected into the
     // user message below via `timeContextLine()`.
     const spChannel = chan;
-    const { stable: stableSP, variable: variableSP } = buildJarvisSystemPrompt(
+    const { stable: stableSP, variable: variableSP, enrichmentDropped } = buildJarvisSystemPrompt(
       tools,
       stableProfileBlock,
       userFactsBlock,
@@ -2902,16 +2929,15 @@ export class MessageRouter {
     // Create abort controller for task cancellation (v6.2 S2)
     const taskAbort = new AbortController();
 
-    // Clone history so the downstream task sees the time context prepended to
-    // the CURRENT user message only, without mutating the thread-buffer turn
-    // that other consumers (scope classifier, feedback tracker) already saw.
+    // Clone history so the downstream task sees the time context (and silenceLine) before the
+    // CURRENT user message only; the turn the scope classifier and feedback tracker saw stays as is.
     // Prepending to the system prompt would bust the prompt cache every call.
     const historyForRunner: ConversationTurn[] = conversationHistory.map(
       (turn, i) =>
         i === conversationHistory.length - 1 && turn.role === "user"
           ? {
               ...turn,
-              content: `${timeContextLine(mxDate, mxTime)}${msg.loop ? LOOP_TURN_LINE : ""}\n\n${turn.content}`,
+              content: `${timeContextLine(mxDate, mxTime)}${silenceLine(conversationHistory, msg.timestamp)}${msg.loop ? LOOP_TURN_LINE : ""}\n\n${quotedBlock(msg.quoted)}${turn.content}`,
             }
           : turn,
     );
@@ -2949,6 +2975,7 @@ export class MessageRouter {
       abortController: taskAbort,
     });
     clock.emit(result.taskId, msg.timestamp);
+    gatherTrace.emit(result.taskId, enrichment.gathered, enrichmentDropped);
 
     if (openWork && openWork.reason !== "active") {
       // Counts only — never the note text.
@@ -3035,12 +3062,15 @@ export class MessageRouter {
             !nonOwner,
             groupTurn,
           );
+          gatherTrace.rebuilt(sp.enrichmentDropped);
           return scrubSecrets(
             sp.stable + CACHE_BREAK_MARKER + sp.variable + variableTail,
           );
         },
+        gatherTrace,
         detectionText: msg.text,
         conversationHistory,
+        arrivedAt: msg.timestamp, quoted: msg.quoted,
         tags: [
           "messaging",
           msg.channel,
@@ -3141,7 +3171,7 @@ export class MessageRouter {
     // A non-owner turn's text is not logged.
     if (!nonOwner) appendDayLog("USER", msg.text);
 
-    if (this.interceptContextClear(msg, tk)) return;
+    if (this.interceptContextClear(msg, tk, nonOwner)) return;
     if (await this.interceptBackgroundAgentSpawn(msg, tk)) return;
     if (this.interceptAgentList(msg)) return;
     if (this.interceptAgentCancel(msg)) return;
@@ -3344,11 +3374,12 @@ export class MessageRouter {
     // Clear event subscriptions
     this.unsubscribeTaskEvents();
 
-    // Clear pending timers
+    // Clear pending timers; each request still open is kept as interrupted
     for (const pending of this.pendingReplies.values()) {
       clearTimeout(pending.interimTimer);
       clearTimeout(pending.finalTimer);
       clearTimeout(pending.abandonTimer);
+      this.endWithoutReply(pending, "interrupted", statusToOutcomeTag("failed"));
     }
     this.pendingReplies.clear();
 
@@ -3710,7 +3741,7 @@ export class MessageRouter {
         pending.tk,
         `User: ${pending.originalText}\nJarvis: ${cappedResult}`,
         pending.imageUrl,
-        { verified },
+        { verified, ...threadTask(pending, taskId) },
       );
 
       // Retain the exchange in conversation memory (works with any backend)
@@ -3726,6 +3757,7 @@ export class MessageRouter {
                 "conversation",
                 getOutcomeTag(taskId),
                 ...(verified ? [THREAD_VERIFIED_TAG] : []),
+                ...threadTaskTags(threadTask(pending, taskId).taskId),
               ],
               async: true,
               trustTier: 2, // inferred — conversation exchange
@@ -4136,22 +4168,19 @@ export class MessageRouter {
     // conversations. Recall-side bias against negative precedents lands in
     // Part 2 of the same queue item. A non-owner turn's exchange and outcome
     // are not stored.
-    if (!restricted) {
+    if (!deliveredRunnerText) {
+      this.endWithoutReply(pending, "failed", getOutcomeTag(taskId));
+    } else if (!restricted) {
       try {
         // Store rule (store-withhold.ts) on each piece before its cut.
-        const errorText = withholdForStore(
-          data.error ?? "Unknown error",
-        ).slice(0, 500);
         // W8 audit fix: cap user text at 2000 to prevent oversized rows.
         const userText = safeSlice(
           withholdForStore(pending.originalText),
           2000,
         );
         // Retain what the operator actually saw: the runner's delivered
-        // question, or the failure marker otherwise.
-        const exchange = deliveredRunnerText
-          ? `User: ${userText}\nJarvis: ${safeSlice(withholdForStore(failMsg), 2000)}`
-          : `User: ${userText}\nJarvis: [Task failed] ${errorText}`;
+        // question.
+        const exchange = `User: ${userText}\nJarvis: ${safeSlice(withholdForStore(failMsg), 2000)}`;
         getMemoryService()
           .retain(exchange, {
             bank: "mc-jarvis",
@@ -4221,33 +4250,45 @@ export class MessageRouter {
     // map to outcome:failed via statusToOutcomeTag. We retain the user prompt
     // so a future similar query can be ranked against this negative precedent.
     // A non-owner turn's exchange and outcome are not stored.
-    if (!restricted) {
-      try {
-        // Store rule (store-withhold.ts) on each piece before its cut.
-        const reason = withholdForStore(data.reason ?? "cancelled").slice(
-          0,
-          500,
-        );
-        const userText = safeSlice(
-          withholdForStore(pending.originalText),
-          2000,
-        ); // W8 audit fix
-        const exchange = `User: ${userText}\nJarvis: [Task cancelled by ${data.cancelled_by}] ${reason}`;
-        getMemoryService()
-          .retain(exchange, {
-            bank: "mc-jarvis",
-            tags: [pending.channel, "conversation", getOutcomeTag(taskId)],
-            async: true,
-            trustTier: 2,
-            source: "router",
-          })
-          .catch(() => {});
-      } catch {
-        // Non-fatal
-      }
-    }
+    this.endWithoutReply(pending, "cancelled", getOutcomeTag(taskId));
 
     if (!restricted) trackTaskOutcome(taskId, 0, false, pending.channel);
+  }
+
+  /**
+   * Keeps a request that ended without a reply in the conversation: one
+   * exchange with the fixed marker of `kind` in the reply's place, so the next
+   * turn still reads what was asked. The live thread first, then the store:
+   * the push loads an unread thread from the store, and a row written before
+   * it would show the exchange twice. A non-owner turn's is not stored. The
+   * caller has taken `pending` out of the map, or empties the map after it.
+   */
+  private endWithoutReply(
+    pending: PendingReply,
+    kind: NoReplyKind,
+    outcome: OutcomeTag,
+  ): void {
+    try {
+      // Scrub and store rule (store-withhold.ts) before the cut.
+      const userText = safeSlice(withholdForStore(scrubSecrets(pending.originalText)), 2000);
+      const exchange = `User: ${userText}\nJarvis: ${NO_REPLY_MARKERS[kind]}`;
+      // A continuation's thread already holds the confirm word with the action's result.
+      if (!pending.confirmResume) pushToThread(pending.tk, exchange, pending.imageUrl);
+      // Abandoned or cut off, it is not stored either: no row would say the action ran.
+      else if (kind === "unanswered" || kind === "interrupted") return;
+      if (pending.rerunSpec?.restricted === true) return;
+      getMemoryService()
+        .retain(exchange, {
+          bank: "mc-jarvis",
+          tags: [pending.channel, "conversation", outcome],
+          async: true,
+          trustTier: 2,
+          source: "router",
+        })
+        .catch(() => {});
+    } catch {
+      // Non-fatal: the ending itself (its notice, the stop) goes on
+    }
   }
 
   /** The interim / final / abandon timers every pending chat reply carries. */
@@ -4332,6 +4373,7 @@ export class MessageRouter {
         return;
       }
       this.pendingReplies.delete(taskId);
+      this.endWithoutReply(pending, "unanswered", statusToOutcomeTag("failed"));
       const line = "Se agotó el tiempo. Puedes intentar de nuevo.";
       // A re-run owns the ⏳ placeholder — close it instead of leaving it.
       if (opts.stream) {
@@ -4475,7 +4517,7 @@ export class MessageRouter {
       i === history.length - 1
         ? {
             ...turn,
-            content: `${timeContextLine(nowMexDate(), nowMexTime())}${loop ? LOOP_TURN_LINE : ""}\n\n${turn.content}`,
+            content: `${timeContextLine(nowMexDate(), nowMexTime())}${silenceLine(history, spec.arrivedAt)}${loop ? LOOP_TURN_LINE : ""}\n\n${quotedBlock(spec.quoted)}${turn.content}`,
           }
         : turn,
     );
@@ -4660,7 +4702,7 @@ export class MessageRouter {
         i === spec.conversationHistory.length - 1 && turn.role === "user"
           ? {
               ...turn,
-              content: `${timeContextLine(mxDate, mxTime)}${spec.tags.includes("loop") ? LOOP_TURN_LINE : ""}\n\n${turn.content}`,
+              content: `${timeContextLine(mxDate, mxTime)}${silenceLine(spec.conversationHistory, spec.arrivedAt)}${spec.tags.includes("loop") ? LOOP_TURN_LINE : ""}\n\n${quotedBlock(spec.quoted)}${turn.content}`,
             }
           : turn,
     );
@@ -4688,6 +4730,7 @@ export class MessageRouter {
     })
       .then((result) => {
         submitted = true;
+        spec.gatherTrace?.emitRebuilt(result.taskId);
         if (scopeRowId > 0) {
           try {
             linkScopeToTask(scopeRowId, result.taskId);
@@ -4695,7 +4738,7 @@ export class MessageRouter {
             /* non-fatal */
           }
         }
-        recordUserEvidence(result.taskId, spec.detectionText, history);
+        recordUserEvidence(result.taskId, spec.detectionText, spec.conversationHistory);
         const timers = this.armPendingTimers(
           result.taskId,
           pending.channel,
@@ -5107,9 +5150,11 @@ export class MessageRouter {
       text = JSON.stringify(result);
     }
 
-    // Strip CJK characters that leak from Qwen model responses
+    // Strip CJK characters that leak from Qwen model responses, and a pointer
+    // line of the history that the model copied (the failure path pushes and
+    // retains this text without the deliverable filter).
     if (text) {
-      text = text
+      text = withoutPointerLines(text)
         .replace(/[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+/g, "")
         .trim();
     }

@@ -8,6 +8,7 @@
 import { upsertFile, deleteFile, listFiles, getFile } from "../db/jarvis-fs.js";
 import { errMsg } from "../lib/err-msg.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
+import { readThreadClear } from "../messaging/thread-clear.js";
 
 const CHECKPOINT_PREFIX = "workspace/checkpoints/";
 const CHECKPOINT_TTL_MS = 30 * 60_000; // 30 minutes
@@ -113,6 +114,7 @@ export function findRecentCheckpoint(
       qualifier: "workspace",
     });
     if (files.length === 0) return null;
+    const clearedAt = threadKey ? readThreadClear(threadKey, Date.now()) : null;
 
     // Find most recent. `parseUtcTimestamp` (module-level) is the audit
     // C1 fix — see the helper's docstring.
@@ -149,6 +151,8 @@ export function findRecentCheckpoint(
       ) {
         continue;
       }
+      // Stamped or not, one created up to the asking thread's clear is not offered.
+      if (clearedAt !== null && parseUtcTimestamp(cp.createdAt) <= clearedAt) continue;
       if (cp.exitReason !== "orphaned_restart") return cp;
       if (!orphanFallback) orphanFallback = cp;
     }

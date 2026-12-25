@@ -193,6 +193,33 @@ describe("enrichment", () => {
     }
   });
 
+  // The real search over a faked network: what the request did decides the state.
+  it.each([
+    ["a refused response", async () => ({ ok: false, status: 503 }), "error"],
+    ["a thrown request", async () => { throw new Error("socket closed"); }, "error"],
+    ["an empty match list", async () => ({ ok: true, json: async () => [] }), "empty"],
+  ])("%s ends the notes search with its own state", async (_name, reply, outcome) => {
+    const real = await vi.importActual<typeof import("../db/pgvector.js")>("../db/pgvector.js");
+    const fetchStub = vi.fn(reply);
+    vi.stubGlobal("fetch", fetchStub);
+    vi.stubEnv("COMMIT_DB_KEY", "test-key");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    pg.enabled.mockReturnValue(true);
+    pg.search.mockImplementationOnce(real.pgHybridSearch as unknown as typeof pg.search);
+    try {
+      const result = await enrichContext("qué notas hay del proyecto", "telegram");
+      expect(fetchStub).toHaveBeenCalledTimes(1);
+      expect(result.gathered!.notes.outcome).toBe(outcome);
+      expect(result.contextBlock).not.toContain("Contexto semántico");
+      expect(result.contextBlock).toContain("Contexto relevante del usuario");
+    } finally {
+      pg.enabled.mockReturnValue(false);
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("clears the 1500 ms pgvector timer once the leg finishes", async () => {
     pg.enabled.mockReturnValue(true);
     const setSpy = vi.spyOn(globalThis, "setTimeout");

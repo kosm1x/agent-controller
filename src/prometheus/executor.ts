@@ -360,6 +360,7 @@ async function recallLearnings(
       bank: "mc-operational",
       tags: ["execution", "reflection"],
       maxResults: limit,
+      caller: "executor",
     });
     return memories.map((m) => m.content);
   } catch {

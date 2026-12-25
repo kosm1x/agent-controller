@@ -27,6 +27,7 @@ export type WriteFailureSite =
   | "project_log"
   | "user_evidence"
   | "completion_facts"
+  | "thread_clear"
   | "unknown";
 
 const NAME = "mc_write_failures_total";
@@ -69,7 +70,8 @@ export function _resetWriteFailureThrottle(): void {
 
 /**
  * `[<tag>] <key>: <message, at most 200 characters>`, at most once per key per
- * minute, with the count of lines suppressed since the last one. Never throws.
+ * minute, with the count of lines suppressed since the last one. Without an
+ * error the line has no message part. Never throws.
  */
 function logThrottled(tag: string, key: string, err: unknown): void {
   try {
@@ -91,7 +93,8 @@ function logThrottled(tag: string, key: string, err: unknown): void {
     }
     const suffix = skipped > 0 ? ` (+${skipped} suppressed)` : "";
     // Capped: an error message can quote the input the work was given.
-    console.error(`[${tag}] ${key}: ${message.slice(0, 200)}${suffix}`);
+    const detail = err === undefined ? "" : `: ${message.slice(0, 200)}`;
+    console.error(`[${tag}] ${key}${detail}${suffix}`);
   } catch {
     // a logger must not break the caller's catch block
   }
@@ -193,7 +196,7 @@ const promptBlockDroppedTotal =
     | undefined) ??
   new client.Counter({
     name: PROMPT_BLOCK_NAME,
-    help: "Optional prompt blocks left out of a task's prompt because building them failed, by block and reason",
+    help: "Optional prompt blocks left out of a task's prompt because building them failed or the prompt had no room, by block and reason",
     labelNames: ["block", "reason"] as const,
   });
 
@@ -204,24 +207,29 @@ const promptBlockDroppedTotal =
  * (router), `relevant_facts` = the message-scored user facts (router),
  * `facts` = the remembered-facts recall (fast runner), `confirmation_card` =
  * the run's row could not be read, so whether it carried a confirmation card
- * is unknown and none is shown or stored (router). Closed so the label stays
- * bounded.
+ * is unknown and none is shown or stored (router), `gathered_context` = the
+ * context gathered for the message before its task exists (router). Closed so
+ * the label stays bounded.
  */
 export type PromptBlock =
   | "kb"
   | "profile"
   | "relevant_facts"
   | "facts"
-  | "confirmation_card";
-
-/** `timeout` = the step ran out of its deadline; `error` = it threw. */
-export type PromptBlockDropReason = "error" | "timeout";
+  | "confirmation_card"
+  | "gathered_context";
 
 /**
- * Count a prompt block that was left out because building it failed, and log
- * it (throttled). Record-only: the block stays dropped and the task runs
- * without it. The line carries the block, the reason and the error message
- * only: never prompt text. Never throws.
+ * `timeout` = the step ran out of its deadline; `error` = it threw; `no_room`
+ * = the block was built and the prompt was over its size budget with it.
+ */
+export type PromptBlockDropReason = "error" | "timeout" | "no_room";
+
+/**
+ * Count a prompt block that was left out, and log it (throttled). Record-only:
+ * the block stays dropped and the task runs without it. The line carries the
+ * block, the reason and the error message, if any: never prompt text. Never
+ * throws.
  */
 export function notePromptBlockDropped(
   block: PromptBlock,

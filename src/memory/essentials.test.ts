@@ -24,6 +24,7 @@ vi.mock("../lib/secret-refs.js", () => ({
   },
 }));
 
+import { THREAD_CLEAR_KEY_PREFIX, rememberThreadClear } from "../messaging/thread-clear.js";
 import { getEssentialFacts, clearEssentialsCache } from "./essentials.js";
 
 /** Inserts one memory dated `secondsAgo` before NOW; returns its id. */
@@ -59,11 +60,79 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("getEssentialFacts after the clear of a thread", () => {
+  const HOUR = 3600;
+  const tagged = (tags: string, content: string, secondsAgo: number) =>
+    db
+      .prepare("UPDATE conversations SET tags = ? WHERE id = ?")
+      .run(tags, remember("mc-jarvis", content, 2, secondsAgo));
+  const shown = () =>
+    getEssentialFacts()
+      .split("\n")
+      .slice(1)
+      .map((line) => line.replace(/^• \[[\d-]+\] /, ""))
+      .sort();
+
+  it("cuts each row by the clear of the channel in its own tags", () => {
+    tagged('["zz-a","zz-x"]', "a before", 3 * HOUR);
+    tagged('["zz-x","zz-a"]', "a after", HOUR);
+    tagged('["zz-b"]', "b before", 5 * HOUR);
+    tagged('["zz-b"]', "b between", 3 * HOUR);
+    tagged('["zz-c"]', "c old", 90 * HOUR);
+    tagged("[]", "no tag", 90 * HOUR);
+    tagged("not json", "bad tags", 90 * HOUR);
+    rememberThreadClear("zz-a", NOW - 2 * HOUR * 1000);
+    rememberThreadClear("zz-b", NOW - 4 * HOUR * 1000);
+    rememberThreadClear("zz-c:zz-group", NOW);
+    expect(shown()).toEqual(["a after", "b between", "bad tags", "c old", "no tag"]);
+  });
+
+  it("leaves out a row of the clear's own second and shows one of the next", () => {
+    tagged('["zz-a"]', "same second", 61);
+    tagged('["zz-a"]', "next second", 60);
+    rememberThreadClear("zz-a", NOW - 61_000 + 999);
+    expect(shown()).toEqual(["next second"]);
+  });
+
+  it("fills up from the rows that remain, however many newer ones are cut", () => {
+    for (let i = 0; i < 150; i++) tagged('["zz-a"]', `cut ${i}`, 60 + i);
+    for (let i = 0; i < 20; i++) tagged('["zz-b"]', `kept ${i}`, 48 * HOUR);
+    rememberThreadClear("zz-a", NOW);
+    const lines = shown();
+    expect(lines).toHaveLength(12);
+    expect(lines.every((line) => line.startsWith("kept "))).toBe(true);
+  });
+
+  it.each([
+    ["a text", "zz-text"],
+    ["empty", ""],
+    ["a day ahead", String(NOW + 86_400_000)],
+  ])("cuts nothing when the stored clear is %s", (_name, value) => {
+    tagged('["zz-a"]', "kept", HOUR);
+    db.prepare("INSERT INTO safeguard_state (key, value) VALUES (?, ?)").run(
+      `${THREAD_CLEAR_KEY_PREFIX}zz-a`,
+      value,
+    );
+    expect(shown()).toEqual(["kept"]);
+  });
+
+  it("reads the clears once per rebuild of the block and not on a cache hit", () => {
+    tagged('["zz-a"]', "kept", HOUR);
+    const prepare = vi.spyOn(db, "prepare");
+    for (let i = 0; i < 3; i++) getEssentialFacts();
+    expect(prepare.mock.calls.filter(([sql]) => sql.includes("safeguard_state"))).toHaveLength(1);
+  });
+});
+
 describe("getEssentialFacts", () => {
   it("scrubs a stored credential value from a row stored in clear, before the per-entry cut (ruling 3c, audit R3 B1)", () => {
     remember("mc-jarvis", "x".repeat(140) + ` ${SCRUB_SYN} fin`, 1);
     const result = getEssentialFacts();
-    expect(result).toContain("[Essential context");
+    // The 150-char cut applies to the scrubbed content, not to the day.
+    expect(result).toBe(
+      "[Fragments of recent exchanges, with their dates — 1]\n" +
+        `• [2001-01-15] ${"x".repeat(140)} [ocult...`,
+    );
     expect(result).not.toContain(SCRUB_SYN.slice(0, 6));
   });
 
@@ -87,12 +156,22 @@ describe("getEssentialFacts", () => {
 
   it("returns essential facts block for tier 1-2 memories", () => {
     remember("mc-jarvis", "User prefers dark mode interfaces", 1);
-    remember("mc-jarvis", "User is a senior engineer focused on AI agents", 2);
+    remember("mc-jarvis", "User is a senior engineer focused on AI agents", 2, 86_400);
 
-    const result = getEssentialFacts();
-    expect(result).toContain("[Essential context");
-    expect(result).toContain("dark mode");
-    expect(result).toContain("senior engineer");
+    expect(getEssentialFacts()).toBe(
+      "[Fragments of recent exchanges, with their dates — 2]\n" +
+        "• [2001-01-15] User prefers dark mode interfaces\n" +
+        "• [2001-01-14] User is a senior engineer focused on AI agents",
+    );
+  });
+
+  it("a row without a usable time is shown without a bracket", () => {
+    db.prepare(
+      "INSERT INTO conversations (bank, content, trust_tier, created_at) VALUES ('mc-jarvis', 'Undatable note', 1, 'sin fecha')",
+    ).run();
+    expect(getEssentialFacts()).toBe(
+      "[Fragments of recent exchanges, with their dates — 1]\n• Undatable note",
+    );
   });
 
   it("excludes tier 3-4 memories", () => {
@@ -113,6 +192,17 @@ describe("getEssentialFacts", () => {
     expect(result).toContain("Important fact number");
     // Should be well under 1500 chars total (1200 char budget + header)
     expect(result.length).toBeLessThan(1500);
+  });
+
+  it("counts the whole shown line, day included, against the 1200-char budget", () => {
+    for (let i = 0; i < 12; i++) remember("mc-jarvis", "y".repeat(200), 1);
+
+    // A line is 2 + 13 + 150 chars plus its newline = 166: seven fit, eight do not.
+    const line = `• [2001-01-15] ${"y".repeat(147)}...`;
+    expect(getEssentialFacts()).toBe(
+      "[Fragments of recent exchanges, with their dates — 7]\n" +
+        Array(7).fill(line).join("\n"),
+    );
   });
 
   it("caches result for subsequent calls", () => {

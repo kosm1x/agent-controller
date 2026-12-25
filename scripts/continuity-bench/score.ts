@@ -42,7 +42,7 @@ export type Role = "person" | "assistant";
  * adapter in any language can declare it next to its results.
  */
 export interface AuthorMarkerSpec {
-  /** Labels that open a line, after optional indentation and a list prefix (`-` `•` `*` `1.`), as `Label:` or `[label]`; case-insensitive. */
+  /** Labels that open a line, after optional indentation, a list prefix (`-` `•` `*` `1.`) and one bracketed day (`[YYYY-MM-DD] `) or day and time (`[YYYY-MM-DD HH:MM] `), as `Label:` or `[label]`; case-insensitive. */
   lineLabels: Record<Role, string[]>;
   /** Regex sources (case-insensitive) tested against the whole item (anchor with `^` / `$`); a match attributes the whole item (a single-author item). */
   itemPatterns?: Partial<Record<Role, string[]>>;
@@ -63,7 +63,7 @@ export const DEFAULT_MARKERS: AuthorMarkerSpec = {
 const PERSON = new Set(["user", "person", "human"]);
 const ASSISTANT = new Set(["assistant", "jarvis", "ai", "bot"]);
 const MARKER_RE =
-  /^[ \t]*(?:(?:[-•*]|\d+\.)[ \t]+)?(?:\[(user|person|human|assistant|jarvis|ai|bot)\]|(user|person|human|assistant|jarvis|ai|bot)[ \t]*:)/gim;
+  /^[ \t]*(?:(?:[-•*]|\d+\.)[ \t]+)?(?:\[\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?\] )?(?:\[(user|person|human|assistant|jarvis|ai|bot)\]|(user|person|human|assistant|jarvis|ai|bot)[ \t]*:)/gim;
 
 /** NFC + lower case; diacritics are kept. */
 export function fold(s: string): string {
@@ -119,7 +119,7 @@ function compile(spec: AuthorMarkerSpec): CompiledMarkers {
   for (const role of ["person", "assistant"] as const) for (const l of spec.lineLabels[role]) roleOf.set(fold(l), role);
   const alt = [...roleOf.keys()].map(escapeRe).join("|");
   const c: CompiledMarkers = {
-    line: new RegExp(`^[ \\t]*(?:(?:[-•*]|\\d+\\.)[ \\t]+)?(?:\\[(${alt})\\]|(${alt})[ \\t]*:)`, "gimu"),
+    line: new RegExp(`^[ \\t]*(?:(?:[-•*]|\\d+\\.)[ \\t]+)?(?:\\[\\d{4}-\\d{2}-\\d{2}(?: \\d{2}:\\d{2})?\\] )?(?:\\[(${alt})\\]|(${alt})[ \\t]*:)`, "gimu"),
     roleOf,
     item: (["person", "assistant"] as const).flatMap((role) =>
       (spec.itemPatterns?.[role] ?? []).map((p) => ({ re: new RegExp(p, "iu"), role })),

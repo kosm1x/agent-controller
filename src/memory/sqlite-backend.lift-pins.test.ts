@@ -187,6 +187,88 @@ describe("recallHybrid lift pins — tag filter in every layer", () => {
   });
 });
 
+describe("recallHybrid — the createdFrom bound in every layer", () => {
+  const OLD = "Usuario: el inventario norte quedo listo";
+  const EDGE = "Usuario: el inventario sur tiene faltantes";
+  const OTHER = "Usuario: el inventario este se movio";
+  const BOUND = { tags: ["zz-tg"], createdFrom: "2026-01-05 10:00:01" };
+  beforeEach(() =>
+    seed([
+      ...FILLER,
+      { content: OLD, tags: '["zz-tg"]', at: "2026-01-05 10:00:00" },
+      { content: EDGE, tags: '["zz-tg"]', at: "2026-01-05 10:00:01" },
+      { content: OTHER, tags: '["zz-wa"]', at: "2026-01-04 00:00:00" },
+    ]),
+  );
+
+  it.each([
+    ["FTS", "inventario", false],
+    ["embedding", "zzz qqq", true],
+    ["LIKE", "inventa", false],
+    ["newest-rows", "factura pendiente", false],
+  ])("%s layer: rows from the bound's second on, and all of them without a bound", async (_layer, query, embedded) => {
+    if (embedded) {
+      embedRows([OLD, EDGE, OTHER]);
+      embedSpy.mockResolvedValue(VEC);
+    }
+    expect(contents(await recall(query, BOUND))).toEqual([EDGE]);
+    expect(contents(await recall(query, { tags: ["zz-tg"] }))).toEqual([OLD, EDGE].sort());
+    expect(contents(await recall(query, { tags: ["zz-wa"] }))).toEqual([OTHER]);
+  });
+
+  it("holds without a tag, in the statements with the alias and in those without it", async () => {
+    const createdFrom = BOUND.createdFrom;
+    for (const query of ["inventario", "inventa", "factura pendiente"]) {
+      expect(contents(await recall(query, { createdFrom })), query).toEqual([EDGE]);
+    }
+  });
+
+  it("is applied before the row limit: better-ranked rows under the bound take no place", async () => {
+    seed(
+      Array.from({ length: 6 }, (_, i) => ({
+        content: `inventario inventario inventario ${i}`,
+        tags: '["zz-tg"]',
+        at: "2026-01-05 09:00:00",
+      })),
+    );
+    expect(contents(await recall("inventario", { ...BOUND, maxResults: 1 }))).toEqual([EDGE]);
+    expect(contents(await recall("inventa", { ...BOUND, maxResults: 1 }))).toEqual([EDGE]);
+  });
+
+  it("adds one clause and one parameter after the tags; without it the statements have neither", async () => {
+    embedRows([EDGE]);
+    const read = async (extra: Partial<RecallOptions>) => {
+      const rec = recordStatements();
+      try {
+        embedSpy.mockResolvedValue(VEC);
+        await recall("inventario", extra);
+        embedSpy.mockResolvedValue(null);
+        await recall("inventa", extra);
+        await recall("factura pendiente", extra);
+      } finally {
+        rec.restore();
+      }
+      const one = (needle: string) => rec.alls.find((c) => c.sql.includes(needle))!;
+      return [
+        one("ORDER BY f.rank"),
+        one("FROM conversation_embeddings e"),
+        one("CASE WHEN content LIKE ?"),
+        rec.alls.find((c) => c.sql.includes("ORDER BY created_at DESC") && !c.sql.includes("LIKE"))!,
+      ];
+    };
+    const [bare, bound] = [await read({ tags: ["zz-tg"] }), await read(BOUND)];
+    const clauses = [" AND c.created_at >= ?", " AND c.created_at >= ?", " AND created_at >= ?", " AND created_at >= ?"];
+    bound.forEach((statement, i) => {
+      expect(bare[i]!.sql).not.toContain("created_at >=");
+      expect(statement.sql.split(clauses[i]!)).toHaveLength(2);
+      expect(statement.sql.replace(clauses[i]!, "")).toBe(bare[i]!.sql);
+      const tagAt = statement.args.indexOf("zz-tg");
+      expect(statement.args[tagAt + 1]).toBe(BOUND.createdFrom);
+      expect(statement.args.filter((_, n) => n !== tagAt + 1)).toEqual(bare[i]!.args);
+    });
+  });
+});
+
 describe("recallHybrid lift pins — stored tags and trust tier read back", () => {
   const TAGGED = "Usuario: el inventario mixto se reviso";
   const BAD_JSON = "Usuario: el inventario roto se perdio";

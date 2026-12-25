@@ -44,6 +44,7 @@ vi.mock("../db/jarvis-fs.js", () => ({
 
 import { plan, replan, splitCriteria } from "./planner.js";
 import { GoalGraph } from "./goal-graph.js";
+import { renderConversationContext } from "../runners/conversation-context.js";
 import { infer } from "../inference/adapter.js";
 import { queryClaudeSdkAsInfer } from "../inference/claude-sdk.js";
 import * as configModule from "../config.js";
@@ -116,11 +117,35 @@ describe("plan", () => {
       expect.objectContaining({
         bank: "mc-operational",
         tags: expect.arrayContaining(["reflection"]),
+        caller: "planner",
       }),
     );
     const prompt = JSON.stringify(mockInfer.mock.calls[0][0]);
     expect(prompt).toContain("Prior learnings");
     expect(prompt).toContain("evolution_get_data");
+  });
+
+  it("searches memory and maps with the turns' text; the prompt shows their times", async () => {
+    mockInfer.mockResolvedValueOnce({
+      content: JSON.stringify({ goals: [{ id: "g-1", description: "x", completion_criteria: [], parent_id: null, depends_on: [] }] }),
+      tool_calls: undefined,
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      provider: "test",
+      latency_ms: 1,
+    });
+    const turns = [
+      { role: "user" as const, content: "zz-first" },
+      { role: "assistant" as const, content: "zz-reply" },
+      { role: "user" as const, content: "zz-current" },
+    ];
+    const undated = `zz-title${renderConversationContext(turns)}`;
+    const exchangeAt = Date.UTC(2026, 2, 15, 3, 7);
+    await plan(`zz-title${renderConversationContext(turns.map((t) => ({ ...t, exchangeAt })))}`);
+    expect(mockRecall).toHaveBeenCalledWith(undated, expect.anything());
+    expect(mockSearchMaps).toHaveBeenCalledWith(undated);
+    expect(JSON.stringify(mockInfer.mock.calls[0][0])).toContain(
+      "[2026-03-14 21:07] Usuario: zz-first",
+    );
   });
 
   it("system prompt carries the workload-sizing rules (2026-07-27: split large tasks across rounds)", async () => {

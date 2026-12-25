@@ -212,6 +212,7 @@ describe("registerJarvisTools", () => {
       bank: "mc-operational",
       tags: undefined,
       maxResults: 10,
+      caller: "external-client",
     });
   });
 

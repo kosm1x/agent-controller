@@ -93,6 +93,24 @@ describe("pgUpsert", () => {
     expect(body.embedding).toBe("[0.1,0.2,0.3]");
   });
 
+  it("an entry without a vector sends no vector column, so the stored one is kept", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch.mockResolvedValue({ ok: true, json: async () => [] });
+
+    const { pgUpsert } = await import("./pgvector.js");
+    const result = await pgUpsert({
+      path: "test/file.md",
+      title: "Test File",
+      content: "This is a valid test entry for pgvector upsert verification",
+      embedding: undefined,
+    });
+
+    expect(result).toBe(true);
+    const body = JSON.parse(mockFetch.mock.calls[0]![1].body);
+    expect(body.path).toBe("test/file.md");
+    expect(body).not.toHaveProperty("embedding");
+  });
+
   it("returns false when API key missing", async () => {
     delete process.env.COMMIT_DB_KEY;
     const { pgUpsert } = await import("./pgvector.js");
@@ -178,13 +196,34 @@ describe("pgHybridSearch", () => {
     expect(body.match_count).toBe(5);
   });
 
-  it("returns empty array on error", async () => {
+  it("a thrown request reaches the caller, warned once", async () => {
     process.env.COMMIT_DB_KEY = "test-key";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     mockFetch.mockRejectedValueOnce(new Error("timeout"));
 
     const { pgHybridSearch } = await import("./pgvector.js");
-    const results = await pgHybridSearch([0.1], "test", 5);
-    expect(results).toEqual([]);
+    await expect(pgHybridSearch([0.1], "test", 5)).rejects.toThrow("timeout");
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("a refused response reaches the caller as a failure, warned once", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 503 });
+
+    const { pgHybridSearch } = await import("./pgvector.js");
+    await expect(pgHybridSearch([0.1], "test", 5)).rejects.toThrow("503");
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("no match and no key both give an empty list; without a key nothing is requested", async () => {
+    const { pgHybridSearch } = await import("./pgvector.js");
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch.mockResolvedValueOnce({ ok: true, json: async () => [] });
+    await expect(pgHybridSearch([0.1], "test", 5)).resolves.toEqual([]);
+    delete process.env.COMMIT_DB_KEY;
+    await expect(pgHybridSearch([0.1], "test", 5)).resolves.toEqual([]);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1019,6 +1058,28 @@ describe("pgBatchUpsert homogeneous bodies (4o)", () => {
       { ...base, path: "p/b", related_to: ["m"] },
     ]);
     expect(mockFetch).toHaveBeenCalledOnce();
+  });
+
+  it("a row without a vector is sent without the column, in its own request; one with it keeps it", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch.mockResolvedValue({ ok: true });
+    const { pgBatchUpsert } = await import("./pgvector.js");
+    const out = await pgBatchUpsert([
+      { ...base, path: "p/with-1", embedding: [0.1, 0.2] },
+      { ...base, path: "p/without", embedding: undefined },
+      { ...base, path: "p/with-2", embedding: [0.3, 0.4] },
+    ]);
+    expect(out).toEqual({ success: 3, failed: 0, rejected: 0 });
+    const sent = mockFetch.mock.calls.map((c) =>
+      (JSON.parse(c[1].body) as Array<Record<string, unknown>>).map((r) => [
+        r.path,
+        "embedding" in r ? r.embedding : "no column",
+      ]),
+    );
+    expect(sent).toEqual([
+      [["p/with-1", "[0.1,0.2]"], ["p/with-2", "[0.3,0.4]"]],
+      [["p/without", "no column"]],
+    ]);
   });
 });
 

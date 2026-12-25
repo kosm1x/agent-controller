@@ -77,7 +77,7 @@ export function buildJarvisSystemPrompt(
   ownerChannel = false,
   // External caller (jarvis-pull): identity without operator addressing.
   external = false,
-): { stable: string; variable: string } {
+): { stable: string; variable: string; enrichmentDropped?: boolean } {
   const flags = detectToolFlags(tools);
 
   // CCP6: Priority-ordered sections. Higher priority = kept when over budget.
@@ -222,7 +222,7 @@ export function buildJarvisSystemPrompt(
   console.log(
     `[prompt] System prompt: ${Math.round(combinedLength / 4)} tokens, ${p1.length + p2.length + p3.length + p4.length} sections (stable=${p1.length + p2.length}, variable=${p3.length + p4.length})`,
   );
-  return { stable, variable };
+  return { stable, variable, ...(!survived(enrichmentBlock) && { enrichmentDropped: true }) };
 }
 
 /**

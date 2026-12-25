@@ -29,7 +29,7 @@ beforeEach(() => {
   initDatabase(":memory:");
   backend.current = new SqliteMemoryBackend(false);
   const ins = getDatabase().prepare(
-    "INSERT INTO conversations (bank, tags, content, trust_tier, source) VALUES ('mc-jarvis', '[]', ?, 2, 'agent')",
+    "INSERT INTO conversations (bank, tags, content, trust_tier, source, created_at) VALUES ('mc-jarvis', '[]', ?, 2, 'agent', '2026-03-14 18:00:00')",
   );
   for (let i = 0; i < 10; i++) ins.run(`Usuario: el proyecto de la semana ${i} sigue en curso`);
   ins.run("Usuario: el proyecto zafiro arranca el lunes");
@@ -50,7 +50,7 @@ describe("memory_search with the recall floor", () => {
     delete process.env.MEMORY_RECALL_FLOOR;
     const out = await search("como va el proyecto esta semana");
     expect(out).not.toBe("No relevant memories found.");
-    expect(out).toMatch(/^1\. Usuario: el proyecto/);
+    expect(out).toMatch(/^1\. \[2026-03-14\] Usuario: el proyecto/);
   });
 
   it("on: a common-only query returns the honest empty text", async () => {
@@ -66,7 +66,33 @@ describe("memory_search with the recall floor", () => {
   it("on: a rare keyword lists only its row", async () => {
     process.env.MEMORY_RECALL_FLOOR = "on";
     const out = await search("que paso con el proyecto zafiro");
-    expect(out).toMatch(/^1\. Usuario: el proyecto zafiro arranca el lunes \(relevance: \d\.\d\d\)$/);
+    expect(out).toMatch(/^1\. \[2026-03-14\] Usuario: el proyecto zafiro arranca el lunes \(relevance: \d\.\d\d\)$/);
+  });
+});
+
+describe("memory_search result lines", () => {
+  it("each line starts with its stored day; a row without a usable time has no bracket", async () => {
+    backend.current = {
+      recall: async () => [
+        { content: "nota uno", createdAt: "2026-03-14 18:00:00" },
+        { content: "nota dos" },
+        { content: "nota tres", createdAt: "sin fecha" },
+      ],
+    };
+    expect(await memorySearchTool.execute({ query: "nota", bank: "jarvis" })).toBe(
+      "1. [2026-03-14] nota uno\n2. nota dos\n3. nota tres",
+    );
+  });
+
+  it("the recall is named memory-tool", async () => {
+    const recall = vi.fn(async () => []);
+    backend.current = { recall };
+    await memorySearchTool.execute({ query: "nota", bank: "jarvis" });
+    expect(recall).toHaveBeenCalledWith("nota", {
+      bank: "mc-jarvis",
+      maxResults: 5,
+      caller: "memory-tool",
+    });
   });
 });
 

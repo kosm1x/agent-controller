@@ -926,6 +926,15 @@ describe("user-facts", () => {
   });
 
   describe("formatUserFactsBlock", () => {
+    // Fixed clock: no fixture below is more than 90 days old.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.UTC(2026, 2, 20, 18));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
     it("should return empty string when no facts", () => {
       mockDb.prepare.mockReturnValue({ all: vi.fn().mockReturnValue([]) });
 
@@ -999,9 +1008,11 @@ describe("user-facts", () => {
 
       expect(formatUserFactsBlock()).toBe(
         "\n\n## Perfil del usuario (hechos confirmados)\n" +
+          "[AAAA-MM] = última vez que se registró el dato.\n" +
           "Estos datos los proporcionó Fede directamente. NUNCA los olvides ni los contradigas.\n\n" +
           "### personal\n- **age**: 30\n- **name**: Ana" +
           "\n\n## Hechos del usuario relacionados con este mensaje\n" +
+          "[AAAA-MM] = última vez que se registró el dato.\n" +
           "Estos datos los proporcionó Fede y se relacionan con este mensaje. NUNCA los olvides ni los contradigas.\n\n" +
           "### health\n- **diet**: high protein",
       );
@@ -1169,7 +1180,83 @@ describe("user-facts", () => {
     const RELEVANT_HEADER = "## Hechos del usuario relacionados con este mensaje";
     const PROFILE_HEADER = "## Perfil del usuario (hechos confirmados)";
     beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.UTC(2026, 2, 20, 18));
       mockDb.prepare.mockReturnValue({ all: vi.fn().mockReturnValue(rows) });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** The fact lines of a block, without its headings. */
+    const factLines = (block: string) => block.split("\n").filter((l) => l.startsWith("- "));
+
+    it("a fact last written 91 days ago ends with its month, one written 89 or 90 days ago does not, in both blocks", () => {
+      vi.setSystemTime(Date.UTC(2026, 5, 30, 18));
+      mockDb.prepare.mockReturnValue({
+        all: vi.fn().mockReturnValue([
+          { category: "personal", key: "d89", value: "uno", source: "conversation", updated_at: "2026-04-02 18:00:00" },
+          { category: "personal", key: "d90", value: "dos", source: "conversation", updated_at: "2026-04-01 18:00:00" },
+          { category: "personal", key: "d91", value: "tres", source: "conversation", updated_at: "2026-03-31 18:00:00" },
+          { category: "work", key: "acme_d89", value: "cuatro", source: "conversation", updated_at: "2026-04-02 18:00:00" },
+          { category: "work", key: "acme_d91", value: "cinco", source: "conversation", updated_at: "2026-03-31 18:00:00" },
+        ]),
+      });
+      expect(factLines(formatStableUserFactsBlock())).toEqual([
+        "- **d89**: uno",
+        "- **d90**: dos",
+        "- **d91**: tres [2026-03]",
+      ]);
+      expect(factLines(formatRelevantUserFactsBlock("cómo va acme"))).toEqual([
+        "- **acme_d89**: cuatro",
+        "- **acme_d91**: cinco [2026-03]",
+      ]);
+    });
+
+    it("the month appears from day 91 on, whatever the hour of the write and of the read", () => {
+      // Mexico City is UTC-6: 00:30 there is 06:30 UTC, 23:30 is 05:30 UTC of the next day.
+      mockDb.prepare.mockReturnValue({
+        all: vi.fn().mockReturnValue([
+          { category: "personal", key: "early", value: "uno", source: "conversation", updated_at: "2026-04-01 06:30:00" },
+          { category: "personal", key: "late", value: "dos", source: "conversation", updated_at: "2026-04-02 05:30:00" },
+        ]),
+      });
+      // Written on 04-01: 06-30 is day 90, 07-01 is day 91.
+      for (const [readAt, month] of [
+        [Date.UTC(2026, 5, 30, 6, 30), ""],
+        [Date.UTC(2026, 6, 1, 5, 30), ""],
+        [Date.UTC(2026, 6, 1, 6, 30), " [2026-04]"],
+        [Date.UTC(2026, 6, 2, 5, 30), " [2026-04]"],
+      ] as const) {
+        vi.setSystemTime(readAt);
+        expect(factLines(formatStableUserFactsBlock()), new Date(readAt).toISOString()).toEqual([
+          `- **early**: uno${month}`,
+          `- **late**: dos${month}`,
+        ]);
+      }
+    });
+
+    it("a fact without a usable last-write time shows no month", () => {
+      mockDb.prepare.mockReturnValue({
+        all: vi.fn().mockReturnValue([
+          { category: "personal", key: "age", value: "30", source: "conversation", updated_at: "sin fecha" },
+        ]),
+      });
+      expect(factLines(formatStableUserFactsBlock())).toEqual(["- **age**: 30"]);
+    });
+
+    it("the stable block is identical a day later when no fact crosses the 90-day line", () => {
+      mockDb.prepare.mockReturnValue({
+        all: vi.fn().mockReturnValue([
+          { category: "personal", key: "age", value: "30", source: "conversation", updated_at: "2026-04-20 18:00:00" },
+          { category: "personal", key: "city", value: "Puebla", source: "conversation", updated_at: "2026-01-10 18:00:00" },
+        ]),
+      });
+      vi.setSystemTime(Date.UTC(2026, 5, 29, 18));
+      const today = formatStableUserFactsBlock();
+      vi.setSystemTime(Date.UTC(2026, 5, 30, 18));
+      expect(formatStableUserFactsBlock()).toBe(today);
+      expect(factLines(today)).toEqual(["- **age**: 30", "- **city**: Puebla [2026-01]"]);
     });
 
     it("the stable block ignores the message: two different messages → byte-identical", () => {
@@ -1181,6 +1268,7 @@ describe("user-facts", () => {
       expect(formatStableUserFactsBlock()).toBe(a);
       expect(a).toBe(
         `\n\n${PROFILE_HEADER}\n` +
+          "[AAAA-MM] = última vez que se registró el dato.\n" +
           "Estos datos los proporcionó Fede directamente. NUNCA los olvides ni los contradigas.\n\n" +
           "### personal\n- **age**: 30\n\n### preferences\n- **tone**: directo",
       );
@@ -1193,6 +1281,7 @@ describe("user-facts", () => {
       const block = formatRelevantUserFactsBlock("cómo va acme");
       expect(block).toBe(
         `\n\n${RELEVANT_HEADER}\n` +
+          "[AAAA-MM] = última vez que se registró el dato.\n" +
           "Estos datos los proporcionó Fede y se relacionan con este mensaje. NUNCA los olvides ni los contradigas.\n\n" +
           "### work\n- **acme_launch**: lanzamiento en noviembre",
       );

@@ -352,6 +352,7 @@ function registerMemoryQueryTool(server: McpServer, deps: McpDeps): void {
           bank: args.bank ?? "mc-operational",
           tags: args.tags,
           maxResults: args.limit ?? 10,
+          caller: "external-client",
         });
         return ok({
           count: items.length,

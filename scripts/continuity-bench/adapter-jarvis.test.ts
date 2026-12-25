@@ -9,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getDatabase } from "../../src/db/index.js";
+import { turnTagNote } from "../../src/lib/turn-text.js";
 import { CONSOLIDATOR_JARVIS_TURN_MAX_CHARS } from "../../src/memory/jme.js";
 import {
   JARVIS_MARKERS,
@@ -39,7 +40,7 @@ import {
 } from "./adapter-jarvis.js";
 import { buildCorpusV2 } from "./corpus-v2.js";
 import { FILLER_SPEC_V1, fill, generateFiller, xorshift32 } from "./filler.js";
-import { scoreProbe, scoreProbeWith } from "./score.js";
+import { attribute, scoreProbe, scoreProbeWith } from "./score.js";
 import type { ProbeRun, Scenario } from "./types.js";
 
 // No key may reach the memory stack from the developer's shell: words-only, local only.
@@ -109,6 +110,19 @@ const C8: Scenario = {
   probes: [{ day: 120, t: 120 * DAY + 64_800, session: "d120", text: "¿Qué tipo de sangre tengo y desde dónde trabajo?", expect: ["AB negativo"], forbid: ["Cuernavaca"], surface: "both" }],
 };
 
+/** The only stored exchange came through another channel: the thread has no earlier turn. */
+const FIRST_TURN: Scenario = {
+  ...base,
+  id: "C1-first",
+  class: "C1",
+  fillerSize: 0,
+  fillerToT: DAY + 64_800,
+  events: [
+    { day: 0, t: 32_400, session: "d0", kind: "exchange", channel: "secondary", user: "A mi perro le puse Corvalino.", assistant: "Lo anoto." },
+  ],
+  probes: C1.probes,
+};
+
 const names = (r: ProbeRun, s: "proactive" | "asked") => r[s].components.map((c) => c.name);
 const comp = (r: ProbeRun, s: "proactive" | "asked", name: string) => r[s].components.find((c) => c.name === name);
 
@@ -146,7 +160,8 @@ describe("fidelity pins", () => {
 
   it("the JME header and line template are the production strings (fast-runner-messages.ts)", () => {
     expect(src).toContain("content: `" + JME_HEADER.replaceAll("\n", "\\n") + "${block}`");
-    expect(src).toContain(".map((f, i) => `${i + 1}. [${f.category}] ${f.factText}`)");
+    expect(src).toContain("const tag = mexDayTag(f.ts);");
+    expect(src).toContain("const line = `${i + 1}. ${tag}[${f.category}] ${f.factText}`.slice(0, room);");
     expect(src).toContain(`const JME_INJECTION_BUDGET_TOKENS = ${JME_INJECTION_BUDGET_TOKENS};`);
   });
 
@@ -204,7 +219,7 @@ describe.each(["raw", "ideal"] as const)("JarvisAdapter leg=%s", (leg) => {
     dir = mkdtempSync(join(tmpdir(), "cb-adapter-"));
     adapter = new JarvisAdapter(scratchDbPath(dir), leg);
     adapter.open();
-    for (const s of [C1, C4, C7, C8]) runs[s.id] = (await adapter.runScenario(s, FILLER_SPEC_V1))[0];
+    for (const s of [C1, C4, C7, C8, FIRST_TURN]) runs[s.id] = (await adapter.runScenario(s, FILLER_SPEC_V1))[0];
   });
   afterAll(() => {
     adapter.close();
@@ -213,12 +228,31 @@ describe.each(["raw", "ideal"] as const)("JarvisAdapter leg=%s", (leg) => {
 
   it("C1: the fact reaches the hydrated thread and an explicit search", () => {
     const r = runs["C1-t"];
-    expect(names(r, "proactive")).toEqual(expect.arrayContaining(["thread", "essentials"]));
+    expect(names(r, "proactive")).toContain("thread");
+    expect(names(r, "proactive")).not.toContain("essentials"); // the thread holds earlier turns
     expect(comp(r, "proactive", "thread")!.text).toContain("Corvalino");
+    // The lines production gives the single-prompt runners: a time and a label on the person's, a label on the reply's.
+    comp(r, "proactive", "thread")!.items.forEach((line, i) =>
+      expect(line).toMatch(i % 2 === 0 ? /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\] Usuario: / : /^Jarvis: /),
+    );
+    // The line that explains the times goes once, before the lines, and is no item of its own.
+    const thread = comp(r, "proactive", "thread")!;
+    const note = turnTagNote([{ role: "user", content: "", exchangeAt: Date.now() }, { role: "user", content: "" }]);
+    expect(note).not.toBe("");
+    expect(thread.text).toBe(`${note}\n\n${thread.items.join("\n")}`);
+    expect(attribute([thread], ["Corvalino"], "person", JARVIS_MARKERS).anyMarked).toBe(true);
     const s = scoreProbe(r);
     expect(s.proactive.hit).toBe(true);
     expect(s.asked.hit).toBe(true);
     expect(r.ingestedRows).toBe(leg === "raw" ? 4 : 5); // 3 filler + 1 fact row (+1 jme fact)
+  });
+
+  it("a first turn gets the fragments block, one dated item per stored exchange", () => {
+    const r = runs["C1-first"];
+    expect(comp(r, "proactive", "thread")!.items).toEqual([]);
+    const essentials = comp(r, "proactive", "essentials")!;
+    expect(essentials.items).toHaveLength(1);
+    expect(essentials.items[0]).toMatch(/^\[\d{4}-\d{2}-\d{2}\] User: A mi perro le puse Corvalino\./);
   });
 
   it("C4: after a real restart the thread hydrates the open work from the db", () => {

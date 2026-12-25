@@ -256,7 +256,8 @@ export interface PgUpsertOptions {
  * `related_to` is sent only when the caller passes it: merge-duplicates
  * overwrites only the columns present in the body, so a re-sync or
  * reinforce of a row keeps the lineage written earlier (new rows get the
- * schema default `[]`).
+ * schema default `[]`). `embedding` follows the same rule: an entry without a
+ * vector keeps the stored one, and a new row has none.
  */
 export async function pgUpsert(
   entry: KbEntry,
@@ -279,7 +280,7 @@ export async function pgUpsert(
     title: entry.title,
     content: entry.content,
     content_hash: newHash,
-    embedding: entry.embedding ? `[${entry.embedding.join(",")}]` : null,
+    ...(entry.embedding && { embedding: `[${entry.embedding.join(",")}]` }),
     type: entry.type ?? "fact",
     qualifier: entry.qualifier ?? "reference",
     condition: entry.condition ?? null,
@@ -545,7 +546,7 @@ export async function pgBatchUpsert(
     title: e.title,
     content: e.content,
     content_hash: e.content_hash ?? contentHash(e.content),
-    embedding: e.embedding ? `[${e.embedding.join(",")}]` : null,
+    ...(e.embedding && { embedding: `[${e.embedding.join(",")}]` }),
     type: e.type ?? "fact",
     qualifier: e.qualifier ?? "reference",
     condition: e.condition ?? null,
@@ -636,7 +637,8 @@ export async function pgDelete(path: string): Promise<boolean> {
 
 /**
  * Hybrid search: vector similarity + full-text + salience weighting.
- * Calls the kb_hybrid_search Postgres function via RPC.
+ * Calls the kb_hybrid_search Postgres function via RPC. Without a key the list
+ * is empty; a refused or failed request throws, so it never reads as no match.
  */
 export async function pgHybridSearch(
   queryEmbedding: number[],
@@ -647,8 +649,9 @@ export async function pgHybridSearch(
   const apiKey = getApiKey();
   if (!apiKey) return [];
 
+  let res: Response;
   try {
-    const res = await fetch(`${RPC_URL}/kb_hybrid_search`, {
+    res = await fetch(`${RPC_URL}/kb_hybrid_search`, {
       method: "POST",
       headers: supabaseHeaders(apiKey),
       body: JSON.stringify({
@@ -660,19 +663,16 @@ export async function pgHybridSearch(
       signal: AbortSignal.timeout(15_000),
     });
 
-    if (!res.ok) {
-      console.warn(`[pgvector] Search failed: ${res.status}`);
-      return [];
-    }
-
-    return (await res.json()) as SearchResult[];
+    if (res.ok) return (await res.json()) as SearchResult[];
   } catch (err) {
     console.warn(
       `[pgvector] Search error:`,
       errMsg(err),
     );
-    return [];
+    throw err;
   }
+  console.warn(`[pgvector] Search failed: ${res.status}`);
+  throw new Error(`pgvector search failed: ${res.status}`);
 }
 
 // ---------------------------------------------------------------------------

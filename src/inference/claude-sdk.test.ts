@@ -133,6 +133,7 @@ import { STOP_HOOK_SDK_TIMEOUT_S } from "../lib/v8-4/stop-hook.js";
 import type { ChatMessage, ToolDefinition } from "./adapter.js";
 import { providerMetrics } from "./adapter-openai.js";
 import { BudgetExhaustedError } from "../budget/service.js";
+import { asEarlierTurn } from "../lib/turn-text.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2569,6 +2570,32 @@ describe("flattenMessagesForSdk respects cacheable hint (#224)", () => {
     expect(opts.systemPrompt).toBe("Stable identity prefix");
     const prompt = lastQueryArgs.value?.prompt as string;
     expect(prompt).toBe("hi");
+  });
+
+  it("an earlier operator turn gets its label after its time; any other user message has neither", async () => {
+    mockMessages.value = [
+      {
+        type: "result",
+        subtype: "success",
+        result: "ok",
+        num_turns: 1,
+        usage: { input_tokens: 10, output_tokens: 5 },
+      },
+    ];
+    // 2026-03-15 03:07 UTC is still 2026-03-14 in Mexico City.
+    const at = Date.UTC(2026, 2, 15, 3, 7);
+    await queryClaudeSdkAsInfer([
+      asEarlierTurn({ role: "user", content: "zz-first" }, at),
+      asEarlierTurn({ role: "assistant", content: "zz-reply" }, at),
+      asEarlierTurn({ role: "user", content: "zz-undated" }, undefined),
+      { role: "user", content: "zz-current" },
+    ]);
+    expect(lastQueryArgs.value?.prompt).toBe(
+      "[2026-03-14 21:07] Usuario: zz-first\n\n" +
+        "[previous assistant response]\nzz-reply\n\n" +
+        "Usuario: zz-undated\n\n" +
+        "zz-current",
+    );
   });
 
   it("cacheable:false routes a system message into the user-prompt prefix", async () => {

@@ -21,6 +21,8 @@ export interface IncomingMessage {
   text: string;
   timestamp: Date;
   replyTo?: string; // Message ID for threading
+  /** The message this one answers: its text or caption, and whether this service sent it. */
+  quoted?: { text: string; own: boolean };
   imageUrl?: string; // Base64 data URL for vision (from photos)
   metadata?: Record<string, unknown>;
   /** Set by the router when the operator prefixed the text with `/loop` (prefix stripped). */

@@ -381,6 +381,28 @@ describe("notePromptBlockDropped", () => {
     expect(await blockCount("kb", "timeout")).toBe(otherBlock);
   });
 
+  it("counts a gathered context left out for lack of room, and logs it without an error", async () => {
+    const before = await blockCount("gathered_context", "no_room");
+    notePromptBlockDropped("gathered_context", "no_room");
+    expect(await blockCount("gathered_context", "no_room")).toBe(before + 1);
+    expect(errorSpy.mock.calls).toEqual([
+      ["[prompt-block] gathered_context dropped (no_room)"],
+    ]);
+  });
+
+  it("without an error, the suppressed count follows the reason", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    notePromptBlockDropped("gathered_context", "timeout");
+    notePromptBlockDropped("gathered_context", "timeout");
+    vi.advanceTimersByTime(60_000);
+    notePromptBlockDropped("gathered_context", "timeout");
+    expect(errorSpy.mock.calls).toEqual([
+      ["[prompt-block] gathered_context dropped (timeout)"],
+      ["[prompt-block] gathered_context dropped (timeout) (+1 suppressed)"],
+    ]);
+  });
+
   it("logs the block, the reason and the error message", () => {
     notePromptBlockDropped("profile", "error", new Error("no such table: user_facts"));
     expect(errorSpy.mock.calls).toEqual([

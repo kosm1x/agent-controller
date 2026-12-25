@@ -96,6 +96,7 @@ describe("classifyError (logic audit F8)", () => {
 import { IterationBudget } from "./budget.js";
 import { SpendMeter } from "./spend.js";
 import { infer, inferWithTools } from "../inference/adapter.js";
+import { getMemoryService } from "../memory/index.js";
 
 const mockInfer = vi.mocked(infer);
 const mockInferWithTools = vi.mocked(inferWithTools);
@@ -178,6 +179,28 @@ describe("executeGoal", () => {
     );
     expect(messages[0].content).toContain("verbatim quotes unchanged");
   });
+
+  it("the learnings recall is named executor", async () => {
+    const recall = vi.spyOn(getMemoryService(), "recall").mockResolvedValue([]);
+    mockInferWithTools.mockResolvedValueOnce({
+      content: "Listo",
+      messages: [{ role: "assistant", content: "Listo" }],
+      toolRepairs: [],
+      exitReason: "natural",
+      roundsCompleted: 1,
+      contextPressure: 0,
+      totalUsage: { prompt_tokens: 10, completion_tokens: 5 },
+    });
+
+    await executeGoal(makeGoal(), "");
+
+    expect(recall).toHaveBeenCalledTimes(1);
+    expect(recall).toHaveBeenCalledWith(
+      "Test goal",
+      expect.objectContaining({ bank: "mc-operational", caller: "executor" }),
+    );
+  });
+
   it("should return success with result from LLM", async () => {
     mockInferWithTools.mockResolvedValueOnce({
       content: "Goal achieved successfully",

@@ -533,6 +533,14 @@ describe("JME — semantic store (FTS5 path)", () => {
     );
   });
 
+  it("queryMemory hands its caller to logRecall; no caller stays undefined", async () => {
+    const { queryMemory } = await getJme();
+    await queryMemory("nonexistent query term xyz", { caller: "chat-facts" });
+    await queryMemory("nonexistent query term xyz");
+    const rows = logRecallMock.mock.calls.map((c) => (c as unknown[])[0] as { caller?: string });
+    expect(rows.map((r) => r.caller)).toEqual(["chat-facts", undefined]);
+  });
+
   it("permanent facts (preference) never expire", async () => {
     const { writeFact, queryMemory } = await getJme();
     await writeFact({
@@ -1238,6 +1246,18 @@ describe("JME — consolidateAll (nightly batch)", () => {
     expect(req.messages[1].content).toContain("Me gusta el café de Veracruz");
     expect(req.messages[1].content).not.toContain("fact extractor");
     expect(req.messages[1].content).toMatch(/ONLY the JSON array\.$/);
+  });
+
+  it("books the extraction call under memory:consolidation with no task id", async () => {
+    const { consolidateAll } = await getJme();
+    insertSettledTurn("task-label", "user", "Me gusta el café de Veracruz");
+    inferMock.mockResolvedValueOnce({ content: "[]" });
+
+    await consolidateAll();
+
+    const { costLedger } = inferMock.mock.calls[0][0] as { costLedger?: object };
+    expect(costLedger).toEqual({ agentType: "memory:consolidation" });
+    expect(costLedger).not.toHaveProperty("taskId");
   });
 
   it("leaves turns younger than the settle window for the next run", async () => {
@@ -2048,7 +2068,11 @@ describe("JME hardening — consolidator robustness + extraction rules (C1/C2)",
     const system = (
       inferMock.mock.calls[0][0] as { messages: Array<{ content: string }> }
     ).messages[0].content;
-    expect(system).toContain(`Today's date is ${new Date().toISOString().slice(0, 10)}.`);
+    // The Mexico City day of the turn, written 31 minutes ago (settledTurn).
+    const turnDay = new Date(Date.now() - 31 * 60_000).toLocaleDateString("en-CA", {
+      timeZone: "America/Mexico_City",
+    });
+    expect(system).toContain(`Today's date is ${turnDay}.`);
     expect(system).toMatch(/NEVER world statistics, facts about public figures/);
     expect(system).toMatch(/grounded in a "Fede:" line/);
     expect(system).toMatch(/Convert relative dates/);

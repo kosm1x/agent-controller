@@ -140,6 +140,142 @@ describe("auditNumbers", () => {
     const audit = auditNumbers("El 2026-08-16 cerró en $1,234 USD.", []);
     expect(audit.unverified).toEqual(["$1,234 USD"]);
   });
+
+  it("a day or month repeated from a dated line is not a figure, in chat or in an artifact", () => {
+    for (const text of [
+      "[2026-03-14] cambió el proveedor",
+      "Eso quedó guardado el 2026-03-14.",
+      "Ese dato es de [2026-03] y puede haber cambiado.",
+      "ventas: [2026-03-14] y [2026-11] clientes",
+      "2026-03 ventas; 2026-11-25 registros",
+      "Lo anotaste el 14 de marzo de 2026.",
+    ]) {
+      expect(auditNumbers(text, []).found, text).toEqual([]);
+      expect(auditNumbers(text, [], { includeCode: true }).found, text).toEqual([]);
+    }
+    // The figure beside the day is still looked up.
+    expect(auditNumbers("[2026-03-14] eran 34 filas", []).unverified).toEqual(["34"]);
+  });
+
+  it("a figure equal to the day, month or year of a bracketed date in the evidence is unverified", () => {
+    const day = "- [2026-03-14] cambió el proveedor";
+    const month = "- **proveedor**: Acme [2026-11]";
+    for (const [text, raw, evidence] of [
+      ["Hay 14 clientes.", "14", day],
+      ["Subió 14% este mes.", "14%", day],
+      ["Hay 2,026 clientes.", "2,026", day],
+      ["Hay 11 clientes.", "11", month],
+      ["Hay 2,026 clientes.", "2,026", month],
+    ] as const) {
+      expect(auditNumbers(text, []), text).toMatchObject({ found: [raw], unverified: [raw] });
+      expect(auditNumbers(text, [evidence]), text).toMatchObject({ found: [raw], unverified: [raw] });
+    }
+    // A figure that is no part of the date is unverified.
+    expect(auditNumbers("Hay 15 clientes.", [day]).unverified).toEqual(["15"]);
+  });
+
+  it("a figure that also stands outside the bracketed date on its evidence line is supported", () => {
+    for (const [text, raw, evidence] of [
+      ["Hay 14 clientes.", "14", "- [2026-03-14] eran 14 clientes"],
+      ["Hay 11 clientes.", "11", "- **clientes**: 11 [2026-11]"],
+      ["Hay 2,026 clientes.", "2,026", "1. [2026-03-14] eran 2,026 clientes"],
+      ["Vale $7,800M.", "$7,800M", "- [2026-03-14] vale $7.8B"],
+    ] as const) {
+      expect(auditNumbers(text, [evidence]), text).toMatchObject({ found: [raw], unverified: [] });
+    }
+  });
+
+  it("a bracketed date does not join the digits on its two sides", () => {
+    expect(auditNumbers("Hay 56 clientes.", ["5[2026-03-14]6"])).toMatchObject({ found: ["56"], unverified: ["56"] });
+  });
+
+  it("an unbracketed date in the evidence is ordinary text", () => {
+    for (const text of ["Hay 14 clientes.", "Hay 11 clientes.", "Hay 2,026 clientes."]) {
+      expect(auditNumbers(text, ["corte del 2026-11-14"]).unverified, text).toEqual([]);
+    }
+  });
+
+  it("a figure equal to a part of a bracketed day and time in the evidence is unverified; one beside it is supported", () => {
+    const line = "[2026-03-14 21:07] Usuario: cambió el proveedor";
+    for (const raw of ["14", "21", "2,026"]) {
+      expect(auditNumbers(`Hay ${raw} clientes.`, [line]), raw).toMatchObject({ found: [raw], unverified: [raw] });
+    }
+    expect(auditNumbers("Hay 21 clientes.", [`${line}, eran 21 clientes`])).toMatchObject({ found: ["21"], unverified: [] });
+    expect(auditNumbers("Hay 56 clientes.", ["5[2026-03-14 21:07]6"]).unverified).toEqual(["56"]);
+  });
+
+  it("a bracket that is not exactly a day, a day and time or a month keeps its numbers as evidence", () => {
+    for (const [text, evidence] of [
+      ["Hay 14 clientes.", "[nota 14] cambió el proveedor"],
+      ["Hay 12,345 clientes.", "[12345] cambió el proveedor"],
+      ["Hay 2,026 clientes.", "[2026] cambió el proveedor"],
+      ["Hay 14 clientes.", "[2026-3-14] cambió el proveedor"],
+      ["Hay 14 clientes.", "[2026-03-14 10:00:30] cambió el proveedor"],
+      ["Hay 14 clientes.", "[2026-03-14 10] cambió el proveedor"],
+    ] as const) {
+      expect(auditNumbers(text, [evidence]).unverified, evidence).toEqual([]);
+    }
+  });
+
+  it("a reply that repeats the bracketed day of its evidence has no figure to verify", () => {
+    const evidence = ["- [2026-03-14] cambió el proveedor"];
+    expect(auditNumbers("[2026-03-14] cambió el proveedor", evidence).found).toEqual([]);
+    expect(auditNumbers("El proveedor cambió el 2026-03-14.", evidence).found).toEqual([]);
+  });
+
+  it("a one-digit figure equal to a zero-padded day or month of a dated evidence line is not supported by it", () => {
+    const evidence = ["- [2026-03-04] cambió el proveedor", "- **proveedor**: Acme [2026-03]"];
+    expect(auditNumbers("Subió 3% y costó $4.", evidence)).toMatchObject({
+      found: ["3%", "$4"],
+      unverified: ["3%", "$4"],
+    });
+  });
+
+  it("a one-digit count is not a figure, with or without a dated evidence line", () => {
+    expect(auditNumbers("Hay 3 clientes.", []).found).toEqual([]);
+    expect(auditNumbers("Hay 3 clientes.", ["- [2026-03-14] cambió el proveedor"]).found).toEqual([]);
+  });
+});
+
+describe("recordToolEvidence: a long text keeps its first and last 4,096 characters", () => {
+  const HALF = 4096;
+  const TAG = "[2026-03-14]";
+  const FIGURES = "Hay 2,026 clientes, 14 clientes y subió 3%.";
+  const kept = (text: string) => {
+    _resetToolEvidence();
+    recordToolEvidence("cut", text);
+    return takeToolEvidence("cut");
+  };
+  /** A long text whose head cut falls after the first `at` characters of `piece`. */
+  const headCut = (piece: string, at: number) => "x".repeat(HALF - at - 1) + " " + piece + " " + "y".repeat(3 * HALF);
+  /** A long text whose tail starts `at` characters into `piece`. */
+  const tailCut = (piece: string, at: number) => "x".repeat(3 * HALF) + " " + piece + " " + "y".repeat(HALF - (piece.length - at) - 1);
+
+  it("a bracketed date split at either edge supports no figure", () => {
+    for (const at of ["[2026".length, "[2026-03".length, "[2026-03-14".length]) {
+      for (const [edge, text] of [["head", headCut(TAG, at)], ["tail", tailCut(TAG, at)]] as const) {
+        const corpus = kept(text);
+        expect(corpus, `${edge} ${at}`).toHaveLength(1);
+        expect(/\d/.test(corpus[0]!), `${edge} ${at}`).toBe(false);
+        expect(auditNumbers(FIGURES, corpus).unverified, `${edge} ${at}`).toEqual(["2,026", "14", "3%"]);
+      }
+    }
+    // The tail starting right after the opening bracket.
+    expect(/\d/.test(kept(tailCut(TAG, 1))[0]!)).toBe(false);
+  });
+
+  it("a cut outside a bracketed date keeps both halves as they are", () => {
+    for (const text of [
+      headCut(TAG, TAG.length),
+      headCut(TAG, 0),
+      tailCut(TAG, 0),
+      headCut("[nota 14 de marzo]", "[nota 14".length),
+      tailCut("eran 2,026 clientes", "eran ".length),
+    ]) {
+      expect(kept(text)).toEqual([`${text.slice(0, HALF)} … ${text.slice(-HALF)}`]);
+    }
+    expect(auditNumbers("Hay 14 clientes.", kept(headCut("[nota 14 de marzo]", "[nota 14".length))).unverified).toEqual([]);
+  });
 });
 
 describe("R1 audit calibration (2026-08-23 corpus classes)", () => {
@@ -451,6 +587,46 @@ describe("injected-grounding evidence (W3 ruling A (ii), 2026-10-27)", () => {
     const input = `a ${"x".repeat(8190)} tail`; // whitespace at 1 and 8192
     recordInjectedEvidence("t1", input);
     expect(takeToolEvidence("t1")).toEqual([`a ${"x".repeat(8190)}`, " tail"]);
+  });
+
+  describe("a text over the 64 KB cap", () => {
+    const CAP = 64 * 1024;
+    /** Distinct words without a digit, longer than the cap, ending in a space. */
+    const WORDS = Array.from({ length: 20_000 }, (_, i) => `${String(i).replace(/\d/g, (d) => "abcdefghij"[Number(d)]!)} `).join("");
+    /** A text whose cap falls after the first `at` characters of `piece`. */
+    const capCut = (piece: string, at: number) => `${WORDS.slice(-(CAP - at))}${piece} ${"y ".repeat(500)}`;
+    const kept = (text: string) => {
+      recordInjectedEvidence("cap", text);
+      return takeToolEvidence("cap");
+    };
+
+    it("a bracketed date split by the cap supports no figure", () => {
+      for (const at of ["[2026".length, "[2026-03".length, "[2026-03-14".length]) {
+        const corpus = kept(capCut("[2026-03-14]", at));
+        expect(corpus.length, String(at)).toBeGreaterThan(1);
+        expect(corpus.some((c) => /\d/.test(c)), String(at)).toBe(false);
+        expect(auditNumbers("Hay 2,026 clientes y 14 clientes.", corpus).unverified, String(at)).toEqual(["2,026", "14"]);
+      }
+    });
+
+    it("a cap outside a bracketed date keeps the first 64 KB as they are", () => {
+      for (const text of [
+        capCut("[2026-03-14]", 0),
+        capCut("[2026-03-14]", "[2026-03-14]".length),
+        capCut("[nota 14 de marzo]", "[nota 14".length),
+      ]) {
+        const corpus = kept(text);
+        // The pieces cover every kept character, and the last one ends at the cap.
+        expectCovers(corpus, text.slice(0, CAP));
+        expect(corpus).toEqual(kept(text.slice(0, CAP)));
+      }
+    });
+
+    it("a text of exactly 64 KB is not cut, whatever its ending", () => {
+      const text = capCut("[2026-03-14]", "[2026-03".length).slice(0, CAP);
+      expect(text).toHaveLength(CAP);
+      expect(kept(text).at(-1)!.endsWith(" [2026-03")).toBe(true);
+    });
   });
 
   it("without the injected note the same figure stays unverified", () => {

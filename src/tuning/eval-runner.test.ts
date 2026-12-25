@@ -16,6 +16,8 @@ import {
 import { initDatabase, closeDatabase, getDatabase } from "../db/index.js";
 import { ensureTuningTables, insertTestCase } from "./schema.js";
 import { toolRegistry } from "../tools/registry.js";
+import { flattenMessagesForSdk } from "../inference/claude-sdk.js";
+import { turnTagNote } from "../lib/turn-text.js";
 import type { TestCase, CaseScore, SandboxConfig } from "./types.js";
 import type { ProbeContext } from "./probe-context.js";
 import type { ChatMessage, ToolDefinition } from "../inference/adapter.js";
@@ -27,6 +29,21 @@ vi.mock("../inference/adapter.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../inference/adapter.js")>()),
   infer: adapterInfer,
 }));
+
+/** An injected run time, the tag of a case's last earlier operator turn (ten minutes before) and the message that explains it. */
+const RUN_AT = Date.UTC(2026, 11, 24, 12);
+const TAG_ONE = "[2026-12-24 05:50] ";
+const TAG_LINE = {
+  role: "system",
+  content: turnTagNote([
+    { role: "user", content: "", exchangeAt: RUN_AT },
+    { role: "user", content: "" },
+  ]),
+  cacheable: false,
+};
+
+/** A case's message at RUN_AT: the time line, the text. */
+const currentTurn = (message: string) => `[Hoy: 2026-12-24 (jueves), 06:00 CDMX]\n\n${message}`;
 
 // Synthetic stand-ins for registered tools. web_search + user_fact_set are
 // core-scope (always offered); wp_publish is registered but scoped out of a
@@ -937,9 +954,10 @@ describe("probe with the source request's context (sandbox.probeContext)", () =>
     { role: "system", content: "CTX-STABLE zzcanarysys" },
     { role: "system", content: "CTX-VAR-1 zzcanaryvar", cacheable: false },
     { role: "system", content: "CTX-VAR-2", cacheable: false },
-    { role: "user", content: "zz earlier zzcanaryhist" },
+    TAG_LINE,
+    { role: "user", content: `${TAG_ONE}zz earlier zzcanaryhist` },
     { role: "assistant", content: "zz earlier reply" },
-    { role: "user", content: MSG },
+    { role: "user", content: currentTurn(MSG) },
   ];
 
   it("mined, context ok: source system text, history in order, then the case message; the source's tools; no scoping", async () => {
@@ -960,7 +978,7 @@ describe("probe with the source request's context (sandbox.probeContext)", () =>
       },
     };
 
-    const r = await runEvaluation(sandbox, { category: "tool_selection" }, fn);
+    const r = await runEvaluation(sandbox, { category: "tool_selection" }, fn, RUN_AT);
 
     expect(fn).toHaveBeenCalledTimes(1);
     expect(sent[0].messages).toEqual(CTX_MESSAGES);
@@ -986,7 +1004,7 @@ describe("probe with the source request's context (sandbox.probeContext)", () =>
     const { probeContext, calls } = standIn(() => okCtx(["web_search"]));
     const { sent, fn } = recorder(["web_search"]);
 
-    const r = await runEvaluation({ probeContext }, { category: "tool_selection" }, fn);
+    const r = await runEvaluation({ probeContext }, { category: "tool_selection" }, fn, RUN_AT);
 
     expect(sent[0].messages).toEqual(CTX_MESSAGES);
     expect(sent[0].tools.map((t) => t.function.name)).toEqual(["web_search"]);
@@ -1023,7 +1041,7 @@ describe("probe with the source request's context (sandbox.probeContext)", () =>
         },
       };
 
-      const r = await runEvaluation(sandbox, { category: "tool_selection" }, fn);
+      const r = await runEvaluation(sandbox, { category: "tool_selection" }, fn, RUN_AT);
 
       expect(fn).toHaveBeenCalledTimes(1);
       expect(scopingReads).toBeGreaterThan(0);
@@ -1033,9 +1051,10 @@ describe("probe with the source request's context (sandbox.probeContext)", () =>
       expect(sent[0].messages).toEqual([
         { role: "system", content: "SEED-STABLE zzcanaryseed" },
         { role: "system", content: "SEED-VAR zzcanaryseedvar", cacheable: false },
-        { role: "user", content: "zz own earlier" },
+        TAG_LINE,
+        { role: "user", content: `${TAG_ONE}zz own earlier` },
         { role: "assistant", content: "zz own reply" },
-        { role: "user", content: MSG },
+        { role: "user", content: currentTurn(MSG) },
       ]);
       expect(r.perCase[0].score).toBe(1);
       const d = r.perCase[0].details;
@@ -1166,6 +1185,7 @@ describe("probe with the source request's context (sandbox.probeContext)", () =>
       { probeContext, probeSystemPrompt },
       { category: "tool_selection" },
       fn,
+      RUN_AT,
     );
 
     const offered = sent[0].tools.map((t) => t.function.name);
@@ -1176,9 +1196,10 @@ describe("probe with the source request's context (sandbox.probeContext)", () =>
     expect(sent[0].messages).toEqual([
       { role: "system", content: "SEED-STABLE zzcanaryseed" },
       { role: "system", content: "SEED-VAR zzcanaryseedvar", cacheable: false },
-      { role: "user", content: "zz seed earlier" },
+      TAG_LINE,
+      { role: "user", content: `${TAG_ONE}zz seed earlier` },
       { role: "assistant", content: "zz seed reply" },
-      { role: "user", content: MSG },
+      { role: "user", content: currentTurn(MSG) },
     ]);
     expect(r.perCase[0].details).toMatchObject({
       sourceGroup: "seed",
@@ -1281,18 +1302,120 @@ describe("probe with the source request's context (sandbox.probeContext)", () =>
     }
   });
 
-  it("field unset: a mined case gets the bare probe, byte for byte as before", async () => {
+  const conversationHistory = [
+    { role: "user" as const, content: "zz first ask" },
+    { role: "assistant" as const, content: "zz first reply" },
+    { role: "user" as const, content: "zz second ask" },
+    { role: "assistant" as const, content: "zz second reply" },
+  ];
+
+  it("the prompt text of a stored history names, dates and explains its operator turns, identical on every call with the same run time", async () => {
+    insertTestCase(makeToolSelectionCase({ input: { message: MSG, conversationHistory } }));
+    const { probeContext } = standIn(() => okCtx(["web_search"]));
+    const { sent, fn } = recorder(["web_search"]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (const sandbox of [{ probeContext }, {}]) {
+        sent.length = 0;
+        for (const now of [RUN_AT, RUN_AT + 86_400_000]) {
+          vi.setSystemTime(now);
+          await runEvaluation(sandbox, { category: "tool_selection" }, fn, RUN_AT);
+        }
+        expect(sent).toHaveLength(2);
+        expect(JSON.stringify(sent[1]!.messages)).toBe(JSON.stringify(sent[0]!.messages));
+        const { userPrompt } = flattenMessagesForSdk(sent[0]!.messages);
+        expect(userPrompt.endsWith(
+          [
+            TAG_LINE.content,
+            "[2026-12-24 05:40] Usuario: zz first ask",
+            "[previous assistant response]\nzz first reply",
+            "[2026-12-24 05:50] Usuario: zz second ask",
+            "[previous assistant response]\nzz second reply",
+            currentTurn(MSG),
+          ].join("\n\n"),
+        )).toBe(true);
+        expect(userPrompt.split(TAG_LINE.content)).toHaveLength(2);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("without a run time given, every case counts from the one moment the run started", async () => {
+    for (const case_id of ["ts-clock-01", "ts-clock-02", "ts-clock-03"]) {
+      insertTestCase(makeToolSelectionCase({ case_id, input: { message: MSG, conversationHistory } }));
+    }
+    const { sent, fn } = recorder(["web_search"]);
+    vi.useFakeTimers({ toFake: ["Date"], now: RUN_AT });
+    try {
+      // An hour goes by during each case's inference call.
+      await runEvaluation({}, { category: "tool_selection" }, async (...args) => {
+        vi.setSystemTime(Date.now() + 3_600_000);
+        return fn(...args);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(sent).toHaveLength(3);
+    for (const { messages } of sent) {
+      expect(messages[1]!.content).toBe("[2026-12-24 05:40] zz first ask");
+    }
+  });
+
+  it("the three earlier exchanges of a case lie 30, 20 and 10 minutes before the run", async () => {
+    const third = [
+      { role: "user" as const, content: "zz third ask" },
+      { role: "assistant" as const, content: "zz third reply" },
+    ];
+    insertTestCase(
+      makeToolSelectionCase({ input: { message: MSG, conversationHistory: [...conversationHistory, ...third] } }),
+    );
+    const { sent, fn } = recorder(["web_search"]);
+    await runEvaluation({}, { category: "tool_selection" }, fn, RUN_AT);
+    const asks = sent[0]!.messages.filter((m) => m.role === "user").slice(0, -1);
+    expect(asks.map((m) => m.content)).toEqual([
+      "[2026-12-24 05:30] zz first ask",
+      "[2026-12-24 05:40] zz second ask",
+      "[2026-12-24 05:50] zz third ask",
+    ]);
+  });
+
+  it("the current message of a case with earlier turns names no silence", async () => {
+    insertTestCase(makeToolSelectionCase({ input: { message: MSG, conversationHistory } }));
+    const { sent, fn } = recorder(["web_search"]);
+    await runEvaluation({}, { category: "tool_selection" }, fn, RUN_AT);
+    expect(sent[0]!.messages.at(-1)!.content).toBe(currentTurn(MSG));
+    expect(JSON.stringify(sent[0]!.messages)).not.toContain("Intercambio anterior");
+  });
+
+  it("a case without earlier turns gets no explaining line, and the time line alone before its message", async () => {
+    insertTestCase(makeToolSelectionCase({ input: { message: MSG } }));
+    insertMined("ts-mined-first-turn", "mined", ["web_search"]);
+    const { probeContext } = standIn(() => ({ ...okCtx(["web_search"]), history: [] }) as ProbeContext);
+    const { sent, fn } = recorder(["web_search"]);
+    for (const sandbox of [{ probeContext }, {}]) {
+      await runEvaluation(sandbox, { category: "tool_selection" }, fn, RUN_AT);
+    }
+    expect(sent).toHaveLength(4);
+    expect(JSON.stringify(sent.map((s) => s.messages))).not.toContain("HH:MM");
+    for (const { messages } of sent) {
+      expect(messages.at(-1)!.content).toBe(`[Hoy: 2026-12-24 (jueves), 06:00 CDMX]\n\n${MSG}`);
+    }
+  });
+
+  it("field unset: a mined case gets the bare probe: its history, its message, its tools", async () => {
     insertMined("ts-mined-bare", "mined", ["web_search"], {
       message: MSG,
       conversationHistory: [{ role: "user", content: "zz own history" }],
     });
     const { sent, fn } = recorder(["web_search"]);
 
-    const r = await runEvaluation({}, { category: "tool_selection" }, fn);
+    const r = await runEvaluation({}, { category: "tool_selection" }, fn, RUN_AT);
 
     expect(sent[0].messages).toEqual([
-      { role: "user", content: "zz own history" },
-      { role: "user", content: MSG },
+      TAG_LINE,
+      { role: "user", content: `${TAG_ONE}zz own history` },
+      { role: "user", content: currentTurn(MSG) },
     ]);
     const names = sent[0].tools.map((t) => t.function.name);
     expect([...names].sort()).toEqual(["skill_describe", "user_fact_set", "web_search"]);

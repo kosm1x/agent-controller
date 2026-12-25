@@ -87,6 +87,7 @@ export async function extractPattern(opts: {
       ],
       max_tokens: 100,
       temperature: 0.2,
+      costLedger: { agentType: "memory:pattern-extraction" },
     });
 
     const raw = (extraction.content ?? "").trim();

@@ -17,11 +17,16 @@ vi.mock("../../db/index.js", () => ({
 }));
 
 // The stub db above is not a secret store; the read-side scrub (ruling 3c,
-// audit R7) is exercised against a real temp db in secret-refs.test.ts.
-vi.mock("../../lib/secret-refs.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../lib/secret-refs.js")>()),
-  scrubSecrets: (text: string) => text,
-}));
+// audit R7) is exercised against a real temp db in secret-refs.test.ts. The
+// cases on the tail turn the real scrub on (`scrub.real`).
+const scrub = vi.hoisted(() => ({ real: false }));
+vi.mock("../../lib/secret-refs.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/secret-refs.js")>();
+  return {
+    ...actual,
+    scrubSecrets: (text: string) => (scrub.real ? actual.scrubSecrets(text) : text),
+  };
+});
 
 vi.mock("node:fs", () => ({
   writeFileSync: vi.fn(),
@@ -339,6 +344,167 @@ describe("jarvis_file_read", () => {
     const parsed = JSON.parse(result);
     expect(parsed.content).toBe("L3");
     expect(parsed.lines).toBe("3");
+  });
+});
+
+describe("jarvis_file_read: the tail of a large note", () => {
+  const note = (content: string) => ({
+    id: "n",
+    path: "notes/n.md",
+    title: "N",
+    content,
+    tags: "[]",
+    qualifier: "reference",
+    condition: null,
+    priority: 0,
+    related_to: "[]",
+    updated_at: "2026-04-29",
+  });
+  const read = async (content: string, args: Record<string, unknown> = {}) => {
+    mockGet.mockReturnValueOnce(note(content));
+    return jarvisFileReadTool.execute({ path: "notes/n.md", ...args });
+  };
+  /** 60 sections of three lines: heading i at line 3i + 1. */
+  const sixty = Array.from({ length: 60 }, (_, i) => [
+    `## Section ${i + 1}`,
+    `body ${i + 1} `.padEnd(200, "."),
+    "",
+  ])
+    .flat()
+    .join("\n");
+
+  it("holds whole lines from the end, with the number of the first one", async () => {
+    const { tail } = JSON.parse(await read(sixty));
+    const lines = sixty.split("\n");
+    expect(tail.text.length).toBeLessThanOrEqual(600);
+    expect(tail.from_line).toBe(174);
+    expect(tail.text).toBe(lines.slice(173, 179).join("\n"));
+  });
+
+  it("is the last field, after the outline and the next steps", async () => {
+    const keys = Object.keys(JSON.parse(await read(sixty)));
+    expect(keys.at(-1)).toBe("tail");
+    expect(keys.indexOf("outline")).toBeLessThan(keys.indexOf("next_steps"));
+  });
+
+  it("a 60-heading note: the envelope grows by the tail and one outline line", async () => {
+    const raw = await read(sixty);
+    const { tail, ...rest } = JSON.parse(raw);
+    const firstThirty = Array.from(
+      { length: 30 },
+      (_, i) => `L${3 * i + 1}: ## Section ${i + 1}`,
+    );
+    const plain = JSON.stringify({ ...rest, outline: firstThirty });
+    expect(rest.outline).toHaveLength(31);
+    expect([plain.length, raw.length]).toEqual([2624, 3180]);
+    expect(raw.length - JSON.stringify(rest).length).toBe(
+      JSON.stringify({ tail }).length - 1,
+    );
+  });
+
+  it("is absent from a line-range read of a large note", async () => {
+    const parsed = JSON.parse(await read(sixty, { lines: "1-3" }));
+    expect(parsed.total_chars).toBeGreaterThan(8000);
+    expect(parsed).not.toHaveProperty("tail");
+  });
+
+  it("is absent at the threshold and present one char above it", async () => {
+    const at = JSON.parse(await read("x".repeat(8000)));
+    expect(at.content).toHaveLength(8000);
+    expect(at).not.toHaveProperty("tail");
+    const above = JSON.parse(await read("x".repeat(8001)));
+    expect(above.tail).toEqual({ from_line: 1, text: `…${"x".repeat(600)}` });
+  });
+
+  it("is present up to a result of 12,000 chars and left out when it would pass that", async () => {
+    // The heading is in the outline whole, so each char of it adds one to the result.
+    const headed = (k: number) => `# ${"h".repeat(k)}\nlast line`;
+    const wellUnder = await read(headed(9_000));
+    expect(wellUnder.length).toBeLessThan(11_500);
+    expect(JSON.parse(wellUnder).tail).toEqual({ from_line: 2, text: "last line" });
+
+    const k = 9_000 + 12_000 - wellUnder.length;
+    const atLimit = await read(headed(k));
+    expect(atLimit).toHaveLength(12_000);
+    expect(JSON.parse(atLimit).tail.text).toBe("last line");
+
+    // One char more: 12,001 with the tail, under the limit without it.
+    const over = await read(headed(k + 1));
+    const tailJson = `,"tail":{"from_line":2,"text":"last line"}`;
+    expect(over).toHaveLength(12_001 - tailJson.length);
+    const parsed = JSON.parse(over);
+    expect(parsed).not.toHaveProperty("tail");
+    expect(parsed.outline).toEqual([`L1: # ${"h".repeat(k + 1)}`]);
+    expect(parsed.preview).toBe(headed(k + 1).slice(0, 1500));
+    expect(parsed.next_steps).toHaveLength(3);
+
+    // Over the limit even without the tail.
+    const far = await read(headed(13_000));
+    expect(far.length).toBeGreaterThan(12_000);
+    expect(JSON.parse(far)).not.toHaveProperty("tail");
+  });
+
+  describe("a stored value in the note", () => {
+    const VALUE = "pw-" + "z".repeat(14);
+    const PREFIX = VALUE.slice(0, 4);
+    let refs: typeof import("../../lib/secret-refs.js");
+
+    beforeEach(async () => {
+      refs = await import("../../lib/secret-refs.js");
+      mockDb.prepare.mockImplementation((sql: string) => ({
+        run: mockRun,
+        get: mockGet,
+        all: () =>
+          /\buser_facts\b/.test(sql)
+            ? [{ category: "projects", key: "acme_ftp_password", value: VALUE }]
+            : [],
+      }));
+      refs.resetSecretRefsForTest();
+    });
+    afterEach(() => {
+      scrub.real = false;
+      mockDb.prepare.mockReset();
+      refs.resetSecretRefsForTest();
+    });
+
+    it("is replaced in the tail as it is in the preview", async () => {
+      scrub.real = true;
+      const parsed = JSON.parse(
+        await read(`clave ${VALUE}\n${"b".repeat(9000)}\nclave ${VALUE}`),
+      );
+      const [first] = parsed.preview.split("\n");
+      expect(first).not.toContain(PREFIX);
+      expect(first).toContain("SECRET_PROJECTS_ACME_FTP_PASSWORD");
+      expect(parsed.tail).toEqual({ from_line: 3, text: first });
+    });
+
+    it("lying across the mid-line cut of a long last line leaves no part of it", async () => {
+      scrub.real = true;
+      // The cut is 600 chars from the end: 5 chars of the value, then 595 more.
+      const raw = await read(
+        `${"a".repeat(8000)}\n${"c".repeat(900)}${VALUE}${"d".repeat(595)}`,
+      );
+      const { tail } = JSON.parse(raw);
+      expect(tail.from_line).toBe(2);
+      expect(tail.text).toMatch(/^….{5}d{595}$/);
+      expect(tail.text).not.toContain("z");
+      expect(raw).not.toContain(PREFIX);
+    });
+
+    it("the registry's scrub of the whole result reaches the tail and the preview alike", async () => {
+      const { ToolRegistry } = await import("../registry.js");
+      const reg = new ToolRegistry();
+      reg.register(jarvisFileReadTool);
+      mockGet.mockReturnValueOnce(
+        note(`clave ${VALUE}\n${"b".repeat(9000)}\nclave ${VALUE}`),
+      );
+      // The handler's own scrub is off here: only the registry's pass runs.
+      const raw = await reg.execute("jarvis_file_read", { path: "notes/n.md" });
+      const parsed = JSON.parse(raw);
+      expect(raw).not.toContain(PREFIX);
+      expect(parsed.tail.text).toContain("SECRET_PROJECTS_ACME_FTP_PASSWORD");
+      expect(parsed.tail.text).toBe(parsed.preview.split("\n")[0]);
+    });
   });
 });
 

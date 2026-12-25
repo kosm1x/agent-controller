@@ -36,6 +36,8 @@
  * it mid-run without freeing.
  */
 
+import { dropCutDayTag } from "../timezone.js";
+import { withoutQuotedBlock } from "../turn-text.js";
 import { isLedgerLine } from "./ledger-lines.js";
 import { forgetProvenPasswords } from "./mailbox-proven.js";
 
@@ -48,7 +50,8 @@ export function recordToolEvidence(taskId: string, text: string): void {
   if (!taskId || !text) return;
   const digest =
     text.length > MAX_ITEM_CHARS
-      ? `${text.slice(0, MAX_ITEM_CHARS / 2)} … ${text.slice(-MAX_ITEM_CHARS / 2)}`
+      ? // A bracketed date split by either edge of the cut leaves no piece behind.
+        `${dropCutDayTag(text.slice(0, MAX_ITEM_CHARS / 2))} … ${text.slice(-MAX_ITEM_CHARS / 2).replace(/^[\d-]{1,10}\]/, "")}`
       : text;
   let entry = evidenceByTask.get(taskId);
   if (!entry) {
@@ -96,13 +99,16 @@ const INJECTED_OVERLAP_CHARS = 64;
  * next piece re-starts at the last whitespace within INJECTED_OVERLAP_CHARS
  * before the cut, so a figure and its unit ("4,321" | " millones") land in
  * one piece (qa R2 W1). The 64 KB cap applies to the INPUT; the overlaps may
- * add a few hundred chars on top. Every input char lands in some piece.
+ * add a few hundred chars on top. Every char up to the cap lands in some
+ * piece, except the start of a bracketed date that the cap splits.
  * Never pass prior assistant turns or text derived from them (the precedent
  * block, essentials — built from stored exchanges): a figure the model
  * invented earlier must not launder itself.
  */
 export function recordInjectedEvidence(taskId: string, text: string): void {
-  const input = text.slice(0, MAX_INJECTED_CHARS);
+  // A bracketed date split by the cap leaves no piece behind.
+  const input =
+    text.length > MAX_INJECTED_CHARS ? dropCutDayTag(text.slice(0, MAX_INJECTED_CHARS)) : text;
   let start = 0;
   while (start < input.length) {
     const rest = input.slice(start);
@@ -736,6 +742,14 @@ function digitsSupported(fig: Figure, haystack: string): boolean {
   return re.test(haystack);
 }
 
+/** A bracketed day `[YYYY-MM-DD]`, day and time `[YYYY-MM-DD HH:MM]` or month `[YYYY-MM]`. */
+const DATE_TAG_RE = /\[\d{4}-\d{2}(?:-\d{2}(?: \d{2}:\d{2})?)?\]/g;
+
+/** An evidence text with every bracketed day (with or without a time) or month emptied to `[]`. */
+function withoutDateTags(evidence: string): string {
+  return evidence.replace(DATE_TAG_RE, "[]");
+}
+
 /**
  * Audit claim-class figures in `text` against the run's evidence corpus. A
  * figure is verified when an equal value appears in the corpus in any
@@ -752,8 +766,9 @@ export function auditNumbers(
     sourceOk?: (value: string) => boolean;
   } = {},
 ): NumbersAudit {
-  const haystack = corpus.join("\n").replace(/(\d),(\d{3})\b/g, "$1$2");
-  const vals = corpusValues(corpus);
+  const evidence = corpus.map(withoutDateTags);
+  const haystack = evidence.join("\n").replace(/(\d),(\d{3})\b/g, "$1$2");
+  const vals = corpusValues(evidence);
   const found: string[] = [];
   const unverified: string[] = [];
   const unverifiedFigures: Figure[] = [];
@@ -861,9 +876,10 @@ export function numbersAnnotateEnabled(
  * a literal here so the claim detector does not import a runner). Applied at
  * BOTH auditNumbers callers: the completion ledger (consumer.ts) and the
  * artifact-write provenance gate (provenance-gate.ts) — qa-audit R3 C2.
+ * A message the operator quoted goes too, and first: its text is outside data.
  */
 export function stripForwardedSiblingFindings(description: string): string {
-  return description
+  return withoutQuotedBlock(description)
     .replace(/^ {0,3}##[ \t]+Sibling goals \(for coordination[\s\S]*$/im, "")
     .trimEnd();
 }

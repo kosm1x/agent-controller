@@ -36,6 +36,7 @@ import {
   upsertFile,
   searchFiles,
   locateMatch,
+  tokenizeQuery,
   getFile,
   getFilesByQualifier,
   appendToFile,
@@ -48,6 +49,7 @@ import {
   getJarvisKbRoot,
   mirrorToDisk,
 } from "./jarvis-fs.js";
+import { settlePgvectorSyncs } from "./pgvector-sync.js";
 import { existsSync, writeFileSync } from "node:fs";
 import { invalidateSecretRefs, scrubSecrets } from "../lib/secret-refs.js";
 import {
@@ -455,6 +457,185 @@ describe("searchFiles — value-holding rows (audit R9 should-fix 2/3)", () => {
   });
 });
 
+describe("searchFiles — dot, slash and title weight (all-words search)", () => {
+  it("a dot and a slash split a word beside another one; other cases stay", () => {
+    expect(tokenizeQuery("deploy.sh quokka")).toEqual(["deploy", "sh", "quokka"]);
+    expect(tokenizeQuery("quokka projects/alpha")).toEqual([
+      "quokka",
+      "projects",
+      "alpha",
+    ]);
+    expect(tokenizeQuery("censo_iter day-log México")).toEqual([
+      "censo_iter",
+      "day",
+      "log",
+      "méxico",
+    ]);
+    // Parts under two characters are dropped, version digits included.
+    expect(tokenizeQuery("node v8.4")).toEqual(["node", "v8"]);
+    // A lone word stays glued, spaces around it or not.
+    expect(tokenizeQuery(" deploy.sh ")).toEqual(["deploysh"]);
+    expect(tokenizeQuery("projects/alpha")).toEqual(["projectsalpha"]);
+    expect(tokenizeQuery("day-log")).toEqual(["day", "log"]);
+  });
+
+  it.each([
+    ["file name", "roadmap.md"],
+    ["path", "plans/wombat"],
+    ["path with a file name", "plans/wombat/roadmap.md"],
+  ])("a lone %s lists the note AT that path first", (_kind, query) => {
+    upsertFile("plans/wombat/roadmap.md", "Plan", "nothing of note\n");
+    // Holds every part of both names in its text, and both names as such.
+    upsertFile(
+      "a/log.md",
+      "Log",
+      "read plans/wombat/roadmap.md: the wombat plans, a roadmap, md\n",
+    );
+    // Holds the parts only, never the name.
+    upsertFile("a/parts.md", "Parts", "roadmap for wombat plans in md\n");
+    expect(searchFiles(query, 10).map((h) => h.path)).toEqual([
+      "plans/wombat/roadmap.md",
+      "a/log.md",
+    ]);
+  });
+
+  it("a lone dotted version finds the literal version only", () => {
+    upsertFile("notes/exact.md", "Exact", "shipped in v8.4 today\n");
+    upsertFile("notes/other.md", "Other", "shipped in v8 today, 4 fixes\n");
+    expect(searchFiles("v8.4", 10).map((h) => h.path)).toEqual([
+      "notes/exact.md",
+    ]);
+  });
+
+  it("a file name and a two-part path find their note next to another word", () => {
+    upsertFile(
+      "notes/a.md",
+      "A",
+      "intro\nthe quokka plan is in roadmap.md, under plans/wombat today\n",
+    );
+    for (const query of ["roadmap.md quokka", "plans/wombat quokka"]) {
+      const hits = searchFiles(query, 10);
+      expect(hits.map((h) => h.path)).toEqual(["notes/a.md"]);
+      expect(hits[0]!.line).toBe(2);
+    }
+  });
+
+  it("a word in a title outranks the same word deep in a body", () => {
+    // The titled note is the LONGER one, so equal weights would put it last.
+    upsertFile("notes/z-title.md", "Quokka", "filler text ".repeat(300));
+    upsertFile(
+      "notes/a-body.md",
+      "Log",
+      "filler text ".repeat(200) + "quokka " + "filler text ".repeat(50),
+    );
+    expect(searchFiles("quokka", 10).map((h) => h.path)).toEqual([
+      "notes/z-title.md",
+      "notes/a-body.md",
+    ]);
+  });
+});
+
+describe("searchFiles — any-word second try", () => {
+  const softPaths = (query: string) =>
+    searchFiles(query, 10, true).map((h) => h.path);
+
+  it("finds notes holding some of the words, more words first; the default does not", () => {
+    upsertFile("notes/a-one.md", "Wombat", "wombat wombat wombat\n");
+    upsertFile(
+      "notes/z-two.md",
+      "Log",
+      "filler text ".repeat(100) + "wombat and quokka\n",
+    );
+    expect(searchFiles("wombat quokka zzzabsent", 10)).toEqual([]);
+    expect(softPaths("wombat quokka zzzabsent")).toEqual([
+      "notes/z-two.md",
+      "notes/a-one.md",
+    ]);
+    expect(softPaths("zzzabsent zzzgone")).toEqual([]);
+  });
+
+  it("with one word held each, the note holding it in its title comes first", () => {
+    // The titled note is the LONGER one, so equal weights would put it last.
+    upsertFile("notes/z-title.md", "Wombat", "filler text ".repeat(300));
+    upsertFile(
+      "notes/a-body.md",
+      "Log",
+      "filler text ".repeat(200) + "quokka " + "filler text ".repeat(50),
+    );
+    expect(softPaths("wombat quokka")).toEqual([
+      "notes/z-title.md",
+      "notes/a-body.md",
+    ]);
+  });
+
+  it("a path match counts, folded for accents and case, after the text matches", () => {
+    upsertFile("a/Wómbat/log.md", "Log", "nothing of note\n");
+    upsertFile("z/text.md", "Other", "a wombat was here\n");
+    upsertFile("qk/short.md", "Short", "nothing either\n");
+    expect(softPaths("wombat zzzabsent")).toEqual([
+      "z/text.md",
+      "a/Wómbat/log.md",
+    ]);
+    const row = searchFiles("wombat zzzabsent", 10, true)[1]!;
+    expect(row).toMatchObject({ snippet: "Log", line: null, section: null });
+    // Under three characters a path fragment is noise.
+    expect(softPaths("qk zzzabsent")).toEqual([]);
+  });
+
+  describe("value-holding rows", () => {
+    const SEC = "swordfish Ab12Cd34Ef56Gh78"; // synthetic, as in the R8 cases
+    const body = `cred: ${SEC}\nrotate weekly\n`;
+    beforeEach(() => {
+      getDatabase()
+        .prepare("INSERT INTO user_facts (category,key,value) VALUES (?,?,?)")
+        .run("projects", "acme_ftp_password", SEC);
+      invalidateSecretRefs();
+      upsertFile("a-secret.md", "Secret row", `cred: ${SEC}\n`);
+      upsertFile("vault/private.md", "Row", body);
+      upsertFile("b-note.md", "Note", "swordfish recipe for dinner\n");
+      upsertFile("c-note.md", "Note", "kumquat recipe for dinner\n");
+    });
+    afterEach(() => invalidateSecretRefs());
+
+    it("a hit only inside the value costs no slot and shows no row", () => {
+      const one = searchFiles("swordfish zzzabsent", 1, true);
+      expect(one.map((h) => h.path)).toEqual(["b-note.md"]);
+      expect(softPaths("swordfish zzzabsent")).toEqual(["b-note.md"]);
+      // The path matches, the other word sits only in the value.
+      expect(softPaths("vault swordfish")).toEqual(["b-note.md"]);
+    });
+
+    it("a path-only row is judged and measured on its scrubbed text", () => {
+      expect(softPaths("vault zzzabsent")).toEqual([]);
+      const hits = searchFiles("private vault", 10, true);
+      expect(hits.map((h) => h.path)).toEqual(["vault/private.md"]);
+      expect(hits[0]!.size).toBe(scrubSecrets(body).length);
+      expect(hits[0]!.size).not.toBe(body.length);
+    });
+
+    it("a row matched by path and text is shown scrubbed, ranked by its scrubbed score", () => {
+      upsertFile("d-note.md", "Note", "rotate the tyres\n");
+      upsertFile("vault/deploy.md", "Row", `rotate rotate ${SEC}\n`);
+      const hits = searchFiles("vault rotate", 10, true);
+      expect(hits.map((h) => h.path)).toEqual([
+        "vault/deploy.md",
+        "d-note.md",
+        "vault/private.md",
+      ]);
+      expect(JSON.stringify(hits)).not.toContain("Ab12Cd34Ef56");
+      expect(JSON.stringify(hits)).not.toContain("swordfish");
+    });
+
+    it("hits inside a value do not move the clean rows", () => {
+      const withValues = softPaths("kumquat swordfish");
+      expect(withValues).toEqual(["b-note.md", "c-note.md"]);
+      deleteFile("a-secret.md");
+      deleteFile("vault/private.md");
+      expect(softPaths("kumquat swordfish")).toEqual(withValues);
+    });
+  });
+});
+
 describe("getFilesByQualifier — tags for the external KB policy", () => {
   it("returns each row's stored tags (JSON array string)", () => {
     upsertFile("knowledge/shared.md", "Shared", "body", ["crm", "external"], "always-read");
@@ -743,6 +924,67 @@ describe("upsertFile — the updatedAt option stores a given date", () => {
   });
 });
 
+describe("the vector copy after an append and a delete", () => {
+  it("appendToFile hands over the row's own tags and condition", () => {
+    const path = "knowledge/notes/append-meta.md";
+    upsertFile(path, "N", "inicio", ["ventas", "q4"], "conditional", 30, "coding");
+    pgvector.calls.length = 0;
+    expect(appendToFile(path, "más")).toBe(true);
+    expect(pgvector.calls).toEqual([
+      [path, "N", "inicio\n\nmás", ["ventas", "q4"], "conditional", 30, "coding"],
+    ]);
+  });
+
+  it("appendToFile on a note without tags or condition hands over none", () => {
+    const path = "knowledge/notes/append-bare.md";
+    upsertFile(path, "N", "inicio");
+    pgvector.calls.length = 0;
+    expect(appendToFile(path, "más")).toBe(true);
+    expect(pgvector.calls).toEqual([[path, "N", "inicio\n\nmás", [], "reference", 50, null]]);
+  });
+
+  it("appendToFile on a row whose stored tags are not valid still appends and hands over no tags", () => {
+    const path = "knowledge/notes/append-bad-tags.md";
+    upsertFile(path, "N", "inicio", ["ventas"]);
+    getDatabase().prepare("UPDATE jarvis_files SET tags = ? WHERE path = ?").run("not json [", path);
+    pgvector.calls.length = 0;
+    expect(appendToFile(path, "más")).toBe(true);
+    expect(getFile(path)!.content).toBe("inicio\n\nmás");
+    expect(pgvector.calls).toEqual([[path, "N", "inicio\n\nmás", [], "reference", 50, null]]);
+  });
+
+  it("moveFile hands over the note's condition with the new path", () => {
+    const to = "knowledge/notes/move-to.md";
+    upsertFile("knowledge/notes/move-from.md", "N", "x", ["q4"], "conditional", 30, "coding");
+    pgvector.calls.length = 0;
+    expect(moveFile("knowledge/notes/move-from.md", to)).toBe(true);
+    expect(pgvector.calls).toEqual([[to, "N", "x", ["q4"], "conditional", 30, "coding"]]);
+  });
+
+  it.each([
+    ["rejected", () => Promise.reject(new Error("boom"))],
+    ["refused", () => Promise.resolve({ ok: false, status: 500 })],
+    ["done", () => Promise.resolve({ ok: true })],
+  ])("deleteFile removes the local row when the second copy's delete is %s", async (_name, reply) => {
+    const path = "knowledge/notes/delete-me.md";
+    upsertFile(path, "N", "x");
+    const fetchStub = vi.fn(reply);
+    vi.stubGlobal("fetch", fetchStub);
+    vi.stubEnv("COMMIT_DB_KEY", "test-key");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(deleteFile(path)).toBe(true);
+      await settlePgvectorSyncs();
+      expect(fetchStub).toHaveBeenCalledOnce();
+      expect(getFile(path)).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+});
+
 describe("mailbox-password store rule on KB writes", () => {
   const PW = "FakeTestPassWordXYZ2345";
   const P = PASSWORD_WITHHELD_PLACEHOLDER;
@@ -793,6 +1035,19 @@ describe("mailbox-password store rule on KB writes", () => {
     expect(appendToFile(path, "nueva línea")).toBe(true);
     expect(getFile(path)!.content).toBe(`antes: ${P}\n\nnueva línea`);
     expect(readFileSync(join(testKbDir, path), "utf-8")).not.toContain(PW);
+  });
+
+  it("appendToFile: a value already in the stored condition is withheld in the vector copy", () => {
+    const path = "workspace/notes/append-old-condition.md";
+    upsertFile(path, "Notas", "inicio", [], "conditional", 50, "coding");
+    getDatabase()
+      .prepare("UPDATE jarvis_files SET condition = ? WHERE path = ?")
+      .run(`coding ${PW}`, path);
+    pgvector.calls.length = 0;
+    expect(appendToFile(path, "nueva línea")).toBe(true);
+    expect(pgvector.calls[0]![6]).toBe(`coding ${P}`);
+    expect(moveFile(path, "workspace/notes/moved-old-condition.md")).toBe(true);
+    expect(pgvector.calls[1]![6]).toBe(`coding ${P}`);
   });
 
   it("upsertFile: a condition holding the value is withheld in the row, the vector copy and the Drive copy", () => {

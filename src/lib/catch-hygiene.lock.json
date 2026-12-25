@@ -27,7 +27,7 @@
     "src/inference/guards.ts": 2,
     "src/inference/transcription.ts": 1,
     "src/intelligence/correction-loop.ts": 1,
-    "src/intelligence/enrichment.ts": 3,
+    "src/intelligence/enrichment.ts": 2,
     "src/intelligence/execution-patterns.ts": 1,
     "src/intelligence/improvement-detector.ts": 3,
     "src/intelligence/mental-models.ts": 1,
@@ -138,7 +138,7 @@
   "promiseCatch": {
     "src/db/drive-sync.ts": 1,
     "src/db/jarvis-fs.ts": 3,
-    "src/intelligence/enrichment.ts": 4,
+    "src/intelligence/enrichment.ts": 2,
     "src/intelligence/outcome-tracker.ts": 2,
     "src/lib/feed-parse.ts": 2,
     "src/lib/stealth-browser.ts": 3,

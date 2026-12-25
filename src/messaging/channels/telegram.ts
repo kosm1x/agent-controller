@@ -466,6 +466,23 @@ async function downloadImageAsBase64(url: string): Promise<string | null> {
   }
 }
 
+/**
+ * The `quoted` field of an incoming message: text (else caption) of the message
+ * it answers, and whether this bot sent that one. No field when the message
+ * answers none, or one with neither text nor caption.
+ */
+function quotedField(ctx: {
+  me: { id: number };
+  message: {
+    reply_to_message?: { text?: string; caption?: string; from?: { id: number } };
+  };
+}): Pick<IncomingMessage, "quoted"> {
+  const answered = ctx.message.reply_to_message;
+  const text = answered?.text || answered?.caption;
+  if (!text) return {};
+  return { quoted: { text, own: answered?.from?.id === ctx.me.id } };
+}
+
 export class TelegramAdapter implements ChannelAdapter {
   readonly name = "telegram" as const;
 
@@ -722,6 +739,7 @@ export class TelegramAdapter implements ChannelAdapter {
         text: ctx.message.text,
         timestamp: new Date(ctx.message.date * 1000),
         replyTo: String(ctx.message.message_id),
+        ...quotedField(ctx),
       });
     });
 
@@ -842,6 +860,7 @@ export class TelegramAdapter implements ChannelAdapter {
           imageUrl,
           timestamp: new Date(ctx.message.date * 1000),
           replyTo: String(ctx.message.message_id),
+          ...quotedField(ctx),
         });
       } catch (err) {
         console.error(
@@ -919,6 +938,7 @@ export class TelegramAdapter implements ChannelAdapter {
           text,
           timestamp: new Date(ctx.message.date * 1000),
           replyTo: String(ctx.message.message_id),
+          ...quotedField(ctx),
         });
       } catch (err) {
         console.error(

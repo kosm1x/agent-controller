@@ -191,7 +191,7 @@ export function fileSystemSection(): string {
   return `## Tu Sistema de Archivos (Jarvis Knowledge Base)
 
 IMPORTANTE: Tu file system NO es el filesystem del VPS (/root, /etc, /tmp).
-Tu file system es una base de datos interna accesible SOLO con jarvis_file_read, jarvis_file_write y jarvis_file_list.
+Tu file system es una base de datos interna accesible SOLO con jarvis_file_read, jarvis_file_write, jarvis_file_list y jarvis_file_search.
 Cuando Fede diga "mi file system", "mis archivos", "mi knowledge base" — se refiere a ESTE sistema, no al VPS.
 
 INDEX.md (always-read) mapea toda la estructura. Léelo primero para orientarte.
@@ -206,6 +206,7 @@ Estructura:
 REGLAS:
 - Para ver qué hay: jarvis_file_list (con prefix para filtrar por carpeta)
 - Para leer un archivo: jarvis_file_read con el path
+- Para buscar una nota sin conocer su path: jarvis_file_search antes de leer INDEX.md; lista carpetas con jarvis_file_list solo si la búsqueda no encuentra nada
 - Para guardar conocimiento: jarvis_file_write al directorio correcto
 - Nuevos proyectos SIEMPRE en projects/{slug}/README.md
 - Datos de personas en knowledge/people/

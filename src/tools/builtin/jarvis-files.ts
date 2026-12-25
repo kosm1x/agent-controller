@@ -17,6 +17,7 @@ import {
   listFiles,
   moveFile,
   searchFiles,
+  tokenizeQuery,
   getJarvisKbRoot,
 } from "../../db/jarvis-fs.js";
 import type { JarvisFile } from "../../db/jarvis-fs.js";
@@ -28,7 +29,10 @@ import { declareReadbackGate, sha8 } from "../../lib/v8-4/readback.js";
 import { scrubSecrets } from "../../lib/secret-refs.js";
 import { checkArtifactProvenance } from "../../lib/v8-4/provenance-gate.js";
 import { autoLoadedRefusal, skillSaveRefusal } from "./unattended-writes.js";
-import { LARGE_FILE_THRESHOLD } from "../../config/constants.js";
+import {
+  LARGE_FILE_THRESHOLD,
+  MAX_TOOL_RESULT_CHARS,
+} from "../../config/constants.js";
 import {
   isSkillFilePath,
   registerSkillFile,
@@ -39,6 +43,7 @@ import {
   parseLineRanges,
   extractLineRanges,
   buildOutline,
+  buildTail,
   countLines,
   PREVIEW_CHARS,
 } from "../../lib/file-slicing.js";
@@ -69,6 +74,16 @@ function externalTagRefusal(
     });
   }
   return null;
+}
+
+/**
+ * The large-file envelope as the tool returns it, with the end of the note in
+ * `tail`. A result over MAX_TOOL_RESULT_CHARS is spilled to a file and only its
+ * head is shown, so the field is left out when the result with it is longer.
+ */
+function withTail(content: string, envelope: Record<string, unknown>): string {
+  const full = JSON.stringify({ ...envelope, tail: buildTail(content) });
+  return full.length > MAX_TOOL_RESULT_CHARS ? JSON.stringify(envelope) : full;
 }
 
 export const jarvisFileReadTool: Tool = {
@@ -221,7 +236,7 @@ AFTER READING: When reporting data from this file, cite the path. If the data is
       // (truncated flag at the TOP of the JSON, outline with line numbers, small preview)
       if (totalChars > LARGE_FILE_THRESHOLD) {
         const outline = buildOutline(content);
-        return JSON.stringify({
+        return withTail(content, {
           path: file.path,
           title: file.title,
           truncated: true,
@@ -901,6 +916,30 @@ DO NOT USE WHEN:
   },
 };
 
+/** Marks a jarvis_file_search result that came from the any-word second try. */
+const PARTIAL_MATCH_LINE =
+  "Partial match: no file text holds every word of the query; these hold some of them (text or path).";
+
+/** Spanish and English function words: nearly every note holds them, so in the second try they would outrank the real word. */
+const FUNCTION_WORDS = new Set(
+  (
+    "el la los las un una unas de del al en con por para sin sobre entre desde hasta " +
+    "que como ni pero si lo le les se su sus me mi es son esta este hay " +
+    "the an of to in on at for with from by and or as it this that is are was be"
+  ).split(" "),
+);
+
+/** The second try reads the index once per word, on the main thread. */
+const MAX_PARTIAL_WORDS = 12;
+
+/** The distinct query words that carry meaning (accents ignored for the list). */
+function realWords(query: string): string[] {
+  return [...new Set(tokenizeQuery(query))].filter(
+    (t) =>
+      !FUNCTION_WORDS.has(t.normalize("NFD").replace(/[\u0300-\u036f]/g, "")),
+  );
+}
+
 export const jarvisFileSearchTool: Tool = {
   name: "jarvis_file_search",
   readOnlyHint: true,
@@ -955,15 +994,29 @@ WORKFLOW: search → pick best match → jarvis_file_read(path, lines=<the range
     const { isNorthStarPath } = await import("./immutable-core.js");
     const kbRoot = getJarvisKbRoot();
     const limit = Math.min(Math.max(Number(args.limit) || 15, 1), 30);
-    const results = searchFiles(query, Number.MAX_SAFE_INTEGER)
-      .filter((r) => !isNorthStarPath(r.path, kbRoot))
-      .slice(0, limit);
+    const visible = (text: string, anyWord: boolean) =>
+      searchFiles(text, Number.MAX_SAFE_INTEGER, anyWord)
+        .filter((r) => !isNorthStarPath(r.path, kbRoot))
+        .slice(0, limit);
+    let results = visible(query, false);
+    // Nothing holds every word (nor the whole phrase): try once more with any
+    // of the real ones. Pointless for a query of a single word.
+    const words = realWords(query);
+    const partial =
+      results.length === 0 &&
+      new Set(tokenizeQuery(query)).size >= 2 &&
+      words.length >= 1 &&
+      words.length <= MAX_PARTIAL_WORDS;
+    if (partial) results = visible(words.join(" "), true);
 
     if (results.length === 0) {
       return `No files found matching "${query}" in the Knowledge Base.`;
     }
 
-    const lines = [`🔍 ${results.length} files matching "${query}":`, ""];
+    const lines = [`🔍 ${results.length} files matching "${query}":`];
+    // Above the rows, so a cut of the tail never leaves them unmarked.
+    if (partial) lines.push(PARTIAL_MATCH_LINE);
+    lines.push("");
     for (const r of results) {
       // Range is pre-computed so the model never does the arithmetic:
       // `L-20` is < 1 for 63% of live hits (qa-audit W1).
