@@ -117,6 +117,13 @@ One at a time, in the operator's words.
 | # | Date | Answer | What follows |
 | --- | --- | --- | --- |
 | 1 | 2026-12-23 (evening, Mexico time) | "Yes" | Batch M2 is in work: the facts archive first, the conversation rows second. |
+| 2 | 2026-12-24 (morning, Mexico time) | "Yes" | Batch M3 opens. Nothing of it goes live before the offline replay of stored recalls passes the mark written down for it beforehand. |
+| 3 | 2026-12-24 (morning, Mexico time) | "Yes" | Batch M4 opens: dates and labels on what the model reads, shipped only after the paid check passes. |
+| 4 | 2026-12-24 (morning, Mexico time) | "Yes" | Batch M5 opens: delivered reports stay in the thread as a short head with a pointer; built in a scratch copy because it touches core files. |
+| 5 | 2026-12-24 (morning, Mexico time) | "Yes" | Batch M7 opens after the three earlier builds: one path to see, correct and forget across all stores, with a paid check of its own. |
+| 6 | 2026-12-24 (morning, Mexico time) | "Yes" | The "used" number decides nothing. Batch M1 items 3 to 5 open: the count of misses, the counters inside the service, then the recall check bound to its task. |
+| 7 | 2026-12-24 (morning, Mexico time) | "Leave it open for now" | Open. The background step stays as it is and no count is prepared until it is due again: the lead reminds the operator when the corrections batch starts, and before the re-score at the latest. |
+| 8 | 2026-12-24 (morning, Mexico time) | "Yes" | Batch M6 opens: notes search and reading; its wording parts share the paid check of batch M4. |
 
 ## Measurement records
 
