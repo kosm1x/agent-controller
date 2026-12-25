@@ -158,7 +158,7 @@ describe("recallHybrid lift pins — tag filter in every layer", () => {
     expect(contents(await recall("zzz qqq", { tags: ["proj-b"] }))).toEqual([B]);
   });
 
-  it("each layer binds the bank, the tags and its own cap (3 x maxResults, or maxResults for the newest rows)", async () => {
+  it("each layer binds the bank, the tags and its own cap (3 x maxResults, for the newest rows too)", async () => {
     embedRows([A]);
     embedSpy.mockResolvedValue(VEC);
     let rec = recordStatements();
@@ -183,7 +183,7 @@ describe("recallHybrid lift pins — tag filter in every layer", () => {
     const like = rec.alls.find((c) => c.sql.includes("CASE WHEN content LIKE ?"))!;
     expect(like.args).toEqual(["%inventa%", BANK, "proj-a", "%inventa%", 12]);
     const newest = rec.alls.find((c) => c.sql.includes("ORDER BY created_at DESC") && !c.sql.includes("LIKE"))!;
-    expect(newest.args).toEqual([BANK, "proj-a", 4]);
+    expect(newest.args).toEqual([BANK, "proj-a", 12]);
   });
 });
 

@@ -10,6 +10,7 @@
 import { getDatabase, writeWithRetry } from "../db/index.js";
 import { THREAD_CLEAR_KEY_PREFIX, readThreadClear } from "../db/thread-clears.js";
 import { noteWriteFailure } from "../observability/failure-counters.js";
+import type { ConversationTurn } from "../runners/types.js";
 import { OPEN_WORK_WINDOW_MS, sqliteUtc } from "./open-work.js";
 
 export { THREAD_CLEAR_KEY_PREFIX, readThreadClear };
@@ -36,6 +37,16 @@ export function rememberThreadClear(tk: string, clearedAtMs: number): void {
 /** The first stored time (`created_at` text) after a clear: the second that follows it. */
 export function firstTimeAfterClear(clearedAtMs: number): string {
   return sqliteUtc(clearedAtMs + 1000);
+}
+
+/**
+ * The stored time (`created_at` text) from which a thread's exchanges are in
+ * the live turns: the second of the oldest turn that has a time. Undefined
+ * when no turn has one.
+ */
+export function liveThreadStart(turns: readonly ConversationTurn[]): string | undefined {
+  const times = turns.map((t) => t.exchangeAt).filter((at): at is number => Number.isFinite(at));
+  return times.length === 0 ? undefined : sqliteUtc(Math.min(...times));
 }
 
 /**

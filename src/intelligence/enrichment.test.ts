@@ -2,7 +2,7 @@
  * Enrichment service tests — mock memory service and outcomes.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 vi.mock("../memory/index.js", () => ({
   getMemoryService: vi.fn().mockReturnValue({
@@ -236,6 +236,123 @@ describe("enrichment", () => {
       clearSpy.mockRestore();
       pg.enabled.mockReturnValue(false);
     }
+  });
+
+  describe("the limit of each recall", () => {
+    const MAIN = "Contexto relevante del usuario";
+    const LESSONS = "Aprendizajes previos";
+    const SKILLS = "Procedimientos conocidos";
+    const SKILL = {
+      id: 1,
+      skill_id: "zz-skill",
+      name: "zz-skill",
+      description: "zz",
+      trigger_text: "zz",
+      steps: "[]",
+      tools: "[]",
+      use_count: 5,
+      success_count: 5,
+      source: "manual",
+      active: 1,
+      created_at: "2026-05-19",
+      updated_at: "2026-05-19",
+    };
+    const HIT = { skillId: "zz-skill", name: "zz-skill", description: "zz", similarity: 0.9, source: "vector" as const };
+    type Leg = "main" | "lessons" | "skills";
+
+    /** One turn whose `slow` leg answers only when `release` is called; the other two answer at once. */
+    async function startTurn(slow: Leg | null, mainRows = [{ content: "zz-main" }]) {
+      const { getMemoryService } = await import("../memory/index.js");
+      const { retrieveSkills } = await import("../skills/retrieval.js");
+      const { getSkill } = await import("../db/skills.js");
+      let release = (): void => {};
+      const answer = <T>(leg: Leg, value: T): Promise<T> =>
+        leg === slow ? new Promise((resolve) => (release = () => resolve(value))) : Promise.resolve(value);
+      vi.mocked(getMemoryService().recall)
+        .mockReturnValueOnce(answer("main", mainRows))
+        .mockReturnValueOnce(answer("lessons", [{ content: "zz-lesson" }]));
+      vi.mocked(retrieveSkills).mockReturnValueOnce(answer("skills", [HIT]));
+      vi.mocked(getSkill).mockReturnValue(SKILL);
+      const turn = { result: undefined as Awaited<ReturnType<typeof enrichContext>> | undefined };
+      const done = enrichContext("zz hola", "telegram").then((r) => {
+        turn.result = r;
+      });
+      return { turn, done, release: () => release() };
+    }
+    const shown = (block: string) => [MAIN, LESSONS, SKILLS].map((heading) => block.includes(heading));
+
+    beforeEach(() => {
+      // Not setImmediate: the shadow lookup of precedents schedules one per turn.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    });
+    afterEach(async () => {
+      vi.useRealTimers();
+      const { getSkill } = await import("../db/skills.js");
+      vi.mocked(getSkill).mockReturnValue(null);
+    });
+
+    it.each<[Leg, boolean[]]>([
+      ["main", [false, true, true]],
+      ["lessons", [true, false, true]],
+      ["skills", [true, true, false]],
+    ])("%s: a leg that does not answer costs its own section at 3,000 ms, also when it answers later", async (leg, want) => {
+      const { turn, done, release } = await startTurn(leg);
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(turn.result).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(turn.result).toBeDefined();
+      await done;
+      const result = turn.result!;
+      const before = JSON.stringify(result);
+      expect(shown(result.contextBlock)).toEqual(want);
+      expect(result.gathered!.recallsFailed).toBe(1);
+      expect(result.matchedSkillIds).toEqual(leg === "skills" ? [] : ["zz-skill"]);
+      expect(result.confidence).toBe(leg === "skills" ? "low" : "high");
+      release();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(JSON.stringify(result) === before).toBe(true);
+    });
+
+    it("a leg that answers after its limit, while another is still awaited, is left out", async () => {
+      // The notes search is the leg still awaited: its own timer is stopped here.
+      const realSet = globalThis.setTimeout;
+      const spy = vi
+        .spyOn(globalThis, "setTimeout")
+        .mockImplementation(((fn: () => void, ms?: number) => realSet(fn, ms === 1500 ? 9000 : ms)) as typeof setTimeout);
+      let endSearch = (): void => {};
+      pg.enabled.mockReturnValue(true);
+      pg.search.mockReturnValueOnce(new Promise((resolve) => (endSearch = () => resolve([]))));
+      try {
+        const { turn, done, release } = await startTurn("main");
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(turn.result).toBeUndefined();
+        release();
+        await vi.advanceTimersByTimeAsync(10);
+        endSearch();
+        await done;
+        expect(shown(turn.result!.contextBlock)).toEqual([false, true, true]);
+        expect(turn.result!.gathered!.recallsFailed).toBe(1);
+      } finally {
+        spy.mockRestore();
+        pg.enabled.mockReturnValue(false);
+      }
+    });
+
+    it("a leg that answers in time with no list costs its own section and counts as failed", async () => {
+      const { turn, done } = await startTurn(null, null as never);
+      await done;
+      expect(shown(turn.result!.contextBlock)).toEqual([false, true, true]);
+      expect(turn.result!.gathered!.recallsFailed).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("a turn whose legs all answer leaves no timer and counts no failure", async () => {
+      const { turn, done } = await startTurn(null);
+      await done;
+      expect(shown(turn.result!.contextBlock)).toEqual([true, true, true]);
+      expect(turn.result!.gathered!.recallsFailed).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 
   describe("tool-first guard", () => {

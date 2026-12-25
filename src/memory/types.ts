@@ -104,6 +104,31 @@ export interface RecallOptions {
    * not reach them, and a warning says so once per process.
    */
   createdFrom?: string;
+  /**
+   * Same format as `createdFrom`: only rows stored strictly before it are
+   * searched. Omitted → no bound. It does not reach rows recalled from the
+   * Hindsight service either, and no warning says so.
+   */
+  createdBefore?: string;
+}
+
+/** An auto-persist copy keeps at most this much of the user's text (cut with `safeSlice`, no mark added). */
+export const AUTO_PERSIST_USER_CUT = 200;
+
+/**
+ * The opening of a stored auto-persist copy: its task id, then the start of
+ * the user's text. Written by `auto-persist.ts` and read by the recall; both
+ * live here because this module imports nothing (an import of `auto-persist.ts`
+ * from the backend would close an import cycle).
+ */
+export function autoPersistHeader(taskId: string, userText: string): string {
+  return `[AUTO-PERSIST task=${taskId}]\nUser: ${userText}\n`;
+}
+
+/** What `autoPersistHeader` wrote, read back from a stored row; undefined when the row is no such copy. */
+export function readAutoPersistHeader(content: string): { taskId: string; userText: string } | undefined {
+  const m = /^\[AUTO-PERSIST task=([^\]\n]+)\]\nUser: ([\s\S]*?)\nTools \(\d+\): /.exec(content);
+  return m ? { taskId: m[1]!, userText: m[2]! } : undefined;
 }
 
 /**

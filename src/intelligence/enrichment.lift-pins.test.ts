@@ -41,11 +41,12 @@ const h = vi.hoisted(() => {
     pg: "off" as "rows" | "off" | "throw" | "hang",
     outcomes: "none" as "rows" | "none" | "throw",
   };
-  const recall = vi.fn(async (_query: string, opts: { tags?: string[]; caller?: string }) => {
-    const m = opts.tags ? mode.user : mode.ops;
+  const recall = vi.fn(async (_query: string, opts: { bank: string; tags?: string[]; caller?: string }) => {
+    const ops = opts.bank === "mc-operational";
+    const m = ops ? mode.ops : mode.user;
     if (m === "throw") throw new Error("zz recall down");
     if (m === "none") return [];
-    const rows = !opts.tags ? OPS_ROWS : m === "fence" ? [...USER_ROWS, FENCE_ROW] : USER_ROWS;
+    const rows = ops ? OPS_ROWS : m === "fence" ? [...USER_ROWS, FENCE_ROW] : USER_ROWS;
     return rows.map((content) => ({ content, createdAt: STORED_AT[content] }));
   });
   const retrieveSkills = vi.fn(async (_text: string, _opts: unknown) => {
@@ -334,7 +335,7 @@ describe("enrichContext lift pins", () => {
     expect(h.recall.mock.calls[0]![0]).toBe(MSG);
     expect(h.recall.mock.calls[0]![1].tags).toEqual([CHANNEL]);
     expect(h.recall.mock.calls[1]![0]).toBe(MSG);
-    expect(h.recall.mock.calls[1]![1].tags).toBeUndefined();
+    expect(h.recall.mock.calls[1]![1].tags).toEqual(["planning", "reflection"]);
     expect(h.recall.mock.calls.map((c) => c[1].caller)).toEqual(["chat-enrichment", "chat-enrichment"]);
     expect(h.pgSearch.mock.calls[0]![1]).toBe(MSG);
     expect(h.queryOutcomes).toHaveBeenCalledTimes(1);

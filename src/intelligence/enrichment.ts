@@ -62,37 +62,74 @@ function sinceClear(channel: string): { createdFrom?: string } {
   return clearedAt === null ? {} : { createdFrom: firstTimeAfterClear(clearedAt) };
 }
 
+/** How long the turn waits for each of the two recalls and the skill match. */
+const RECALL_LIMIT_MS = 3_000;
+
+/**
+ * Tags of the operational bank's lessons; a row with either is recalled. The
+ * planner's own list is in `src/prometheus/planner.ts`, at its recall.
+ */
+const LESSON_TAGS = ["planning", "reflection"];
+
+/**
+ * Waits for `work` up to RECALL_LIMIT_MS. `use` gets its result only when it
+ * comes in time: a later one is dropped. A failure and a missed limit both
+ * count in `gathered.recallsFailed`. Never rejects.
+ */
+function withinLimit<T>(work: Promise<T>, gathered: GatheredContextRecord, use: (result: T) => void): Promise<void> {
+  return new Promise((resolve) => {
+    let open = true;
+    const end = (step: () => void): void => {
+      if (!open) return;
+      open = false;
+      clearTimeout(timer);
+      try {
+        step();
+      } catch {
+        gathered.recallsFailed++;
+      }
+      resolve();
+    };
+    const failed = (): void => {
+      gathered.recallsFailed++;
+    };
+    const timer = setTimeout(() => end(failed), RECALL_LIMIT_MS);
+    work.then(
+      (result) => end(() => use(result)),
+      () => end(failed),
+    );
+  });
+}
+
 /** Starts the user-context recall for the channel; appends its section when rows come back. */
 function pushUserContextRecall(
   recallPromises: Promise<void>[],
   memory: ReturnType<typeof getMemoryService>,
   messageText: string,
   channel: string,
+  createdBefore: string | undefined,
   sections: string[],
   gathered: GatheredContextRecord,
 ): void {
   // User context recall (async)
+  const recall = memory.recall(messageText, {
+    bank: "mc-jarvis",
+    tags: [channel],
+    maxResults: 5,
+    caller: "chat-enrichment",
+    ...sinceClear(channel),
+    ...(createdBefore !== undefined && { createdBefore }),
+  });
   recallPromises.push(
-    memory
-      .recall(messageText, {
-        bank: "mc-jarvis",
-        tags: [channel],
-        maxResults: 5,
-        caller: "chat-enrichment",
-        ...sinceClear(channel),
-      })
-      .then((results) => {
-        if (results.length > 0) {
-          // Same per-row cap as the operational bank: 89.7 % of mc-jarvis
-          // rows exceed 400 chars, 329 exceed the whole 5,000-char budget
-          // (qa R2 W3).
-          const lines = results.map(recallLine).join("\n");
-          sections.push(`## Contexto relevante del usuario${STORED_DAY_NOTE}\n${lines}`);
-        }
-      })
-      .catch(() => {
-        gathered.recallsFailed++;
-      }),
+    withinLimit(recall, gathered, (results) => {
+      if (results.length > 0) {
+        // Same per-row cap as the operational bank: 89.7 % of mc-jarvis
+        // rows exceed 400 chars, 329 exceed the whole 5,000-char budget
+        // (qa R2 W3).
+        const lines = results.map(recallLine).join("\n");
+        sections.push(`## Contexto relevante del usuario${STORED_DAY_NOTE}\n${lines}`);
+      }
+    }),
   );
 }
 
@@ -110,22 +147,19 @@ function pushOperationalRecall(
   // Rows are capped: 56 of the bank's rows are raw transcripts averaging
   // ~10 K chars, which alone would fill the 5,000-char enrichment budget
   // and starve the user-context section (qa W3).
+  const recall = memory.recall(messageText, {
+    bank: "mc-operational",
+    tags: LESSON_TAGS,
+    maxResults: 3,
+    caller: "chat-enrichment",
+  });
   recallPromises.push(
-      memory
-        .recall(messageText, {
-          bank: "mc-operational",
-          maxResults: 3,
-          caller: "chat-enrichment",
-        })
-        .then((results) => {
-          if (results.length > 0) {
-            const lines = results.map(recallLine).join("\n");
-            sections.push(`## Aprendizajes previos${STORED_DAY_NOTE}\n${lines}`);
-          }
-        })
-        .catch(() => {
-          gathered.recallsFailed++;
-        }),
+    withinLimit(recall, gathered, (results) => {
+      if (results.length > 0) {
+        const lines = results.map(recallLine).join("\n");
+        sections.push(`## Aprendizajes previos${STORED_DAY_NOTE}\n${lines}`);
+      }
+    }),
   );
 }
 
@@ -251,10 +285,13 @@ function pushPgvectorRecall(
  * Returns a context block to inject into the prompt, tool usage hints,
  * matched skill IDs for tracking, and a confidence level.
  * Never throws — returns empty result on any failure.
+ * `createdBefore` leaves out of the user-context recall what was stored from
+ * that time on: the exchanges the live thread already holds.
  */
 export async function enrichContext(
   messageText: string,
   channel: string,
+  createdBefore?: string,
 ): Promise<EnrichmentResult> {
   const sections: string[] = [];
   const toolHints: string[] = [];
@@ -278,20 +315,18 @@ export async function enrichContext(
   // first-section priority under the MAX_ENRICHMENT_CHARS truncation
   // regardless of which parallel promise settles first.
   let skillBlock: string | null = null;
+  const gathered: GatheredContextRecord = { chars: 0, cut: false, recallsFailed: 0, notes: {} };
   recallPromises.push(
-    getMatchingSkills(messageText)
-      .then((skillResult) => {
-        if (skillResult.block) {
-          skillBlock = skillResult.block;
-          matchedSkillIds.push(...skillResult.skillIds);
-          confidence = skillResult.confidence;
-        }
-      })
-      .catch(() => {}),
+    withinLimit(getMatchingSkills(messageText), gathered, (skillResult) => {
+      if (skillResult.block) {
+        skillBlock = skillResult.block;
+        matchedSkillIds.push(...skillResult.skillIds);
+        confidence = skillResult.confidence;
+      }
+    }),
   );
 
-  const gathered: GatheredContextRecord = { chars: 0, cut: false, recallsFailed: 0, notes: {} };
-  pushUserContextRecall(recallPromises, memory, messageText, channel, sections, gathered);
+  pushUserContextRecall(recallPromises, memory, messageText, channel, createdBefore, sections, gathered);
 
   pushOperationalRecall(recallPromises, memory, messageText, sections, gathered);
 

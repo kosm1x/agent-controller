@@ -29,9 +29,11 @@ import type {
   RecallOptions,
   ReflectOptions,
 } from "./types.js";
+import { AUTO_PERSIST_USER_CUT, readAutoPersistHeader } from "./types.js";
 import { errMsg } from "../lib/err-msg.js";
 import { scrubSecrets } from "../lib/secret-refs.js";
-import { withoutThreadTask } from "../lib/thread-reply.js";
+import { storedThreadTask, withoutThreadTask } from "../lib/thread-reply.js";
+import { safeSlice } from "../lib/unicode-safe.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
 import { noteWriteFailure } from "../observability/failure-counters.js";
@@ -290,7 +292,7 @@ function recallTombstones(tombMode: TombstoneMode, options: RecallOptions): read
 
 /** `clause` for a statement that reads `conversations` without the alias `c`. */
 function withoutAlias(clause: string): string {
-  return clause.replace("c.tags", "tags").replace("c.created_at", "created_at");
+  return clause.replaceAll("c.tags", "tags").replaceAll("c.created_at", "created_at");
 }
 
 /** The tag and time filter clause of a recall's statements and its parameters (empty when neither is asked for). */
@@ -307,7 +309,81 @@ function recallTagFilter(options: RecallOptions): { tagClause: string; tagParams
     tagClause += " AND c.created_at >= ?";
     tagParams.push(options.createdFrom);
   }
+  if (options.createdBefore !== undefined) {
+    tagClause += " AND c.created_at < ?";
+    tagParams.push(options.createdBefore);
+  }
   return { tagClause, tagParams };
+}
+
+/** How far apart the two stored times of one exchange may be when no task id joins them. */
+const PAIR_WINDOW_MS = 60_000;
+
+/** What tells whether two recalled rows hold one exchange; built from the raw row, whose tags still name the task. */
+type PairKey = {
+  isCopy: boolean;
+  header: ReturnType<typeof readAutoPersistHeader>;
+  taskId?: string;
+  outcome: string | undefined;
+  atMs: number;
+  content: string;
+};
+
+function pairKeyOf(row: { content: string; created_at: string; tags?: string | null }, tags: string[]): PairKey {
+  return {
+    isCopy: tags.includes("auto-persist"),
+    header: readAutoPersistHeader(row.content),
+    ...storedThreadTask(row.tags),
+    outcome: tags.find((t) => t.startsWith("outcome:")),
+    atMs: new Date(row.created_at + "Z").getTime(),
+    content: row.content,
+  };
+}
+
+/**
+ * True when exchange row `content` holds the user text a copy kept: the whole
+ * text, with the reply right behind it, or a longer text cut as the copy's writer cuts it.
+ */
+function holdsUserText(content: string, kept: string): boolean {
+  if (kept === "" || !content.startsWith("User: ")) return false;
+  const rest = content.slice("User: ".length);
+  return rest.startsWith(`${kept}\nJarvis: `) || safeSlice(rest, AUTO_PERSIST_USER_CUT) === kept;
+}
+
+/**
+ * True when one row is the auto-persist copy of the other: `by` "task", by task
+ * id; `by` "text", when the other row names no task, by time, outcome and the user's text.
+ */
+function sameExchange(a: PairKey, b: PairKey, by: "task" | "text"): boolean {
+  if (a.isCopy === b.isCopy) return false;
+  const [copy, other] = a.isCopy ? [a, b] : [b, a];
+  if (!copy.header) return false;
+  if (by === "task") return copy.header.taskId === other.taskId;
+  return (
+    other.taskId === undefined &&
+    copy.outcome === other.outcome &&
+    Math.abs(copy.atMs - other.atMs) <= PAIR_WINDOW_MS &&
+    holdsUserText(other.content, copy.header.userText)
+  );
+}
+
+/**
+ * `ranked` (best first) with an exchange stored twice kept once, at its better rank.
+ * A row pairs with one other at most; the pairs a task id names are formed first.
+ */
+function collapsePairs<T extends { _pair: PairKey }>(ranked: readonly T[]): T[] {
+  const paired = new Set<T>();
+  const dropped = new Set<T>();
+  for (const by of ["task", "text"] as const) {
+    ranked.forEach((row, i) => {
+      if (paired.has(row)) return;
+      const twin = ranked.slice(0, i).find((k) => !paired.has(k) && sameExchange(k._pair, row._pair, by));
+      if (!twin) return;
+      paired.add(twin).add(row);
+      dropped.add(row);
+    });
+  }
+  return ranked.filter((row) => !dropped.has(row));
 }
 
 /** A recall's row readers: the tags-column parser and the decay-weighted score at `now`. */
@@ -342,6 +418,7 @@ function recallScorers(now: number) {
     tags: string[];
     _score: number;
     _id: number;
+    _pair: PairKey;
   } => {
     const ageDays =
       (now - new Date(row.created_at + "Z").getTime()) / 86_400_000;
@@ -349,13 +426,15 @@ function recallScorers(now: number) {
       [1, 2, 3, 4].includes(row.trust_tier) ? row.trust_tier : 3
     ) as TrustTier;
     const decayWeight = computeDecayWeight(tier, Math.max(0, ageDays));
+    const tags = parseTags(row.tags);
     return {
       content: row.content,
       createdAt: row.created_at,
       trustTier: tier,
-      tags: parseTags(row.tags),
+      tags,
       _score: rawScore + decayWeight,
       _id: row.id,
+      _pair: pairKeyOf(row, tags),
     };
   };
   return { parseTags, applyDecay };
@@ -505,24 +584,13 @@ function recallLikeMatch(ctx: RecallStageCtx): RecallHybridResult | undefined {
       .all(...matchParams) as ScoredRow[];
     if (matched.length > 0) {
       const live = unsilenced(matched);
-      if (rare) {
-        const kept = live.filter((r) => hasRareTerm(r.content, rare));
-        const wouldDrop = live.length - kept.length;
-        if (floorMode === "on") {
-          const scored = kept.map((r) => applyDecay(r, r.score));
-          scored.sort((a, b) => b._score - a._score);
-          const top = scored.slice(0, limit);
-          const out = top.map(({ _score: _, _id: _i, ...item }) => item);
-          traceRecallFloor(floorMode, options, out.length, wouldDrop, rare.length);
-          return { items: traced(out), ids: top.map((r) => r._id) };
-        }
-        traceRecallFloor(floorMode, options, Math.min(limit, live.length), wouldDrop, rare.length);
-      }
-      const scored = live.map((r) => applyDecay(r, r.score));
+      const kept = rare ? live.filter((r) => hasRareTerm(r.content, rare)) : live;
+      const scored = (floorMode === "on" ? kept : live).map((r) => applyDecay(r, r.score));
       scored.sort((a, b) => b._score - a._score);
-      const top = scored.slice(0, limit);
+      const top = collapsePairs(scored).slice(0, limit);
+      if (rare) traceRecallFloor(floorMode, options, top.length, live.length - kept.length, rare.length);
       return {
-        items: traced(top.map(({ _score: _, _id: _i, ...item }) => item)),
+        items: traced(top.map(({ _score: _, _id: _i, _pair: _p, ...item }) => item)),
         ids: top.map((r) => r._id),
       };
     }
@@ -532,7 +600,7 @@ function recallLikeMatch(ctx: RecallStageCtx): RecallHybridResult | undefined {
 
 /** Layer 3, last resort: no keyword matched, so the newest rows of the bank (none when the recall floor is on). */
 function recallNewestRows(ctx: RecallStageCtx): RecallHybridResult {
-  const { db, options, limit, floorMode, rare, tagClause, tagParams, unsilenced, traced, parseTags } = ctx;
+  const { db, options, limit, fetchLimit, floorMode, rare, tagClause, tagParams, unsilenced, traced, parseTags } = ctx;
   // The floor drops the newest-rows fallback: nothing matched, so nothing is relevant.
   if (floorMode === "on" && rare) {
     traceRecallFloor(floorMode, options, 0, 0, rare.length);
@@ -546,15 +614,20 @@ function recallNewestRows(ctx: RecallStageCtx): RecallHybridResult {
           ORDER BY created_at DESC
           LIMIT ?
         `;
-  const rows = unsilenced(
-    db.prepare(sql).all(options.bank, ...tagParams, limit) as Array<{
+  // A larger pool than asked for, so slots a pair or a tombstone empties are refilled; the tombstone trace counts over that pool.
+  const live = unsilenced(
+    db.prepare(sql).all(options.bank, ...tagParams, fetchLimit) as Array<{
       id: number;
       content: string;
       created_at: string;
       trust_tier: number;
       tags: string | null;
     }>,
-  );
+  ).map((r) => {
+    const tags = parseTags(r.tags);
+    return { ...r, tags, _pair: pairKeyOf(r, tags) };
+  });
+  const rows = collapsePairs(live).slice(0, limit);
   if (rare) traceRecallFloor(floorMode, options, rows.length, rows.length, rare.length);
   const items = traced(rows.map((r) => ({
     content: r.content,
@@ -562,7 +635,7 @@ function recallNewestRows(ctx: RecallStageCtx): RecallHybridResult {
     trustTier: ([1, 2, 3, 4].includes(r.trust_tier)
       ? r.trust_tier
       : 3) as TrustTier,
-    tags: parseTags(r.tags),
+    tags: r.tags,
   })));
   return { items, ids: rows.map((r) => r.id) };
 }
@@ -686,8 +759,8 @@ function recallRankedTop(
   // returned item so the recall-side outcome bias (outcome-bias.ts) has
   // a comparable score to add ±0.05–0.10 onto. Without this the bias
   // function falls back to insertion-order sort and the boost is a no-op.
-  const top = reranked.slice(0, limit);
-  const out = top.map(({ _score, _id: _i, ...item }) => ({
+  const top = collapsePairs(reranked).slice(0, limit);
+  const out = top.map(({ _score, _id: _i, _pair: _p, ...item }) => ({
     ...item,
     relevance: _score,
   }));

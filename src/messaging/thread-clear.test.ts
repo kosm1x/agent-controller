@@ -28,9 +28,11 @@ import {
   _resetWriteFailureThrottle,
   writeFailuresTotal,
 } from "../observability/failure-counters.js";
+import type { ConversationTurn } from "../runners/types.js";
 import {
   THREAD_CLEAR_KEY_PREFIX,
   firstTimeAfterClear,
+  liveThreadStart,
   readThreadClear,
   rememberThreadClear,
   threadWindowStart,
@@ -121,6 +123,33 @@ describe("threadWindowStart", () => {
 describe("firstTimeAfterClear", () => {
   it.each([0, 999])("is the second after the clear's own (at %i ms)", (ms) => {
     expect(firstTimeAfterClear(NOW + ms)).toBe("2026-01-20 12:00:01");
+  });
+});
+
+describe("liveThreadStart", () => {
+  const turn = (exchangeAt?: number): ConversationTurn => ({
+    role: "user",
+    content: "zz",
+    ...(exchangeAt !== undefined && { exchangeAt }),
+  });
+
+  it("is the second of the oldest timed turn; turns without a time are skipped", () => {
+    expect(liveThreadStart([turn(), turn(NOW + 999), turn(NOW + 5000), turn(NOW + 999), turn()])).toBe(
+      "2026-01-20 12:00:00",
+    );
+    expect(liveThreadStart([turn(NOW + 5000), turn(NOW)])).toBe("2026-01-20 12:00:00");
+  });
+
+  it("has the format of a stored created_at", () => {
+    const db = getDatabase();
+    db.prepare("INSERT INTO conversations (bank, tags, content) VALUES ('mc-jarvis', '[]', 'zz')").run();
+    const { created_at } = db.prepare("SELECT created_at FROM conversations").get() as { created_at: string };
+    expect(liveThreadStart([turn(Date.parse(created_at.replace(" ", "T") + "Z") + 400)])).toBe(created_at);
+  });
+
+  it("is undefined when no turn has a time", () => {
+    expect(liveThreadStart([])).toBeUndefined();
+    expect(liveThreadStart([turn(), turn(Number.NaN)])).toBeUndefined();
   });
 });
 

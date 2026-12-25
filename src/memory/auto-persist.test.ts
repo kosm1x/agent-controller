@@ -18,6 +18,7 @@ import {
   shouldAutoPersist,
   deriveTopicSlug,
   autoPersistConversation,
+  readAutoPersistHeader,
 } from "./auto-persist.js";
 import type { AutoPersistInput } from "./auto-persist.js";
 import {
@@ -192,6 +193,31 @@ describe("autoPersistConversation — ruling 3c (audit R3 S2)", () => {
       expect(written).not.toContain(SCRUB_SYN);
     }
     expect(String(path)).not.toContain(SCRUB_SYN.slice(0, 10));
+  });
+});
+
+describe("readAutoPersistHeader", () => {
+  const stored = async (over: Partial<AutoPersistInput>): Promise<string> => {
+    retainSpy.mockClear();
+    await autoPersistConversation(input({ toolCalls: ["browser_goto", "zz_tool"], ...over }));
+    return String((retainSpy.mock.calls[0] as unknown[])[0]);
+  };
+
+  it.each([
+    ["a short text", "zz hola"],
+    ["a text cut at 200", "zz ".repeat(100)],
+    ["a text of several lines", "zz uno\nzz dos\n\nzz tres"],
+    ["an empty text", ""],
+  ])("gives back the task id and the text the writer stored: %s", async (_l, userText) => {
+    const content = await stored({ userText, taskId: "zz-task-7" });
+    expect(readAutoPersistHeader(content)).toEqual({ taskId: "zz-task-7", userText: userText.slice(0, 200) });
+  });
+
+  it("gives nothing for a row that is no such copy", async () => {
+    const content = await stored({ userText: "zz hola" });
+    for (const other of ["", "User: zz hola\nJarvis: zz", `User: zz\nJarvis: ${content}`, content.slice(0, 20)]) {
+      expect(readAutoPersistHeader(other)).toBeUndefined();
+    }
   });
 });
 

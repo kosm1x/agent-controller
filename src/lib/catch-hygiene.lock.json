@@ -138,7 +138,7 @@
   "promiseCatch": {
     "src/db/drive-sync.ts": 1,
     "src/db/jarvis-fs.ts": 3,
-    "src/intelligence/enrichment.ts": 2,
+    "src/intelligence/enrichment.ts": 1,
     "src/intelligence/outcome-tracker.ts": 2,
     "src/lib/feed-parse.ts": 2,
     "src/lib/stealth-browser.ts": 3,

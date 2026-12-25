@@ -408,6 +408,30 @@ describe("a group turn after a clear of the channel", () => {
   });
 });
 
+describe("the recall for an owner turn", () => {
+  const boundGiven = async (tk: string) => {
+    vi.mocked(enrichContext).mockClear();
+    await router["submitInboundTask"](incoming("pregunta zz"), tk, null);
+    expect(enrichContext).toHaveBeenCalledTimes(1);
+    const args = vi.mocked(enrichContext).mock.calls[0]!;
+    expect(args).toHaveLength(3);
+    return args[2];
+  };
+
+  it("is given the time of the oldest exchange in the live thread", async () => {
+    const tk = freshKey();
+    vi.setSystemTime(T0 + 700);
+    _testPushToThread(tk, exchange(1));
+    vi.setSystemTime(T0 + 60_000);
+    _testPushToThread(tk, exchange(2));
+    expect(await boundGiven(tk)).toBe("2026-01-01 03:04:05");
+  });
+
+  it("is given no time when the thread is empty", async () => {
+    expect(await boundGiven(freshKey())).toBeUndefined();
+  });
+});
+
 describe("the notes about earlier sessions", () => {
   const BEFORE = "User: Preparemos el inventario de la bodega norte.\nJarvis: Faltan cajas grandes, etiquetas nuevas y avisar al proveedor.";
   const AFTER = "User: Ordenemos las facturas del taller mecánico.\nJarvis: Quedan tres recibos pendientes, sumar totales y archivar copias.";

@@ -97,7 +97,7 @@ import {
   type OpenWorkMode,
   type OpenWorkReason,
 } from "./open-work.js";
-import { rememberThreadClear, threadWindowStart } from "./thread-clear.js";
+import { liveThreadStart, rememberThreadClear, threadWindowStart } from "./thread-clear.js";
 import { SESSION_IDLE_THRESHOLD_MS } from "./session-summary.js";
 import { TelegramStreamController } from "./channels/telegram-stream.js";
 import {
@@ -2696,7 +2696,7 @@ export class MessageRouter {
         ? Promise.resolve(noEnrichment)
         : boundedInboundStage(
             "enrichment",
-            enrichContext(msg.text, msg.channel),
+            enrichContext(msg.text, msg.channel, liveThreadStart(conversationHistory)),
             noEnrichment,
             clock.stage("enrich_ms"),
             gatherTrace.missed,

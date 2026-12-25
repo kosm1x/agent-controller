@@ -15,6 +15,9 @@ import { getOutcomeTag } from "./outcome-tag.js";
 import { nowMexIsoDate } from "../lib/timezone.js";
 import { scrubSecrets } from "../lib/secret-refs.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
+import { AUTO_PERSIST_USER_CUT, autoPersistHeader } from "./types.js";
+
+export { readAutoPersistHeader } from "./types.js";
 
 export interface AutoPersistInput {
   userText: string;
@@ -205,8 +208,7 @@ export async function autoPersistConversation(
       : responseText;
 
   const summary =
-    `[AUTO-PERSIST task=${taskId}]\n` +
-    `User: ${safeSlice(userText, 200)}\n` +
+    autoPersistHeader(taskId, safeSlice(userText, AUTO_PERSIST_USER_CUT)) +
     `Tools (${toolCalls.length}): ${toolList}\n` +
     `Response: ${responsePreview}`;
 

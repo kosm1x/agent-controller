@@ -90,8 +90,36 @@ describe("the recall for a turn", () => {
         caller: "chat-enrichment",
         createdFrom: "2026-01-20 12:00:01",
       },
-      { bank: "mc-operational", maxResults: 3, caller: "chat-enrichment" },
+      {
+        bank: "mc-operational",
+        tags: ["planning", "reflection"],
+        maxResults: 3,
+        caller: "chat-enrichment",
+      },
     ]);
+  });
+
+  it("leaves out what the live thread holds; the bound reaches the main bank's recall only", async () => {
+    const live = "2026-01-20 12:00:00";
+    expect(held((await enrichContext(ASK, "telegram", live)).contextBlock)).toEqual([BEFORE]);
+    expect(optionsSeen().map((o) => [o.bank, o.createdBefore])).toEqual([
+      ["mc-jarvis", live],
+      ["mc-operational", undefined],
+    ]);
+    expect(Object.keys(optionsSeen()[1]!)).toEqual(["bank", "tags", "maxResults", "caller"]);
+  });
+
+  it("holds the operational rows with a lesson tag and no other", async () => {
+    const lesson = (content: string, tags: string[]) =>
+      getDatabase()
+        .prepare("INSERT INTO conversations (bank, tags, content, trust_tier) VALUES ('mc-operational', ?, ?, 2)")
+        .run(JSON.stringify(tags), content);
+    for (let i = 0; i < 20; i++) lesson(`zz-filler ${i} reunion`, ["reflection"]);
+    lesson("zz-lesson inventario", ["reflection"]);
+    lesson("zz-plan inventario", ["planning"]);
+    lesson("zz-plain inventario", ["zz-tag"]);
+    const { contextBlock } = await enrichContext(ASK, "telegram");
+    expect(["zz-lesson", "zz-plan", "zz-plain"].map((row) => contextBlock.includes(row))).toEqual([true, true, false]);
   });
 
   it("of another channel is not cut by it, and passes the options without a bound", async () => {

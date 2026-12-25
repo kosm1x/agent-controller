@@ -70,7 +70,8 @@ import {
 import { clearTombstoneCache } from "./tombstones.js";
 import { getDatabase } from "../db/index.js";
 import { serializeEmbedding } from "./embeddings.js";
-import type { MemoryItem, RecallOptions } from "./types.js";
+import { AUTO_PERSIST_USER_CUT, autoPersistHeader, type MemoryItem, type RecallOptions } from "./types.js";
+import { safeSlice } from "../lib/unicode-safe.js";
 
 // Pinned from the pre-floor recall (the off path): the bm25 top five of the
 // ten common-word rows; adding "zafiro" to the query returns the same five.
@@ -1058,5 +1059,231 @@ describe("SqliteMemoryBackend — recall_audit top_k_ids (queue 4bt P2 Step 0)",
     expect(logRecallSpy).not.toHaveBeenCalled();
     expectNoIdLeak(plain, ITEM_KEYS);
     expect(plain.map((m) => m.content).sort()).toEqual([CENTRAL, NORTE, SUR].sort());
+  });
+});
+
+describe("SqliteMemoryBackend — the slots of a recall", () => {
+  // Real in-memory schema. Each case names its rows; what comes back is
+  // compared by name, so a failure prints no stored text. The query picks the
+  // layer: every row holds "inventario" and "portonazo", and a row of another
+  // tag keeps the first word from being in every row (bm25 would rank it 0).
+  type Db = ReturnType<typeof getDatabase>;
+  let db: Db;
+  const prev = { tomb: process.env.MEMORY_TOMBSTONES, floor: process.env.MEMORY_RECALL_FLOOR };
+  const BASE = Date.UTC(2026, 0, 10, 12, 0, 0);
+  const VEC = new Float32Array([1, 0, 0]);
+  const QUERY = { word: "inventario", vector: "zzz qqq", like: "portona", newest: "factura" } as const;
+  type Layer = keyof typeof QUERY;
+  const at = (sec: number) => new Date(BASE + sec * 1000).toISOString().replace("T", " ").slice(0, 19);
+  const ID_A = "aaaaaaaa-0000-4000-8000-000000000001";
+  const ID_B = "bbbbbbbb-0000-4000-8000-000000000002";
+
+  let names: Map<string, string>;
+  const put = (name: string, sec: number, content: string, tags: string[], tag = "telegram") => {
+    names.set(content, name);
+    const { lastInsertRowid } = db
+      .prepare("INSERT INTO conversations (bank, tags, content, trust_tier, source, created_at) VALUES ('mc-jarvis', ?, ?, 2, 'router', ?)")
+      .run(JSON.stringify([tag, ...tags]), content, at(sec));
+    db.prepare("INSERT INTO conversation_embeddings (conversation_id, embedding) VALUES (?, ?)").run(
+      lastInsertRowid,
+      serializeEmbedding(VEC),
+    );
+  };
+  const WORDS = "inventario portonazo";
+  /** The router's row of an exchange, with its task id or without one. */
+  const routerRow = (name: string, sec: number, user: string, taskId?: string, outcome?: string) =>
+    put(name, sec, `User: ${user}\nJarvis: ${WORDS} ${name}`, [
+      "conversation",
+      ...(outcome ? [outcome] : []),
+      ...(taskId ? [`thread-task:${taskId}`] : []),
+    ]);
+  /** The auto-persist copy of an exchange. */
+  const copyRow = (name: string, sec: number, user: string, taskId: string, outcome?: string) =>
+    put(name, sec, `${autoPersistHeader(taskId, safeSlice(user, AUTO_PERSIST_USER_CUT))}Tools (1): zz_tool\nResponse: ${WORDS} ${name}`, [
+      "auto-persist",
+      "noteworthy",
+      ...(outcome ? [outcome] : []),
+    ]);
+
+  /** The names of the rows a recall over one layer returns, in its order. */
+  const recalled = async (layer: Layer, extra: Partial<RecallOptions> = {}) => {
+    embedSpy.mockResolvedValue((layer === "vector" ? VEC : null) as never);
+    const out = await new SqliteMemoryBackend(false).recall(
+      QUERY[layer],
+      opts({ tags: ["telegram"], maxResults: 5, ...extra }),
+    );
+    // Only the merge of the first two layers gives a relevance.
+    expect(out.every((m) => (m.relevance !== undefined) === (layer === "word" || layer === "vector"))).toBe(true);
+    return out.map((m) => names.get(m.content) ?? "unknown");
+  };
+
+  beforeAll(async () => {
+    const real = await vi.importActual<typeof import("../db/index.js")>("../db/index.js");
+    db = real.initDatabase(":memory:");
+  });
+  beforeEach(() => {
+    db.exec("DELETE FROM conversation_embeddings");
+    db.exec("DELETE FROM conversations");
+    clearVectorCache();
+    delete process.env.MEMORY_RECALL_FLOOR;
+    delete process.env.MEMORY_TOMBSTONES;
+    vi.mocked(getDatabase).mockReturnValue(db);
+    names = new Map();
+    for (let i = 0; i < 80; i++) put("filler", -9000, `zz-relleno ${i}`, [], "zz-other");
+  });
+  afterEach(() => {
+    vi.mocked(getDatabase).mockImplementation(() => {
+      throw new Error("no db in test");
+    });
+    embedSpy.mockResolvedValue(null);
+    for (const [k, v] of [["MEMORY_TOMBSTONES", prev.tomb], ["MEMORY_RECALL_FLOOR", prev.floor]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  describe.each<Layer>(["word", "vector", "like", "newest"])("time bounds, %s layer", (layer) => {
+    it("createdBefore leaves out its own second and later, and keeps the second before", async () => {
+      routerRow("before", -1, "uno");
+      routerRow("same", 0, "dos");
+      routerRow("after", 1, "tres");
+      expect((await recalled(layer)).sort()).toEqual(["after", "before", "same"]);
+      expect(await recalled(layer, { createdBefore: at(0) })).toEqual(["before"]);
+    });
+
+    it("createdFrom and createdBefore hold together", async () => {
+      routerRow("too-old", -61, "uno");
+      routerRow("first", -60, "dos");
+      routerRow("last", -1, "tres");
+      routerRow("too-new", 0, "cuatro");
+      expect((await recalled(layer, { createdFrom: at(-60), createdBefore: at(0) })).sort()).toEqual(["first", "last"]);
+    });
+
+    it("slots of rows left out go to older rows", async () => {
+      for (let i = 0; i < 20; i++) routerRow(`new-${i}`, i, `nueva ${i}`);
+      for (let i = 1; i <= 5; i++) routerRow(`old-${i}`, -i, `vieja ${i}`);
+      expect((await recalled(layer, { createdBefore: at(0) })).sort()).toEqual(["old-1", "old-2", "old-3", "old-4", "old-5"]);
+    });
+  });
+
+  // On these three layers the rows of a case score alike, so the newer ranks better.
+  describe.each<Layer>(["vector", "like", "newest"])("an exchange stored twice, %s layer", (layer) => {
+    const LONG = `pregunta ${"larga ".repeat(50)}`;
+
+    it.each([
+      ["the copy", 0, 600],
+      ["the router's row", 600, 0],
+    ])("is one by its task id, however far apart; %s stays when it ranks better", async (_l, routerAt, copyAt) => {
+      routerRow("router", routerAt, "hola", ID_A);
+      copyRow("copy", copyAt, "hola", ID_A);
+      expect(await recalled(layer)).toEqual([copyAt > routerAt ? "copy" : "router"]);
+    });
+
+    it.each([
+      ["the copy", 0, 60],
+      ["the router's row", 60, 0],
+    ])("is one by time and text when the row names no task; %s stays when it ranks better", async (_l, routerAt, copyAt) => {
+      routerRow("router", routerAt, LONG);
+      copyRow("copy", copyAt, LONG, ID_A);
+      expect(await recalled(layer)).toEqual([copyAt > routerAt ? "copy" : "router"]);
+    });
+
+    it("stays two when the texts differ, 30 s apart", async () => {
+      routerRow("router", 0, "una cosa");
+      copyRow("copy", 30, "otra cosa", ID_A);
+      expect(await recalled(layer)).toEqual(["copy", "router"]);
+    });
+
+    it("stays two when the row names another task, or the times are 61 s apart", async () => {
+      routerRow("other-task", 0, "hola", ID_B);
+      routerRow("too-far", -31, "hola");
+      copyRow("copy", 30, "hola", ID_A);
+      expect(await recalled(layer)).toEqual(["copy", "other-task", "too-far"]);
+    });
+
+    it("two rows of the router, or two copies, are never one", async () => {
+      routerRow("router-1", 0, "hola");
+      routerRow("router-2", 1, "hola");
+      copyRow("copy-1", 1000, "hola", ID_A);
+      copyRow("copy-2", 1001, "hola", ID_A);
+      expect(await recalled(layer)).toEqual(["copy-2", "copy-1", "router-2", "router-1"]);
+    });
+
+    it("a copy whose twin is not among the candidates stays, and one copy pairs with one row only", async () => {
+      copyRow("alone", 5000, "sola", ID_B);
+      copyRow("copy", 20, "hola", ID_A);
+      routerRow("twin", 10, "hola");
+      routerRow("same-text", 0, "hola");
+      expect(await recalled(layer)).toEqual(["alone", "copy", "same-text"]);
+    });
+
+    it("a short text does not pair with a longer one that starts the same, 30 s apart", async () => {
+      routerRow("longer", 0, "ok y luego otra cosa");
+      copyRow("copy", 30, "ok", ID_A);
+      expect(await recalled(layer)).toEqual(["copy", "longer"]);
+    });
+
+    it.each([
+      ["between two characters", LONG],
+      ["one short of it, where the cut would split a character pair", `${"a".repeat(AUTO_PERSIST_USER_CUT - 1)}😀 fin`],
+    ])("a text cut at the limit still pairs, %s", async (_l, user) => {
+      routerRow("router", 0, user);
+      copyRow("copy", 30, user, ID_A);
+      expect(await recalled(layer)).toEqual(["copy"]);
+    });
+
+    it("a copy goes with the row its task id names, not with a better ranked row of the same text", async () => {
+      copyRow("copy-of-2", 20, "hola", ID_B);
+      routerRow("row-1", 10, "hola");
+      routerRow("row-2", 0, "hola", ID_B);
+      expect(await recalled(layer)).toEqual(["copy-of-2", "row-1"]);
+    });
+
+    it("a row and its copy with one task id are one, also when their outcomes differ", async () => {
+      routerRow("router", 0, "hola", ID_A, "outcome:failed");
+      copyRow("copy", 10, "hola", ID_A, "outcome:success");
+      expect(await recalled(layer)).toEqual(["copy"]);
+    });
+
+    it("a copy dropped for its own row takes no other row of the same text with it", async () => {
+      routerRow("own", 20, "hola", ID_A, "outcome:success");
+      copyRow("copy", 10, "hola", ID_A, "outcome:success");
+      routerRow("untagged", 0, "hola", undefined, "outcome:success");
+      expect(await recalled(layer)).toEqual(["own", "untagged"]);
+    });
+
+    // The earlier row gets the best trust tier, which puts it above the later
+    // copy on the two scored layers; the newest rows are ordered by time alone.
+    const earlierRowAndCopy = async (rowOutcome: string, copyOutcome: string) => {
+      routerRow("earlier", 0, "hola", undefined, rowOutcome);
+      db.exec("UPDATE conversations SET trust_tier = 1 WHERE content LIKE '% earlier'");
+      copyRow("retry", 30, "hola", ID_A, copyOutcome);
+      return recalled(layer);
+    };
+
+    it("a failed row and the copy of a successful retry with the same text stay two", async () => {
+      expect(await earlierRowAndCopy("outcome:failed", "outcome:success")).toEqual(
+        layer === "newest" ? ["retry", "earlier"] : ["earlier", "retry"],
+      );
+    });
+
+    it("the same two rows with equal outcomes are one", async () => {
+      expect(await earlierRowAndCopy("outcome:success", "outcome:success")).toEqual([
+        layer === "newest" ? "retry" : "earlier",
+      ]);
+    });
+
+    it("an empty text joins nothing", async () => {
+      routerRow("router", 0, "hola");
+      copyRow("copy", 1, "", ID_A);
+      expect(await recalled(layer)).toEqual(["copy", "router"]);
+    });
+
+    it("the freed slot goes to the next row", async () => {
+      copyRow("copy", 10, "hola", ID_A);
+      routerRow("router", 9, "hola", ID_A);
+      for (let i = 1; i <= 4; i++) routerRow(`next-${i}`, -100 * i, `cosa ${i}`);
+      expect(await recalled(layer)).toEqual(["copy", "next-1", "next-2", "next-3", "next-4"]);
+    });
   });
 });
