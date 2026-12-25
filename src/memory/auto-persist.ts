@@ -9,7 +9,9 @@
  */
 
 import { getMemoryService } from "./index.js";
+import { getDatabase } from "../db/index.js";
 import { upsertFile } from "../db/jarvis-fs.js";
+import { isTaskId, threadTaskTags } from "../lib/thread-reply.js";
 import { safeSlice } from "../lib/unicode-safe.js";
 import { getOutcomeTag } from "./outcome-tag.js";
 import { nowMexIsoDate } from "../lib/timezone.js";
@@ -183,6 +185,33 @@ export function shouldAutoPersist(input: AutoPersistInput): boolean {
   return false;
 }
 
+/** The bank this module writes to, and where the router stores the exchange. */
+const BANK = "mc-jarvis";
+
+/**
+ * Did the router store this task's exchange? Its store runs before this module
+ * is called, so its row is already in the table if it was stored at all.
+ */
+function routerStoredExchange(taskId: string): boolean {
+  if (!isTaskId(taskId)) return false;
+  try {
+    return (
+      getDatabase()
+        .prepare(
+          `SELECT 1 FROM conversations c
+           WHERE c.bank = ? AND c.created_at >= datetime('now', '-1 hour')
+             AND c.source = 'router'
+             AND EXISTS (SELECT 1 FROM json_each(c.tags) je WHERE je.value = ?)
+           LIMIT 1`,
+        )
+        .get(BANK, ...threadTaskTags(taskId)) !== undefined
+    );
+  } catch {
+    // Unknown counts as not stored: a second copy is better than none.
+    return false;
+  }
+}
+
 /**
  * Persist a noteworthy conversation exchange to memory.
  * Stores a compact summary with auto-persist tags.
@@ -212,13 +241,16 @@ export async function autoPersistConversation(
     `Tools (${toolCalls.length}): ${toolList}\n` +
     `Response: ${responsePreview}`;
 
-  await getMemoryService().retain(summary, {
-    bank: "mc-jarvis",
-    tags: [channel, "auto-persist", "noteworthy", getOutcomeTag(taskId)],
-    async: true,
-    trustTier: 2,
-    source: "auto-persist",
-  });
+  // An exchange the router stored gets no second row in the bank, only the file.
+  if (!routerStoredExchange(taskId)) {
+    await getMemoryService().retain(summary, {
+      bank: BANK,
+      tags: [channel, "auto-persist", "noteworthy", getOutcomeTag(taskId)],
+      async: true,
+      trustTier: 2,
+      source: "auto-persist",
+    });
+  }
 
   // Also persist to jarvis_files with meaningful topic-based paths (v6.2 S4)
   try {

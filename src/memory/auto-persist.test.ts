@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
 // Ruling 3c (audit R3 S2): one synthetic stored value stands in for the
 // secret store; the memory service and the file store are spies.
@@ -21,6 +21,9 @@ import {
   readAutoPersistHeader,
 } from "./auto-persist.js";
 import type { AutoPersistInput } from "./auto-persist.js";
+import * as dbIndex from "../db/index.js";
+import { closeDatabase, getDatabase, initDatabase } from "../db/index.js";
+import { threadTaskTags } from "../lib/thread-reply.js";
 import {
   PASSWORD_WITHHELD_PLACEHOLDER,
   passwordFingerprint,
@@ -260,3 +263,117 @@ describe("autoPersistConversation — mailbox-password store rule", () => {
   });
 });
 
+// The router stores every exchange in the same bank: one it stored gets no
+// second row here. The lookup runs on a fresh in-memory database.
+describe("autoPersistConversation — an exchange the router stored", () => {
+  const TASK = "00000000-0000-4000-8000-00000000000a";
+  const OTHER_TASK = "00000000-0000-4000-8000-00000000000b";
+
+  /** One stored row: the router's own row of TASK, of now, unless told otherwise. */
+  const seed = (
+    r: { bank?: string; source?: string; tags?: string[]; ageMinutes?: number } = {},
+  ) =>
+    getDatabase()
+      .prepare(
+        "INSERT INTO conversations (bank, tags, content, source, created_at) VALUES (?, ?, 'zz stored', ?, datetime('now', '-' || ? || ' minutes'))",
+      )
+      .run(
+        r.bank ?? "mc-jarvis",
+        JSON.stringify(["zz-channel", ...(r.tags ?? threadTaskTags(TASK))]),
+        r.source ?? "router",
+        r.ageMinutes ?? 0,
+      );
+  const persist = (taskId = TASK) =>
+    autoPersistConversation(input({ taskId, toolCalls: ["browser_goto"] }));
+  const expectWrites = (bankRows: number) => {
+    expect(retainSpy).toHaveBeenCalledTimes(bankRows);
+    expect(upsertFileSpy).toHaveBeenCalledTimes(1);
+  };
+
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    initDatabase(":memory:");
+    retainSpy.mockClear();
+    upsertFileSpy.mockClear();
+  });
+  afterEach(() => {
+    closeDatabase();
+  });
+
+  it("writes the file but no bank row when the router's row is there", async () => {
+    seed();
+    await persist();
+    expectWrites(0);
+  });
+
+  it("writes both when no row is there", async () => {
+    await persist();
+    expectWrites(1);
+  });
+
+  it.each([
+    ["is of another task", { tags: threadTaskTags(OTHER_TASK) }],
+    ["has another source", { source: "zz-source" }],
+    ["is in another bank", { bank: "zz-bank" }],
+    ["is older than an hour", { ageMinutes: 61 }],
+    [
+      "only holds the tag inside a longer one",
+      { tags: threadTaskTags(TASK).map((t) => `zz-${t}-zz`) },
+    ],
+  ])("writes both when the row %s", async (_l, row) => {
+    seed(row);
+    await persist();
+    expectWrites(1);
+  });
+
+  it("writes both when the lookup throws", async () => {
+    seed();
+    const prepare = vi.spyOn(getDatabase(), "prepare").mockImplementation(() => {
+      throw new Error("zz lookup failed");
+    });
+    await persist();
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expectWrites(1);
+  });
+
+  it("writes both, and asks the database nothing, when the id is no task id", async () => {
+    seed({ tags: threadTaskTags("zz-task-8") });
+    const prepare = vi.spyOn(getDatabase(), "prepare");
+    await persist("zz-task-8");
+    expect(prepare).not.toHaveBeenCalled();
+    expectWrites(1);
+  });
+
+  it("writes both when there is no database to ask", async () => {
+    const handle = vi.spyOn(dbIndex, "getDatabase").mockImplementation(() => {
+      throw new Error("zz no database");
+    });
+    await expect(persist()).resolves.toBeUndefined();
+    expect(handle).toHaveBeenCalledTimes(1);
+    expectWrites(1);
+  });
+
+  it("writes the same file with and without the bank row", async () => {
+    await persist();
+    expectWrites(1);
+    const [withRow] = upsertFileSpy.mock.calls;
+    retainSpy.mockClear();
+    upsertFileSpy.mockClear();
+    seed();
+    await persist();
+    expectWrites(0);
+    expect(upsertFileSpy.mock.calls[0]).toStrictEqual(withRow);
+  });
+
+  it("hands the bank row's options over whole", async () => {
+    await persist();
+    expectWrites(1);
+    expect((retainSpy.mock.calls[0] as unknown[])[1]).toStrictEqual({
+      bank: "mc-jarvis",
+      tags: ["telegram-123", "auto-persist", "noteworthy", "outcome:success"],
+      async: true,
+      trustTier: 2,
+      source: "auto-persist",
+    });
+  });
+});
