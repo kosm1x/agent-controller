@@ -204,7 +204,7 @@ Each piece: builder → separate auditor → commit → (deploy where needed) �
 1. The operator's forget command covers every store and names, per store, what it removed and what it could not reach. — Live 2026-12-26 for the hosted copies of notes as well.
 2. A restated fact whose figure changed is treated as a correction, never as a confirmation of the old sentence. — Live 2026-12-26.
 3. A reply that was blanked in the thread as unsafe is not stored whole; a bare "that is wrong" is kept as a correction signal. — Measured on 2026-12-26 and not built: of 9,259 stored exchanges 138 (1.5 %) hold a reply the check flags, and one explicit negative was recorded in 30 days.
-4. The one see / correct / forget path. — In work.
+4. The one see / correct / forget path. — Live 2026-12-26 for seeing and forgetting: a read-only listing of what is held about a topic, store by store, and the forget of one listed item, always behind a confirmation card and refused in unattended runs. An item is not corrected in place; a correction is still made by restating the fact (item 2). Proof by real use is owed.
 
 ### Waiting for a count before any build
 
