@@ -122,7 +122,7 @@ One at a time, in the operator's words.
 | 4 | 2026-12-24 (morning, Mexico time) | "Yes" | Batch M5 opens: delivered reports stay in the thread as a short head with a pointer; built in a scratch copy because it touches core files. |
 | 5 | 2026-12-24 (morning, Mexico time) | "Yes" | Batch M7 opens after the three earlier builds: one path to see, correct and forget across all stores, with a paid check of its own. |
 | 6 | 2026-12-24 (morning, Mexico time) | "Yes" | The "used" number decides nothing. Batch M1 items 3 to 5 open: the count of misses, the counters inside the service, then the recall check bound to its task. |
-| 7 | 2026-12-24 (morning, Mexico time) | "Leave it open for now" | Open. The background step stays as it is and no count is prepared until it is due again: the lead reminds the operator when the corrections batch starts, and before the re-score at the latest. |
+| 7 | 2026-12-24 (morning, Mexico time); closed 2026-12-26 (midday, Mexico time) | "Leave it open for now"; at the reminder: "Yes. Write the count script"; after the count: "No" | Closed: the background step stays as it is and nothing is removed. The operator ran the count once, numbers only: 13,307 rows in the hosted search table; 8,101 of them (61 %) are distilled facts, 3,883 of those marked stale, 978 ever returned by a search, about 13 % of all returns, 693 written or changed in December. The question put was whether to stop adding new rows of that kind and keep the existing ones; the answer was no. The count says how often such rows came back, not whether those returns were useful. |
 | 8 | 2026-12-24 (morning, Mexico time) | "Yes" | Batch M6 opens: notes search and reading; its wording parts share the paid check of batch M4. |
 
 ## Measurement records
@@ -201,14 +201,14 @@ Each piece: builder → separate auditor → commit → (deploy where needed) �
 
 ### Batch M7 — Corrections (ruling 5)
 
-1. The operator's forget command covers every store and names, per store, what it removed and what it could not reach.
-2. A restated fact whose figure changed is treated as a correction, never as a confirmation of the old sentence.
-3. A reply that was blanked in the thread as unsafe is not stored whole; a bare "that is wrong" is kept as a correction signal.
-4. The one see / correct / forget path.
+1. The operator's forget command covers every store and names, per store, what it removed and what it could not reach. — Live 2026-12-26 for the hosted copies of notes as well.
+2. A restated fact whose figure changed is treated as a correction, never as a confirmation of the old sentence. — Live 2026-12-26.
+3. A reply that was blanked in the thread as unsafe is not stored whole; a bare "that is wrong" is kept as a correction signal. — Measured on 2026-12-26 and not built: of 9,259 stored exchanges 138 (1.5 %) hold a reply the check flags, and one explicit negative was recorded in 30 days.
+4. The one see / correct / forget path. — In work.
 
 ### Waiting for a count before any build
 
-- The background fact step (ruling 7): the operator's count, M1 item 6.
+- The background fact step (ruling 7): the operator's count, M1 item 6. — Counted 2026-12-26 and ruled: it stays (Rulings, row 7).
 - The floor and the tombstones: the replay, M1 item 2.
 - The carry-over: its own replay, M5 item 4.
 - The precedents source, and any use of "used" for ranking: the baseline, M1 item 1.
