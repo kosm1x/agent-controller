@@ -33,6 +33,7 @@ RESERVED=" intel-demo longevidad-demo lite-demo vlmp-demo aura-dash bariatrica c
     [[ "$name" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || continue
     case "$RESERVED" in *" $name "*) continue ;; esac
     printf '\n%s.187.77.25.101.nip.io {\n' "$name"
+    printf '\timport access_log\n' # snippet defined at the top of the Caddyfile
     printf '\tencode zstd gzip\n'
     printf '\theader {\n'
     printf '\t\tStrict-Transport-Security "max-age=31536000; includeSubDomains"\n'
