@@ -20,6 +20,7 @@ export const CORE_TOOLS = [
   "user_fact_delete",
   "memory_forget", // deferred (one catalog line); NOT under hasMemory — that gate is false in prod (Hindsight off) — qa-audit 2026-09-12
   "memory_search", // not deferred; in CORE_TOOLS so the offer does not depend on which memory store is in use
+  "memory_inspect", // deferred, read-only; in CORE_TOOLS for the same reason as memory_search
   "web_search",
   "web_read",
   "exa_search",

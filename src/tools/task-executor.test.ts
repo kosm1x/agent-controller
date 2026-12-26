@@ -13,6 +13,8 @@ import {
   NO_CONFIRM_CHANNEL_ERROR,
   NO_CONFIRM_IN_CHAT_ERROR,
   NO_CONFIRM_A2A_ERROR,
+  NEVER_UNATTENDED_TOOLS,
+  NO_FORGET_IN_BACKGROUND_ERROR,
   placeholderRefusalBeforeGate,
 } from "./task-executor.js";
 import {
@@ -34,6 +36,7 @@ import {
   takeHiddenWriteFailures,
 } from "../lib/v8-4/numbers.js";
 import { wpPublishTool } from "./builtin/wordpress.js";
+import { memoryForgetTool } from "./builtin/memory.js";
 
 // Ruling 2026-10-03: the undeclared-tool refusal is a trace event.
 const traceMock = vi.hoisted(() => ({ emitTraceEvent: vi.fn() }));
@@ -1504,6 +1507,96 @@ describe("undeclared high-risk tools in background sub-tasks (ruling 2026-10-03)
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/not declared/);
     expect(lines[0]).not.toMatch(/no conversation/);
+  });
+});
+
+describe("memory_forget never runs unattended", () => {
+  const registry = new ToolRegistry();
+  registry.register(memoryForgetTool);
+  const REASON = "motivo largo ".repeat(20);
+  const TOPIC = "vivero esmeralda ".repeat(20);
+  const byId = { exchange_id: 12, topic: "vivero", reason: "ya no aplica" };
+  const bySubject = { subject: "vivero", reason: "ya no aplica" };
+  const REFUSED = { action: "refuse", error: NO_FORGET_IN_BACKGROUND_ERROR };
+
+  it("a batch child whose run did not declare it is refused as undeclared, with the reason", () => {
+    const run = new TaskExecutionContext("f", false, { inheritedDeclaredTools: ["web_search"] });
+    for (const args of [byId, bySubject, {}]) {
+      expect(confirmationGate(registry, run, "memory_forget", args)).toEqual({
+        action: "refuse",
+        error: undeclaredToolError("memory_forget"),
+        reason: "undeclared_tool",
+      });
+    }
+  });
+
+  it("a background run is refused whatever the arguments, also when its run declared the tool", () => {
+    const runs = [
+      new TaskExecutionContext("f", false),
+      new TaskExecutionContext("f", false, { routerRoot: true, chatOrigin: true, canAskOperator: true }),
+      new TaskExecutionContext("f", false, { inheritedDeclaredTools: ["memory_forget"] }),
+    ];
+    for (const run of runs) {
+      run.isDestructiveUnlocked = () => true;
+      for (const args of [byId, bySubject, {}]) {
+        expect(confirmationGate(registry, run, "memory_forget", args)).toEqual(REFUSED);
+      }
+    }
+    expect(NO_FORGET_IN_BACKGROUND_ERROR).toBe(
+      "Olvidar algo de la memoria requiere que el operador esté presente en el chat y lo confirme ahí. Esta tarea en segundo plano no puede hacerlo. No se ejecutó.",
+    );
+  });
+
+  it("the executor returns the refusal and does not run the tool", async () => {
+    const execute = vi.spyOn(registry, "execute");
+    const exec = createTaskExecutor(registry, new TaskExecutionContext("f", false));
+    expect(JSON.parse(await exec("memory_forget", byId))).toEqual({ error: NO_FORGET_IN_BACKGROUND_ERROR });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("the set holds this tool only, and another high-tier tool still proceeds in a background run", () => {
+    expect([...NEVER_UNATTENDED_TOOLS]).toEqual(["memory_forget"]);
+    const high = { getEffectiveRiskTier: () => "high" as const, has: () => true, annotationsOf: () => undefined };
+    expect(confirmationGate(high, new TaskExecutionContext("f", false), "wp_delete", { id: 7 })).toEqual({
+      action: "proceed",
+    });
+  });
+
+  it("an interactive run asks when it can and is refused as any high-tier tool when it cannot", () => {
+    for (const args of [byId, bySubject]) {
+      expect(confirmationGate(registry, askable("f"), "memory_forget", args)).toEqual({ action: "confirm" });
+      expect(confirmationGate(registry, new TaskExecutionContext("f", true), "memory_forget", args)).toEqual({
+        action: "refuse",
+        error: NO_CONFIRM_CHANNEL_ERROR,
+      });
+      expect(
+        confirmationGate(registry, new TaskExecutionContext("f", true, { chatOrigin: true }), "memory_forget", args),
+      ).toEqual({ action: "refuse", error: NO_CONFIRM_IN_CHAT_ERROR });
+    }
+  });
+
+  it("the fingerprints of two id calls that differ only in the id differ, for ids of 1 to 15 digits", () => {
+    for (const key of ["fact_id", "exchange_id"]) {
+      for (let digits = 1; digits <= 15; digits++) {
+        const id = Number("1".repeat(digits));
+        // The last digit differs: the first one a cut would lose.
+        const [a, b] = [id, id + 1].map((n) => argsFingerprint({ reason: REASON, topic: TOPIC, [key]: n }));
+        expect(a, `${key}, ${digits} digits`).not.toBe(b);
+      }
+    }
+    expect(argsFingerprint({ fact_id: 7, topic: TOPIC, reason: REASON })).not.toBe(
+      argsFingerprint({ exchange_id: 7, topic: TOPIC, reason: REASON }),
+    );
+  });
+
+  it("a yes for one id does not let another id through", () => {
+    const run = askable("f");
+    const call = (id: number) => ({ exchange_id: id, topic: TOPIC, reason: REASON });
+    const unlocked = argsFingerprint(call(123_456_789_012_345));
+    run.isDestructiveUnlocked = (name, fingerprint) => name === "memory_forget" && fingerprint === unlocked;
+    const gate = (id: number) => confirmationGate(registry, run, "memory_forget", call(id)).action;
+    expect(gate(123_456_789_012_345)).toBe("proceed");
+    expect(gate(123_456_789_012_346)).toBe("confirm");
   });
 });
 

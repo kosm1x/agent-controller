@@ -3603,6 +3603,7 @@ describe("applyCommunityChannelScopeOverride", () => {
       });
       expect(out.restricted, String(mode)).toBe(true);
       expect(out.tools, String(mode)).not.toContain("memory_search");
+      expect(out.tools, String(mode)).not.toContain("memory_inspect");
     }
   });
 

@@ -375,6 +375,9 @@ export const READABLE_FIELDS: Readonly<
   jarvis_apply_proposal: [["proposal_slug", "propuesta"]],
   kb_ingest_pdf_structured: [["pdf_path", "archivo"]],
   memory_forget: [
+    ["fact_id", "hecho"],
+    ["exchange_id", "conversación"],
+    ["topic", "sobre"],
     ["subject", "tema"],
     ["predicate", "relación"],
     ["correction_path", "corrección"],

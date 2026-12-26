@@ -1,9 +1,11 @@
 /**
  * Lock test: the archives of pruned rows (jme_facts_archive, written by the
  * nightly fact prune, and conversations_archive, written by the consolidation
- * age prune) are read by no code under src/. Each name occurs in the schema
- * file, which creates the table, and in its one writer (jme.ts,
- * consolidation.ts); each writer names its table only inside INSERT statements.
+ * age prune) are read by no recall code. Each name occurs in the schema file,
+ * which creates the table, in its one writer (jme.ts, consolidation.ts), and in
+ * memory/held.ts; each writer names its table only inside INSERT statements.
+ * memory/held.ts names each table in one SELECT, to count the rows about a
+ * topic for the see tool: it gives back numbers only, no row.
  * The lock does not see a table name built at run time, files outside src/, or
  * files that are not .ts. That recall returns no archived row is covered by
  * the queryMemory case in jme.test.ts and the recall case in
@@ -21,6 +23,8 @@ const ARCHIVES: Array<[table: string, writer: string]> = [
   [NAME, join("memory", "jme.ts")],
   ["conversations_archive", join("memory", "consolidation.ts")],
 ];
+/** The one reader: it counts archived rows and returns none. */
+const COUNTER = join("memory", "held.ts");
 
 /** Every .ts file under `dir` that is not a test file; node_modules, dist and symlinks are skipped. */
 function sourceFiles(dir: string): string[] {
@@ -41,9 +45,9 @@ describe("recall code does not read the archive tables", () => {
     expect(files.length).toBeGreaterThan(300);
   });
 
-  it.each(ARCHIVES)("%s is named only by the schema file and %s", (name, writer) => {
+  it.each(ARCHIVES)("%s is named only by the schema file, its writer %s and memory/held.ts", (name, writer) => {
     const naming = files.filter((f) => f.text.includes(name)).map((f) => f.path);
-    expect(naming.sort()).toEqual([join("db", "index.ts"), writer]);
+    expect(naming.sort()).toEqual([join("db", "index.ts"), COUNTER, writer].sort());
   });
 
   it("jme.ts names the archive table only as the target of an INSERT", () => {
@@ -62,8 +66,16 @@ describe("recall code does not read the archive tables", () => {
     expect(inserts).toHaveLength(uses);
   });
 
-  it.each(ARCHIVES)("no statement under src/ selects from or joins %s", (name) => {
+  it.each(ARCHIVES)("only memory/held.ts has a statement that selects from or joins %s", (name) => {
     const read = new RegExp(`\\b(?:FROM|JOIN)\\s+["\`]?${name}\\b`, "i");
-    expect(files.filter((f) => read.test(f.text)).map((f) => f.path)).toEqual([]);
+    expect(files.filter((f) => read.test(f.text)).map((f) => f.path)).toEqual([COUNTER]);
+  });
+
+  it("memory/held.ts names each archive table once, as the FROM of a SELECT", () => {
+    const text = files.find((f) => f.path === COUNTER)!.text;
+    for (const [name] of ARCHIVES) {
+      expect(text.split(name).length - 1, name).toBe(1);
+      expect(text).toMatch(new RegExp(`\`SELECT\\s[^\`]*\\sFROM\\s+${name}\\b`));
+    }
   });
 });

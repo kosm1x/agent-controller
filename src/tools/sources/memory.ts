@@ -2,9 +2,9 @@
  * Memory tool source — registers the memory tools.
  *
  * Two modes: "all" registers memory_search, memory_store, memory_reflect,
- * memory_kg_query and memory_forget; "backend_independent" registers
- * memory_search, memory_kg_query and memory_forget, which work on the local
- * store too.
+ * memory_kg_query, memory_forget and memory_inspect; "backend_independent"
+ * registers memory_search, memory_kg_query, memory_forget and memory_inspect,
+ * which work on the local store too.
  */
 
 import type { ToolRegistry } from "../registry.js";
@@ -25,8 +25,8 @@ export class MemoryToolSource implements ToolSource {
       version: "1.1.0",
       description:
         mode === "all"
-          ? "Memory tools (search, store, reflect, kg_query, forget) — Hindsight backend"
-          : "Memory tools that work on either store (search, kg_query, forget)",
+          ? "Memory tools (search, store, reflect, kg_query, forget, inspect) — Hindsight backend"
+          : "Memory tools that work on either store (search, kg_query, forget, inspect)",
     };
   }
 
@@ -42,6 +42,7 @@ export class MemoryToolSource implements ToolSource {
       memoryKgQueryTool,
       memoryForgetTool,
     } = await import("../builtin/memory.js");
+    const { memoryInspectTool } = await import("../builtin/memory-inspect.js");
 
     const tools =
       this.mode === "all"
@@ -51,8 +52,9 @@ export class MemoryToolSource implements ToolSource {
             memoryReflectTool,
             memoryKgQueryTool,
             memoryForgetTool,
+            memoryInspectTool,
           ]
-        : [memorySearchTool, memoryKgQueryTool, memoryForgetTool];
+        : [memorySearchTool, memoryKgQueryTool, memoryForgetTool, memoryInspectTool];
     for (const tool of tools) {
       registry.register(tool);
     }

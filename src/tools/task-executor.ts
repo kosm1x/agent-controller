@@ -309,6 +309,15 @@ export const NO_CONFIRM_IN_CHAT_ERROR =
 export const NO_CONFIRM_A2A_ERROR =
   "Esta acción requiere la confirmación del operador y una tarea A2A no tiene dónde pedirla. No se ejecutó.";
 
+/** Tools that never run unattended: no schedule and no declaration stands in for the operator's yes. */
+export const NEVER_UNATTENDED_TOOLS: ReadonlySet<string> = new Set([
+  "memory_forget",
+]);
+
+/** A background run called a tool of NEVER_UNATTENDED_TOOLS. */
+export const NO_FORGET_IN_BACKGROUND_ERROR =
+  "Olvidar algo de la memoria requiere que el operador esté presente en el chat y lo confirme ahí. Esta tarea en segundo plano no puede hacerlo. No se ejecutó.";
+
 export type ConfirmationGateDecision =
   | { action: "proceed" }
   | { action: "confirm"; reason?: "outside_read" }
@@ -332,6 +341,10 @@ function readOutsideContent(
 
 /**
  * Decide whether a tool call may run now.
+ * - batch child of a background run, a risky tool its run did not declare:
+ *   refuse, with `reason: "undeclared_tool"`.
+ * - any other non-interactive run, a tool of NEVER_UNATTENDED_TOOLS: refuse,
+ *   whatever its arguments.
  * - non-interactive run (scheduled, ritual, reflection): proceed — the
  *   schedule itself is the prior authorization — except a new schedule
  *   carrying a tool that needs approval, which nobody authorized: refuse.
@@ -388,6 +401,9 @@ export function confirmationGate(
         error: undeclaredToolError(name),
         reason: "undeclared_tool",
       };
+    }
+    if (NEVER_UNATTENDED_TOOLS.has(name)) {
+      return { action: "refuse", error: NO_FORGET_IN_BACKGROUND_ERROR };
     }
     const risky = CONFIRMATION_ESCALATIONS.get(name)?.(args, registry) ?? [];
     return risky.length > 0
@@ -525,7 +541,8 @@ export function createTaskExecutor(
     // LLM asks user → task completes → pending stored → user confirms →
     // router executes directly on next message. Pattern from Executor.
     // Bypass: non-interactive tasks (scheduled, rituals) have no user to confirm —
-    // the schedule itself serves as prior authorization.
+    // the schedule itself serves as prior authorization. Not for a tool of
+    // NEVER_UNATTENDED_TOOLS: the gate refuses it there.
     const gate = confirmationGate(registry, context, name, args);
     if (gate.action === "refuse" && gate.reason === "undeclared_tool") {
       noteUndeclaredRefusal(context, name);

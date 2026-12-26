@@ -16,6 +16,7 @@
 import type { Tool } from "../types.js";
 import { getMemoryService } from "../../memory/index.js";
 import type { MemoryBank } from "../../memory/types.js";
+import { countHeld, forgetExchange, forgetFact, MIN_TOPIC_CHARS } from "../../memory/held.js";
 import {
   queryTriples,
   getEntityHistory,
@@ -24,7 +25,10 @@ import {
 } from "../../memory/knowledge-graph.js";
 import { defineTool } from "../define-tool.js";
 import { isPgvectorEnabled, pgDelete } from "../../db/pgvector.js";
+import { createLogger } from "../../lib/logger.js";
 import { mexDayTag } from "../../lib/timezone.js";
+
+const log = createLogger("memory-tools");
 
 const BANK_MAP: Record<string, MemoryBank> = {
   operational: "mc-operational",
@@ -358,21 +362,79 @@ export const memoryKgQueryTool: Tool = {
 /** Only correction-loop entries may be deleted here; other KB paths go through jarvis_file_delete. */
 export const CORRECTION_PATH_RE = /^corrections\/[0-9a-f]{12}\.md$/;
 
+/** What an id call never reaches; named in every success so that it is not taken for a full removal. */
+const STILL_HELD = [
+  "archive_of_older_versions",
+  "knowledge_graph",
+  // Earlier forget markers, task completion facts, learning and reflection logs.
+  "other_internal_records",
+  "past_task_records",
+  "recall_log",
+  "turns_not_yet_processed",
+  "hosted_copies",
+  "this_conversation",
+];
+
+const REFUSED_ROW = {
+  not_found: "No row with that id is held now: nothing was deleted. List the topic again with memory_inspect.",
+  protected: "That exchange is in the system bank, which is always kept: nothing was deleted.",
+  topic_no_match:
+    "The row with that id does not hold this topic: nothing was deleted. List the topic again with memory_inspect.",
+} as const;
+
+/**
+ * A row id as a number: a whole number of 1 or more, up to 15 digits. No leading zero and
+ * no space: the operator's yes is tied to the first 20 characters of the value.
+ */
+function rowId(value: unknown): number | undefined {
+  if (typeof value !== "number" && typeof value !== "string") return undefined;
+  const text = String(value);
+  return /^[1-9]\d{0,14}$/.test(text) ? Number(text) : undefined;
+}
+
+/** The id form of memory_forget: deletes ONE row that memory_inspect listed. */
+function forgetListedRow(args: Record<string, unknown>, topic: string, reason: string): string {
+  const refuse = (error: string): string => JSON.stringify({ error });
+  const given = (key: string): boolean => args[key] != null && String(args[key]).trim() !== "";
+  if (
+    (args.fact_id != null && args.exchange_id != null) ||
+    ["subject", "predicate", "correction_path"].some(given)
+  ) {
+    return refuse("One row per call: provide fact_id or exchange_id, without subject, predicate or correction_path.");
+  }
+  const isFact = args.fact_id != null;
+  const id = rowId(isFact ? args.fact_id : args.exchange_id);
+  if (id === undefined) {
+    return refuse("fact_id and exchange_id must be a whole number of 1 or more, as memory_inspect lists it.");
+  }
+  if (topic.length < MIN_TOPIC_CHARS || !reason) {
+    return refuse(`An id needs reason and topic (at least ${MIN_TOPIC_CHARS} characters, as given to memory_inspect).`);
+  }
+
+  const { status, day } = isFact ? forgetFact(id, topic) : forgetExchange(id, topic);
+  if (status !== "forgotten") return refuse(REFUSED_ROW[status]);
+  const store = isFact ? "facts" : "exchanges";
+  log.info({ store, id }, "memory_forget: one row deleted");
+  return JSON.stringify({ reason, forgot: { store, id, day }, remaining: countHeld(topic), still_held: STILL_HELD });
+}
+
 export const memoryForgetTool: Tool = defineTool({
   name: "memory_forget",
-  description: `Retract a WRONG memory — KG facts by subject and/or ONE corrections/<hash>.md; confirm first; not for user facts or files.
+  description: `Retract a WRONG memory: ONE listed row by id, KG facts by subject, corrections/<hash>.md; not for user facts or files.
 
-Invalidates the ACTIVE knowledge-graph facts about a subject and/or deletes a rephrase-correction entry from the KB so it is never injected again.
+Deletes ONE extracted fact or past exchange that memory_inspect listed, or invalidates the ACTIVE knowledge-graph facts about a subject and/or deletes a rephrase-correction entry from the KB so it is never injected again.
+After an id call, tell the user what is still held: "remaining" counts the rows about the topic ("capped": counting stopped at its limit, more may exist), "still_held" names places an id call does not clear.
 
 USE WHEN:
+- memory_inspect listed a fact or exchange that is wrong or that the user wants forgotten: give its id (fact_id or exchange_id) and the same topic, ONE row per call. To correct it, forget the old row; the user's right statement is then remembered the normal way.
 - The user says a remembered fact is wrong ("eso no es así", "olvida eso", "borra ese recuerdo") and names the subject.
 - A correction stored by the correction loop (path corrections/<hash>.md) is wrong. Until now removing one needed a manual database delete.
 
 DO NOT USE WHEN:
-- The fact is a personal fact about the user (name, birthday, preference) → use user_fact_delete when it is among your tools.
-- The user wants to delete a KB note or file → use jarvis_file_delete when it is among your tools.
+- The fact is a personal fact about the user (name, birthday, preference) or a listed profile entry → use user_fact_delete when it is among your tools.
+- The user wants to delete a KB note or file, listed or not → use jarvis_file_delete when it is among your tools.
 
-Knowledge-graph invalidation is temporal (valid_to is stamped, history is kept). Correction deletion is permanent. Always confirm with the user first.`,
+Knowledge-graph invalidation is temporal (valid_to is stamped, history is kept). Deleting a row or a correction is permanent. Always confirm with the user first.`,
   parameters: {
     type: "object",
     properties: {
@@ -390,6 +452,18 @@ Knowledge-graph invalidation is temporal (valid_to is stamped, history is kept).
         type: "string",
         description:
           "KB path of the correction entry to delete, exactly 'corrections/<12 lowercase hex chars>.md'.",
+      },
+      fact_id: {
+        type: "integer",
+        description: "Id of ONE extracted fact, as memory_inspect lists it under facts. Needs topic; goes with no other target.",
+      },
+      exchange_id: {
+        type: "integer",
+        description: "Id of ONE past exchange, as memory_inspect lists it under exchanges. Needs topic; goes with no other target.",
+      },
+      topic: {
+        type: "string",
+        description: "Only with an id: the topic given to memory_inspect. The row is deleted only if it still holds this text.",
       },
       reason: {
         type: "string",
@@ -417,7 +491,14 @@ Knowledge-graph invalidation is temporal (valid_to is stamped, history is kept).
     const correctionPath =
       typeof args.correction_path === "string" ? args.correction_path.trim() : "";
     const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+    const topic = typeof args.topic === "string" ? args.topic.trim() : "";
 
+    if (args.fact_id != null || args.exchange_id != null) return forgetListedRow(args, topic, reason);
+    if (topic) {
+      return JSON.stringify({
+        error: "topic goes only with fact_id or exchange_id. List the rows with memory_inspect first.",
+      });
+    }
     if (!subject && !correctionPath) {
       return JSON.stringify({
         error: "Provide subject (knowledge-graph facts) and/or correction_path (KB correction entry).",
