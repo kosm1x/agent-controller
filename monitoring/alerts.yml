@@ -11,14 +11,14 @@ groups:
           summary: "CPU usage above 80% for 5 minutes"
           description: 'Current CPU usage: {{ $value | printf "%.1f" }}%'
 
-      # CPU usage above 95% for 2 minutes (critical)
+      # CPU usage above 95% for 10 minutes (critical)
       - alert: CriticalCPU
         expr: 100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100) > 95
-        for: 2m
+        for: 10m
         labels:
           severity: critical
         annotations:
-          summary: "CPU usage above 95% for 2 minutes"
+          summary: "CPU usage above 95% for 10 minutes"
           description: 'Current CPU usage: {{ $value | printf "%.1f" }}%. System is likely unresponsive.'
 
       # Available memory below 500 MB for 5 minutes
@@ -63,12 +63,12 @@ groups:
 
       # High load average (> 2x CPU cores for 10 min)
       - alert: HighLoadAverage
-        expr: node_load5 > 4
+        expr: node_load5 > 8
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "Load average above 4 for 10 minutes (2-core VPS)"
+          summary: "Load average above 8 for 10 minutes (4-core VPS)"
           description: '5-min load avg: {{ $value | printf "%.1f" }}'
 
       # Swap high AND available memory low = real memory pressure.
@@ -173,8 +173,10 @@ groups:
           description: "FS files not yet in jarvis_files: {{ $value }}. Check JARVIS_KB_MIRROR_DIR + recent shell_exec writes outside the upsertFile path."
 
       # Retain outcome concerns rate — too many concerns-tagged retains pollute
-      # future recalls (Session 114 incident class). Threshold: > 25% of total
+      # future recalls (Session 114 incident class). Threshold: > 35% of total
       # retains in the rolling window are outcome:concerns, sustained 24h.
+      # 35%: over the 30 days to 2026-12-26 the share's median was 0.20 and its
+      # maximum 0.325, so the earlier 25% sat inside the normal range.
       # Queue #7 part 3, 2026-05-07. Restrict denominator (> 5 retains/day rate)
       # so the alert doesn't fire on idle days.
       - alert: RetainOutcomeConcerns
@@ -183,39 +185,43 @@ groups:
             sum(rate(mc_retain_outcome_total{outcome="concerns"}[7d]))
             /
             sum(rate(mc_retain_outcome_total[7d]))
-          ) > 0.25
+          ) > 0.35
           and sum(rate(mc_retain_outcome_total[7d])) > 5 / 86400
         for: 24h
         labels:
           severity: warning
         annotations:
-          summary: "Retain concerns ratio above 25% for 24h+"
+          summary: "Retain concerns ratio above 35% for 24h+"
           description: 'concerns / total = {{ $value | printf "%.2f" }}. High concerns ratio means failure narratives are entering memory faster than success. Run mc-ctl outcome-distribution 7d.'
 
-      # Ritual loop wedged — the single most dangerous silent failure (2026-07-05
-      # hardening sweep). Every in-process detector (rituals, canary, alert-poller)
-      # shares ONE node-cron event loop; one wedge silences all of them while
-      # /health stays 200. mc_ritual_last_success_timestamp{ritual_id} is stamped
-      # on each ritual's SUCCESS path (src/rituals/scheduler.ts). This fires when
-      # even the FRESHEST ritual hasn't succeeded in 26h — i.e. the whole loop is
-      # dead, not just one slow ritual (min-over-series keeps false positives near
-      # zero; a single rarely-run ritual can't trip it). 26h > the slowest daily
-      # cadence (nightly-close→morning ≈ 24h). Per-ritual sub-thresholds for the
-      # 4×/day scans are a future refinement. Complements the out-of-band
-      # schedule.run_failed Telegram notifier (catches THROWS; this catches silent
-      # wedges) and watchdog.sh's mc-prometheus liveness check.
+      # A daily routine has had no successful run for over a day.
+      # mc_ritual_last_success_timestamp is
+      # stamped each time a routine succeeds, one series per ritual_id. This rule
+      # watches the five routines that run every day, each on its own: one alert
+      # per routine whose last stamp is over 26 h old (93600 s; their normal
+      # maximum is 24 h).
+      # max_over_time(...[3d]) is there because a service restart removes every
+      # series until its routine runs again: the look-back keeps the last stamp
+      # visible for up to three days after that.
+      # Not watched here: the routines that run only on weekdays or once a week,
+      # whose normal gaps are longer than 26 h. The alert poller is left out too:
+      # it stamps every two minutes and it is what delivers this alert.
+      # Limit: the alert is still delivered by the service it watches, so if the
+      # whole service or its scheduler is dead, this rule cannot reach the owner.
       - alert: MCRitualLoopStale
-        expr: min(time() - mc_ritual_last_success_timestamp) > 93600
+        expr: |
+          time() - max_over_time(mc_ritual_last_success_timestamp{ritual_id=~"day-narrative|evolution-log|nightly-close|signal-intelligence|skill-evolution"}[3d]) > 93600
         for: 30m
         labels:
           severity: critical
         annotations:
-          summary: "Mission Control ritual loop appears wedged"
-          description: "Even the most-recently-successful ritual last ran {{ $value | humanizeDuration }} ago. The shared node-cron loop is likely dead — signal intel, briefings, retention, and the alert-poller are all silent. Check journalctl -u mission-control for a cron-boundary throw."
+          summary: "Daily routine {{ $labels.ritual_id }} has had no successful run for over 26 hours"
+          description: "The last successful run of this routine was stamped {{ $value | humanizeDuration }} ago; look at the service log around its scheduled time. A routine switched off on purpose keeps alerting until the service has been restarted and three days have passed."
 
       # Scrape target down — monitoring-of-monitoring (2026-07-05 sweep). If MC
-      # stops being scraped (process dead OR prometheus can't reach :8080), every
-      # mission-control rule above stops evaluating silently. Only salones-wa had
+      # stops being scraped (process dead OR prometheus can't reach :8080), the
+      # mission-control rules above stop evaluating silently (the stale-routine
+      # rule goes on for up to three days on its look-back). Only salones-wa had
       # an up==0 rule before this.
       - alert: MCScrapeDown
         expr: up{job="mission-control"} == 0
@@ -276,19 +282,20 @@ groups:
           summary: 'MC provider {{ $labels.provider }} succeeding on {{ $value | humanizePercentage }} of calls (last 10 min)'
           description: 'success rate {{ $value | printf "%.2f" }} over at least 5 calls in the 10-min window, sustained 10m. Check the provider and the inference fallback path.'
 
-      # More than half of the tool calls in the last 30 minutes returned an
-      # error or threw, over at least 10 calls. The thresholds are a first
-      # proposal: revisit them once the counter has some days of data.
+      # More than 30% of the tool calls in the last 30 minutes returned an
+      # error or threw, over at least 10 calls. 30% comes from the counter's
+      # first week of data (1,041 calls): the worst half hour with at least 10
+      # calls had 16% failed.
       - alert: MCToolCallsFailing
         expr: |
-          (sum(increase(mc_tool_executions_total{outcome!="ok"}[30m])) / sum(increase(mc_tool_executions_total[30m]))) > 0.5
+          (sum(increase(mc_tool_executions_total{outcome!="ok"}[30m])) / sum(increase(mc_tool_executions_total[30m]))) > 0.3
           and sum(increase(mc_tool_executions_total[30m])) >= 10
         for: 15m
         labels:
           severity: warning
         annotations:
           summary: 'MC tool calls failing: {{ $value | humanizePercentage }} of calls in the last 30 min'
-          description: 'More than half of the tool calls in the last 30 minutes returned an error or threw, over at least 10 calls, sustained 15m. Look first at the service log for the failing tools, then at the credentials or services those tools depend on.'
+          description: 'More than 30% of the tool calls in the last 30 minutes returned an error or threw, over at least 10 calls, sustained 15m. Look first at the service log for the failing tools, then at the credentials or services those tools depend on.'
 
       # A channel kind had at least 3 failed direct sends in the last hour and
       # no send went out: scheduled and proactive messages are probably

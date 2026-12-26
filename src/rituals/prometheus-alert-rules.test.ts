@@ -259,6 +259,99 @@ describe("monitoring/alerts.yml", () => {
     expect(unquote(description![1])).toMatch(/\bqueue\b/);
   });
 
+  it("CriticalCPU: above 95% for 10m, critical", () => {
+    const rule = RULES.find((r) => r.alert === "CriticalCPU");
+    expect(rule).toEqual({
+      group: "vps-system",
+      alert: "CriticalCPU",
+      expr: '100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100) > 95',
+      for: "10m",
+      severity: "critical",
+      summary: expect.stringContaining("10 minutes"),
+      problems: [],
+    });
+  });
+
+  it("HighLoadAverage: 5-minute load above 8 for 10m, warning; the summary does not say 2-core", () => {
+    const rule = RULES.find((r) => r.alert === "HighLoadAverage");
+    expect(rule).toEqual({
+      group: "vps-system",
+      alert: "HighLoadAverage",
+      expr: "node_load5 > 8",
+      for: "10m",
+      severity: "warning",
+      summary: expect.stringContaining("above 8"),
+      problems: [],
+    });
+    expect(rule!.summary).not.toContain("2-core");
+  });
+
+  it("RetainOutcomeConcerns: concerns share above 0.35 with the daily-volume floor, for 24h, warning", () => {
+    const rule = RULES.find((r) => r.alert === "RetainOutcomeConcerns");
+    expect(rule).toEqual({
+      group: "mission-control",
+      alert: "RetainOutcomeConcerns",
+      expr: [
+        "(",
+        'sum(rate(mc_retain_outcome_total{outcome="concerns"}[7d]))',
+        "/",
+        "sum(rate(mc_retain_outcome_total[7d]))",
+        ") > 0.35",
+        "and sum(rate(mc_retain_outcome_total[7d])) > 5 / 86400",
+      ].join("\n"),
+      for: "24h",
+      severity: "warning",
+      summary: expect.stringContaining("35%"),
+      problems: [],
+    });
+  });
+
+  it("MCRitualLoopStale: one alert per routine whose last stamp, looked up over 3 days, is over 26 hours old, for 30m, critical", () => {
+    const rule = RULES.find((r) => r.alert === "MCRitualLoopStale");
+    expect(rule).toEqual({
+      group: "mission-control",
+      alert: "MCRitualLoopStale",
+      expr: 'time() - max_over_time(mc_ritual_last_success_timestamp{ritual_id=~"day-narrative|evolution-log|nightly-close|signal-intelligence|skill-evolution"}[3d]) > 93600',
+      for: "30m",
+      severity: "critical",
+      summary: expect.stringContaining("{{ $labels.ritual_id }}"),
+      problems: [],
+    });
+    expect(rule!.summary).toContain("no successful run");
+    // min() over all routines is kept low by the alert poller's own stamp.
+    expect(rule!.expr).not.toContain("min(");
+  });
+
+  it("MCRitualLoopStale watches exactly five routine ids of config.ts, and not the alert poller", () => {
+    const source = readFileSync(new URL("./config.ts", import.meta.url), "utf8");
+    const rule = RULES.find((r) => r.alert === "MCRitualLoopStale");
+    const list = /\britual_id=~"([^"]*)"/.exec(rule?.expr ?? "");
+    expect(list, "ritual_id list in the expression").not.toBeNull();
+    const ids = list![1].split("|");
+    expect(ids).not.toContain("prometheus-alert-notifier");
+    expect(new Set(ids).size).toBe(5);
+    expect(ids.length).toBe(5);
+    const known = [...source.matchAll(/^\s*id: "([^"]+)",$/gm)].map((m) => m[1]);
+    expect(known.length, 'no `id: "<id>",` line found in config.ts').toBeGreaterThan(0);
+    expect(ids.filter((id) => !known.includes(id)), "ids not in config.ts").toEqual([]);
+  });
+
+  it("MCToolCallsFailing: more than 0.3 of at least 10 calls in 30 minutes, for 15m, warning", () => {
+    const rule = RULES.find((r) => r.alert === "MCToolCallsFailing");
+    expect(rule).toEqual({
+      group: "mission-control",
+      alert: "MCToolCallsFailing",
+      expr: [
+        '(sum(increase(mc_tool_executions_total{outcome!="ok"}[30m])) / sum(increase(mc_tool_executions_total[30m]))) > 0.3',
+        "and sum(increase(mc_tool_executions_total[30m])) >= 10",
+      ].join("\n"),
+      for: "15m",
+      severity: "warning",
+      summary: expect.stringContaining("MC tool calls failing"),
+      problems: [],
+    });
+  });
+
   // The monitoring server refuses a rules file with a duplicate key or broken
   // indentation, which silences every rule in it, not just the damaged one.
   it("inside every rule, each key sits at its level's indent and no key repeats at the same level", () => {
