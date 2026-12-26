@@ -158,6 +158,160 @@ describe("pgDelete", () => {
   });
 });
 
+describe("pgReadTextRows", () => {
+  const row = (path: string) => ({
+    path,
+    title: "a title",
+    content: "a text",
+    tags: ["k"],
+    condition: null,
+  });
+  /** One page's answer; `total` counts the rows after the cursor. */
+  const answer = (rows: unknown, total: number | null) => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(
+      total === null ? {} : { "content-range": `0-1/${total}` },
+    ),
+    json: async () => rows,
+  });
+  const limits = { page: 2, maxPages: 3 };
+  const urls = () => mockFetch.mock.calls.map((c) => String(c[0]));
+
+  it("a short first page ends the read; the embedding is not asked for", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch.mockResolvedValueOnce(answer([row("a.md")], 1));
+
+    const { pgReadTextRows } = await import("./pgvector.js");
+    expect(await pgReadTextRows()).toEqual({
+      rows: [row("a.md")],
+      detailColumns: true,
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [url, opts] = mockFetch.mock.calls[0];
+    expect(url).toContain(
+      "/kb_entries?select=path,title,content,tags,condition,related_to,section_path,parent_doc_id&order=path&limit=500",
+    );
+    expect(opts.method).toBeUndefined();
+    expect(opts.headers.Prefer).toBe("count=exact");
+  });
+
+  it("a full page continues after the last path, encoded, until a short page", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch
+      .mockResolvedValueOnce(answer([row("a.md"), row("b/c&d.md")], 4))
+      .mockResolvedValueOnce(answer([row("e.md"), row("f.md")], 2))
+      .mockResolvedValueOnce(answer([], 0));
+
+    const { pgReadTextRows } = await import("./pgvector.js");
+    expect(await pgReadTextRows(limits)).toEqual({
+      rows: ["a.md", "b/c&d.md", "e.md", "f.md"].map(row),
+      detailColumns: true,
+    });
+    expect(urls().map((u) => u.split("&order=path")[1])).toEqual([
+      "&limit=2",
+      "&path=gt.b%2Fc%26d.md&limit=2",
+      "&path=gt.f.md&limit=2",
+    ]);
+  });
+
+  it("a 400 on the first page is asked again without the optional columns, and the answer says so", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch
+      .mockResolvedValueOnce({ ok: false, status: 400 })
+      .mockResolvedValueOnce(answer([row("a.md"), row("b.md")], 3))
+      .mockResolvedValueOnce(answer([row("c.md")], 1));
+
+    const { pgReadTextRows } = await import("./pgvector.js");
+    expect(await pgReadTextRows(limits)).toEqual({
+      rows: ["a.md", "b.md", "c.md"].map(row),
+      detailColumns: false,
+    });
+    const base = "path,title,content,tags,condition";
+    expect(urls().map((u) => u.split("?select=")[1])).toEqual([
+      `${base},related_to,section_path,parent_doc_id&order=path&limit=2`,
+      `${base}&order=path&limit=2`,
+      `${base}&order=path&path=gt.b.md&limit=2`,
+    ]);
+  });
+
+  it("a second 400, a 400 on a later page, or another status on the first page is not asked again", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    const { pgReadTextRows } = await import("./pgvector.js");
+    const no = (status: number) => ({ ok: false, status });
+    for (const [answers, status] of [
+      [[no(400), no(400)], 400],
+      [[answer([row("a.md"), row("b.md")], 3), no(400)], 400],
+      [[no(401)], 401],
+    ] as const) {
+      mockFetch.mockClear();
+      for (const a of answers) mockFetch.mockResolvedValueOnce(a);
+      expect(await pgReadTextRows(limits)).toEqual({ status });
+      expect(mockFetch).toHaveBeenCalledTimes(answers.length);
+    }
+  });
+
+  it("a non-ok answer on any page gives its status, no rows", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch
+      .mockResolvedValueOnce(answer([row("a.md"), row("b.md")], 3))
+      .mockResolvedValueOnce({ ok: false, status: 503 });
+
+    const { pgReadTextRows } = await import("./pgvector.js");
+    expect(await pgReadTextRows(limits)).toEqual({ status: 503 });
+  });
+
+  it("a thrown request is incomplete, no rows", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch
+      .mockResolvedValueOnce(answer([row("a.md"), row("b.md")], 3))
+      .mockRejectedValueOnce(new Error("timeout"));
+
+    const { pgReadTextRows } = await import("./pgvector.js");
+    expect(await pgReadTextRows(limits)).toEqual({ incomplete: true });
+  });
+
+  it("a row without a text path, a body that is no list, or no total is incomplete", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    const { pgReadTextRows } = await import("./pgvector.js");
+    for (const bad of [
+      answer([{ ...row("a.md"), path: null }], 1),
+      answer([null], 1),
+      answer({ message: "no" }, 1),
+      answer([row("a.md")], null),
+    ]) {
+      mockFetch.mockResolvedValueOnce(bad);
+      expect(await pgReadTextRows(limits)).toEqual({ incomplete: true });
+    }
+  });
+
+  it("a page cut short by the server, below its own total, is incomplete", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch.mockResolvedValueOnce(answer([row("a.md")], 5));
+
+    const { pgReadTextRows } = await import("./pgvector.js");
+    expect(await pgReadTextRows(limits)).toEqual({ incomplete: true });
+  });
+
+  it("the page cap reached on a full page is incomplete", async () => {
+    process.env.COMMIT_DB_KEY = "test-key";
+    mockFetch.mockImplementation(async () =>
+      answer([row("a.md"), row("b.md")], 9),
+    );
+
+    const { pgReadTextRows } = await import("./pgvector.js");
+    expect(await pgReadTextRows(limits)).toEqual({ incomplete: true });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("no key gives null and asks nothing", async () => {
+    delete process.env.COMMIT_DB_KEY;
+    const { pgReadTextRows } = await import("./pgvector.js");
+    expect(await pgReadTextRows()).toBeNull();
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+});
+
 describe("pgHybridSearch", () => {
   it("calls RPC endpoint with correct parameters", async () => {
     process.env.COMMIT_DB_KEY = "test-key";

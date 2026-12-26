@@ -10,8 +10,10 @@
  * only. A table that is not in the map is listed only. Notes are deleted
  * through the notes layer (registry row, disk mirror, search copy and companion
  * copy), then their rows in the hosted copy of the notes when that copy is
- * configured; files on the disk mirror that have no registry row are deleted
- * from disk. Protected rows and notes, links on the disk mirror, and the local
+ * configured, then every other matching row of the hosted search and backup
+ * tables, unless its note stays and still matches here after the removal, or is
+ * a link on the disk mirror; files on the disk mirror that have no registry row
+ * are deleted from disk. Protected rows and notes, links on the disk mirror, and the local
  * files named under `places` (in the paid eval check's folder, only its per-case
  * files of ids and scores, links skipped), are counted and listed, never changed.
  *
@@ -31,7 +33,8 @@
  *   npx --no-install tsx --env-file=<service environment file> scripts/forget.ts --db <database file> --term <text> [--term <text>]
  *   add `--apply` to remove
  *
- * Exit codes: 0 done, 1 a write or a hosted-copy delete failed or the recount still finds a match, 2 refused.
+ * Exit codes: 0 done, 1 a write or a hosted delete failed, the recount still finds a match or a hosted table
+ * could not be read (on apply: after the confirmation) or was read without some of its columns, 2 refused.
  */
 
 // Installs the mailbox-password store rule in this process, as for every note write (the drain regenerates the index note).
@@ -51,9 +54,9 @@ import {
   writeWithRetry,
 } from "../src/db/index.js";
 import { deleteFile, syncDeleteFromKbMirror } from "../src/db/jarvis-fs.js";
-import { deleteBackupRow } from "../src/db/kb-backup.js";
+import { deleteBackupRow, readBackupRows } from "../src/db/kb-backup.js";
 import { isDriveSyncEnabled } from "../src/db/drive-sync.js";
-import { isPgvectorEnabled } from "../src/db/pgvector.js";
+import { isPgvectorEnabled, pgDelete, pgReadTextRows } from "../src/db/pgvector.js";
 import { getJarvisKbRoot } from "../src/db/kb-root.js";
 import { drainKbWrites } from "../src/db/kb-write-drain.js";
 import { requireOperatorContext } from "../src/lib/operator-gate.js";
@@ -713,6 +716,12 @@ export type MainDeps = {
   places: () => Place[];
   /** Whether the hosted copy and the search copy of the notes are configured for this run. */
   backupConfigured: () => boolean;
+  /** Every row of the hosted search table, and the delete of one by exact path (an absent row also answers true). */
+  readSearchRows: typeof pgReadTextRows;
+  deleteSearchRow: (path: string) => Promise<boolean>;
+  /** Every row of the hosted backup table, and the delete of one by exact path. */
+  readBackupRows: typeof readBackupRows;
+  deleteBackupRow: (path: string) => Promise<boolean>;
   /** Whether the document store's folder is configured for this run. */
   documentStoreConfigured: () => boolean;
   out: (line: string) => void;
@@ -766,6 +775,10 @@ export function realDeps(): MainDeps {
     ],
     // The search copy's own switch; the hosted copy's module reads the same key (its tests switch it by that name).
     backupConfigured: () => isPgvectorEnabled(),
+    readSearchRows: pgReadTextRows,
+    deleteSearchRow: pgDelete,
+    readBackupRows,
+    deleteBackupRow,
     documentStoreConfigured: () => isDriveSyncEnabled(),
     out: (l) => process.stdout.write(`${l}\n`),
     err: (l) => process.stderr.write(`${l}\n`),
@@ -787,6 +800,172 @@ function requireServiceStopped(m: MainDeps): void {
         : "SERVICE_STATE_UNKNOWN",
     );
   }
+}
+
+type HostedScan = {
+  store: "hosted_search" | "hosted_backup";
+  remove: (path: string) => Promise<boolean>;
+  /** Paths of the matching rows, those of kept notes left out. */
+  target: string[];
+  /** Paths of the matching rows whose note stays by the note scan given: not deleted in that pass. */
+  kept: string[];
+  /** Those of `kept` whose path is a link on the disk mirror: the link is not followed, so its text is not read. */
+  linked: string[];
+  /** Why the table could not be read. */
+  unreadable?: string;
+  /** The rows were read, and so matched, without some of their text columns. */
+  narrowed?: boolean;
+};
+
+const NARROWED = "detail_columns_unread";
+
+/**
+ * One read of each hosted table; none when they are not configured. A backup
+ * row is matched in the columns a local note is matched in (its qualifier and
+ * dates are not text to forget), a search row in every text field it was read
+ * with. A note that `notes` removes never counts as staying.
+ */
+async function scanHosted(m: MainDeps, terms: readonly string[], notes: NoteScan): Promise<HostedScan[]> {
+  if (!m.backupConfigured()) return [];
+  const { columns } = POLICY.jarvis_files as { columns: readonly string[] };
+  const links = new Set(notes.links);
+  const stays = new Set([...notes.kept, ...links]);
+  for (const p of notes.remove) stays.delete(p);
+  const out: HostedScan[] = [];
+  for (const [store, read, remove] of [
+    ["hosted_search", m.readSearchRows, m.deleteSearchRow],
+    ["hosted_backup", m.readBackupRows, m.deleteBackupRow],
+  ] as const) {
+    let r: Awaited<ReturnType<typeof read>>;
+    try {
+      r = await read();
+    } catch {
+      r = { incomplete: true };
+    }
+    if (r === null || !("rows" in r)) {
+      const unreadable = r !== null && "status" in r ? `status_${r.status}` : "incomplete";
+      out.push({ store, remove, target: [], kept: [], linked: [], unreadable });
+      continue;
+    }
+    const hits = (r.rows as ReadonlyArray<Record<string, unknown> & { path: string }>)
+      .filter((row) =>
+        (store === "hosted_search" ? Object.keys(row) : columns)
+          .flatMap((c) => row[c])
+          .some((v) => typeof v === "string" && contains(v, terms)),
+      )
+      .map((row) => row.path);
+    out.push({
+      store,
+      remove,
+      target: hits.filter((p) => !stays.has(p)),
+      kept: hits.filter((p) => stays.has(p)),
+      linked: hits.filter((p) => stays.has(p) && links.has(p)),
+      narrowed: !r.detailColumns,
+    });
+  }
+  return out;
+}
+
+/** Prints the hosted part of the plan; returns the rows that no removed note accounts for. */
+function printHostedPlan(m: MainDeps, hosted: readonly HostedScan[], notes: NoteScan): number {
+  const withNote = new Set(notes.remove);
+  let total = 0;
+  for (const h of hosted) {
+    if (h.unreadable) {
+      m.out(`${TAG} cannot_read place=${h.store} reason=${h.unreadable}`);
+      continue;
+    }
+    const only = h.target.filter((p) => !withNote.has(p));
+    total += only.length;
+    if (only.length > 0) {
+      const [a, b, c] = ["extracted/", "lessons/", "corrections/"].map(
+        (prefix) => only.filter((p) => p.startsWith(prefix)).length,
+      ) as [number, number, number];
+      m.out(
+        `${TAG} store=${h.store} kind=delete rows=${only.length}` +
+          (h.store === "hosted_search"
+            ? ` extracted=${a} lessons=${b} corrections=${c} other=${only.length - a - b - c}`
+            : ""),
+      );
+    }
+    printHostedKept(m, h, " (checked again after the removal: a row whose note no longer matches is deleted)");
+    if (h.narrowed) m.out(`${TAG} not_verified place=${h.store} reason=${NARROWED}`);
+  }
+  return total;
+}
+
+/** One line per reason for the matching rows that stay; `later` is said only of rows whose note was read. */
+function printHostedKept(m: MainDeps, h: HostedScan, later: string): void {
+  const matching = h.kept.length - h.linked.length;
+  if (matching > 0) m.out(`${TAG} kept store=${h.store} rows=${matching} why=local_note_kept${later}`);
+  if (h.linked.length > 0) m.out(`${TAG} kept store=${h.store} rows=${h.linked.length} why=link_not_followed`);
+}
+
+/**
+ * Deletes every matching hosted row that is not kept, then reads both tables
+ * again, because a delete's answer does not show that the row is gone. Which
+ * notes stay is read here, after the local removal: a note kept by the plan can
+ * have been rewritten since, and its hosted rows are then stale copies. A row
+ * the plan had neither to delete nor to keep is deleted too, and counted as
+ * `unplanned` unless its note is in `removed` (the typed number had that note).
+ * `clean` only when no delete failed, both reads of both tables worked in full
+ * and no row is left.
+ */
+async function removeHosted(
+  m: MainDeps,
+  db: Db,
+  terms: readonly string[],
+  removed: string[],
+  planned: readonly HostedScan[],
+): Promise<{ left: number; stale: number; unplanned: number; clean: boolean }> {
+  let left = 0;
+  let stale = 0;
+  let unplanned = 0;
+  let clean = true;
+  if (planned.length === 0) return { left, stale, unplanned, clean };
+  const notes: NoteScan = { ...scanNotes(db, terms, getJarvisKbRoot()), remove: removed };
+  const notVerified = new Set<string>();
+  const check = (h: HostedScan): void => {
+    const why = h.unreadable ?? (h.narrowed ? NARROWED : undefined);
+    if (why) notVerified.add(`place=${h.store} reason=${why}`);
+  };
+  const searchGone = new Set<string>();
+  for (const h of await scanHosted(m, terms, notes)) {
+    check(h);
+    const plan = planned.find((x) => x.store === h.store);
+    const plannedKept = new Set(plan?.kept);
+    const plannedTarget = new Set(plan?.target);
+    stale += h.target.filter((p) => plannedKept.has(p)).length;
+    unplanned += h.target.filter((p) => !plannedKept.has(p) && !plannedTarget.has(p) && !removed.includes(p)).length;
+    for (const p of h.target) {
+      if (await h.remove(p).catch(() => false)) {
+        if (h.store === "hosted_search") searchGone.add(p);
+        continue;
+      }
+      clean = false;
+      m.out(`${TAG} hosted_delete_failed store=${h.store} path=${scrub(p, terms)}`);
+    }
+  }
+  for (const h of await scanHosted(m, terms, notes)) {
+    check(h);
+    printHostedKept(m, h, "");
+    if (h.target.length === 0) continue;
+    if (h.store === "hosted_search") for (const p of h.target) searchGone.delete(p);
+    left += h.target.length;
+    printPaths(m, terms, `left store=${h.store}`, h.target);
+  }
+  // Nothing writes such a search row again until its note is next saved.
+  const registered = db.prepare("SELECT 1 FROM jarvis_files WHERE path = ?");
+  printPaths(m, terms, "search_row_removed_note_stays", [...searchGone].filter((p) => registered.get(p)));
+  for (const l of notVerified) m.out(`${TAG} not_verified ${l}`);
+  return { left, stale, unplanned, clean: clean && left === 0 && notVerified.size === 0 };
+}
+
+/** One count line, then up to LIST_CAP of the paths; nothing for none. */
+function printPaths(m: MainDeps, terms: readonly string[], line: string, paths: readonly string[]): void {
+  if (paths.length === 0) return;
+  m.out(`${TAG} ${line} rows=${paths.length}`);
+  for (const p of paths.slice(0, LIST_CAP)) m.out(`${TAG}   path=${scrub(p, terms)}`);
 }
 
 /** Operator entry: the gate runs before anything else. Resolves to the exit code. */
@@ -825,15 +1004,21 @@ export async function main(
     }
     dbOpen = true;
     const plan = countAll(getDatabase(), args.terms);
+    const hosted = await scanHosted(m, args.terms, plan.notes);
+    const hostedOnly = printHostedPlan(m, hosted, plan.notes);
+    plan.total += hostedOnly;
     printCounts(m, args.apply ? "plan" : "dry-run", args.terms, plan);
     printKept(m, args.terms, plan);
+    const hostedUnreadable = hosted.some((h) => h.unreadable);
+    const hostedNarrowed = hosted.some((h) => h.narrowed);
     if (!args.apply) {
       m.out(`${TAG} dry run: nothing changed; pass --apply to remove`);
-      return 0;
+      return hostedUnreadable || hostedNarrowed ? 1 : 0;
     }
+    if (hostedUnreadable) throw new Refusal("HOSTED_UNREADABLE");
     if (plan.total === 0) {
       m.out(`${TAG} nothing to remove`);
-      return 0;
+      return hostedNarrowed ? 1 : 0;
     }
     const n = plan.total;
     const answer = (await m.readLine(`${TAG} type "forget ${n}" to remove ${n} rows, notes and files: `)).trim();
@@ -858,10 +1043,11 @@ export async function main(
     const hostedFailed: string[] = [];
     if (m.backupConfigured()) {
       for (const p of plan.notes.remove) {
-        if (await deleteBackupRow(p)) hostedDeleted++;
+        if (await m.deleteBackupRow(p)) hostedDeleted++;
         else hostedFailed.push(p);
       }
     }
+    const hostedAfter = await removeHosted(m, db, args.terms, plan.notes.remove, hosted);
     const present = new Set(
       (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(
         (r) => r.name,
@@ -874,22 +1060,26 @@ export async function main(
     const [checkpoint] = db.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
 
     const after = countAll(db, args.terms);
+    after.total += hostedAfter.left;
     printCounts(m, "after", args.terms, after);
     printKept(m, args.terms, after);
     m.out(
       `${TAG} targeted rows=${plan.stores.reduce((s, c) => s + c.target, 0)} notes=${plan.notes.remove.length}` +
-        ` disk_only_files=${plan.notes.diskOnly.length} hosted_copy_rows=${hostedDeleted}`,
+        ` disk_only_files=${plan.notes.diskOnly.length} hosted_copy_rows=${hostedDeleted}` +
+        (hostedOnly > 0 ? ` hosted_only_rows=${hostedOnly}` : "") +
+        (hostedAfter.stale > 0 ? ` hosted_stale_rows=${hostedAfter.stale}` : "") +
+        (hostedAfter.unplanned > 0 ? ` hosted_unplanned_rows=${hostedAfter.unplanned}` : ""),
     );
     for (const p of hostedFailed) {
       m.out(
         `${TAG} hosted_copy_delete_failed path=${scrub(p, args.terms)} (absent, unreachable or refused;` +
-          " a re-run does not retry it, delete it in the hosted copy by hand)",
+          " a re-run finds the row if it is still there and matches)",
       );
     }
     if (hostedFailed.length > 0) m.out(`${TAG} hosted_copy_delete_failed notes=${hostedFailed.length}`);
     if (checkpoint?.busy !== 0) m.out(`${TAG} write_ahead_log_not_truncated`);
     m.out(`${TAG} restart the service now`);
-    return after.total === 0 && hostedFailed.length === 0 ? 0 : 1;
+    return after.total === 0 && hostedFailed.length === 0 && hostedAfter.clean ? 0 : 1;
   } catch (err) {
     if (err instanceof Refusal) {
       m.err(`${TAG} REFUSED code=${err.code}; ${changed ? "the tables were changed" : "nothing changed"}`);

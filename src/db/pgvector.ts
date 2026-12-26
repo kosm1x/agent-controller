@@ -631,6 +631,104 @@ export async function pgDelete(path: string): Promise<boolean> {
   }
 }
 
+/** The text columns of one row, as stored. */
+type KbTextRow = {
+  path: string;
+  title: string | null;
+  content: string | null;
+  tags: string[] | null;
+  condition: string | null;
+  related_to?: string[] | null;
+  section_path?: string[] | null;
+  parent_doc_id?: string | null;
+};
+
+/** Rows asked for per page, and the most pages one read takes. */
+const READ_PAGE = 500;
+const READ_MAX_PAGES = 400;
+
+const TEXT_COLUMNS = "path,title,content,tags,condition";
+/** The three optional columns `pgUpsert` sends; a table may lack one. */
+const DETAIL_COLUMNS = `${TEXT_COLUMNS},related_to,section_path,parent_doc_id`;
+
+/** Asks for one page of rows after `last`, with the total of the rows after it. */
+function fetchTextPage(
+  apiKey: string,
+  columns: string,
+  last: string | null,
+  limit: number,
+): Promise<Response> {
+  const cursor = last === null ? "" : `&path=gt.${encodeURIComponent(last)}`;
+  return fetch(
+    `${SUPABASE_URL}/kb_entries?select=${columns}&order=path${cursor}&limit=${limit}`,
+    {
+      headers: { ...supabaseHeaders(apiKey), Prefer: "count=exact" },
+      signal: AbortSignal.timeout(60_000),
+    },
+  );
+}
+
+/**
+ * The text columns of every row, read in pages ordered by path
+ * (`path=gt.<last>`), with the contract of `readBackupRows` in kb-backup.ts:
+ * `{ rows }` only when the read ended on a short page and the rows read match
+ * the total that answer carries. A 400 on the first page is asked once more
+ * without the three optional columns, and `detailColumns` is then false. Any
+ * other non-ok answer is `{ status }`; a row without a text path, any other
+ * malformed answer, a throw, or the page cap reached is `{ incomplete: true }`;
+ * no key is null. Never throws.
+ */
+export async function pgReadTextRows(
+  limits: { page: number; maxPages: number } = {
+    page: READ_PAGE,
+    maxPages: READ_MAX_PAGES,
+  },
+): Promise<
+  | { rows: KbTextRow[]; detailColumns: boolean }
+  | { status: number }
+  | { incomplete: true }
+  | null
+> {
+  const apiKey = getApiKey();
+  if (!apiKey) return null;
+  const rows: KbTextRow[] = [];
+  let last: string | null = null;
+  let detailColumns = true;
+  try {
+    for (let page = 0; page < limits.maxPages; page++) {
+      const columns = detailColumns ? DETAIL_COLUMNS : TEXT_COLUMNS;
+      let res = await fetchTextPage(apiKey, columns, last, limits.page);
+      if (res.status === 400 && page === 0) {
+        detailColumns = false;
+        res = await fetchTextPage(apiKey, TEXT_COLUMNS, last, limits.page);
+      }
+      if (!res.ok) return { status: res.status };
+      // `0-499/1234`: the total counts the rows after the cursor.
+      const total = /\/(\d+)$/.exec(res.headers.get("content-range") ?? "")?.[1];
+      const body = (await res.json()) as unknown;
+      if (
+        total === undefined ||
+        !Array.isArray(body) ||
+        !body.every(
+          (r) => typeof (r as { path?: unknown } | null)?.path === "string",
+        )
+      ) {
+        return { incomplete: true };
+      }
+      for (const r of body as KbTextRow[]) rows.push(r);
+      if (body.length < limits.page) {
+        return Number(total) === body.length
+          ? { rows, detailColumns }
+          : { incomplete: true };
+      }
+      last = rows[rows.length - 1]!.path;
+    }
+  } catch {
+    return { incomplete: true };
+  }
+  return { incomplete: true };
+}
+
 // ---------------------------------------------------------------------------
 // Search
 // ---------------------------------------------------------------------------

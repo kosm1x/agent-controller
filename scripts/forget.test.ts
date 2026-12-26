@@ -55,6 +55,7 @@ import {
   openDatabaseReadOnly,
 } from "../src/db/index.js";
 import { cancelPendingRegeneration } from "../src/db/jarvis-index.js";
+import { deleteBackupRow } from "../src/db/kb-backup.js";
 import { drainKbWrites } from "../src/db/kb-write-drain.js";
 import { main, PERCASE_PLACE, PLACEHOLDER, POLICY, promptDumpPlace, scrub, textTables, type MainDeps } from "./forget.js";
 
@@ -282,6 +283,10 @@ async function run(argv: string[], c: Case | null, over: Partial<MainDeps> = {})
     },
     drainKbWrites: () => drainKbWrites(),
     backupConfigured: () => false,
+    readSearchRows: async () => ({ rows: [], detailColumns: true }),
+    deleteSearchRow: async () => true,
+    readBackupRows: async () => ({ rows: [], detailColumns: true }),
+    deleteBackupRow,
     documentStoreConfigured: () => false,
     places: () => [
       { role: "predictions_file", path: c && join(c.places, "predictions.jsonl"), why: "w1" },
@@ -795,13 +800,690 @@ describe("scripts/forget.ts", () => {
       asked: ["fx/disk-differs.md", "fx/plain.md"],
       failed: [
         "[forget] hosted_copy_delete_failed path=fx/plain.md (absent, unreachable or refused;" +
-          " a re-run does not retry it, delete it in the hosted copy by hand)",
+          " a re-run finds the row if it is still there and matches)",
         "[forget] hosted_copy_delete_failed notes=1",
       ],
       removed: true,
       last: "[forget] restart the service now",
       noTermText: true,
     });
+  });
+
+  // The two hosted tables in memory. A delete of a path in `stuck` answers true and leaves the row;
+  // of one in `failing`, false. `reads[n]`, when set, answers the n-th read of its table (from 1). The
+  // reads of the table named in `narrow` (all, or only those numbered in `narrowReads`) answer without their
+  // detail columns.
+  type Rows<R> = R extends { rows: infer T } ? T : never;
+  type SearchRow = Rows<Awaited<ReturnType<MainDeps["readSearchRows"]>>>[number];
+  type BackupRow = Rows<Awaited<ReturnType<MainDeps["readBackupRows"]>>>[number];
+  type Unread = { status: number } | { incomplete: true };
+  const searchRow = (path: string, over: Partial<SearchRow> = {}): SearchRow => ({
+    path,
+    title: "a title",
+    content: "a clean text",
+    tags: ["k"],
+    condition: null,
+    ...over,
+  });
+  const backupRow = (path: string, over: Partial<BackupRow> = {}): BackupRow => ({
+    path,
+    title: "a title",
+    content: "a clean text",
+    tags: '["k"]',
+    qualifier: "reference",
+    priority: 5,
+    ...over,
+  });
+  function hostedTables(
+    search: SearchRow[],
+    backup: BackupRow[],
+    opts: {
+      stuck?: string[];
+      failing?: string[];
+      reads?: { search?: Record<number, Unread>; backup?: Record<number, Unread> };
+      narrow?: "search" | "backup";
+      narrowReads?: number[];
+    } = {},
+  ) {
+    const rows = { search: [...search], backup: [...backup] };
+    const deleted = { search: [] as string[], backup: [] as string[] };
+    const reads = { search: 0, backup: 0 };
+    const remove = (t: "search" | "backup") => async (path: string) => {
+      deleted[t].push(path);
+      if (opts.failing?.includes(path)) return false;
+      const at = rows[t].findIndex((r) => r.path === path);
+      if (at !== -1 && !opts.stuck?.includes(path)) rows[t].splice(at, 1);
+      return true;
+    };
+    const wide = (t: "search" | "backup"): boolean =>
+      opts.narrow !== t || opts.narrowReads?.includes(reads[t]) === false;
+    const deps: Partial<MainDeps> = {
+      backupConfigured: () => true,
+      readSearchRows: async () => {
+        reads.search++;
+        const unread = opts.reads?.search?.[reads.search];
+        if (unread) return unread;
+        if (wide("search")) return { rows: [...rows.search], detailColumns: true };
+        const none = { related_to: undefined, section_path: undefined, parent_doc_id: undefined };
+        return { rows: rows.search.map((r) => ({ ...r, ...none })), detailColumns: false };
+      },
+      deleteSearchRow: remove("search"),
+      readBackupRows: async () => {
+        reads.backup++;
+        const unread = opts.reads?.backup?.[reads.backup];
+        if (unread) return unread;
+        if (wide("backup")) return { rows: [...rows.backup], detailColumns: true };
+        const none = { condition: undefined, related_to: undefined };
+        return { rows: rows.backup.map((r) => ({ ...r, ...none })), detailColumns: false };
+      },
+      deleteBackupRow: remove("backup"),
+    };
+    const left = (t: "search" | "backup"): string[] => rows[t].map((r) => r.path);
+    return { deps, deleted, left };
+  }
+
+  // A term no local store holds, so only hosted rows match it.
+  const FAR = "Vundrel Okspar";
+  const farArgs = ["--term", FAR];
+  const noFarText = (r: Run): boolean => [...r.out, ...r.err].every((l) => !l.toLowerCase().includes(FAR.toLowerCase()));
+
+  /** An apply run that types the number the prompt asks for; that number is returned as `typed` (null: never asked). */
+  async function applyTyped(c: Case, args: string[], over: Partial<MainDeps>): Promise<{ r: Run; typed: number | null }> {
+    let typed: number | null = null;
+    const r = await run(["--db", c.db, ...args, "--apply"], c, {
+      ...over,
+      readLine: async (p) => {
+        const phrase = p.split('"')[1]!;
+        typed = Number(phrase.split(" ")[1]);
+        return phrase;
+      },
+    });
+    return { r, typed };
+  }
+
+  it("hosted-only search rows are split by class, counted in the typed number, deleted and verified", async () => {
+    const c = freshCase();
+    const local = Number(promptTotal(await run(["--db", c.db, ...termArgs, "--apply"], c)));
+    const h = hostedTables(
+      [
+        searchRow("extracted/a.md", { content: said(1) }),
+        searchRow("lessons/b.md", { content: said(2) }),
+        searchRow("corrections/c.md", { content: said(3) }),
+        searchRow("ingest/d.md", { content: said(4) }),
+        searchRow("ingest/clean.md"),
+        // A removed note's own row, as a failed queued delete leaves it: not in the count, deleted all the same.
+        searchRow("fx/plain.md", { content: said(5) }),
+      ],
+      [],
+    );
+    const dry = await run(["--db", c.db, ...termArgs], c, h.deps);
+    const deletedByDryRun = [...h.deleted.search];
+    const { r, typed } = await applyTyped(c, termArgs, h.deps);
+    const plan = "[forget] store=hosted_search kind=delete rows=4 extracted=1 lessons=1 corrections=1 other=1";
+    expect({
+      dry: { code: dry.code, plan: dry.out.includes(plan), total: dry.out.includes(`[forget] mode=dry-run terms=2 to_remove=${local + 4}`) },
+      deletedByDryRun,
+      code: r.code,
+      plan: r.out.includes(plan),
+      typed,
+      deleted: h.deleted.search,
+      left: h.left("search"),
+      after: r.out.includes("[forget] mode=after terms=2 to_remove=0"),
+      targeted: r.out.some((l) => l.startsWith("[forget] targeted rows=") && l.endsWith(" hosted_copy_rows=2 hosted_only_rows=4")),
+      troubles: r.out.filter((l) => /hosted_delete_failed|not_verified|left store=/.test(l)),
+      noTermText: noTermText(dry) && noTermText(r),
+    }).toEqual({
+      dry: { code: 0, plan: true, total: true },
+      deletedByDryRun: [],
+      code: 0,
+      plan: true,
+      typed: local + 4,
+      deleted: ["extracted/a.md", "lessons/b.md", "corrections/c.md", "ingest/d.md", "fx/plain.md"],
+      left: ["ingest/clean.md"],
+      after: true,
+      targeted: true,
+      troubles: [],
+      noTermText: true,
+    });
+  });
+
+  it("a search row whose delete answers true but which is still there is reported as left, exit 1", async () => {
+    const path = `lessons/${FAR}.md`;
+    const h = hostedTables([searchRow(path)], [], { stuck: [path] });
+    const { r } = await applyTyped(freshCase(), farArgs, h.deps);
+    const at = r.out.indexOf("[forget] left store=hosted_search rows=1");
+    expect({
+      code: r.code,
+      deleted: h.deleted.search,
+      left: at !== -1,
+      path: r.out[at + 1],
+      after: r.out.includes("[forget] mode=after terms=1 to_remove=1"),
+      noFarText: noFarText(r),
+    }).toEqual({
+      code: 1,
+      deleted: [path],
+      left: true,
+      path: `[forget]   path=lessons/${PLACEHOLDER}.md`,
+      after: true,
+      noFarText: true,
+    });
+  });
+
+  it("a hosted delete that answers false is reported, exit 1, also when the row is gone at the last read", async () => {
+    const path = `lessons/${FAR}.md`;
+    const h = hostedTables([searchRow(path)], [], { failing: [path] });
+    const { r } = await applyTyped(freshCase(), farArgs, h.deps);
+    const gone = hostedTables([searchRow(path)], []);
+    const late = await applyTyped(freshCase(), farArgs, {
+      ...gone.deps,
+      deleteSearchRow: async (p) => {
+        await gone.deps.deleteSearchRow!(p);
+        return false;
+      },
+    });
+    const line = `[forget] hosted_delete_failed store=hosted_search path=lessons/${PLACEHOLDER}.md`;
+    const failed = (x: Run): string[] => x.out.filter((l) => l.includes("hosted_delete_failed"));
+    expect({
+      code: r.code,
+      failed: failed(r),
+      late: { code: late.r.code, failed: failed(late.r), left: gone.left("search") },
+      noFarText: noFarText(r) && noFarText(late.r),
+    }).toEqual({ code: 1, failed: [line], late: { code: 1, failed: [line], left: [] }, noFarText: true });
+  });
+
+  it("a hosted table that cannot be read for the plan ends the dry run with 1 and refuses the apply run, nothing changed", async () => {
+    const c = freshCase();
+    const before = { db: sha(c.db), mirror: listing(fx.mirror) };
+    const throwing: Partial<MainDeps> = {
+      ...hostedTables([], []).deps,
+      readBackupRows: async () => {
+        throw new Error("no answer");
+      },
+    };
+    const both = (reads: { search?: Record<number, Unread>; backup?: Record<number, Unread> }) => () =>
+      hostedTables([searchRow("lessons/b.md", { content: said(1) })], [], { reads }).deps;
+    const cases: Array<[() => Partial<MainDeps>, string]> = [
+      [both({ search: { 1: { status: 503 } } }), "[forget] cannot_read place=hosted_search reason=status_503"],
+      [both({ search: { 1: { incomplete: true } } }), "[forget] cannot_read place=hosted_search reason=incomplete"],
+      [both({ backup: { 1: { status: 401 } } }), "[forget] cannot_read place=hosted_backup reason=status_401"],
+      [both({ backup: { 1: { incomplete: true } } }), "[forget] cannot_read place=hosted_backup reason=incomplete"],
+      [() => throwing, "[forget] cannot_read place=hosted_backup reason=incomplete"],
+    ];
+    const seen = [];
+    for (const [deps, line] of cases) {
+      const dry = await run(["--db", c.db, ...termArgs], c, deps());
+      const { r, typed } = await applyTyped(c, termArgs, deps());
+      seen.push({
+        dry: dry.code,
+        lines: [dry, r].every((x) => x.out.filter((l) => l.includes("cannot_read"))[0] === line),
+        apply: r.code,
+        err: r.err,
+        typed,
+        noTermText: noTermText(dry) && noTermText(r),
+      });
+    }
+    expect(seen).toEqual(
+      cases.map(() => ({
+        dry: 1,
+        lines: true,
+        apply: 2,
+        err: ["[forget] REFUSED code=HOSTED_UNREADABLE; nothing changed"],
+        typed: null,
+        noTermText: true,
+      })),
+    );
+    expect({ db: sha(c.db), mirror: listing(fx.mirror) }).toEqual(before);
+  });
+
+  it("a hosted table that cannot be read after the confirmation is reported as not verified, exit 1", async () => {
+    const path = "lessons/b.md";
+    const go = (reads: { search?: Record<number, Unread>; backup?: Record<number, Unread> }) =>
+      applyTyped(freshCase(), farArgs, hostedTables([searchRow(path, { title: FAR })], [], { reads }).deps);
+    // The first read is the plan's, the second the delete's, the third the last look.
+    const runs = [
+      await go({ search: { 3: { status: 500 } } }),
+      await go({ backup: { 3: { incomplete: true } } }),
+      await go({ backup: { 2: { status: 502 } } }),
+    ];
+    expect(
+      runs.map(({ r }) => ({ code: r.code, lines: r.out.filter((l) => l.includes("not_verified")), noFarText: noFarText(r) })),
+    ).toEqual([
+      { code: 1, lines: ["[forget] not_verified place=hosted_search reason=status_500"], noFarText: true },
+      { code: 1, lines: ["[forget] not_verified place=hosted_backup reason=incomplete"], noFarText: true },
+      { code: 1, lines: ["[forget] not_verified place=hosted_backup reason=status_502"], noFarText: true },
+    ]);
+  });
+
+  const KEPT_WHY =
+    "why=local_note_kept (checked again after the removal: a row whose note no longer matches is deleted)";
+  // After the last read, one row of each kind kept in each table.
+  const KEPT_AFTER = ["hosted_search", "hosted_backup"].flatMap((store) => [
+    `[forget] kept store=${store} rows=1 why=local_note_kept`,
+    `[forget] kept store=${store} rows=1 why=link_not_followed`,
+  ]);
+
+  it("the hosted rows of a clean note whose mirror file is a link stay, named as a link's, beside those of a protected note", async () => {
+    const link = "fx/clean.md";
+    const rule = "directives/fx-rule.md";
+    const c = freshCase();
+    rmSync(join(fx.mirror, link));
+    symlinkSync(join("..", rule), join(fx.mirror, link));
+    const h = hostedTables(
+      [link, rule].map((p) => searchRow(p, { content: said(1) })),
+      [link, rule].map((p) => backupRow(p, { content: said(1) })),
+    );
+    const { r } = await applyTyped(c, termArgs, h.deps);
+    const at = r.out.findIndex((l) => l.startsWith("[forget] mode=plan "));
+    const kept = (lines: string[]): string[] => lines.filter((l) => l.startsWith("[forget] kept store=hosted_"));
+    expect({
+      code: r.code,
+      plan: kept(r.out.slice(0, at)),
+      after: kept(r.out.slice(at)),
+      left: [h.left("search"), h.left("backup")],
+      deleted: h.deleted.search,
+      noTermText: noTermText(r),
+    }).toEqual({
+      code: 0,
+      plan: ["hosted_search", "hosted_backup"].flatMap((store) => [
+        `[forget] kept store=${store} rows=1 ${KEPT_WHY}`,
+        `[forget] kept store=${store} rows=1 why=link_not_followed`,
+      ]),
+      after: KEPT_AFTER,
+      left: [
+        [link, rule],
+        [link, rule],
+      ],
+      deleted: [],
+      noTermText: true,
+    });
+  });
+
+  it("a hosted table read without its detail columns only at the delete or only at the last read is not verified, exit 1", async () => {
+    const path = "lessons/b.md";
+    const seen = [];
+    for (const narrow of ["search", "backup"] as const) {
+      for (const n of [2, 3]) {
+        const h = hostedTables([searchRow(path, { title: FAR })], [backupRow(path, { title: FAR })], {
+          narrow,
+          narrowReads: [n],
+        });
+        const { r } = await applyTyped(freshCase(), farArgs, h.deps);
+        seen.push({
+          code: r.code,
+          lines: r.out.filter((l) => l.includes("not_verified")),
+          left: [h.left("search"), h.left("backup")],
+        });
+      }
+    }
+    const line = (t: string) => `[forget] not_verified place=hosted_${t} reason=detail_columns_unread`;
+    expect(seen).toEqual(
+      ["search", "search", "backup", "backup"].map((t) => ({ code: 1, lines: [line(t)], left: [[], []] })),
+    );
+  });
+
+  it("a search row still there after its delete answered true is left, not removed, also when its note stays", async () => {
+    const path = "fx/clean.md";
+    const h = hostedTables([searchRow(path, { content: said(1) })], [], { stuck: [path] });
+    const { r } = await applyTyped(freshCase(), termArgs, h.deps);
+    const at = r.out.indexOf("[forget] left store=hosted_search rows=1");
+    expect({
+      code: r.code,
+      deleted: h.deleted.search,
+      left: at !== -1 && r.out[at + 1],
+      removed: r.out.filter((l) => l.includes("search_row_removed_note_stays")),
+    }).toEqual({ code: 1, deleted: [path], left: `[forget]   path=${path}`, removed: [] });
+  });
+
+  it("rows found only by the wider read at the delete are deleted and counted as unplanned", async () => {
+    const search = [
+      searchRow("lessons/a.md", { title: FAR }),
+      searchRow("lessons/b.md", { parent_doc_id: FAR }),
+      searchRow("lessons/c.md", { section_path: [FAR] }),
+    ];
+    const backup = [
+      backupRow("old/a.md", { title: FAR }),
+      backupRow("old/b.md", { related_to: JSON.stringify([`x/${FAR}.md`]) }),
+    ];
+    const seen = [];
+    for (const narrow of ["search", "backup"] as const) {
+      const h = hostedTables(search, backup, { narrow, narrowReads: [1] });
+      const { r, typed } = await applyTyped(freshCase(), farArgs, h.deps);
+      seen.push({
+        code: r.code,
+        typed,
+        targeted: r.out.filter((l) => l.startsWith("[forget] targeted rows=")).map((l) => l.split("hosted_copy_rows=0")[1]),
+        left: [h.left("search"), h.left("backup")],
+        noFarText: noFarText(r),
+      });
+    }
+    // Five rows match in all; the plan's narrowed read misses two of the search rows, or one backup row.
+    // Such rows alone do not change the exit code: the later reads were whole and nothing is left.
+    expect(seen).toEqual([
+      { code: 0, typed: 3, targeted: [" hosted_only_rows=3 hosted_unplanned_rows=2"], left: [[], []], noFarText: true },
+      { code: 0, typed: 4, targeted: [" hosted_only_rows=4 hosted_unplanned_rows=1"], left: [[], []], noFarText: true },
+    ]);
+  });
+
+  it("a removed note's own search row, found only by the wider read at the delete, is deleted and not counted as unplanned", async () => {
+    const path = "fx/plain.md";
+    const h = hostedTables([searchRow(path, { section_path: [SEEN] })], [], { narrow: "search", narrowReads: [1] });
+    const { r } = await applyTyped(freshCase(), termArgs, h.deps);
+    const targeted = r.out.filter((l) => l.startsWith("[forget] targeted rows="));
+    expect({
+      code: r.code,
+      deleted: h.deleted.search,
+      left: h.left("search"),
+      targeted: targeted.map((l) => l.endsWith(" hosted_copy_rows=2")),
+      noTermText: noTermText(r),
+    }).toEqual({ code: 0, deleted: [path], left: [], targeted: [true], noTermText: true });
+  });
+
+  it("the kept lines after the removal come from the last read: none for a table whose last read fails", async () => {
+    const rule = "directives/fx-rule.md";
+    const seen = [];
+    for (const failing of ["search", "backup"] as const) {
+      const h = hostedTables([searchRow(rule, { content: said(1) })], [backupRow(rule, { content: said(1) })], {
+        reads: { [failing]: { 3: { status: 500 } } },
+      });
+      const { r } = await applyTyped(freshCase(), termArgs, h.deps);
+      seen.push({
+        code: r.code,
+        kept: r.out.filter((l) => l.startsWith("[forget] kept store=hosted_")),
+        notVerified: r.out.filter((l) => l.includes("not_verified")),
+      });
+    }
+    const plan = ["hosted_search", "hosted_backup"].map((store) => `[forget] kept store=${store} rows=1 ${KEPT_WHY}`);
+    const after = (store: string) => `[forget] kept store=${store} rows=1 why=local_note_kept`;
+    const line = (store: string) => `[forget] not_verified place=${store} reason=status_500`;
+    expect(seen).toEqual([
+      { code: 1, kept: [...plan, after("hosted_backup")], notVerified: [line("hosted_search")] },
+      { code: 1, kept: [...plan, after("hosted_search")], notVerified: [line("hosted_backup")] },
+    ]);
+  });
+
+  it("the hosted rows of a protected matching note that is also a link are named as a link's only", async () => {
+    const rule = "directives/fx-rule.md";
+    const c = freshCase();
+    rmSync(join(fx.mirror, rule));
+    symlinkSync(join("..", "fx", "clean.md"), join(fx.mirror, rule));
+    const h = hostedTables([searchRow(rule, { content: said(1) })], [backupRow(rule, { content: said(1) })]);
+    const { r } = await applyTyped(c, termArgs, h.deps);
+    const lines = ["hosted_search", "hosted_backup"].map(
+      (store) => `[forget] kept store=${store} rows=1 why=link_not_followed`,
+    );
+    expect({
+      code: r.code,
+      // Once in the plan, once after the removal.
+      kept: r.out.filter((l) => l.startsWith("[forget] kept store=hosted_")),
+      left: [h.left("search"), h.left("backup")],
+    }).toEqual({ code: 0, kept: [...lines, ...lines], left: [[rule], [rule]] });
+  });
+
+  it("the hosted rows of a matching note that stays are reported and never passed to a delete", async () => {
+    const kept = ["directives/fx-rule.md", "fx/link.md"];
+    const h = hostedTables(
+      kept.map((p) => searchRow(p, { content: said(1) })),
+      kept.map((p) => backupRow(p, { content: said(1) })),
+    );
+    const { r } = await applyTyped(freshCase(), termArgs, h.deps);
+    expect({
+      code: r.code,
+      lines: r.out.filter((l) => l.startsWith("[forget] kept store=hosted_")),
+      counted: r.out.some((l) => l.startsWith("[forget] store=hosted_") || l.includes("hosted_only_rows")),
+      // The two backup deletes are today's, one for each removed note.
+      deleted: h.deleted,
+      left: [h.left("search"), h.left("backup")],
+      noTermText: noTermText(r),
+    }).toEqual({
+      code: 0,
+      lines: [
+        // The second path is a link on the disk mirror.
+        `[forget] kept store=hosted_search rows=1 ${KEPT_WHY}`,
+        "[forget] kept store=hosted_search rows=1 why=link_not_followed",
+        `[forget] kept store=hosted_backup rows=1 ${KEPT_WHY}`,
+        "[forget] kept store=hosted_backup rows=1 why=link_not_followed",
+        ...KEPT_AFTER,
+      ],
+      counted: false,
+      deleted: { search: [], backup: ["fx/disk-differs.md", "fx/plain.md"] },
+      left: [kept, kept],
+      noTermText: true,
+    });
+  });
+
+  it("a stale hosted copy of a note whose local text does not match is deleted; the note stays", async () => {
+    const c = freshCase();
+    const path = "fx/clean.md";
+    const h = hostedTables(
+      // The second row has no note here, so it is not in the count of notes that lost their search row.
+      [searchRow(path, { content: said(1) }), searchRow("ingest/x.md", { content: said(2) })],
+      [backupRow(path, { content: said(1) })],
+    );
+    const { r } = await applyTyped(c, termArgs, h.deps);
+    const note = readOnly(c.db, (db) => db.prepare("SELECT content FROM jarvis_files WHERE path = ?").get(path));
+    const at = r.out.findIndex((l) => l.includes("search_row_removed_note_stays"));
+    expect({
+      code: r.code,
+      left: [h.left("search"), h.left("backup")],
+      note,
+      noteStays: r.out.slice(at, at + 2),
+      noTermText: noTermText(r),
+    }).toEqual({
+      code: 0,
+      left: [[], []],
+      note: { content: NOTES[path] },
+      noteStays: ["[forget] search_row_removed_note_stays rows=1", `[forget]   path=${path}`],
+      noTermText: true,
+    });
+  });
+
+  it("the hosted rows of an index note that the removal rewrites are deleted as stale copies", async () => {
+    const c = freshCase();
+    const far = `fx/${FAR}.md`;
+    initDatabase(c.db);
+    getDatabase().prepare("DELETE FROM jarvis_files WHERE path = 'INDEX.md'").run();
+    insertNote(getDatabase(), far, "a note");
+    insertNote(getDatabase(), "INDEX.md", `- ${far}`);
+    closeDatabase();
+    const h = hostedTables(
+      ["INDEX.md", far].map((p) => searchRow(p, { content: FAR })),
+      ["INDEX.md", far].map((p) => backupRow(p, { content: FAR })),
+    );
+    const { r, typed } = await applyTyped(c, farArgs, h.deps);
+    const index = readOnly(c.db, (db) =>
+      db.prepare("SELECT content FROM jarvis_files WHERE path = 'INDEX.md'").get(),
+    ) as { content: string };
+    expect({
+      code: r.code,
+      typed,
+      kept: r.out.filter((l) => l.startsWith("[forget] kept store=hosted_")),
+      indexNamesIt: index.content.includes(FAR),
+      left: [h.left("search"), h.left("backup")],
+      targeted: r.out.some(
+        (l) => l.startsWith("[forget] targeted rows=") && l.endsWith(" hosted_copy_rows=1 hosted_stale_rows=2"),
+      ),
+      noFarText: noFarText(r),
+    }).toEqual({
+      code: 0,
+      typed: 1,
+      kept: [`[forget] kept store=hosted_search rows=1 ${KEPT_WHY}`, `[forget] kept store=hosted_backup rows=1 ${KEPT_WHY}`],
+      indexNamesIt: false,
+      left: [[], []],
+      targeted: true,
+      noFarText: true,
+    });
+  });
+
+  it("a removed note that is also a link on the disk mirror never counts as staying", async () => {
+    const path = "fx/plain.md";
+    const c = freshCase();
+    rmSync(join(fx.mirror, path));
+    symlinkSync("clean.md", join(fx.mirror, path));
+    const h = hostedTables([searchRow(path, { content: said(1) })], [backupRow(path, { content: said(1) })]);
+    const { r } = await applyTyped(c, termArgs, h.deps);
+    expect({
+      code: r.code,
+      kept: r.out.filter((l) => l.startsWith("[forget] kept store=hosted_")),
+      deleted: h.deleted.search,
+      left: [h.left("search"), h.left("backup")],
+      noTermText: noTermText(r),
+    }).toEqual({ code: 0, kept: [], deleted: [path], left: [[], []], noTermText: true });
+  });
+
+  it("a removed note's matching backup row is held once in the typed number and in the recount", async () => {
+    const path = "fx/plain.md";
+    const c = freshCase();
+    const local = Number(promptTotal(await run(["--db", c.db, ...termArgs, "--apply"], c)));
+    const go = async (stuck: string[]) => {
+      const h = hostedTables([], [backupRow(path, { content: said(1) })], { stuck });
+      const { r, typed } = await applyTyped(freshCase(), termArgs, h.deps);
+      return { code: r.code, typed, after: r.out.filter((l) => l.startsWith("[forget] mode=after")) };
+    };
+    expect([await go([]), await go([path])]).toEqual([
+      { code: 0, typed: local, after: ["[forget] mode=after terms=2 to_remove=0"] },
+      { code: 1, typed: local, after: ["[forget] mode=after terms=2 to_remove=1"] },
+    ]);
+  });
+
+  it("a hosted delete that throws is reported and the run goes on, exit 1", async () => {
+    const paths = [`lessons/${FAR}.md`, `lessons/z-${FAR}.md`];
+    const h = hostedTables(paths.map((p) => searchRow(p)), []);
+    const { r } = await applyTyped(freshCase(), farArgs, {
+      ...h.deps,
+      deleteSearchRow: async (p) => {
+        if (p === paths[0]) throw new Error("no answer");
+        return h.deps.deleteSearchRow!(p);
+      },
+    });
+    expect({
+      code: r.code,
+      failed: r.out.filter((l) => l.includes("hosted_delete_failed")),
+      left: h.left("search"),
+      last: r.out.at(-1),
+      err: r.err,
+      noFarText: noFarText(r),
+    }).toEqual({
+      code: 1,
+      failed: [`[forget] hosted_delete_failed store=hosted_search path=lessons/${PLACEHOLDER}.md`],
+      left: [paths[0]],
+      last: "[forget] restart the service now",
+      err: [],
+      noFarText: true,
+    });
+  });
+
+  it("a hosted table read without its detail columns is not verified: exit 1 on both runs, the deletes done", async () => {
+    const path = "lessons/b.md";
+    const seen = [];
+    for (const narrow of ["search", "backup"] as const) {
+      const c = freshCase();
+      const h = hostedTables([searchRow(path, { title: FAR })], [backupRow(path, { title: FAR })], { narrow });
+      const dry = await run(["--db", c.db, ...farArgs], c, h.deps);
+      const { r, typed } = await applyTyped(c, farArgs, h.deps);
+      // Nothing matches any more, and the table is still read in part.
+      const again = await applyTyped(c, farArgs, h.deps);
+      const line = `[forget] not_verified place=hosted_${narrow} reason=detail_columns_unread`;
+      seen.push({
+        codes: [dry.code, r.code, again.r.code],
+        typed: [typed, again.typed],
+        lines: [dry, r, again.r].map((x) => x.out.filter((l) => l.includes("not_verified")).every((l) => l === line)),
+        counts: [dry, r, again.r].map((x) => x.out.filter((l) => l === line).length),
+        left: [h.left("search"), h.left("backup")],
+        err: [...dry.err, ...r.err, ...again.r.err],
+      });
+    }
+    const same = {
+      codes: [1, 1, 1],
+      typed: [2, null],
+      lines: [true, true, true],
+      // The apply run says it in the plan and again after the removal.
+      counts: [1, 2, 1],
+      left: [[], []],
+      err: [],
+    };
+    expect(seen).toEqual([same, same]);
+  });
+
+  it("a hosted match only in the path, the title or any other text column read is found", async () => {
+    const low = FAR.toLowerCase();
+    const h = hostedTables(
+      [
+        searchRow(`ingest/${low}.md`),
+        searchRow("ingest/title.md", { title: low }),
+        searchRow("ingest/tag.md", { tags: ["k", low] }),
+        searchRow("ingest/condition.md", { condition: low }),
+        searchRow("ingest/related.md", { related_to: [`x/${low}.md`] }),
+        searchRow("ingest/section.md", { section_path: ["a heading", low] }),
+        searchRow("ingest/parent.md", { parent_doc_id: low }),
+        searchRow("ingest/clean.md", { title: null, content: null, tags: null }),
+      ],
+      [
+        backupRow(`old/${low}.md`),
+        backupRow("old/title.md", { title: low }),
+        backupRow("old/tag.md", { tags: JSON.stringify(["k", low]) }),
+        backupRow("old/condition.md", { condition: low }),
+        backupRow("old/related.md", { related_to: JSON.stringify([`x/${low}.md`]) }),
+        backupRow("old/clean.md"),
+      ],
+    );
+    const { r, typed } = await applyTyped(freshCase(), farArgs, h.deps);
+    expect({
+      code: r.code,
+      typed,
+      search: r.out.includes("[forget] store=hosted_search kind=delete rows=7 extracted=0 lessons=0 corrections=0 other=7"),
+      backup: r.out.includes("[forget] store=hosted_backup kind=delete rows=5"),
+      left: [h.left("search"), h.left("backup")],
+      noFarText: noFarText(r),
+    }).toEqual({
+      code: 0,
+      typed: 12,
+      search: true,
+      backup: true,
+      left: [["ingest/clean.md"], ["old/clean.md"]],
+      noFarText: true,
+    });
+  });
+
+  it("with nothing local to remove, one hosted-only row is still asked about and deleted", async () => {
+    const c = freshCase();
+    const h = hostedTables([searchRow("extracted/a.md", { content: FAR })], []);
+    const { r, typed } = await applyTyped(c, farArgs, h.deps);
+    // The same term with the row gone: nothing to ask.
+    const again = await applyTyped(c, farArgs, h.deps);
+    expect({
+      code: r.code,
+      typed,
+      left: h.left("search"),
+      again: { code: again.r.code, typed: again.typed, last: again.r.out.at(-1) },
+      noFarText: noFarText(r) && noFarText(again.r),
+    }).toEqual({
+      code: 0,
+      typed: 1,
+      left: [],
+      again: { code: 0, typed: null, last: "[forget] nothing to remove" },
+      noFarText: true,
+    });
+  });
+
+  it("a backup row with no local note is deleted; when it survives, exit 1", async () => {
+    const path = "old/gone.md";
+    const go = async (stuck: string[]) => {
+      const h = hostedTables([], [backupRow(path, { content: FAR })], { stuck });
+      const { r, typed } = await applyTyped(freshCase(), farArgs, h.deps);
+      return {
+        code: r.code,
+        typed,
+        plan: r.out.includes("[forget] store=hosted_backup kind=delete rows=1"),
+        deleted: h.deleted,
+        leftLine: r.out.includes("[forget] left store=hosted_backup rows=1"),
+        noFarText: noFarText(r),
+      };
+    };
+    const same = { typed: 1, plan: true, deleted: { search: [], backup: [path] }, noFarText: true };
+    expect([await go([]), await go([path])]).toEqual([
+      { ...same, code: 0, leftLine: false },
+      { ...same, code: 1, leftLine: true },
+    ]);
   });
 
   /** A fresh case with one more row in `table`; returns the case and the row id. */
