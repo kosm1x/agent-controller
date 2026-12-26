@@ -2243,14 +2243,14 @@ describe("JME hardening R2 folds (qa R2 2026-09-30)", () => {
 
     const outcome = await upsertFact({
       sourceTask: "consolidator-nightly",
-      factText: "Williams Radar W40 universe 366",
+      factText: "Williams Radar W39 covers 387",
       category: "project",
       confidence: 0.9,
     });
 
     expect(outcome).toBe("skipped");
     const all = mockDb.prepare(`SELECT id, fact_text FROM jme_facts`).all();
-    expect(all).toEqual([{ id, fact_text: "Williams Radar W40 universe 366" }]);
+    expect(all).toEqual([{ id, fact_text: "Williams Radar W39 covers 387" }]);
     const row = rowOf(id);
     expect(row.source_task).toBe("consolidator-nightly");
     expect(Array.from(new Float32Array(row.embedding.buffer.slice(row.embedding.byteOffset, row.embedding.byteOffset + row.embedding.byteLength)))).toEqual(Array.from(at(16.26)));
@@ -2258,7 +2258,7 @@ describe("JME hardening R2 folds (qa R2 2026-09-30)", () => {
     expect(row.expires_at!).toBeGreaterThanOrEqual(now + 29 * 86_400_000);
     // FTS follows the new wording (update trigger).
     expect(
-      mockDb.prepare(`SELECT rowid FROM jme_facts_fts WHERE jme_facts_fts MATCH 'W40'`).all(),
+      mockDb.prepare(`SELECT rowid FROM jme_facts_fts WHERE jme_facts_fts MATCH 'covers'`).all(),
     ).toEqual([{ rowid: id }]);
     await restoreVectors();
   });
@@ -2758,7 +2758,14 @@ describe("JME — tombstones at the write sites", () => {
     const { cosineSimilarity } = await import("./embeddings.js");
     await upsertFact({ sourceTask: "t1", factText: "The balance is 3.847.215.", category: "event", confidence: 0.8 });
     vi.mocked(cosineSimilarity).mockReturnValue(CONSOLIDATOR_SKIP_THRESHOLD + 0.01);
-    return upsertFact({ sourceTask: "t2", factText: "The balance is 2.960.400.", category: "event", confidence: 0.9 });
+    return upsertFact({ sourceTask: "t2", factText: "The balance stands at 3.847.215.", category: "event", confidence: 0.9 });
+  }
+  async function changeFigure() {
+    const { upsertFact, CONSOLIDATOR_SKIP_THRESHOLD } = await getJme();
+    const { cosineSimilarity } = await import("./embeddings.js");
+    await upsertFact({ sourceTask: "t1", factText: "The gate code is 5821.", category: "event" });
+    vi.mocked(cosineSimilarity).mockReturnValue(CONSOLIDATOR_SKIP_THRESHOLD + 0.01);
+    return upsertFact({ sourceTask: "t2", factText: "The gate code is 7394.", category: "event" });
   }
   const insertFact = (factText: string, category: string, expiresAt: number | null, confidence = 0.9) =>
     mockDb
@@ -2780,7 +2787,7 @@ describe("JME — tombstones at the write sites", () => {
     setMode(mode);
     expect(await reword()).toBe("skipped");
     const row = mockDb.prepare("SELECT fact_text FROM jme_facts").get() as { fact_text: string };
-    expect(row.fact_text).toBe("The balance is 2.960.400.");
+    expect(row.fact_text).toBe("The balance stands at 3.847.215.");
     expect(tombs()).toEqual([]);
     expect(tombTraces()).toEqual([{ mode, reason: "reworded", skipped: true }]);
   });
@@ -2885,6 +2892,30 @@ describe("JME — tombstones at the write sites", () => {
     } finally {
       prepare.mockRestore();
     }
+    expect(tombs()).toEqual([]);
+    expect(tombTraces()).toEqual([]);
+  });
+
+  it.each(["record", "on"] as const)("%s: a changed figure at the skip threshold replaces the row and writes its tombstone", async (mode) => {
+    setMode(mode);
+    expect(await changeFigure()).toBe("superseded");
+    expect(tombs()).toEqual([{ fact_id: 1, reason: "superseded", terms: '["5821"]', new_terms: '["7394"]' }]);
+    const rows = mockDb.prepare("SELECT id, fact_text, expires_at FROM jme_facts ORDER BY id").all() as Array<{
+      id: number;
+      fact_text: string;
+      expires_at: number;
+    }>;
+    expect(rows.map((r) => [r.id, r.fact_text])).toEqual([
+      [1, "The gate code is 5821."],
+      [2, "The gate code is 7394."],
+    ]);
+    expect(rows[0].expires_at).toBeLessThanOrEqual(Date.now());
+    expect(rows[1].expires_at).toBeGreaterThan(Date.now());
+  });
+
+  it("off: a changed figure at the skip threshold replaces the row without a tombstone or a trace", async () => {
+    setMode("off");
+    expect(await changeFigure()).toBe("superseded");
     expect(tombs()).toEqual([]);
     expect(tombTraces()).toEqual([]);
   });

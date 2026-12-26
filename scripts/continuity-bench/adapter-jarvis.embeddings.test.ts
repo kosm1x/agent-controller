@@ -79,7 +79,7 @@ describe("JarvisAdapter with embeddings (mocked embed)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("embeds every stored row once, persists the cache, and accepts a correction JME absorbs", async () => {
+  it("embeds every stored row once, persists the cache, and accepts a correction whose changed figure replaces the fact", async () => {
     const cachePath = join(dir, "cache.jsonl");
     const cache = new EmbedCache(cachePath);
     const adapter = new JarvisAdapter(scratchDbPath(dir), "ideal", { embeddings: true, embedCache: cache });
@@ -92,11 +92,11 @@ describe("JarvisAdapter with embeddings (mocked embed)", () => {
       expect(rows).toBe(6); // 4 filler + 2 events
       expect(vecs).toBe(rows);
       expect(cache.calls).toBe(rows);
-      // The correction shares the fact's vector (cos 1.0 ≥ 0.95): upsertFact returns "skipped" (accepted,
-      // no throw) and, per jme.ts, the surviving row takes the incoming wording: one row, the new value.
+      // The correction shares the fact's vector (cos 1.0 ≥ 0.95) but changes its figure: upsertFact returns
+      // "superseded" (accepted, no throw) and the correction replaces the fact: one text left, the new value.
       const facts = db.prepare("SELECT fact_text FROM jme_facts").all() as Array<{ fact_text: string }>;
       expect(facts.map((f) => f.fact_text)).toEqual(["El presupuesto de la remodelación es de 2.960.400 pesos."]);
-      expect(run.ingestedRows).toBe(7); // 6 rows + the first fact; the skipped correction adds none
+      expect(run.ingestedRows).toBe(8); // 6 rows + the first fact + the correction, a written row that replaces it
       expect(embedMock).toHaveBeenCalled();
     } finally {
       adapter.close();

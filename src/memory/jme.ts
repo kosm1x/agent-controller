@@ -34,6 +34,7 @@ import type { RecallCaller } from "./types.js";
 import { REDACTION_PLACEHOLDER_SOURCE } from "../lib/redact-secrets.js";
 import { maskLabelledDigits, maskOtherEmails } from "../lib/pii-mask.js";
 import { pruneTombstones, recordTombstone, tombstoneMode, traceTombstoneSkipped } from "./tombstones.js";
+import { hasChangedFigure } from "./changed-figure.js";
 import { emitTraceEvent } from "../observability/task-trace.js";
 import { infer } from "../inference/adapter.js";
 import { HAIKU_MODEL_ID } from "../inference/claude-sdk.js";
@@ -872,15 +873,17 @@ export const CONSOLIDATOR_DEDUP_THRESHOLD = 0.85;
 
 /**
  * Similarity threshold above which an incoming fact is considered IDENTICAL
- * to an existing one and is silently skipped (no insert, no supersede).
+ * to an existing one and is silently skipped (no insert, no supersede),
+ * unless a figure changed between the two texts (hasChangedFigure).
  */
 export const CONSOLIDATOR_SKIP_THRESHOLD = 0.95;
 
 /** jme_signals.task_id that marks a POSSIBLE CORRECTION of an operator-
  * confirmed preference (B3): a re-extracted preference 0.85–0.95 similar to a
- * confirmed one. The row reuses kind 'explicit' (the migration-v5 CHECK has
- * no other slot); `mc-ctl jme-preferences` lists these apart and keeps them
- * out of the correction-signal rate. */
+ * confirmed one, or more similar with a changed figure. The row reuses kind
+ * 'explicit' (the migration-v5 CHECK has no other slot); `mc-ctl
+ * jme-preferences` lists these apart and keeps them out of the
+ * correction-signal rate. */
 export const POSSIBLE_CORRECTION_TASK_ID = "jme-possible-correction";
 
 // ── Redaction (JME-specific pass over redactSecrets) ────────────────────────
@@ -986,14 +989,16 @@ function traceSaidAgain(
  * 457 rows). Never writes a recall_audit row.
  *
  *   - best ≥ SKIP_THRESHOLD  (0.95) → skip; the matched row's expiry is
- *     extended by its TTL (re-confirmation keeps a recurring fact alive)
+ *     extended by its TTL (re-confirmation keeps a recurring fact alive).
+ *     Not when a figure changed between the two texts (hasChangedFigure):
+ *     that is a correction and is decided as below 0.95
  *   - best ≥ DEDUP_THRESHOLD (0.85) → supersede: insert the new fact, then
  *     expire EVERY live row ≥ 0.85 in the category (the whole cluster)
  *   - otherwise                     → plain insert
  *
  * An operator-CONFIRMED preference in the ≥ 0.85 cluster is never superseded:
- * the incoming fact is skipped and, below 0.95, a POSSIBLE_CORRECTION signal
- * row is written for the operator to review.
+ * the incoming fact is skipped and, unless it is a repeat, a
+ * POSSIBLE_CORRECTION signal row is written for the operator to review.
  *
  * The text is redacted (redactForJme) first; if it is then mostly
  * placeholders the fact is "dropped". If the incoming fact cannot be embedded
@@ -1074,10 +1079,13 @@ export async function upsertFact(
     }
   }
 
-  if (best && best.sim >= CONSOLIDATOR_SKIP_THRESHOLD) {
+  if (
+    best &&
+    best.sim >= CONSOLIDATOR_SKIP_THRESHOLD &&
+    !hasChangedFigure(best.row.fact_text, trimmedText)
+  ) {
     // Re-confirmation: the fact recurred, so the stored row lives on (same
-    // id). It takes the incoming wording — "W39 … 387" → "W40 … 366" must not
-    // keep the stale text (qa R2 W6) — ONLY when the incoming confidence is
+    // id). It takes the incoming wording ONLY when the incoming confidence is
     // at least the stored one: a weaker (inferred / echoed) re-extraction
     // must not rewrite a stated or operator-confirmed row's text (qa R3 C1).
     // Confidence never drops and rises to at most
