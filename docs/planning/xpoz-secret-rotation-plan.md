@@ -1,5 +1,6 @@
 # Xpoz Upstream API Key — Rotation + History Scrub Plan
 
+**VOID:** the service was retired on 2026-12-27 and its tool server was removed; do not execute this plan.
 **Status:** drafted 2026-04-30, awaiting execution.
 **Trigger phrase next session:** "execute the xpoz secret rotation plan."
 **Repo affected:** `EurekaMD-net/xpoz-intelligence-pipeline-manager` (PUBLIC).

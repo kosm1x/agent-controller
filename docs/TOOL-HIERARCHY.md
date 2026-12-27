@@ -107,7 +107,7 @@ A message with no topic signal is offered the 37 always-on tools: 35 static (23 
 | `skills`                       | skill                                                                       | skill_run (skill_describe, skill_load are CORE)                                                                                                                | 1     |
 | `kb_ingest`                    | ingest PDF into KB                                                          | kb_ingest_pdf_structured, kb_batch_insert                                                                                                                      | 2     |
 | `graph`                        | code graph                                                                  | graphify-code MCP (7)                                                                                                                                          | 7     |
-| `xpoz`                         | xpoz                                                                        | xpoz MCP (5)                                                                                                                                                   | 5     |
+| `xpoz`                         | xpoz                                                                        | none (xpoz MCP retired 2026-12-27)                                                                                                                             | 0     |
 | `social`                       | redes, X/Twitter, publica, tweet, menciones                                 | X/Twitter post, probe, mentions (SOCIAL_PUBLISH stub removed 2026-07-05)                                                                                       | 3     |
 | `schedule`                     | programa, reportes, cron, cada hora                                         | schedule_task, get_schedule, update_schedule, run_schedule, delete_schedule (`list_schedules` is MISC)                                                         | 5     |
 | `utility`                      | clima, weather, moneda, currency, tipo de cambio, geocode                   | weather_forecast, currency_convert, geocode_address, email_verify, file_convert                                                                                | 5     |
@@ -192,7 +192,6 @@ Tools only registered at startup if their service is configured:
 | Lightpanda MCP server running                                        | 10 browser tools                                                                                                     |
 | Playwright MCP server running                                        | 21 Playwright tools (lazy connect on first use)                                                                      |
 | graphify-code MCP server running                                     | 7 `graphify-code__*` tools                                                                                           |
-| xpoz MCP server running                                              | 5 `xpoz__*` tools                                                                                                    |
 
 ---
 

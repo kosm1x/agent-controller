@@ -6,20 +6,19 @@
 #
 # Steps:
 #   1. Validate new token via getMe (refuses to proceed if Telegram rejects it).
-#   2. Back up both .env files (timestamped .bak.<ts>).
-#   3. Atomic sed-replace TELEGRAM_BOT_TOKEN= in mission-control + xpoz-pipeline.
-#   4. Restart both services.
+#   2. Back up the .env file (timestamped .bak.<ts>).
+#   3. Atomic sed-replace TELEGRAM_BOT_TOKEN= in mission-control.
+#   4. Restart the service.
 #   5. Verify MCP + polling come back up, tail 60s for any fresh 409.
 #
 # Safety:
 #   - New token is never echoed to stdout/logs; all prints mask to prefix-only.
-#   - On any validation failure, .env files are restored from backup and exit 1.
+#   - On any validation failure, the .env file is restored from backup and exit 1.
 #   - Old token is NOT saved anywhere after rotation — BotFather revokes it on generation.
 
 set -euo pipefail
 
 MC_ENV="/root/claude/mission-control/.env"
-XPOZ_ENV="/root/claude/projects/xpoz-pipeline/.env"
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 
 # ── Input validation ──────────────────────────────────────────────────────────
@@ -48,13 +47,11 @@ echo "[rotate] New token OK — bot @${BOT_USERNAME}"
 
 # ── Backups ───────────────────────────────────────────────────────────────────
 cp "$MC_ENV" "${MC_ENV}.bak.${TS}"
-cp "$XPOZ_ENV" "${XPOZ_ENV}.bak.${TS}"
-echo "[rotate] Backups: ${MC_ENV}.bak.${TS}, ${XPOZ_ENV}.bak.${TS}"
+echo "[rotate] Backup: ${MC_ENV}.bak.${TS}"
 
 restore_and_fail() {
-  echo "[rotate] FAILED — restoring backups..." >&2
+  echo "[rotate] FAILED — restoring backup..." >&2
   cp "${MC_ENV}.bak.${TS}" "$MC_ENV"
-  cp "${XPOZ_ENV}.bak.${TS}" "$XPOZ_ENV"
   exit 1
 }
 
@@ -63,7 +60,7 @@ restore_and_fail() {
 python3 - <<PY || restore_and_fail
 import os, re, sys
 new = os.environ["TG_TOKEN_NEW"]
-for path in ("$MC_ENV", "$XPOZ_ENV"):
+for path in ("$MC_ENV",):
     with open(path, "r") as f:
         lines = f.readlines()
     found = False
@@ -82,9 +79,9 @@ for path in ("$MC_ENV", "$XPOZ_ENV"):
     print(f"[rotate] Updated {path}")
 PY
 
-# ── Restart services ──────────────────────────────────────────────────────────
-echo "[rotate] Restarting mission-control + xpoz-pipeline..."
-systemctl restart mission-control xpoz-pipeline
+# ── Restart service ───────────────────────────────────────────────────────────
+echo "[rotate] Restarting mission-control..."
+systemctl restart mission-control
 
 # ── Verify ────────────────────────────────────────────────────────────────────
 sleep 5
@@ -94,13 +91,8 @@ if ! systemctl is-active --quiet mission-control; then
   journalctl -u mission-control --since "20 sec ago" --no-pager | tail -15 >&2
   restore_and_fail
 fi
-if ! systemctl is-active --quiet xpoz-pipeline; then
-  echo "FATAL: xpoz-pipeline failed to start after rotation." >&2
-  journalctl -u xpoz-pipeline --since "20 sec ago" --no-pager | tail -15 >&2
-  restore_and_fail
-fi
 
-echo "[rotate] Services active."
+echo "[rotate] Service active."
 
 # Confirm mission-control sees new bot username
 if ! journalctl -u mission-control --since "30 sec ago" --no-pager | grep -q "Bot initialized: @${BOT_USERNAME}"; then
@@ -113,9 +105,9 @@ sleep 60
 FLAPS=$(journalctl -u mission-control --since "65 sec ago" --no-pager | grep -c "409: Conflict" || true)
 if [[ "$FLAPS" -eq 0 ]]; then
   echo "[rotate] ✅ SUCCESS — 0 flaps in 60s. Token rotation complete."
-  echo "[rotate] Backups retained: ${MC_ENV}.bak.${TS}, ${XPOZ_ENV}.bak.${TS}"
-  echo "[rotate] (Delete backups after a few hours once you're confident: rm /root/claude/{mission-control,projects/xpoz-pipeline}/.env.bak.${TS})"
+  echo "[rotate] Backup retained: ${MC_ENV}.bak.${TS}"
+  echo "[rotate] (Delete the backup after a few hours once you're confident: rm /root/claude/mission-control/.env.bak.${TS})"
 else
-  echo "[rotate] ⚠️  ${FLAPS} flap(s) seen in 60s — external rival may have an OLD deploy with THIS new token somewhere (unlikely) OR rotation didn't land on one of the consumers. Investigate." >&2
+  echo "[rotate] ⚠️  ${FLAPS} flap(s) seen in 60s — external rival may have an OLD deploy with THIS new token somewhere (unlikely) OR rotation didn't land on mission-control. Investigate." >&2
   exit 2
 fi

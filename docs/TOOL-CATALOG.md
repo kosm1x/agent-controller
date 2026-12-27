@@ -17,7 +17,7 @@
 | Scope groups                    | 35 regex groups (`DEFAULT_SCOPE_PATTERNS` in `src/messaging/scope.ts`); 26 classifier groups (`VALID_GROUPS` in `src/messaging/scope-classifier.ts`)                                              |
 | Core deps                       | 18 + 2 messaging (20 in `package.json`, 2026-09-26)                                                                                                                                               |
 | Tests                           | 9,441 (full suite 2026-09-26; 488 `*.test.ts` files under `src/` + `scripts/`)                                                                                                                    |
-| External services (non-LLM)     | Hindsight, Supabase, Prometheus (observability), Caddy (proxy), LightPanda, Playwright MCP, MCP: graphify-code, xpoz, Google Workspace APIs (Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks) |
+| External services (non-LLM)     | Hindsight, Supabase, Prometheus (observability), Caddy (proxy), LightPanda, Playwright MCP, MCP: graphify-code, Google Workspace APIs (Gmail, Calendar, Drive, Docs, Sheets, Slides, Tasks)       |
 | LLM providers                   | Claude Agent SDK (primary, `INFERENCE_PRIMARY_PROVIDER=claude-sdk`), OpenAI-compatible fallback (qwen, kimi via rotation)                                                                         |
 
 ---
@@ -307,7 +307,6 @@ MCP bridges to two browser stacks.
 - `kb_ingest_pdf_structured` / `kb_batch_insert` — structured PDF ingestion + batch insert into the pgvector KB (scope group: `kb_ingest`)
   - Lineage (4o): each PDF gets a manifest row `<namespace>/<docSlug>.manifest.md` written before its chunks (cascade awaited, skipped when the hash is unchanged); every chunk's `related_to` names it, so re-ingesting a changed PDF marks the old chunk set stale. `kb_batch_insert` lineage is opt-in via `source_path`. Pre-4o chunks: operator runs `scripts/backfill-kb-lineage.ts` (`--dry-run` default, `--apply` writes).
 - `graphify-code__*` — code knowledge graph (7 tools via external Python MCP; scope group: `graph`)
-- `xpoz__*` — xpoz-pipeline MCP (5 tools: trigger_run, get_topics, get_digest, get_history, get_job_status; scope group: `xpoz`)
 
 ### Admin / self-management
 
@@ -351,7 +350,6 @@ Not Jarvis "tools" per se — supporting services that Jarvis talks to.
 | Caddy                       | system binary                             | 80, 443          | Reverse proxy + TLS                      | Edge                                                                          |
 | LightPanda                  | binary (`./bin/lightpanda`)               | MCP stdio        | Lightweight browser                      | MCP server                                                                    |
 | Playwright MCP              | npx                                       | MCP stdio        | Full-browser automation                  | MCP server                                                                    |
-| xpoz-pipeline MCP           | node (`xpoz-pipeline/dist/mcp-server.js`) | MCP stdio        | xpoz topics/digests (5 tools)            | MCP server                                                                    |
 | graphify-code               | Python venv + MCP                         | MCP stdio        | Code knowledge graph                     | Env-gated                                                                     |
 | Claude Agent SDK            | npm `@anthropic-ai/claude-agent-sdk`      | (direct)         | Primary inference                        | Primary provider                                                              |
 | OpenAI-compatible providers | HTTPS                                     | (direct)         | Fallback inference (qwen, kimi)          | Secondary                                                                     |
@@ -376,7 +374,7 @@ Per `docs/V7-ROADMAP.md`:
 - **v7.8 P3** (Autoreason tournament, ε) — declined 2026-04-20
 - **v7.13.x** deferrals — deferred
 - **v7.14.1** PNG output / streaming / retry — deferred
-- **xpoz-intelligence-pipeline-manager MCP bridge** — SHIPPED: `xpoz` MCP server live (5 `xpoz__*` tools, scope group `xpoz`; boot log 2026-09-26)
+- **xpoz-intelligence-pipeline-manager MCP bridge** — SHIPPED (`xpoz` MCP server, 5 `xpoz__*` tools, scope group `xpoz`; boot log 2026-09-26), retired 2026-12-27
 
 ---
 

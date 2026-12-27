@@ -88,8 +88,7 @@ repo root), with a series of `[db] schema migration vN applied` lines on the fir
 | Line | Why |
 | --- | --- |
 | `[mcp] browser: failed to connect — spawn ./bin/lightpanda ENOENT` and `[mcp] graphify-code: failed to connect — spawn ./venv/graphify/bin/python ENOENT` | `mcp-servers.json` lists MCP servers whose binaries are installed only on the production host. Their tools are skipped. |
-| `[mcp] xpoz: env XPOZ_API_TOKEN has no value — omitted`, then a Node stack trace `Error: Cannot find module '/root/claude/projects/xpoz-pipeline/dist/mcp-server.js'` ending in `Node.js v22.23.4`, then `[mcp] xpoz: failed to connect — MCP error -32000: Connection closed` | The `xpoz` server is a script from another project. The trace is the MCP **child process** exiting, not the server. |
-| `[mcp] ⚠️ DEGRADED: 3 MCP server(s) failed to connect (browser, graphify-code, xpoz). Auto-reconnect started.` | Summary of the three lines above. |
+| `[mcp] ⚠️ DEGRADED: 2 MCP server(s) failed to connect (browser, graphify-code). Auto-reconnect started.` | Summary of the two lines above. |
 | `{"level":"error",…,"errors":["gmail_send: backing tool 'gmail_send' not in registry"],"msg":"V8.3 capability seed reported errors"}` | V8.3 (`src/lib/v8-3/`) tracks how much autonomy each risky action, such as sending email, has earned. At boot it seeds the `capability_autonomy` table with five such capabilities at level 1 (always ask first), each backed by a tool; `gmail_send` exists only when the Google variables are set. |
 | `[jarvis-fs] KB mirror DISABLED for this process …` | The KB disk mirror runs only against the production database. |
 | `[intel] Starting 9 collectors: usgs, nws, gdelt, frankfurter, cisa_kev, coingecko, treasury, google_news, geo_rss` | The Intelligence Depot (`src/intel/`): collectors that poll public data feeds over outbound HTTP and store signals. They start on every boot; there is no switch to turn them off. |
