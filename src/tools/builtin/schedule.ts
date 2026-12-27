@@ -9,6 +9,7 @@ import {
   createSchedule,
   listSchedules,
   getSchedule,
+  getScheduleRuns,
   updateSchedule,
   deleteSchedule,
   declaresCheck,
@@ -23,7 +24,9 @@ import {
   currentRunOrigin,
   currentRunTaskId,
   outsideRunToolContext,
+  ruleOfTwoMcpPrefixes,
 } from "../rule-of-two.js";
+import { toolRegistry } from "../registry.js";
 import {
   declareReadbackGate,
   sha8,
@@ -151,7 +154,6 @@ AFTER CREATING: Report the schedule name, cron in human-readable form, and deliv
     const name = args.name as string;
     const description = args.description as string;
     const cronExpr = args.cron as string;
-    const tools = args.tools as string[];
     const delivery = args.delivery as "telegram" | "email" | "both";
     const emailTo = args.email_to as string | undefined;
     const emailSubject = args.email_subject as string | undefined;
@@ -169,6 +171,13 @@ AFTER CREATING: Report the schedule name, cron in human-readable form, and deliv
         error: "email_to is required when delivery is 'email' or 'both'",
       });
     }
+
+    if (!isNameList(args.tools)) {
+      return refuse("tools debe ser una lista de nombres de herramientas (textos no vacíos); no guardé nada.");
+    }
+    const tools = args.tools.map((t) => t.trim());
+    const namesRefusal = toolNamesRefusal(tools);
+    if (namesRefusal) return refuse(namesRefusal);
 
     const scheduleId = randomUUID();
     try {
@@ -283,6 +292,7 @@ RELATED: get_schedule (one schedule in full, with its task text), update_schedul
         email_to: s.email_to,
         active: s.active === 1,
         last_run_at: toMexTime(s.last_run_at),
+        last_run_status: getScheduleRuns(s.schedule_id, 1)[0]?.status ?? null,
         created_at: toMexTime(s.created_at),
       })),
       count: schedules.length,
@@ -505,6 +515,34 @@ function refuse(error: string): string {
   return JSON.stringify({ error });
 }
 
+/** A list whose entries are all non-empty texts; the empty list is one. */
+function isNameList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((t) => typeof t === "string" && t.trim().length > 0);
+}
+
+/**
+ * The refusal text when a name is no registered tool, or null when all are. A
+ * name of a known tool server none of whose tools is registered is refused as
+ * not connected, not as unknown: the server may simply be down for now.
+ */
+function toolNamesRefusal(names: string[]): string | null {
+  const missing = names.filter((n) => !toolRegistry.has(n));
+  if (missing.length === 0) return null;
+  const registered = toolRegistry.list();
+  const offline = ruleOfTwoMcpPrefixes().filter(
+    (prefix) => !registered.some((r) => r.startsWith(prefix)),
+  );
+  const unknown = missing.filter((n) => !offline.some((prefix) => n.startsWith(prefix)));
+  if (unknown.length === 0) {
+    return `El servidor de estas herramientas no está conectado en este momento: ${missing.join(", ")}. Inténtalo más tarde; no guardé nada.`;
+  }
+  const listed = unknown.map((n) => {
+    const closest = toolRegistry.findClosest(n);
+    return closest ? `${n} (¿quisiste decir ${closest}?)` : n;
+  });
+  return `No existe ninguna herramienta con este nombre: ${listed.join(", ")}. Corrige tools con nombres exactos; no guardé nada.`;
+}
+
 /** True when the caller sent this argument (null counts as not sent). */
 function given(args: Record<string, unknown>, key: string): boolean {
   return args[key] !== undefined && args[key] !== null;
@@ -533,14 +571,7 @@ function updateArgsRefusal(args: Record<string, unknown>): string | null {
   if (given(args, "cron") && !hasFiveCronFields(args.cron as string)) {
     return 'cron inválido: debe tener 5 campos (minuto hora día-del-mes mes día-de-la-semana), p. ej. "0 9 * * 1-5"; no cambié nada.';
   }
-  const tools = args.tools;
-  if (
-    given(args, "tools") &&
-    !(
-      Array.isArray(tools) &&
-      tools.every((t) => typeof t === "string" && t.trim().length > 0)
-    )
-  ) {
+  if (given(args, "tools") && !isNameList(args.tools)) {
     return "tools debe ser una lista de nombres de herramientas (textos no vacíos); no cambié nada.";
   }
   if (
@@ -772,6 +803,8 @@ AFTER EDITING: tell the user which fields changed.`,
     const plan = planScheduleEdit(schedule, args);
     if ("error" in plan) return refuse(plan.error);
     const { changes, changed, previous } = plan;
+    const namesRefusal = changes.tools ? toolNamesRefusal(changes.tools) : null;
+    if (namesRefusal) return refuse(namesRefusal);
 
     let stored: ReturnType<typeof updateSchedule>;
     try {

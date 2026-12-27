@@ -14,6 +14,7 @@ import { getDatabase } from "../db/index.js";
 import { submitTask } from "../dispatch/dispatcher.js";
 import { declareGates, listGates, parseGateSpecs, type GateRow, type GateSpec } from "../lib/v8-4/gates.js";
 import { getRouter } from "../messaging/index.js";
+import { getTrace } from "../observability/task-trace.js";
 import cron, { type ScheduledTask } from "node-cron";
 import { scheduleCron } from "../lib/cron.js";
 import { errMsg } from "../lib/err-msg.js";
@@ -135,7 +136,8 @@ export function ensureScheduledTasksTable(): void {
 // Schedule run tracking (Hermes H3)
 // ---------------------------------------------------------------------------
 
-function insertScheduleRun(scheduleId: string, taskId: string): void {
+/** Records a run. A first run is skipped when the schedule has a row in the last minute; a retry always gets its own. */
+function insertScheduleRun(scheduleId: string, taskId: string, retryCount = 0): void {
   const db = getDatabase();
   const existing = db
     .prepare(
@@ -144,7 +146,7 @@ function insertScheduleRun(scheduleId: string, taskId: string): void {
        LIMIT 1`,
     )
     .get(scheduleId);
-  if (existing) return;
+  if (existing && retryCount === 0) return;
   db.prepare(
     "INSERT INTO schedule_runs (schedule_id, task_id) VALUES (?, ?)",
   ).run(scheduleId, taskId);
@@ -184,7 +186,7 @@ export function getScheduleRuns(
     .prepare(
       `SELECT * FROM schedule_runs
        WHERE schedule_id = ?
-       ORDER BY spawned_at DESC
+       ORDER BY spawned_at DESC, id DESC
        LIMIT ?`,
     )
     .all(scheduleId, limit) as ScheduleRunRow[];
@@ -697,6 +699,10 @@ interface PendingSchedule {
   scheduleId: string;
   /** The schedule carries declared checks: the run row waits for the harness's verdict. */
   declaresCheck: boolean;
+  /** Tool names the stored row lists; the mail tool the submit adds is not among them. */
+  declaredTools: string[];
+  /** The harness puts the content into the prompt, so a run without tool calls is correct. */
+  contentSupplied: boolean;
   /** How many times this execution has been retried after delivery miss. */
   retryCount: number;
   /** Set when this run carries the day's strategic reading (sync-surfacing):
@@ -718,6 +724,71 @@ export function declaresCheck(schedule: ScheduledTaskRow): boolean {
   return Boolean(stored) && stored !== "[]";
 }
 
+/** The tool names a schedule's row lists; empty when the value is not a JSON array of strings. */
+function declaredToolNames(stored: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(stored);
+    return Array.isArray(parsed) && parsed.every((t) => typeof t === "string") ? parsed : [];
+  } catch {
+    // best-effort: a list that cannot be read declares nothing
+    return [];
+  }
+}
+
+const MAIL_TOOL = "gmail_send";
+
+/** The parts of a trace row the run checks look at. */
+export type RunTraceRow = Pick<ReturnType<typeof getTrace>[number], "name" | "tool" | "attrs">;
+
+/** A task's trace rows; none when they cannot be read, so the list of calls decides alone. */
+function readRunTrace(taskId: string): RunTraceRow[] {
+  try {
+    return getTrace(taskId);
+  } catch (err) {
+    log.warn(`trace of run ${taskId} could not be read: ${errMsg(err)}`);
+    return [];
+  }
+}
+
+/** True when any declared tool is in the run's list of calls or was called according to its trace. */
+export function usedDeclaredTool(
+  declared: readonly string[],
+  toolCalls: readonly string[],
+  trace: readonly RunTraceRow[],
+): boolean {
+  return declared.some(
+    (name) =>
+      toolCalls.includes(name) ||
+      trace.some(
+        (r) => r.tool === name && (r.name === "tool.called" || r.name === "tool.completed"),
+      ),
+  );
+}
+
+function completedOk(row: RunTraceRow): boolean {
+  try {
+    const attrs = JSON.parse(row.attrs ?? "null") as { outcome?: unknown } | null;
+    return attrs?.outcome === "ok";
+  } catch {
+    // best-effort: an outcome that cannot be read proves no success
+    return false;
+  }
+}
+
+/**
+ * What became of the run's mail. A finished call decides by its outcome; a
+ * thrown one counts as failed, since the mail may have left. Without a
+ * finished call in the trace (a row can be missing) the list of calls decides.
+ */
+export function mailSendOutcome(
+  toolCalls: readonly string[],
+  trace: readonly RunTraceRow[],
+): "sent" | "failed" | "never" {
+  const finished = trace.filter((r) => r.name === "tool.completed" && r.tool === MAIL_TOOL);
+  if (finished.length > 0) return finished.some(completedOk) ? "sent" : "failed";
+  return toolCalls.includes(MAIL_TOOL) ? "sent" : "never";
+}
+
 /** Exported for tests (the strategic-delivery seam is exercised through
  *  `handleScheduledTaskResult`, which reads this map). */
 export function watchScheduledTask(
@@ -734,6 +805,8 @@ export function watchScheduledTask(
     emailTo: schedule.email_to,
     scheduleId: schedule.schedule_id,
     declaresCheck: declaresCheck(schedule),
+    declaredTools: declaredToolNames(schedule.tools),
+    contentSupplied: isMorningSync(schedule),
     retryCount,
     strategic,
     manual,
@@ -812,7 +885,7 @@ function settleCheckUnconfirmed(taskId: string, name: string, why: string): void
 
 /**
  * Handle a completed scheduled task. Broadcasts result via Telegram.
- * Verifies email delivery actually happened (gmail_send was called).
+ * Verifies email delivery actually happened (the gmail_send call ended well).
  * Called from the messaging router on task completion.
  */
 
@@ -846,7 +919,7 @@ async function retryScheduledTask(
     interactive: false,
   });
 
-  insertScheduleRun(schedule.schedule_id, result.taskId);
+  insertScheduleRun(schedule.schedule_id, result.taskId, retryCount);
   watchScheduledTask(result.taskId, schedule, retryCount, null, false, extras.deferralIds);
 }
 
@@ -866,11 +939,21 @@ export function handleScheduledTaskResult(
   const unconfirmed = meta.declaresCheck ? unconfirmedCheck(taskId) : null;
   if (unconfirmed) settleCheckUnconfirmed(taskId, meta.name, unconfirmed);
 
-  // Verify email delivery: if the schedule required email, check gmail_send was called
+  // Verify email delivery: if the schedule required email, look at how the send ended
   const expectsEmail = meta.delivery === "email" || meta.delivery === "both";
-  const emailSent = toolCalls?.includes("gmail_send") ?? false;
+  const calls = toolCalls ?? [];
+  const trace = readRunTrace(taskId);
+  const mail = expectsEmail ? mailSendOutcome(calls, trace) : null;
+  const mailFailed = mail === "failed";
+  const chatDue = meta.delivery === "telegram" || meta.delivery === "both";
 
-  if (expectsEmail && !emailSent) {
+  if (mailFailed) {
+    // Attempted: a second run could send the mail twice, so there is none. A chat still gets the result.
+    settleMailFailed(taskId, meta, result, unconfirmed !== null);
+    if (!chatDue) return;
+  }
+
+  if (mail === "never") {
     // Auto-retry once on delivery miss (v6.4 ST1)
     if (meta.retryCount < 1) {
       console.warn(
@@ -909,13 +992,21 @@ export function handleScheduledTaskResult(
   }
 
   // Before any send, the row holds the task's own outcome, or that the chat gets nothing.
-  const chatDue = meta.delivery === "telegram" || meta.delivery === "both";
   const empty = chatDue && !result?.trim();
   const outcome =
     status === "completed_with_concerns" ? status : "completed";
   const unreachable = chatDue && !empty && !router;
-  if (!unconfirmed) updateScheduleRun(taskId, empty ? "empty" : unreachable ? "not_delivered" : outcome, result);
-  if (empty && !unconfirmed) alertNothingDelivered(meta.name, "empty");
+  const toolsUnused =
+    !unconfirmed && !mailFailed && !empty && !unreachable && !meta.contentSupplied &&
+    meta.declaredTools.length > 0 && !usedDeclaredTool(meta.declaredTools, calls, trace);
+  const word = toolsUnused ? "tools_unused" : outcome;
+  // A failed mail has settled the row and sent its notice; only a chat out of reach replaces its word.
+  if (!unconfirmed && (!mailFailed || unreachable)) {
+    updateScheduleRun(taskId, empty ? "empty" : unreachable ? "not_delivered" : word, result);
+  }
+  if (empty && !unconfirmed && !mailFailed) alertNothingDelivered(meta.name, "empty");
+  // With a chat send due, this notice waits for its end: a send that reaches nobody has its own.
+  if (toolsUnused && !chatDue) alertToolsUnused(meta.name);
   if (unreachable) {
     log.warn(`[schedules] "${meta.name}" not delivered: no router`);
   }
@@ -959,10 +1050,11 @@ export function handleScheduledTaskResult(
     const decision = applyRitualDeliveryPolicy(ritualKey, taskId, composed, {
       displayName: meta.name,
       scheduleId: meta.scheduleId,
-      emailed: meta.delivery === "both",
+      emailed: meta.delivery === "both" && mail === "sent",
       forced: meta.manual === true,
     });
     if (!decision.deliver) {
+      if (toolsUnused) alertToolsUnused(meta.name);
       console.log(
         `[schedules] "${meta.name}" not broadcast (${decision.reason})` +
           (strategic ? ` — strategic reading NOT stamped: judgment #${strategic.judgmentId}` : ""),
@@ -974,6 +1066,7 @@ export function handleScheduledTaskResult(
     router
       .broadcastToAll(outbound)
       .then((tally) => {
+        if (tally.sent > 0 && toolsUnused) alertToolsUnused(meta.name);
         if (tally.sent === 0 && !unconfirmed) settleNotDelivered(taskId, meta.name, result);
         if (tally.sent === 0 && unconfirmed) {
           log.warn(`run ${taskId} of "${meta.name}": content reached no channel; the row stays failed`);
@@ -1066,6 +1159,43 @@ function alertNothingDelivered(
       log.warn(`[schedules] Run notice broadcast failed: ${errMsg(err)}`);
     });
   }
+}
+
+/** Sends one raw operator notice to every channel, fire-and-catch, never awaited. */
+function sendRunNotice(notice: string): void {
+  getRouter()
+    ?.broadcastToAll(notice, undefined, { raw: true })
+    .catch((err) => {
+      log.warn(`[schedules] Run notice broadcast failed: ${errMsg(err)}`);
+    });
+}
+
+/** Operator notice for a run that declared tools and called none of them. */
+function alertToolsUnused(name: string): void {
+  log.warn(`[schedules] run of "${name}" used none of its declared tools`);
+  sendRunNotice(
+    `⚠️ Scheduled task "${name}" declared tools, but its run used none of them: the result was not checked against them. If this schedule needs no tool, ask for its tool list to be emptied.`,
+  );
+}
+
+/** Operator notice for a run whose mail was attempted without success; the run is not repeated. */
+function alertMailFailed(name: string, emailTo: string | null): void {
+  log.warn(`[schedules] run of "${name}": the mail send was attempted and failed; no retry`);
+  sendRunNotice(
+    `⚠️ Scheduled task "${name}" completed but its email is not confirmed as sent` +
+      (emailTo ? ` (to: ${emailTo})` : "") +
+      ". The send was attempted and failed; it was not repeated.",
+  );
+}
+
+/** Settles a run whose mail was attempted without success; a declared check that settled it first keeps its word and notice. */
+function settleMailFailed(taskId: string, meta: PendingSchedule, result: string, checkSettled: boolean): void {
+  if (checkSettled) {
+    log.warn(`[schedules] run of "${meta.name}": the mail send failed too; its unconfirmed check settled the run`);
+    return;
+  }
+  updateScheduleRun(taskId, "delivery_miss", result);
+  alertMailFailed(meta.name, meta.emailTo);
 }
 
 /** Settles a run whose send reached no channel; the notice goes out even when the row cannot be written. */

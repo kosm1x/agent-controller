@@ -150,15 +150,16 @@ export function buildProjectReport(db: Db, slug: string, days = 30): string[] | 
                 COALESCE(SUM(status = 'failed'), 0) AS failed,
                 COALESCE(SUM(status = 'delivery_miss'), 0) AS delivery_miss,
                 COALESCE(SUM(status = 'not_delivered'), 0) AS not_delivered,
-                COALESCE(SUM(status = 'empty'), 0) AS empty
+                COALESCE(SUM(status = 'empty'), 0) AS empty,
+                COALESCE(SUM(status = 'tools_unused'), 0) AS tools_unused
            FROM schedule_runs WHERE schedule_id = ? AND spawned_at >= datetime('now', ?)`,
       )
-      .get(id, win) as { n: number; failed: number; delivery_miss: number; not_delivered: number; empty: number };
+      .get(id, win) as { n: number; failed: number; delivery_miss: number; not_delivered: number; empty: number; tools_unused: number };
     const last = db
       .prepare("SELECT MAX(spawned_at) AS t FROM schedule_runs WHERE schedule_id = ?")
       .get(id) as { t: string | null };
     out.push(
-      `  ${id}: ${exists ? (exists.active ? "active" : "inactive") : "MISSING from scheduled_tasks"} · runs=${r.n} failed=${r.failed} delivery_miss=${r.delivery_miss} not_delivered=${r.not_delivered} empty=${r.empty} · last run=${last.t ?? "never"}`,
+      `  ${id}: ${exists ? (exists.active ? "active" : "inactive") : "MISSING from scheduled_tasks"} · runs=${r.n} failed=${r.failed} delivery_miss=${r.delivery_miss} not_delivered=${r.not_delivered} empty=${r.empty} tools_unused=${r.tools_unused} · last run=${last.t ?? "never"}`,
     );
   }
 

@@ -31,6 +31,7 @@ import {
   enterRunToolContext,
   runToolContext,
 } from "../rule-of-two.js";
+import { toolRegistry } from "../registry.js";
 import {
   deleteScheduleTool,
   getScheduleTool,
@@ -951,6 +952,7 @@ describe("update_schedule — field checks (h)", () => {
   );
 
   it("tools as an array of names is stored; previous holds the old list", async () => {
+    toolRegistry.register({ ...getScheduleTool, name: "jarvis_file_read" });
     seedSteps("s1");
     const out = await updateInChat({ schedule_id: "s1", tools: ["jarvis_file_read"] });
     expect(out.previous).toEqual({ tools: ["web_search", "web_read"] });
@@ -1007,6 +1009,7 @@ describe("update_schedule — store rule (i)", () => {
 
 describe("update_schedule — untouched columns (j)", () => {
   it("gates, active (a paused row stays paused), last run, created and project are equal before and after", async () => {
+    toolRegistry.register({ ...getScheduleTool, name: "web_search" });
     seedSteps("s1", { emailTo: "ana@example.com" });
     getDatabase()
       .prepare(
