@@ -49,6 +49,7 @@ import { createLogger } from "../logger.js";
 import { markClaimsContradicted, type ResolvedClaim } from "./cite.js";
 import type { UnresolvedClaim } from "./cite.js";
 import type { EvidenceRef } from "./types.js";
+import { newestMatchingDayLogs } from "./recent-day-logs.js";
 import { errMsg } from "../err-msg.js";
 
 const log = createLogger("v8-2:critic");
@@ -526,13 +527,23 @@ export function runRecallCheck(db: Database.Database, q: string): string {
            FROM jarvis_files_fts WHERE jarvis_files_fts MATCH ?
            ORDER BY score LIMIT 5`,
       )
-      .all(match) as unknown[];
+      .all(match) as { path: string }[];
     if (rows.length === 0) {
       return recallAbsenceProbe(db, q);
     }
+    // Score ignores time, so the newest matching day-logs are added by date.
+    const recent = newestMatchingDayLogs(
+      db,
+      q,
+      rows.map((r) => r.path),
+    );
+    const added =
+      recent.length === 0
+        ? ""
+        : `\nnewest matching day-logs not listed above (newest first, by date, not by score): ${JSON.stringify(recent)}`;
     // Ruling 3c (audit round 4 S2): KB snippets never carry a stored value.
     return scrubSecrets(
-      `top ${rows.length} (lexical bm25, lower=closer): ${JSON.stringify(rows)}`,
+      `top ${rows.length} (lexical bm25, lower=closer): ${JSON.stringify(rows)}${added}`,
     );
   } catch (e) {
     return `recall_check unavailable (lexical jarvis_files_fts): ${errMsg(e)}`;
