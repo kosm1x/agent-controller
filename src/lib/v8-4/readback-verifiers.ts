@@ -177,37 +177,70 @@ export async function verifyKbFile(
   };
 }
 
-/** Google Sheets: the updated range reads back with the first row we sent. */
+/** The write tool cuts each stored cell to this many characters. */
+const CELL_CUT = 60;
+
+/** Whether the cell read back confirms the stored one. A blank stored cell is
+ *  not compared; a stored cell of exactly the cut length may be only the start
+ *  of what was written, so the cell read back has to start with it. */
+function cellConfirms(got: string, stored: string): boolean {
+  const want = stored.trim();
+  if (want === "") return true;
+  // Audit R7: the payload holds scrubbed cells.
+  const views = [got, quote(got, 100_000)];
+  if (views.some((v) => cellEquals(v, want))) return true;
+  if (stored.length !== CELL_CUT) return false;
+  const norm = (s: string) => s.replace(/\s+/g, "").toLowerCase();
+  // The cut can leave half of a two-unit character at the end.
+  const start = norm(stored.replace(/[\uD800-\uDBFF]$/, ""));
+  return views.some((v) => norm(v).startsWith(start));
+}
+
+/** Compares a stored row with a row read back; null when every cell confirms. */
+function rowMismatch(stored: unknown, gotRow: unknown[]): string | null {
+  const want = (Array.isArray(stored) ? stored : []).map((c) =>
+    String(c ?? ""),
+  );
+  const got = gotRow.map((c) => String(c ?? "").trim());
+  const i = want.findIndex((w, col) => !cellConfirms(got[col] ?? "", w));
+  if (i < 0) return null;
+  return `col ${i + 1} dice «${quote(got[i] ?? "", 200)}», escribí «${want[i].trim()}»`;
+}
+
+/** Google Sheets: the updated range reads back with the first and last rows we
+ *  sent, and with as many rows. */
 export async function verifySheetWrite(
   data: Record<string, unknown>,
 ): Promise<ReadbackVerdict> {
   const id = asString(data.spreadsheet_id);
   const range = asString(data.range);
-  const first = Array.isArray(data.first_row)
-    ? (data.first_row as unknown[])
-    : [];
+  // Absent when the row count could not be proven (or in an older payload).
+  const rows = typeof data.rows === "number" ? data.rows : null;
   const res = await googleFetch<{ values?: unknown[][] }>(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(id)}/values/${encodeURIComponent(range)}`,
   );
   const got = res.values ?? [];
-  if (got.length === 0) {
+  // `rows` 0: only blanks or formulas were written, so there is no written value
+  // to compare — but a formula's result can still contradict a confirmed figure.
+  if (rows !== 0 && got.length === 0) {
     return { ok: false, evidence: `Sheet ${range}: vacío al releer` };
   }
-  const gotFirst = (got[0] ?? []).map((c) => String(c ?? "").trim());
-  const want = first.map((c) => String(c ?? "").trim());
-  const mismatch = want.findIndex(
-    (w, i) =>
-      w !== "" &&
-      !cellEquals(gotFirst[i] ?? "", w) &&
-      // Audit R7: the payload holds scrubbed cells.
-      !cellEquals(quote(gotFirst[i] ?? "", 100_000), w),
-  );
-  if (mismatch >= 0) {
+  if (rows !== null && got.length < rows) {
     return {
       ok: false,
-      evidence: `Sheet ${range}: col ${mismatch + 1} dice «${quote(gotFirst[mismatch] ?? "", 200)}», escribí «${want[mismatch]}»`,
+      evidence: `Sheet ${range}: leí ${got.length} filas, escribí ${rows}`,
     };
   }
+  const firstOff =
+    rows !== 0 ? rowMismatch(data.first_row, got[0] ?? []) : null;
+  if (firstOff) {
+    return { ok: false, evidence: `Sheet ${range}: ${firstOff}` };
+  }
+  const lastOff = rows ? rowMismatch(data.last_row, got[rows - 1] ?? []) : null;
+  if (lastOff) {
+    return { ok: false, evidence: `Sheet ${range}: fila ${rows}, ${lastOff}` };
+  }
+  const gotFirst = (got[0] ?? []).map((c) => String(c ?? "").trim());
   // Phase 2.3: matching what was written is not enough — the write must
   // also not contradict what the operator confirmed in chat.
   const rereadText = got
@@ -220,13 +253,44 @@ export async function verifySheetWrite(
       evidence: `Sheet ${range}: ${contradiction.evidence}`,
     };
   }
+  if (rows === 0) {
+    return {
+      ok: true,
+      evidence: `Sheet ${range}: solo se escribieron celdas vacías o fórmulas`,
+    };
+  }
   return {
     ok: true,
     evidence: `Sheet ${range} (${got.length} fila${got.length === 1 ? "" : "s"}: ${quote(gotFirst.slice(0, 4).join(" | "), 80)})`,
   };
 }
 
-/** Google Docs: the document body contains the start of the text we inserted. */
+/** What the document body lacks of the written text, or null when it is there.
+ *  An insert may sit anywhere in the body; a replace is the whole body. */
+function docTextOff(
+  data: Record<string, unknown>,
+  raw: string,
+  scrubbed: string,
+): string | null {
+  const snippet = asString(data.snippet);
+  const tail = asString(data.tail);
+  if (data.mode === "replace") {
+    const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+    const views = [norm(raw), norm(scrubbed)];
+    if (!views.some((v) => v.startsWith(norm(snippet))))
+      return "no empieza con el texto escrito";
+    if (!views.some((v) => v.endsWith(norm(tail || snippet))))
+      return "no termina con el texto escrito";
+    return null;
+  }
+  if (snippet && !containsWritten(raw, snippet))
+    return "no contiene el texto escrito";
+  if (tail && !containsWritten(raw, tail))
+    return "no contiene el final del texto escrito";
+  return null;
+}
+
+/** Google Docs: the document body holds the start and the end of the text we wrote. */
 export async function verifyDocWrite(
   data: Record<string, unknown>,
 ): Promise<ReadbackVerdict> {
@@ -247,11 +311,13 @@ export async function verifyDocWrite(
   const norm = (s: string) => s.replace(/\s+/g, " ").trim();
   // Ruling 3c (audit round 8, should-fix): the char count reported in evidence
   // is of the SCRUBBED view — the raw length leaks a stored value's length.
-  const shownLen = norm(scrubSecrets(text)).length;
-  if (snippet && !containsWritten(text, snippet)) {
+  const scrubbed = scrubSecrets(text);
+  const shownLen = norm(scrubbed).length;
+  const off = docTextOff(data, text, scrubbed);
+  if (off) {
     return {
       ok: false,
-      evidence: `Doc «${doc.title ?? docId}»: no contiene el texto escrito (${shownLen} chars leídos)`,
+      evidence: `Doc «${doc.title ?? docId}»: ${off} (${shownLen} chars leídos)`,
     };
   }
   // Phase 2.3: the WRITE must not contradict operator-confirmed figures.
@@ -271,6 +337,83 @@ export async function verifyDocWrite(
   return {
     ok: true,
     evidence: `Doc «${doc.title ?? docId}» (${shownLen} chars, empieza «${quote(snippet, 40)}»)`,
+  };
+}
+
+/** Google Drive: the created file exists with the kind we asked for. A file in
+ *  the bin proves nothing either way: the same task may have removed it. */
+export async function verifyDriveCreate(
+  data: Record<string, unknown>,
+): Promise<ReadbackVerdict> {
+  const fileId = asString(data.file_id);
+  const want = asString(data.mime_type);
+  const meta = await googleFetch<{ mimeType?: string; trashed?: boolean }>(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,mimeType,trashed`,
+  );
+  if (meta.trashed) {
+    return {
+      ok: false,
+      evidence: `Drive ${fileId}: está en la papelera`,
+      notPerformed: "unreadable",
+    };
+  }
+  const kind = asString(meta.mimeType);
+  if (kind !== want) {
+    return {
+      ok: false,
+      evidence: `Drive ${fileId}: es de tipo «${quote(kind, 80)}», pedí «${want}»`,
+    };
+  }
+  return { ok: true, evidence: `Drive ${fileId} existe (${quote(kind, 80)})` };
+}
+
+/** Google Slides: as many slides as we built, each with the title we wrote.
+ *  `titles` holds one sha8 per slide, empty when there is no title to compare. */
+export async function verifySlidesCreate(
+  data: Record<string, unknown>,
+): Promise<ReadbackVerdict> {
+  const presId = asString(data.presentation_id);
+  const titles = Array.isArray(data.titles) ? (data.titles as unknown[]) : [];
+  const pres = await googleFetch<{
+    slides?: Array<{
+      pageElements?: Array<{
+        objectId?: string;
+        shape?: {
+          text?: { textElements?: Array<{ textRun?: { content?: string } }> };
+        };
+      }>;
+    }>;
+  }>(
+    `https://slides.googleapis.com/v1/presentations/${encodeURIComponent(presId)}`,
+  );
+  const slides = pres.slides ?? [];
+  if (slides.length !== data.slides) {
+    return {
+      ok: false,
+      evidence: `Presentación ${presId}: tiene ${slides.length} láminas, escribí ${data.slides}`,
+    };
+  }
+  const titleOf = (i: number) =>
+    (slides[i]?.pageElements ?? [])
+      .filter((el) => el.objectId === `title_${i}`)
+      .flatMap((el) => el.shape?.text?.textElements ?? [])
+      .map((te) => te.textRun?.content ?? "")
+      .join("");
+  const hash = (s: string) => sha8(s.replace(/\s+/g, " ").trim());
+  const off = titles.findIndex((want, i) => {
+    if (!want) return false;
+    const got = titleOf(i);
+    return hash(got) !== want && hash(scrubSecrets(got)) !== want;
+  });
+  if (off >= 0) {
+    return {
+      ok: false,
+      evidence: `Presentación ${presId}: el título de la lámina ${off + 1} dice «${quote(titleOf(off), 80)}», no el que escribí`,
+    };
+  }
+  return {
+    ok: true,
+    evidence: `Presentación ${presId} (${slides.length} lámina${slides.length === 1 ? "" : "s"})`,
   };
 }
 
@@ -341,6 +484,9 @@ export function registerReadbackVerifiers(): void {
   registerReadback("file_write", verifyKbFile);
   registerReadback("gsheets_write", verifySheetWrite);
   registerReadback("gdocs_write", verifyDocWrite);
+  registerReadback("gdocs_replace", verifyDocWrite);
+  registerReadback("gdrive_create", verifyDriveCreate);
+  registerReadback("gslides_create", verifySlidesCreate);
   registerReadback("schedule_task", verifySchedule);
   registerReadback("update_schedule", verifyScheduleEdit);
 }

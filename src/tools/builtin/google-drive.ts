@@ -12,6 +12,8 @@ import { dirname, resolve as resolvePath } from "node:path";
 import type { Tool } from "../types.js";
 import { googleFetch } from "../../google/client.js";
 import { escapeDriveQueryValue } from "../../google/drive-query.js";
+import { currentRunTaskId } from "../rule-of-two.js";
+import { declareReadbackGate } from "../../lib/v8-4/readback.js";
 import { validatePathSafety } from "./immutable-core.js";
 import { realResolve } from "./write-guard.js";
 
@@ -361,6 +363,13 @@ Returns the file URL for sharing.`,
         { method: "POST", body: metadata },
       );
 
+      declareReadbackGate(
+        currentRunTaskId(),
+        "gdrive_create",
+        `drive:${result.id}`,
+        `Drive ${result.id} existe con el tipo pedido`,
+        { file_id: result.id, mime_type: mimeType },
+      );
       return JSON.stringify({
         created: true,
         id: result.id,

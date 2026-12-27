@@ -5,7 +5,7 @@
 import type { Tool } from "../types.js";
 import { googleFetch } from "../../google/client.js";
 import { currentRunTaskId } from "../rule-of-two.js";
-import { declareReadbackGate } from "../../lib/v8-4/readback.js";
+import { declareReadbackGate, sha8 } from "../../lib/v8-4/readback.js";
 import { scrubSecrets } from "../../lib/secret-refs.js";
 import { checkArtifactProvenance } from "../../lib/v8-4/provenance-gate.js";
 
@@ -22,6 +22,38 @@ function capCells(row: unknown[] | undefined): string[] {
       return "";
     }
   });
+}
+
+/** Stored rows longer than this together (as JSON) lose the last one: the gate
+ *  drops a payload over 2,000 characters whole, and confirmed figures need room. */
+const MAX_STORED_ROWS = 1000;
+
+/** Read-back gate payload for a gsheets_write: the reported range, the first
+ *  row sent, how many rows must read back and the last of them. */
+function sheetWriteReadbackPayload(
+  id: string,
+  range: string,
+  sent: unknown[][],
+) {
+  const text = (c: unknown) => String(c ?? "").trim();
+  const isPlain = (c: unknown) => text(c) !== "" && !text(c).startsWith("=");
+  let rows = sent.length;
+  while (rows > 0 && !sent[rows - 1].some(isPlain)) rows--;
+  const payload = {
+    spreadsheet_id: id,
+    range,
+    first_row: capCells(sent[0]),
+  };
+  if (rows === 0) return { ...payload, rows };
+  // The reported range may start after a blank first cell, so its rows cannot
+  // be counted against the rows sent.
+  if (text(sent[0][0]) === "") return payload;
+  if (rows === 1) return { ...payload, rows };
+  const last_row = capCells(sent[rows - 1]);
+  const stored = JSON.stringify([payload.first_row, last_row]).length;
+  return stored > MAX_STORED_ROWS
+    ? { ...payload, rows }
+    : { ...payload, rows, last_row };
 }
 import { validatePathSafety } from "./immutable-core.js";
 
@@ -319,11 +351,11 @@ AFTER WRITING: Report the spreadsheet name, range written, and number of rows af
             // 4/4 gsheets tasks append ≥2× and none clobbers another).
             `sheet:${id}|${result.updates.updatedRange}`,
             `Sheet ${result.updates.updatedRange} contiene las filas escritas`,
-            {
-              spreadsheet_id: id,
-              range: result.updates.updatedRange,
-              first_row: capCells(dedupedValues[0]),
-            },
+            sheetWriteReadbackPayload(
+              id,
+              result.updates.updatedRange,
+              dedupedValues,
+            ),
           );
         }
         return JSON.stringify({
@@ -352,11 +384,7 @@ AFTER WRITING: Report the spreadsheet name, range written, and number of rows af
             "gsheets_write",
             `sheet:${id}|${result.updatedRange}`,
             `Sheet ${result.updatedRange} contiene los valores escritos`,
-            {
-              spreadsheet_id: id,
-              range: result.updatedRange,
-              first_row: capCells(dedupedValues[0]),
-            },
+            sheetWriteReadbackPayload(id, result.updatedRange, dedupedValues),
           );
         }
         return JSON.stringify({
@@ -528,7 +556,7 @@ Pass the document ID (from the URL: docs.google.com/document/d/{ID}/edit).`,
 // gdocs_write
 // ---------------------------------------------------------------------------
 
-/** Read-back gate payload for a gdocs_write: the document id plus the scrubbed written text, cut. */
+/** Read-back gate payload for a gdocs_write or gdocs_replace: the document id plus the scrubbed written text, cut. */
 function docWriteReadbackPayload(docId: string, text: string) {
   // Ruling 3c, audit R7 B-1(b): a content_file can hold a stored
   // value; the payload (stored at rest, quoted in evidence) gets the
@@ -542,6 +570,7 @@ function docWriteReadbackPayload(docId: string, text: string) {
   return {
     document_id: docId,
     snippet: shown.slice(0, 120),
+    ...(shown.length > 120 && { tail: shown.slice(-120) }),
     // R1 audit W1: the confirmed-figure contradiction check must run
     // over what THIS write inserted, not the whole document — an
     // untouched 2023 paragraph must not fail a 2026 write.
@@ -834,6 +863,15 @@ AFTER REPLACING: Report the document title and confirm the content was replaced.
         },
       );
 
+      // Same key as gdocs_write: the replace removed what an earlier write put
+      // in this document, so its proof supersedes that one.
+      declareReadbackGate(
+        currentRunTaskId(),
+        "gdocs_replace",
+        `doc:${docId}`,
+        `Doc ${docId} contiene solo el texto escrito`,
+        { ...docWriteReadbackPayload(docId, text), mode: "replace" },
+      );
       return JSON.stringify({
         replaced: true,
         document_id: docId,
@@ -976,6 +1014,26 @@ Pass the presentation ID (from the URL: docs.google.com/presentation/d/{ID}/edit
 // gslides_create
 // ---------------------------------------------------------------------------
 
+/** Read-back gate payload for a gslides_create: the slide count and, for the
+ *  first 40 slides, a hash of the scrubbed title (empty when there is none). */
+function slidesReadbackPayload(
+  presId: string,
+  slides: Array<{ title: string }>,
+) {
+  return {
+    presentation_id: presId,
+    slides: slides.length,
+    titles: slides.slice(0, 40).map((s) => {
+      try {
+        const shown = scrubSecrets(s.title).replace(/\s+/g, " ").trim();
+        return shown ? sha8(shown) : "";
+      } catch {
+        return "";
+      }
+    }),
+  };
+}
+
 export const gslidesCreateTool: Tool = {
   name: "gslides_create",
   readOnlyHint: false,
@@ -1087,6 +1145,13 @@ DO NOT USE WHEN:
         { method: "POST", body: { requests } },
       );
 
+      declareReadbackGate(
+        currentRunTaskId(),
+        "gslides_create",
+        `slides:${pres.presentationId}`,
+        `Presentación ${pres.presentationId} contiene las láminas escritas`,
+        slidesReadbackPayload(pres.presentationId, slides),
+      );
       return JSON.stringify({
         created: true,
         presentationId: pres.presentationId,

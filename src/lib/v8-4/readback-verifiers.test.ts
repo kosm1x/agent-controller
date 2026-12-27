@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   getFile: vi.fn(),
@@ -15,10 +15,12 @@ vi.mock("../../google/client.js", () => ({ googleFetch: mocks.googleFetch }));
 import {
   registerReadbackVerifiers,
   verifyDocWrite,
+  verifyDriveCreate,
   verifyKbFile,
   verifySchedule,
   verifyScheduleEdit,
   verifySheetWrite,
+  verifySlidesCreate,
 } from "./readback-verifiers.js";
 import { _resetReadbacks, hasReadback, sha8 } from "./readback.js";
 import { initDatabase, closeDatabase, getDatabase } from "../../db/index.js";
@@ -63,6 +65,146 @@ describe("verifySheetWrite", () => {
     expect(ok.evidence).toContain("Hoja!A5:C5");
     mocks.googleFetch.mockResolvedValue({});
     expect((await verifySheetWrite({ spreadsheet_id: "s", range: "Hoja!A5:C5", first_row: ["x"] })).evidence).toContain("vacío");
+  });
+});
+
+describe("verifySheetWrite — cut cells, row count and last row", () => {
+  const sheet = (first_row: string[], extra: object = {}) => ({ spreadsheet_id: "s", range: "Hoja!A5:C7", first_row, ...extra });
+  const reads = (values?: unknown[][]) => mocks.googleFetch.mockResolvedValue(values ? { values } : {});
+  const cut = "abcde ".repeat(10);
+
+  it("a stored cell of exactly 60 characters is confirmed by a longer cell that starts with it, and only by that", async () => {
+    expect(cut).toHaveLength(60);
+    reads([[cut + "z".repeat(40)]]);
+    expect(await verifySheetWrite(sheet([cut]))).toMatchObject({ ok: true });
+    reads([["abcdX " + cut.slice(6) + "z".repeat(40)]]);
+    expect((await verifySheetWrite(sheet([cut]))).ok).toBe(false);
+    reads([["y".repeat(59) + "z".repeat(40)]]);
+    expect((await verifySheetWrite(sheet(["y".repeat(59)]))).ok).toBe(false);
+  });
+
+  it("a cut that left half of a two-unit character is still confirmed", async () => {
+    const full = "y".repeat(59) + "\u{1F4C8}" + " final";
+    const stored = full.slice(0, 60);
+    expect(stored.charCodeAt(59)).toBe(0xd83d);
+    reads([[full]]);
+    expect(await verifySheetWrite(sheet([stored]))).toMatchObject({ ok: true });
+    // A letter whose other half changes with the lower case.
+    const letter = "y".repeat(59) + "\u{10400}" + " final";
+    reads([[letter]]);
+    expect(await verifySheetWrite(sheet([letter.slice(0, 60)]))).toMatchObject({ ok: true });
+  });
+
+  it("rows 0 (only blanks written) is met whatever the re-read holds", async () => {
+    reads();
+    const empty = await verifySheetWrite(sheet(["", ""], { rows: 0 }));
+    expect(empty.ok).toBe(true);
+    expect(empty.evidence).toContain("vacías");
+    reads([["algo", "más"]]);
+    expect(await verifySheetWrite(sheet(["", ""], { rows: 0 }))).toMatchObject({ ok: true });
+  });
+
+  it("fewer rows than written, or a last row that differs, fails; without `rows` an empty re-read fails as before", async () => {
+    const data = sheet(["r1", "a"], { rows: 3, last_row: ["r3", "", "c"] });
+    reads([["r1", "a"], ["r2", "b"]]);
+    const short = await verifySheetWrite(data);
+    expect(short.ok).toBe(false);
+    expect(short.evidence).toContain("leí 2 filas, escribí 3");
+    reads([["r1", "a"], ["r2", "b"], ["r3", "otro", "c"]]);
+    expect(await verifySheetWrite(data)).toMatchObject({ ok: true });
+    reads([["r1", "a"], ["r2", "b"], ["r3", "", "d"]]);
+    const off = await verifySheetWrite(data);
+    expect(off.ok).toBe(false);
+    expect(off.evidence).toContain("fila 3, col 3 dice «d», escribí «c»");
+    reads();
+    expect((await verifySheetWrite(data)).ok).toBe(false);
+    expect((await verifySheetWrite(sheet(["r1"]))).evidence).toContain("vacío");
+  });
+});
+
+describe("verifyDocWrite — tail and whole-body replace", () => {
+  const body = (text: string) =>
+    mocks.googleFetch.mockResolvedValue({ title: "W34", body: { content: [{ paragraph: { elements: [{ textRun: { content: text } }] } }] } });
+
+  it("an insert needs its tail in the body too; a payload without a tail does not", async () => {
+    const data = { document_id: "d", snippet: "Inicio del texto", tail: "cierre del texto" };
+    body("Antes. Inicio del texto, medio,\ncierre  del texto. Después.\n");
+    expect(await verifyDocWrite(data)).toMatchObject({ ok: true });
+    body("Antes. Inicio del texto, medio\n");
+    const off = await verifyDocWrite(data);
+    expect(off.ok).toBe(false);
+    expect(off.evidence).toContain("final del texto");
+    expect(await verifyDocWrite({ document_id: "d", snippet: "Inicio del texto" })).toMatchObject({ ok: true });
+  });
+
+  it("a replace is the whole body: it starts with the snippet and ends with the tail", async () => {
+    const data = { document_id: "d", snippet: "Inicio del texto", tail: "cierre del texto\n", mode: "replace" };
+    body("Inicio del texto, medio, cierre del texto\n\n");
+    expect(await verifyDocWrite(data)).toMatchObject({ ok: true });
+    body("Resto viejo. Inicio del texto, medio, cierre del texto\n");
+    expect((await verifyDocWrite(data)).evidence).toContain("no empieza");
+    body("Inicio del texto, medio, cierre del texto\nResto viejo.\n");
+    expect((await verifyDocWrite(data)).evidence).toContain("no termina");
+    // A short text has no tail: the body is the snippet.
+    const short = { document_id: "d", snippet: "Inicio del texto", mode: "replace" };
+    expect((await verifyDocWrite(short)).ok).toBe(false);
+    body("Inicio del texto\n");
+    expect(await verifyDocWrite(short)).toMatchObject({ ok: true });
+  });
+});
+
+describe("verifyDriveCreate", () => {
+  const data = { file_id: "f1", mime_type: "application/vnd.google-apps.folder" };
+
+  it("met on the same kind, failed on another, not performed for a file in the bin", async () => {
+    mocks.googleFetch.mockResolvedValue({ id: "f1", mimeType: data.mime_type, trashed: false });
+    expect(await verifyDriveCreate(data)).toMatchObject({ ok: true });
+    expect(mocks.googleFetch.mock.calls[0][0]).toContain("/files/f1?fields=id,mimeType,trashed");
+    mocks.googleFetch.mockResolvedValue({ id: "f1", mimeType: "application/vnd.google-apps.document" });
+    const other = await verifyDriveCreate(data);
+    expect(other.ok).toBe(false);
+    expect(other.notPerformed).toBeUndefined();
+    mocks.googleFetch.mockResolvedValue({ id: "f1", mimeType: data.mime_type, trashed: true });
+    expect(await verifyDriveCreate(data)).toMatchObject({ ok: false, notPerformed: "unreadable" });
+  });
+
+  it("lets a read that throws reach the harness", async () => {
+    mocks.googleFetch.mockRejectedValue(new Error("HTTP 404"));
+    await expect(verifyDriveCreate(data)).rejects.toThrow("404");
+  });
+});
+
+describe("verifySlidesCreate", () => {
+  const data = { presentation_id: "p1", slides: 3, titles: [sha8("Tema uno"), "", sha8("Tema tres")] };
+  const deck = (...titles: string[]) =>
+    mocks.googleFetch.mockResolvedValue({
+      slides: titles.map((content, i) => ({
+        pageElements: [
+          { objectId: `body_${i}`, shape: { text: { textElements: [{ textRun: { content: "cuerpo" } }] } } },
+          { objectId: `title_${i}`, shape: { text: { textElements: [{}, { textRun: { content } }] } } },
+        ],
+      })),
+    });
+
+  it("met on the same count and titles; whitespace and a slide stored without a title do not count", async () => {
+    deck("Tema uno\n", "cualquiera", "Tema tres\n");
+    expect(await verifySlidesCreate(data)).toMatchObject({ ok: true });
+    deck("Tema   uno", "", " Tema\ntres ");
+    expect(await verifySlidesCreate(data)).toMatchObject({ ok: true });
+  });
+
+  it("fails on a missing slide and on a different title, naming the slide", async () => {
+    deck("Tema uno", "x");
+    const short = await verifySlidesCreate(data);
+    expect(short.ok).toBe(false);
+    expect(short.evidence).toContain("tiene 2 láminas, escribí 3");
+    // A missing slide whose title was never stored: only the count shows it.
+    deck("Tema uno");
+    expect((await verifySlidesCreate({ ...data, slides: 2, titles: [sha8("Tema uno"), ""] })).ok).toBe(false);
+    deck("Tema uno", "x", "Tema cuatro");
+    const off = await verifySlidesCreate(data);
+    expect(off.ok).toBe(false);
+    expect(off.evidence).toContain("lámina 3");
   });
 });
 
@@ -167,6 +309,15 @@ describe("registerReadbackVerifiers", () => {
   });
 });
 
+describe("registerReadbackVerifiers — replace, drive create, slides create", () => {
+  it("registers the three names", () => {
+    const names = ["gdocs_replace", "gdrive_create", "gslides_create"];
+    expect(names.map(hasReadback)).toEqual([false, false, false]);
+    registerReadbackVerifiers();
+    expect(names.map(hasReadback)).toEqual([true, true, true]);
+  });
+});
+
 describe("cellEquals (USER_ENTERED round-trips)", () => {
   it("treats formatted/numeric equivalents as equal, real differences as different", async () => {
     const { cellEquals } = await import("./readback-verifiers.js");
@@ -186,8 +337,96 @@ describe("cellEquals (USER_ENTERED round-trips)", () => {
   });
 });
 
+describe("verifySheetWrite — the last row is row number `rows`, not the end of the re-read", () => {
+  const data = { spreadsheet_id: "s", range: "Hoja!A5:B7", first_row: ["r1", "a"], rows: 2, last_row: ["r2", "b"] };
+
+  it("a third row the write did not count is not compared", async () => {
+    mocks.googleFetch.mockResolvedValue({ values: [["r1", "a"], ["r2", "b"], ["42", "43"]] });
+    expect(await verifySheetWrite(data)).toMatchObject({ ok: true });
+  });
+
+  it("row 2 differs and row 3 equals the stored last row → failed", async () => {
+    mocks.googleFetch.mockResolvedValue({ values: [["r1", "a"], ["otro", "b"], ["r2", "b"]] });
+    const v = await verifySheetWrite(data);
+    expect(v.ok).toBe(false);
+    expect(v.evidence).toContain("fila 2, col 1");
+  });
+});
+
+describe("stored text with a placeholder is confirmed by the raw value read back", () => {
+  const SEC = "pw-" + "Q7z".repeat(6);
+  beforeEach(() => {
+    initDatabase(":memory:");
+    getDatabase()
+      .prepare("INSERT INTO user_facts (category,key,value) VALUES (?,?,?)")
+      .run("projects", "acme_ftp_password", SEC);
+    invalidateSecretRefs();
+  });
+  afterEach(() => {
+    invalidateSecretRefs();
+    closeDatabase();
+  });
+  const scrubbed = (text: string) => {
+    const shown = scrubSecrets(text);
+    expect(shown).toContain("[oculto");
+    expect(shown).not.toContain(SEC);
+    return shown;
+  };
+  const body = (text: string) =>
+    mocks.googleFetch.mockResolvedValue({ title: "W34", body: { content: [{ paragraph: { elements: [{ textRun: { content: text } }] } }] } });
+
+  it("sheet: a cut cell of 60 characters", async () => {
+    const full = `${SEC} ${"z".repeat(100)}`;
+    const stored = scrubbed(full).slice(0, 60);
+    expect(stored).toHaveLength(60);
+    mocks.googleFetch.mockResolvedValue({ values: [[full]] });
+    expect(await verifySheetWrite({ spreadsheet_id: "s", range: "Hoja!A5", first_row: [stored] })).toMatchObject({ ok: true });
+  });
+
+  it("document replace: at the start of the body", async () => {
+    const full = `${SEC} medio cierre del texto`;
+    body(`${full}\n`);
+    expect(await verifyDocWrite({ document_id: "d", snippet: scrubbed(full).slice(0, -16), tail: "cierre del texto", mode: "replace" })).toMatchObject({ ok: true });
+  });
+
+  it("document replace: at the end of the body", async () => {
+    const full = `Inicio del texto medio ${SEC}`;
+    body(`${full}\n`);
+    expect(await verifyDocWrite({ document_id: "d", snippet: "Inicio del texto", tail: scrubbed(full).slice(17), mode: "replace" })).toMatchObject({ ok: true });
+  });
+
+  it("slides: a title", async () => {
+    const title = `Tema ${SEC} final`;
+    mocks.googleFetch.mockResolvedValue({
+      slides: [{ pageElements: [{ objectId: "title_0", shape: { text: { textElements: [{ textRun: { content: `${title}\n` } }] } } }] }],
+    });
+    expect(await verifySlidesCreate({ presentation_id: "p1", slides: 1, titles: [sha8(scrubbed(title))] })).toMatchObject({ ok: true });
+  });
+});
+
 describe("Phase 2.3 — contradiction against operator-confirmed figures", () => {
   const confirmed = [{ raw: "34%", label: "Margen bruto: 34%" }];
+
+  it("verifySheetWrite with rows 0: a formula's result that contradicts a confirmed figure fails", async () => {
+    mocks.googleFetch.mockResolvedValue({ values: [["Margen bruto", "28%"]] });
+    const v = await verifySheetWrite({
+      spreadsheet_id: "S", range: "Hoja1!A1:B1", first_row: ["=A9", "=B9"], rows: 0, __confirmed: confirmed,
+    });
+    expect(v.ok).toBe(false);
+    expect(v.evidence).toContain("Hoja1!A1:B1: Contradice la cifra confirmada «34%»");
+  });
+
+  it("verifySheetWrite with rows 0 stays met on an empty re-read and on results that do not contradict", async () => {
+    const data = { spreadsheet_id: "S", range: "Hoja1!A1:B1", first_row: ["=A9", "=B9"], rows: 0 };
+    mocks.googleFetch.mockResolvedValue({});
+    const empty = await verifySheetWrite(data);
+    expect(empty.ok).toBe(true);
+    expect(empty.evidence).toContain("solo se escribieron celdas vacías o fórmulas");
+    mocks.googleFetch.mockResolvedValue({ values: [["Margen bruto", "34%"]] });
+    const same = await verifySheetWrite({ ...data, __confirmed: confirmed });
+    expect(same.ok).toBe(true);
+    expect(same.evidence).toContain("solo se escribieron celdas vacías o fórmulas");
+  });
 
   it("verifySheetWrite fails when the reread sheet contradicts a confirmed figure", async () => {
     mocks.googleFetch.mockResolvedValue({

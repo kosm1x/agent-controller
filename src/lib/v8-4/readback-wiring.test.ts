@@ -121,7 +121,7 @@ describe("write tools declare read-back gates inside a run", () => {
     const rows = listGates("task-sheet");
     expect(rows).toHaveLength(2);
     const payloads = rows.map((r) => parseReadback(r)!.data);
-    expect(payloads).toContainEqual({ spreadsheet_id: "S1", range: "Hoja!A5:C5", first_row: ["Margen bruto", "16 MDP", "40%"] });
+    expect(payloads).toContainEqual({ spreadsheet_id: "S1", range: "Hoja!A5:C5", first_row: ["Margen bruto", "16 MDP", "40%"], rows: 1 });
     const over = payloads.find((p) => p.range === "Hoja!K30:L30")!;
     expect((over.first_row as string[])[0]).toHaveLength(60);
   });
@@ -140,6 +140,159 @@ describe("write tools declare read-back gates inside a run", () => {
     const data = parseReadback(rows[0])!.data;
     expect(data.document_id).toBe("D1");
     expect((data.snippet as string).length).toBe(120);
+  });
+
+  describe("gsheets_write payload: row count and last row", () => {
+    async function payload(values: unknown[][], append = false) {
+      google.googleFetch.mockImplementation(async (url: string, opts?: { method?: string }) => {
+        if (url.includes(":append")) return { updates: { updatedRange: "Hoja!A5:C7", updatedRows: 1, updatedCells: 1 } };
+        if (opts?.method === "PUT") return { updatedRange: "Hoja!A5:C7", updatedRows: 1, updatedCells: 1 };
+        return { values: [["dup"]] }; // dedup read
+      });
+      const { gsheetsWriteTool } = await import("../../tools/builtin/google-docs.js");
+      const out = await enterRunToolContext("task-rows", () =>
+        gsheetsWriteTool.execute({ spreadsheet_id: "S1", range: append ? "Hoja!A:C" : "Hoja!A5:C7", values, append }),
+      );
+      expect(JSON.parse(out as string)).toMatchObject({ written: true });
+      const rows = listGates("task-rows");
+      expect(rows).toHaveLength(1);
+      return parseReadback(rows[0])!.data;
+    }
+    const base = { spreadsheet_id: "S1", range: "Hoja!A5:C7" };
+
+    it("append and overwrite store `rows` and `last_row` of the rows really sent", async () => {
+      expect(await payload([["uno", "a"], ["dos", "b"], ["tres", "c"]])).toEqual({ ...base, first_row: ["uno", "a"], rows: 3, last_row: ["tres", "c"] });
+      // The duplicate row is filtered out before the append.
+      expect(await payload([["uno", "a"], ["dup", "x"], ["tres", "c"]], true)).toEqual({ ...base, first_row: ["uno", "a"], rows: 2, last_row: ["tres", "c"] });
+    });
+
+    it("trailing rows of formulas or blanks are not counted", async () => {
+      expect(await payload([["uno", "a"], ["dos", "=A5"], ["=A5", ""], ["", " "]])).toEqual({ ...base, first_row: ["uno", "a"], rows: 2, last_row: ["dos", "=A5"] });
+      expect(await payload([["=B5", "a"], ["=B6", "=C6"]])).toEqual({ ...base, first_row: ["=B5", "a"], rows: 1 });
+    });
+
+    it("blanks only → rows 0; a blank first cell with a plain value elsewhere → no count", async () => {
+      expect(await payload([["", ""], ["", ""]])).toEqual({ ...base, first_row: ["", ""], rows: 0 });
+      expect(await payload([["", "a"], ["dos", "b"]])).toEqual({ ...base, first_row: ["", "a"] });
+    });
+
+    it("a first cell of spaces only counts as blank → no count", async () => {
+      expect(await payload([["   ", "a"], ["dos", "b"]])).toEqual({ ...base, first_row: ["   ", "a"] });
+    });
+
+    it("two long rows stay under the payload cap:the last row is left out, the count stays", async () => {
+      // A quote mark takes two characters in the stored text.
+      for (const char of ["x", '"']) {
+        const row = () => Array.from({ length: 12 }, () => char.repeat(100));
+        expect(await payload([row(), row()])).toEqual({ ...base, first_row: Array(12).fill(char.repeat(60)), rows: 2 });
+      }
+    });
+  });
+
+  describe("gdocs_replace, gdrive_create, gslides_create", () => {
+    const FOLDER = "application/vnd.google-apps.folder";
+    const deck = { title: "Demo", slides: [{ title: "Tema  uno", body: "a" }, { title: "", body: "b" }, { title: "Tema tres", body: "c" }] };
+    let batchFails = false;
+    let createFails = false;
+    beforeEach(() => {
+      batchFails = false;
+      createFails = false;
+      google.googleFetch.mockImplementation(async (url: string, opts?: { method?: string }) => {
+        if (url.endsWith(":batchUpdate")) {
+          if (batchFails) throw new Error("HTTP 400");
+          return {};
+        }
+        if (opts?.method === "POST") {
+          if (createFails) throw new Error("HTTP 403");
+          return url.includes("/presentations")
+            ? { presentationId: "P1", slides: [{ objectId: "p", pageElements: [] }] }
+            : { id: "F1", name: "Carpeta", webViewLink: "https://example.test/F1" };
+        }
+        return { body: { content: [{ endIndex: 10 }] } };
+      });
+    });
+    async function rowCount() {
+      const { getDatabase } = await import("../../db/index.js");
+      return (getDatabase().prepare("SELECT COUNT(*) AS n FROM task_gates").get() as { n: number }).n;
+    }
+
+    it("gdocs_replace → one gate in replace mode, and it supersedes an earlier write to the same document", async () => {
+      const { gdocsReplaceTool, gdocsWriteTool } = await import("../../tools/builtin/google-docs.js");
+      const text = "Inicio " + "z".repeat(200) + " cierre";
+      await enterRunToolContext("task-rep", () => gdocsReplaceTool.execute({ document_id: "D1", text }));
+      expect(listGates("task-rep").map((r) => parseReadback(r))).toEqual([
+        { tool: "gdocs_replace", data: { document_id: "D1", snippet: text.slice(0, 120), tail: text.slice(-120), written_text: text, mode: "replace" } },
+      ]);
+      await enterRunToolContext("task-both", async () => {
+        await gdocsWriteTool.execute({ document_id: "D1", text: "Texto anterior" });
+        await gdocsReplaceTool.execute({ document_id: "D1", text: "Texto nuevo" });
+      });
+      const rows = listGates("task-both");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].gate_id).toBe(readbackGateId("doc:D1"));
+      expect(rows[0].state).toBe("pending");
+      expect(parseReadback(rows[0])).toMatchObject({ tool: "gdocs_replace", data: { snippet: "Texto nuevo", mode: "replace" } });
+    });
+
+    it("gdrive_create → one gate with the file id and the kind; none on an invalid kind or a failed create", async () => {
+      const { gdriveCreateTool } = await import("../../tools/builtin/google-drive.js");
+      await enterRunToolContext("task-drv", () => gdriveCreateTool.execute({ name: "Carpeta", type: "folder" }));
+      const rows = listGates("task-drv");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].gate_id).toBe(readbackGateId("drive:F1"));
+      expect(rows[0].criterion).not.toContain("Carpeta");
+      expect(parseReadback(rows[0])).toEqual({ tool: "gdrive_create", data: { file_id: "F1", mime_type: FOLDER } });
+      await enterRunToolContext("task-drv2", () => gdriveCreateTool.execute({ name: "Carpeta", type: "otro" }));
+      createFails = true;
+      const out = await enterRunToolContext("task-drv2", () => gdriveCreateTool.execute({ name: "Carpeta", type: "folder" }));
+      expect(out).toBe('{"error":"Drive create failed: HTTP 403"}');
+      expect(listGates("task-drv2")).toHaveLength(0);
+    });
+
+    it("gslides_create → one gate with the count and a hash per title; none when the second call fails", async () => {
+      const { gslidesCreateTool } = await import("../../tools/builtin/google-docs.js");
+      await enterRunToolContext("task-sld", () => gslidesCreateTool.execute(deck));
+      const rows = listGates("task-sld");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].gate_id).toBe(readbackGateId("slides:P1"));
+      expect(parseReadback(rows[0])).toEqual({
+        tool: "gslides_create",
+        data: { presentation_id: "P1", slides: 3, titles: [sha8("Tema uno"), "", sha8("Tema tres")] },
+      });
+      batchFails = true;
+      const out = await enterRunToolContext("task-sld2", () => gslidesCreateTool.execute(deck));
+      expect(out).toBe('{"error":"Slides creation failed: HTTP 400"}');
+      expect(listGates("task-sld2")).toHaveLength(0);
+    });
+
+    it("gslides_create with more than 40 slides → 40 title hashes and the full count", async () => {
+      const { gslidesCreateTool } = await import("../../tools/builtin/google-docs.js");
+      const slides = Array.from({ length: 43 }, (_, i) => ({ title: `Tema ${i}`, body: "a" }));
+      await enterRunToolContext("task-sld40", () => gslidesCreateTool.execute({ title: "Demo", slides }));
+      const rows = listGates("task-sld40");
+      expect(rows).toHaveLength(1);
+      expect(parseReadback(rows[0])!.data).toEqual({
+        presentation_id: "P1", slides: 43, titles: slides.slice(0, 40).map((s) => sha8(s.title)),
+      });
+    });
+
+    it("outside a run context the results are the same and no row exists", async () => {
+      const { gdocsReplaceTool, gslidesCreateTool } = await import("../../tools/builtin/google-docs.js");
+      const { gdriveCreateTool } = await import("../../tools/builtin/google-drive.js");
+      const calls = [
+        () => gdocsReplaceTool.execute({ document_id: "D1", text: "Texto nuevo" }),
+        () => gdriveCreateTool.execute({ name: "Carpeta", type: "folder" }),
+        () => gslidesCreateTool.execute(deck),
+      ];
+      const outside: unknown[] = [];
+      for (const call of calls) outside.push(await call());
+      expect(await rowCount()).toBe(0);
+      const inside: unknown[] = [];
+      for (const call of calls) inside.push(await enterRunToolContext("task-in", call));
+      expect(await rowCount()).toBe(3);
+      expect(outside).toEqual(inside);
+      expect(inside.every((r) => !(r as string).includes("error"))).toBe(true);
+    });
   });
 
   it("schedule_task → gate; delete_schedule in the same task withdraws it (R1 audit C1/W7)", async () => {
