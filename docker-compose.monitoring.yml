@@ -1,6 +1,6 @@
 services:
   node-exporter:
-    image: prom/node-exporter:latest
+    image: prom/node-exporter:v1.13.1
     container_name: mc-node-exporter
     command:
       - "--path.rootfs=/host"
@@ -12,7 +12,7 @@ services:
     restart: unless-stopped
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.13.7
     container_name: mc-prometheus
     ports:
       - "127.0.0.1:9090:9090"
