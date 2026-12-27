@@ -100,8 +100,9 @@ One at a time, in the operator's words.
 
 | # | Date | Answer | What follows |
 | --- | --- | --- | --- |
-| 1 | 2026-12-27 (morning, Mexico time) | "Yes to ruling one" | Built and committed the same day (`e9581e5d`, queue 4po); live with the next deploy. One point differs from the ruling's wording: a given-up tool server is counted, not kept in a status list, because nothing reads such a list. |
-| 2 | 2026-12-27 (morning, Mexico time) | "Yes" | Built and committed the same day (`5fa0b44a`, queue 4pp); live with the next deploy. |
+| 1 | 2026-12-27 (morning, Mexico time) | "Yes to ruling one" | Built and committed the same day (`e9581e5d`, queue 4po); live since 2026-12-27 16:22 UTC. One point differs from the ruling's wording: a given-up tool server is counted, not kept in a status list, because nothing reads such a list. |
+| 2 | 2026-12-27 (morning, Mexico time) | "Yes" | Built and committed the same day (`5fa0b44a`, queue 4pp); live since 2026-12-27 17:15 UTC. |
+| 3 | 2026-12-27 (morning, Mexico time) | "Yes to ruling 3" | First piece built and committed the same day (`f8bf8467`, queue 4pr): order of the checks, final states for what cannot be graded or re-read, the sweep of old open rows; live with the next deploy. The second piece (checks of a changed plan, read-back of an approved schedule edit) follows. |
 
 ## What this review did not answer
 
