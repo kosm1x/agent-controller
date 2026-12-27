@@ -101,6 +101,7 @@ One at a time, in the operator's words.
 | # | Date | Answer | What follows |
 | --- | --- | --- | --- |
 | 1 | 2026-12-27 (morning, Mexico time) | "Yes to ruling one" | Built and committed the same day (`e9581e5d`, queue 4po); live with the next deploy. One point differs from the ruling's wording: a given-up tool server is counted, not kept in a status list, because nothing reads such a list. |
+| 2 | 2026-12-27 (morning, Mexico time) | "Yes" | Built and committed the same day (`5fa0b44a`, queue 4pp); live with the next deploy. |
 
 ## What this review did not answer
 
