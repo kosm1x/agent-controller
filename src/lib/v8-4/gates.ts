@@ -35,9 +35,15 @@ import { redactSecrets } from "../../api/mcp-server/redact.js";
 import {
   GRADE_ID_PREFIX,
   GRADE_PREFIX,
+  NOT_EVALUATED_REASON,
+  NOT_GRADED_INTERRUPTED,
   isGradeCheck,
   isReadbackCheck,
+  isReservedReason,
 } from "./ledger-lines.js";
+import { createLogger } from "../logger.js";
+
+const log = createLogger("v8-4:gates");
 
 export type GateSource = "submission" | "ritual" | "plan" | "harness";
 export type GateState = "pending" | "met" | "failed" | "abandoned";
@@ -586,6 +592,33 @@ export function recordGateResult(
   return info.changes > 0;
 }
 
+/**
+ * Close the rows no later run will ever settle: still `pending`, older than a
+ * day, and their task has ended or no longer exists. A task that can still be
+ * continued keeps its rows. Never throws; returns the number of rows closed.
+ */
+export function closeStalePendingGates(db: Database.Database): number {
+  try {
+    const closed = db
+      .prepare(
+        `UPDATE task_gates
+            SET state = 'abandoned', abandon_reason = ?, checked_at = datetime('now')
+          WHERE state = 'pending' AND created_at < datetime('now', '-1 day')
+            AND NOT EXISTS (
+              SELECT 1 FROM tasks t
+               WHERE t.task_id = task_gates.task_id
+                 AND t.status NOT IN
+                   ('completed', 'completed_with_concerns', 'failed', 'cancelled'))`,
+      )
+      .run(NOT_EVALUATED_REASON).changes;
+    if (closed > 0) log.info({ closed }, "stale pending gates closed");
+    return closed;
+  } catch (err) {
+    log.warn({ err }, "stale pending gates not closed");
+    return 0;
+  }
+}
+
 const ABANDON_RE =
   /^[ \t]*ABANDON:[ \t]*([A-Za-z0-9._-]+):?[ \t]*(?:[—–-][ \t]*)?(.*)$/gm;
 
@@ -622,6 +655,10 @@ export interface LedgerVerdict {
  * `unverified` (never silently `met`). A ledger whose every gate was
  * ABANDONED proved nothing ⇒ `unverified`, not `met` (qa 2026-09-18 W4 —
  * guard-rejected checks now abandon instead of fail, so this shape is real).
+ * A row ABANDONED with a reserved reason (`isReservedReason`) is closed but
+ * was never settled ⇒ `unverified`, unless a row failed. The interrupted cause
+ * is the exception: it reads as a plain surrender, so a continued task can
+ * still end `met`.
  */
 export function ledgerVerdict(rows: readonly GateRow[]): LedgerVerdict {
   const failedRows: GateRow[] = [];
@@ -635,12 +672,17 @@ export function ledgerVerdict(rows: readonly GateRow[]): LedgerVerdict {
     else pendingRows.push(r);
   }
   const total = rows.length;
+  const unsettled = abandonedRows.some(
+    (r) =>
+      isReservedReason(r.abandon_reason) &&
+      r.abandon_reason !== NOT_GRADED_INTERRUPTED,
+  );
   const verdict: LedgerVerdictKind =
     total === 0
       ? "none"
       : failedRows.length > 0
         ? "failed"
-        : pendingRows.length > 0 || met === 0
+        : pendingRows.length > 0 || unsettled || met === 0
           ? "unverified"
           : "met";
   return {
@@ -750,7 +792,12 @@ export function ledgerSummaryJson(
         met: readbackRows.filter((r) => r.state === "met").length,
         failed: readbackRows.filter((r) => r.state === "failed").length,
         pending: readbackRows.filter((r) => r.state === "pending").length,
-        withdrawn: readbackRows.filter((r) => r.state === "abandoned").length,
+        withdrawn: readbackRows.filter(
+          (r) => r.state === "abandoned" && !isReservedReason(r.abandon_reason),
+        ).length,
+        not_reread: readbackRows.filter(
+          (r) => r.state === "abandoned" && isReservedReason(r.abandon_reason),
+        ).length,
         gates: readbackRows.map((r) => ({
           id: r.gate_id,
           state: r.state,

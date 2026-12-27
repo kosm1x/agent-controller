@@ -795,6 +795,20 @@ describe("harness writers", () => {
     expect(rows.find((r) => r.gate_id === "RB-w1")!.state).toBe("pending");
     expect(rows.find((r) => r.gate_id === "G1")!.state).toBe("pending");
   });
+
+  it("abandonPendingGradeRows: a named plain manual row closes too, an unnamed one stays", () => {
+    declareGates(
+      "t1",
+      [
+        { id: "M1", criterion: "handed over" },
+        { id: "M2", criterion: "not handed over" },
+      ],
+      "submission",
+    );
+    expect(abandonPendingGradeRows("t1", "not graded: budget", ["M1"])).toBe(3);
+    const by = Object.fromEntries(listGates("t1").map((r) => [r.gate_id, r.state]));
+    expect(by).toMatchObject({ M1: "abandoned", M2: "pending", G1: "pending", "RB-w1": "pending" });
+  });
 });
 
 describe("rendering", () => {

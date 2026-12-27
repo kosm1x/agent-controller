@@ -35,7 +35,10 @@ import {
   formatSinReleer,
   formatVerificado,
   isReadbackRow,
+  isUnreadReadback,
+  settleReadbacks,
 } from "./readback.js";
+import { NOT_GRADED_INTERRUPTED, NOT_GRADED_REASON } from "./ledger-lines.js";
 import { emitTraceEvent } from "../../observability/task-trace.js";
 import {
   declareGates,
@@ -60,6 +63,7 @@ import {
   GRADE_ID_PREFIX,
   collectGradeSpecs,
   effectiveGraderMode,
+  notGradedReason,
   recordGradeVerdict,
   type GradeSpec,
   type GradeVerdict,
@@ -551,9 +555,11 @@ export async function _drainShadowGradesForTests(): Promise<void> {
 /**
  * Enforce: write the grade onto the ledger rows (harness setter: pending
  * manual rows only; met needs evidence) BEFORE `evaluateLedger`, so the
- * verdict and the `Gates:` block include them. Interrupted run ⇒ pending
- * GR rows ABANDONED with the reason. Capped by the same pool as shadow;
- * over the cap the GR rows are ABANDONED with `skipped_concurrency`. Never
+ * verdict and the `Gates:` block include them. Capped by the same pool as
+ * shadow. On every path a row that got no `met` / `failed` grade (interrupted
+ * run, full pool, budget, simple task, no usable verdict, a throw) is
+ * ABANDONED with a reserved "not graded" reason, never left pending — except
+ * the plain manual rows of an interrupted run, which stay pending. Never
  * throws.
  */
 async function enforceGrade(
@@ -561,9 +567,21 @@ async function enforceGrade(
   deliverable: string,
   evidence: readonly string[],
 ): Promise<void> {
+  const traceError = (err: unknown) =>
+    emitTraceEvent({
+      taskId: args.taskId,
+      runId: args.runId,
+      name: "gates.graded",
+      attrs: {
+        mode: "enforce",
+        error: err instanceof Error ? err.message : String(err),
+      },
+    });
+  let specs: GradeSpec[] = [];
+  let ungradedReason = `${NOT_GRADED_REASON}: error`;
   try {
     const rows = listGates(args.taskId);
-    const specs = collectGradeSpecs(args.taskId, rows, deliverable, "enforce");
+    specs = collectGradeSpecs(args.taskId, rows, deliverable, "enforce");
     if (specs.length === 0) return;
     // One pool for both modes: they are mutually exclusive at runtime
     // (`effectiveGraderMode()` is one value), so one set bounds the one resource.
@@ -588,28 +606,23 @@ async function enforceGrade(
       });
     if (!overCap) inFlightShadowGrades.add(p);
     const d = await decision;
-    if (d.reason === "skipped_concurrency") {
-      abandonPendingGradeRows(
-        args.taskId,
-        "skipped_concurrency: grader pool full",
-      );
-      return;
-    }
-    if (d.reason?.startsWith("interrupted")) {
-      abandonPendingGradeRows(args.taskId, d.reason);
-      return;
-    }
-    for (const v of d.verdicts) recordGradeVerdict(args.taskId, v);
+    ungradedReason = notGradedReason(d.reason);
+    // Interrupted: nothing was judged, so no row gets a verdict written on it.
+    if (ungradedReason !== NOT_GRADED_INTERRUPTED)
+      for (const v of d.verdicts) recordGradeVerdict(args.taskId, v);
   } catch (err) {
-    emitTraceEvent({
-      taskId: args.taskId,
-      runId: args.runId,
-      name: "gates.graded",
-      attrs: {
-        mode: "enforce",
-        error: err instanceof Error ? err.message : String(err),
-      },
-    });
+    traceError(err);
+  }
+  if (specs.length === 0) return;
+  try {
+    // An interrupted task may be continued: its plain manual rows stay open.
+    const manualIds =
+      ungradedReason === NOT_GRADED_INTERRUPTED
+        ? []
+        : specs.filter((s) => s.origin === "manual").map((s) => s.id);
+    abandonPendingGradeRows(args.taskId, ungradedReason, manualIds);
+  } catch (err) {
+    traceError(err);
   }
 }
 
@@ -942,7 +955,10 @@ async function completionLedgerStage(
     }
     if (!hasGates(taskId)) return { taskStatus, output, gates: null, numbers };
 
-    // V9 W1 enforce: grade first, so evaluateLedger's verdict and the
+    // Read-backs settle first, so the grader is told which writes are proven.
+    await settleReadbacks(taskId);
+
+    // V9 W1 enforce: grade next, so evaluateLedger's verdict and the
     // rendered block below carry the GR rows.
     if (grader === "enforce") await enforceGrade(args, deliverable, evidence);
 
@@ -980,11 +996,14 @@ async function completionLedgerStage(
     // deterministic, harness-owned proof that a WRITE landed — or did not.
     // It demotes and speaks under `shadow` AND `enforce` (R1 audit C3: the
     // Spanish lines must not vanish the day the operator flips the mode);
-    // other gate kinds keep the mode's semantics below.
+    // other gate kinds keep the mode's semantics below. A read-back that could
+    // not be performed demotes the same way: the write stays unconfirmed.
     const readbacks = gates.rows.filter((r) => isReadbackRow(r));
     if (readbacks.length > 0) {
-      const failedReadback = readbacks.some((r) => r.state === "failed");
-      if (failedReadback && taskStatus === "completed") {
+      const unread = readbacks.filter((r) => isUnreadReadback(r)).length;
+      const unconfirmed =
+        unread > 0 || readbacks.some((r) => r.state === "failed");
+      if (unconfirmed && taskStatus === "completed") {
         taskStatus = "completed_with_concerns";
       }
       const lines = [
@@ -1003,7 +1022,8 @@ async function completionLedgerStage(
           mode,
           total: readbacks.length,
           failed: readbacks.filter((r) => r.state === "failed").length,
-          demoted: failedReadback && args.taskStatus === "completed",
+          not_reread: unread,
+          demoted: unconfirmed && args.taskStatus === "completed",
         },
       });
     }

@@ -44,7 +44,7 @@ import type Database from "better-sqlite3";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { GRADE_ID_PREFIX, isGradeCheck, isReadbackCheck } from "../lib/v8-4/ledger-lines.js";
+import { GRADE_ID_PREFIX, countsAsUngraded, isGradeCheck, isReadbackCheck } from "../lib/v8-4/ledger-lines.js";
 import type { LabelsRead, OperatorLabel } from "./labels.js";
 
 type Db = Database.Database;
@@ -329,17 +329,18 @@ export function loadTaskFacts(
 
   const gates = new Map<string, { total: number; met: number; grTotal: number; grMet: number; grFailed: number }>();
   if (hasTable(db, "task_gates")) {
-    for (const r of db.prepare(`SELECT task_id, gate_id, check_kind, check_cmd, state FROM task_gates`).all() as Array<{
+    for (const r of db.prepare(`SELECT task_id, gate_id, check_kind, check_cmd, state, abandon_reason FROM task_gates`).all() as Array<{
       task_id: string;
       gate_id: string;
       check_kind: string;
       check_cmd: string | null;
       state: string;
+      abandon_reason: string | null;
     }>) {
       const g = gates.get(r.task_id) ?? { total: 0, met: 0, grTotal: 0, grMet: 0, grFailed: 0 };
       const grade = isGradeCheck(r.check_kind, r.check_cmd) || r.gate_id.startsWith(GRADE_ID_PREFIX);
       if (grade) {
-        if (r.state !== "abandoned") g.grTotal++;
+        if (r.state !== "abandoned" || countsAsUngraded(r.abandon_reason)) g.grTotal++;
         if (r.state === "met") g.grMet++;
         if (r.state === "failed") g.grFailed++;
       } else if (r.check_kind === "shell" || r.check_kind === "landing" || isReadbackCheck(r.check_kind, r.check_cmd)) {

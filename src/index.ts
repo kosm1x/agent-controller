@@ -10,6 +10,7 @@ import "./lib/journal-priority-install.js";
 import { createServer, type Server } from "net";
 import { acquireSingleInstance } from "./lib/single-instance.js";
 import { registerReadbackVerifiers } from "./lib/v8-4/readback-verifiers.js";
+import { closeStalePendingGates } from "./lib/v8-4/gates.js";
 import { serve } from "@hono/node-server";
 import { createLogger } from "./lib/logger.js";
 import { readBuildInfo } from "./lib/build-info.js";
@@ -162,6 +163,8 @@ async function main(): Promise<void> {
   } catch (err) {
     log.warn({ err }, "startup task reconcile failed (non-fatal)");
   }
+  // After the reconcile, so the tasks it just ended are covered too.
+  closeStalePendingGates(db);
 
   // v7.7 Spine 3 Phase 1: skills boot-loader. Walks jarvis_files for
   // skills/<name>/SKILL.md, parses frontmatter, registers skill_versions

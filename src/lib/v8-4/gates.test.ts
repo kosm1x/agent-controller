@@ -6,10 +6,18 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { closeDatabase, initDatabase } from "../../db/index.js";
+import { closeDatabase, getDatabase, initDatabase } from "../../db/index.js";
 import { gateRefusalsTotal } from "./gate-metrics.js";
 import {
+  NOT_EVALUATED_REASON,
+  NOT_GRADED_INTERRUPTED,
+  NOT_GRADED_POOL_FULL,
+  NOT_GRADED_REASON,
+  NOT_REREAD_REASON,
+} from "./ledger-lines.js";
+import {
   abandonPlanGatesForGoals,
+  closeStalePendingGates,
   declareGates,
   formatLedgerBlock,
   freezeGates,
@@ -301,6 +309,46 @@ describe("ledgerVerdict", () => {
     expect(v.verdict).toBe("unverified");
     expect(v.met).toBe(0);
     expect(v.abandoned).toBe(2);
+  });
+
+  it("a row closed with a reserved reason is unverified beside a met one; a plain surrender is not; a failed row still dominates", () => {
+    const met = row({ state: "met", evidence: "ok" });
+    const closed = (abandon_reason: string) =>
+      row({ gate_id: "H", state: "abandoned", abandon_reason });
+    for (const reason of [
+      NOT_EVALUATED_REASON,
+      `${NOT_GRADED_REASON}: budget`,
+      NOT_GRADED_POOL_FULL,
+      `${NOT_REREAD_REASON}: timeout`,
+    ]) {
+      expect(ledgerVerdict([met, closed(reason)]), reason).toMatchObject({
+        verdict: "unverified",
+        met: 1,
+        abandoned: 1,
+        pending: 0,
+      });
+      expect(
+        ledgerVerdict([met, closed(reason), row({ state: "failed", evidence: "x" })]).verdict,
+      ).toBe("failed");
+    }
+    for (const reason of ["no oracle", "not graded by me", "harness: deleted"]) {
+      expect(ledgerVerdict([met, closed(reason)]).verdict, reason).toBe("met");
+    }
+  });
+
+  it("a grade row closed because the run was interrupted reads as a plain surrender: met beside a met row, unverified alone", () => {
+    const interrupted = row({
+      gate_id: "GR-g-1.1",
+      check_kind: "manual",
+      check_cmd: "grade:prose",
+      source: "harness",
+      state: "abandoned",
+      abandon_reason: NOT_GRADED_INTERRUPTED,
+    });
+    expect(
+      ledgerVerdict([row({ state: "met", evidence: "ok" }), interrupted]).verdict,
+    ).toBe("met");
+    expect(ledgerVerdict([interrupted]).verdict).toBe("unverified");
   });
 
   it("met WITHOUT evidence counts as pending (unmet), never as met", () => {
@@ -718,6 +766,57 @@ describe("gateSpecsFromGoal", () => {
     expect(by["g-10.1"]!.state).toBe("pending"); // "g-1." must not match "g-10."
     expect(by["S1"]!.state).toBe("pending"); // submission gates are never touched
     expect(abandonPlanGatesForGoals("t10", [], "x")).toBe(0);
+  });
+});
+
+describe("closeStalePendingGates", () => {
+  const seed = (id: string, status: string | null, state = "pending", age = "-2 days") => {
+    const db = getDatabase();
+    if (status) {
+      db.prepare(
+        "INSERT INTO tasks (task_id, title, description, status) VALUES (?, 'x', 'x', ?)",
+      ).run(id, status);
+    }
+    declareGates(id, [{ criterion: "c" }], "submission");
+    db.prepare(
+      "UPDATE task_gates SET state = ?, evidence = 'kept', created_at = datetime('now', ?) WHERE task_id = ?",
+    ).run(state, age, id);
+  };
+  const stateOf = (id: string) => listGates(id)[0]!.state;
+
+  it("closes only old pending rows of ended or vanished tasks, once", () => {
+    const ended = ["completed", "completed_with_concerns", "failed", "cancelled"];
+    for (const s of ended) seed(`old-${s}`, s);
+    seed("vanished", null);
+    seed("young", "completed", "pending", "-23 hours");
+    seed("young-vanished", null, "pending", "-23 hours");
+    seed("running", "running");
+    seed("needs_context", "needs_context");
+    seed("blocked", "blocked");
+    seed("met", "completed", "met");
+    seed("failed", "failed", "failed");
+
+    expect(closeStalePendingGates(getDatabase())).toBe(5);
+    for (const id of [...ended.map((s) => `old-${s}`), "vanished"]) {
+      const row = listGates(id)[0]!;
+      expect(row, id).toMatchObject({
+        state: "abandoned",
+        abandon_reason: NOT_EVALUATED_REASON,
+        evidence: "kept",
+      });
+      expect(row.checked_at).not.toBeNull();
+    }
+    for (const id of ["young", "young-vanished", "running", "needs_context", "blocked"]) {
+      expect(stateOf(id), id).toBe("pending");
+    }
+    expect(stateOf("met")).toBe("met");
+    expect(stateOf("failed")).toBe("failed");
+    expect(closeStalePendingGates(getDatabase())).toBe(0);
+  });
+
+  it("returns 0 instead of throwing when the store refuses", () => {
+    getDatabase().exec("DROP TABLE task_gates");
+    expect(closeStalePendingGates(getDatabase())).toBe(0);
   });
 });
 

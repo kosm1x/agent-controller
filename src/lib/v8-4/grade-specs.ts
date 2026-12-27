@@ -59,6 +59,9 @@ import {
 import {
   GRADE_ID_PREFIX,
   GRADE_PREFIX,
+  NOT_GRADED_INTERRUPTED,
+  NOT_GRADED_POOL_FULL,
+  NOT_GRADED_REASON,
   isReadbackCheck,
 } from "./ledger-lines.js";
 
@@ -656,20 +659,43 @@ export function recordGradeVerdict(
   return info.changes > 0;
 }
 
-/** Task did not complete ⇒ its pending grade gates are surrendered with the reason (visible). */
+/** The reserved surrender reason for a criterion that got no grade; no grader reason ⇒ no usable verdict. */
+export function notGradedReason(reason: GraderReason | undefined): string {
+  if (reason?.startsWith("interrupted")) return NOT_GRADED_INTERRUPTED;
+  switch (reason) {
+    case "skipped_concurrency":
+      return NOT_GRADED_POOL_FULL;
+    case "budget_exhausted":
+      return `${NOT_GRADED_REASON}: budget`;
+    case "skipped_simple":
+      return `${NOT_GRADED_REASON}: simple`;
+    case "grader_unavailable":
+      return `${NOT_GRADED_REASON}: unavailable`;
+    default:
+      return `${NOT_GRADED_REASON}: undecided`;
+  }
+}
+
+/**
+ * The grading is over ⇒ the task's grade gates still pending are surrendered
+ * with the reason (visible), and with them the plain manual rows named in
+ * `manualIds` (the ones handed to the grader). Evidence stays.
+ */
 export function abandonPendingGradeRows(
   taskId: string,
   reason: string,
+  manualIds: readonly string[] = [],
   db: Database.Database = getDatabase(),
 ): number {
   return db
     .prepare(
       `UPDATE task_gates
           SET state = 'abandoned', abandon_reason = ?, checked_at = datetime('now')
-        WHERE task_id = ? AND source = 'harness' AND check_kind = 'manual'
-          AND state = 'pending' AND check_cmd LIKE '${GRADE_PREFIX}%'`,
+        WHERE task_id = ? AND check_kind = 'manual' AND state = 'pending'
+          AND ((source = 'harness' AND check_cmd LIKE '${GRADE_PREFIX}%')
+               OR gate_id IN (SELECT value FROM json_each(?)))`,
     )
-    .run(reason.slice(0, 300), taskId).changes;
+    .run(reason.slice(0, 300), taskId, JSON.stringify(manualIds)).changes;
 }
 
 /**

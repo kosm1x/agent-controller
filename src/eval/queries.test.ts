@@ -9,6 +9,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXPECTED_SIDE, buildEvalFixture, writeEvalArchive, writeEvalLabels } from "../test-utils/w3-eval-fixture.js";
+import {
+  NOT_EVALUATED_REASON,
+  NOT_GRADED_INTERRUPTED,
+  NOT_GRADED_POOL_FULL,
+  NOT_GRADED_REASON,
+} from "../lib/v8-4/ledger-lines.js";
 import { readW1Labels, type LabelsRead } from "./labels.js";
 import {
   classifySide,
@@ -143,6 +149,34 @@ describe("finished (ruling 2: completed AND label ? 'really done' : runnable gat
 describe("W1 grader column", () => {
   it("a GR-* failed row wins over a newer met trace", () => {
     expect(fact("op-fast-3").grader).toBe("failed");
+  });
+
+  it("a met grade beside a closed one: all met only when the closed row was surrendered, not when it went ungraded", () => {
+    const own = mkdtempSync(join(tmpdir(), "w3-eval-gr-"));
+    const w = new Database(buildEvalFixture(own));
+    try {
+      const put = w.prepare(
+        `INSERT INTO task_gates (task_id, gate_id, criterion, check_kind, check_cmd, source, state, evidence, abandon_reason)
+         VALUES ('op-fast-1', ?, 'c', 'manual', 'grade:prose', 'harness', ?, ?, ?)`,
+      );
+      put.run("GR-x.1", "met", "seen", null);
+      put.run("GR-x.2", "abandoned", null, "placeholder");
+      const graderWith = (reason: string) => {
+        w.prepare("UPDATE task_gates SET abandon_reason = ? WHERE gate_id = 'GR-x.2'").run(reason);
+        const since = new Date(Date.now() - 90 * 86_400_000);
+        return loadTaskFacts(w, { since, archiveDir: null, labels: NO_LABELS().labels }).facts.find((f) => f.taskId === "op-fast-1")!.grader;
+      };
+      for (const cause of ["budget", "simple", "unavailable", "undecided", "error"]) {
+        expect(graderWith(`${NOT_GRADED_REASON}: ${cause}`), cause).not.toBe("met");
+      }
+      expect(graderWith(NOT_EVALUATED_REASON)).not.toBe("met");
+      for (const reason of [NOT_GRADED_INTERRUPTED, NOT_GRADED_POOL_FULL, "surrendered by the run"]) {
+        expect(graderWith(reason), reason).toBe("met");
+      }
+    } finally {
+      w.close();
+      rmSync(own, { recursive: true, force: true });
+    }
   });
 
   it("the newest real gates.graded trace wins over an older one", () => {

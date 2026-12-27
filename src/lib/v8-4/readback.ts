@@ -9,10 +9,11 @@
  * was a WRITE the model described instead of re-reading.
  *
  * A write tool that succeeds declares a harness gate on the current task:
- * "what I wrote can be read back". At completion `evaluateLedger` runs the
+ * "what I wrote can be read back". At completion `settleReadbacks` runs the
  * registered verifier for that tool — it re-reads the artifact through the
  * same API and compares it with what the write claimed — and records
- * met/failed WITH EVIDENCE. A failed read-back demotes the task to
+ * met/failed WITH EVIDENCE, or abandons the row with the reserved "not
+ * re-read" reason when the read-back could not be performed. A failed read-back demotes the task to
  * completed_with_concerns and the deliverable says `No quedó: …`. This is
  * the plan's write-class enforce: it applies under `shadow` and `enforce`
  * alike (never under `off`, where no ledger runs), because the proof is
@@ -44,16 +45,31 @@
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { getDatabase } from "../../db/index.js";
-import { declareGates, type GateRow } from "./gates.js";
-import { READBACK_PREFIX, isReadbackCheck } from "./ledger-lines.js";
+import {
+  declareGates,
+  listGates,
+  recordGateResult,
+  type GateRow,
+} from "./gates.js";
+import {
+  NOT_REREAD_REASON,
+  READBACK_PREFIX,
+  isReadbackCheck,
+  isReservedReason,
+} from "./ledger-lines.js";
 import { getTaskConfirmedFigures } from "../../messaging/thread-pins.js";
+import { createLogger } from "../logger.js";
 import { scrubStructured } from "../secret-refs.js";
+
+const log = createLogger("v8-4:readback");
 
 export { READBACK_PREFIX };
 const MAX_PAYLOAD = 2000; // mirrors gates.ts MAX_CHECK
 const MAX_LINES = 3;
 /** Effective per-verifier timeout; gate-check passes min(this, its own). */
 export const READBACK_TIMEOUT_MS = 15_000;
+/** Total time `settleReadbacks` may spend on one task's rows. */
+const SETTLE_BUDGET_MS = 45_000;
 
 export interface ReadbackPayload {
   tool: string;
@@ -65,6 +81,8 @@ export interface ReadbackVerdict {
   ok: boolean;
   /** ≤ 400 chars, what was actually read back. Spanish, phone-ready. */
   evidence: string;
+  /** Set only when the read-back could not be PERFORMED: the write is unproven, not missing. */
+  notPerformed?: "unreadable" | "no verifier" | "timeout" | "error";
 }
 
 export type ReadbackVerifier = (
@@ -105,6 +123,15 @@ export function isWithdrawnReadback(row: GateRow): boolean {
     isReadbackRow(row) &&
     row.state === "abandoned" &&
     (row.abandon_reason ?? "").startsWith("harness:")
+  );
+}
+
+/** A read-back closed because it could not be performed: nobody knows if the write landed. */
+export function isUnreadReadback(row: GateRow): boolean {
+  return (
+    isReadbackRow(row) &&
+    row.state === "abandoned" &&
+    isReservedReason(row.abandon_reason)
   );
 }
 
@@ -262,19 +289,24 @@ function describeThrow(err: unknown): string {
   return `no pude releerlo (${kind}${http ? ` HTTP ${http}` : ""})`;
 }
 
-/** Run the verifier for one read-back row. Unknown tool ⇒ failed with reason. */
+/** Run the verifier for one read-back row. Unknown tool ⇒ `notPerformed`, with the reason as evidence. */
 export async function runReadback(
   row: Pick<GateRow, "check_cmd">,
   timeoutMs = READBACK_TIMEOUT_MS,
 ): Promise<ReadbackVerdict> {
   const payload = parseReadback(row);
   if (!payload)
-    return { ok: false, evidence: "no pude releerlo (registro ilegible)" };
+    return {
+      ok: false,
+      evidence: "no pude releerlo (registro ilegible)",
+      notPerformed: "unreadable",
+    };
   const fn = verifiers.get(payload.tool);
   if (!fn)
     return {
       ok: false,
       evidence: `no pude releerlo (sin verificador para ${payload.tool})`,
+      notPerformed: "no verifier",
     };
   const effective = Math.min(timeoutMs, READBACK_TIMEOUT_MS);
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -287,17 +319,76 @@ export async function runReadback(
             resolve({
               ok: false,
               evidence: `no pude releerlo (sin respuesta en ${Math.round(effective / 1000)} s)`,
+              notPerformed: "timeout",
             }),
           effective,
         );
       }),
     ]);
-    return { ok: verdict.ok, evidence: verdict.evidence.slice(0, 400) };
+    return {
+      ok: verdict.ok,
+      evidence: verdict.evidence.slice(0, 400),
+      ...(verdict.notPerformed && { notPerformed: verdict.notPerformed }),
+    };
   } catch (err) {
-    return { ok: false, evidence: describeThrow(err) };
+    return { ok: false, evidence: describeThrow(err), notPerformed: "error" };
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/**
+ * Settle the task's open (`pending` / `failed`) read-back rows, one after
+ * another, before anything reads the ledger as proof: `met` or `failed` with
+ * the evidence, or `abandoned` with the reserved "not re-read" reason when
+ * the read-back could not be performed, proved nothing it could quote, or the
+ * budget was spent before its turn. Never throws.
+ */
+export async function settleReadbacks(
+  taskId: string,
+  budgetMs = SETTLE_BUDGET_MS,
+  now: () => number = Date.now,
+): Promise<{ met: number; failed: number; notReread: number }> {
+  const counts = { met: 0, failed: 0, notReread: 0 };
+  const giveUp = (gateId: string, cause: string) => {
+    recordGateResult(taskId, gateId, {
+      state: "abandoned",
+      reason: `${NOT_REREAD_REASON}: ${cause}`,
+    });
+    counts.notReread++;
+  };
+  try {
+    const deadline = now() + budgetMs;
+    const open = listGates(taskId).filter(
+      (r) =>
+        isReadbackRow(r) && (r.state === "pending" || r.state === "failed"),
+    );
+    for (const row of open) {
+      const left = deadline - now();
+      if (left <= 0) {
+        giveUp(row.gate_id, "budget");
+        continue;
+      }
+      const verdict = await runReadback(row, left);
+      if (verdict.notPerformed) {
+        giveUp(row.gate_id, verdict.notPerformed);
+      } else if (verdict.ok && !verdict.evidence.trim()) {
+        giveUp(row.gate_id, "no evidence"); // `met` needs evidence
+      } else {
+        const state = verdict.ok ? "met" : "failed";
+        recordGateResult(taskId, row.gate_id, {
+          state,
+          evidence: verdict.evidence,
+        });
+        counts[state]++;
+      }
+    }
+  } catch (err) {
+    // The store refused a read or a write: the open rows stay as they were
+    // and the ledger evaluation that follows judges them.
+    log.warn({ err, taskId }, "read-backs not settled");
+  }
+  return counts;
 }
 
 function capLines(items: string[], render: (s: string[]) => string): string {
@@ -329,12 +420,14 @@ export function formatVerificado(rows: readonly GateRow[]): string {
   );
 }
 
-/** Read-backs the ledger could not run (budget exhausted) — never silent (R2 audit W6). */
+/** Read-backs never run, or that could not be performed — never silent (R2 audit W6). */
 export function formatSinReleer(rows: readonly GateRow[]): string {
-  const pending = rows.filter((r) => isReadbackRow(r) && r.state === "pending");
-  if (pending.length === 0) return "";
+  const unread = rows.filter(
+    (r) => (isReadbackRow(r) && r.state === "pending") || isUnreadReadback(r),
+  );
+  if (unread.length === 0) return "";
   return capLines(
-    pending.map((r) => r.criterion),
+    unread.map((r) => r.criterion),
     (s) => `⏳ Sin releer (no alcancé a verificar): ${s.join(" · ")}`,
   );
 }

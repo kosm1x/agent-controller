@@ -52,7 +52,9 @@ import { runGrader, type GraderResult } from "./grader.js";
 import {
   _peekShadowGradeSpecs,
   _resetShadowGradeSpecs,
+  newGradeSpecPlan,
   registerGradeSpecs,
+  syncGradeSpecs,
   type GradeSpec,
 } from "./grade-specs.js";
 
@@ -1113,9 +1115,13 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
     const pend = await applyCompletionLedger(base({ taskId: "t2" }));
     expect(pend.taskStatus).toBe("completed");
     expect((pend.output as { text: string }).text).toBe(
-      "Listo. Hice todo.\n\nGates: 0/1 met · verdict unverified · unverified: GR-g-1.1",
+      "Listo. Hice todo.\n\nGates: 0/1 met · verdict unverified · ABANDONED: GR-g-1.1 (not graded: budget)",
     );
-    expect(listGates("t2")[0]).toMatchObject({ state: "pending" });
+    expect(listGates("t2")[0]).toMatchObject({
+      state: "abandoned",
+      abandon_reason: "not graded: budget",
+      evidence: "grader budget exhausted after 90000 ms — not graded",
+    });
     const tr = gradedTraces("t2")[0]!;
     expect(tr.cost_usd).toBeNull();
     expect(JSON.parse(tr.attrs)).toMatchObject({ reason: "budget_exhausted", model: null });
@@ -1139,7 +1145,7 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
     });
   });
 
-  it("queue 4v: a harness row already met before the seam reaches the enforce grader as verifiedGates (wiring pin; today the ledger order leaves read-backs pending here)", async () => {
+  it("queue 4v: a harness row already met before the seam reaches the enforce grader as verifiedGates (wiring pin)", async () => {
     registerGradeSpecs("t1", PROSE, "do the thing");
     getDatabase()
       .prepare(
@@ -1173,7 +1179,7 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
     expect(out.taskStatus).toBe("failed");
     expect(listGates("t1")[0]).toMatchObject({
       state: "abandoned",
-      abandon_reason: "interrupted — failed: sandbox died",
+      abandon_reason: "not graded: interrupted",
     });
     expect(JSON.parse(gradedTraces("t1")[0]!.attrs)).toMatchObject({
       reason: "interrupted — failed: sandbox died",
@@ -1181,22 +1187,28 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
     });
   });
 
-  it("a simple-class task is skipped at completion too (traced), rows stay pending", async () => {
+  it("a simple-class task is skipped at completion too (traced), rows closed as not graded", async () => {
     // Rows declared directly (a manual row from a submission); the task text is simple.
     declareGates("t1", [{ criterion: "typo gone" }], "submission");
     const out = await applyCompletionLedger(base({ taskDescription: "fix the typo in the README" }));
     expect(mockRunGrader).not.toHaveBeenCalled();
     expect(out.taskStatus).toBe("completed");
-    expect(listGates("t1")[0]!.state).toBe("pending");
+    expect(listGates("t1")[0]).toMatchObject({
+      state: "abandoned",
+      abandon_reason: "not graded: simple",
+    });
     expect(JSON.parse(gradedTraces("t1")[0]!.attrs)).toMatchObject({ reason: "skipped_simple" });
   });
 
-  it("a grader that throws (bug) is contained: rows pending, status untouched, error traced", async () => {
+  it("a grader that throws (bug) is contained: rows closed as not graded, status untouched, error traced", async () => {
     registerGradeSpecs("t1", PROSE, "do the thing");
     mockRunGrader.mockRejectedValue(new Error("kaboom"));
     const out = await applyCompletionLedger(base());
     expect(out.taskStatus).toBe("completed");
-    expect(listGates("t1")[0]!.state).toBe("pending");
+    expect(listGates("t1")[0]).toMatchObject({
+      state: "abandoned",
+      abandon_reason: "not graded: error",
+    });
     expect(JSON.parse(gradedTraces("t1")[0]!.attrs)).toEqual({ mode: "enforce", error: "kaboom" });
   });
 
@@ -1243,10 +1255,10 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
       state: "abandoned",
     });
     expect(listGates("t-ecap-over")[0]!.abandon_reason).toMatch(
-      /^skipped_concurrency/,
+      /^not graded: capacity$/,
     );
     expect((over.output as { text: string }).text).toMatch(
-      /ABANDONED: GR-g-1\.1.*skipped_concurrency/,
+      /ABANDONED: GR-g-1\.1.*not graded: capacity/,
     );
     const tr = gradedTraces("t-ecap-over");
     expect(tr).toHaveLength(1); // the decision's own trace, no second one
@@ -1305,7 +1317,10 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
     await _drainShadowGradesForTests();
     await run("t-eorph-after");
     expect(calls).toHaveLength(MAX_CONCURRENT_SHADOW_GRADES + 1); // a real call
-    expect(listGates("t-eorph-after")[0]!.state).toBe("pending"); // budget, not abandoned
+    expect(listGates("t-eorph-after")[0]).toMatchObject({
+      state: "abandoned",
+      abandon_reason: "not graded: budget", // a real call, not the pool cap
+    });
     calls.at(-1)!.resolve();
     await _drainShadowGradesForTests();
   });
@@ -1352,7 +1367,7 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
       state: "abandoned",
     });
     expect(listGates("t-pool-enf")[0]!.abandon_reason).toMatch(
-      /^skipped_concurrency/,
+      /^not graded: capacity$/,
     );
     const tr = gradedTraces("t-pool-enf");
     expect(tr).toHaveLength(1);
@@ -1370,6 +1385,210 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
       });
     }
     await _drainShadowGradesForTests();
+  });
+
+  it("a verifying read-back is settled BEFORE the grader is asked and handed over as proof; a really failing one is not", async () => {
+    _resetReadbacks();
+    registerReadback("fake_write", async (data) => ({
+      ok: data.lands === true,
+      evidence: data.lands ? "2 rows read" : "0 rows read",
+    }));
+    declareReadbackGate("t1", "fake_write", "good", "good table", { lands: true });
+    declareReadbackGate("t1", "fake_write", "bad", "bad table", { lands: false });
+    registerGradeSpecs("t1", PROSE, "do the thing");
+    let statesAtCall: string[] = [];
+    mockRunGrader.mockImplementation(async () => {
+      statesAtCall = listGates("t1").map((r) => `${r.criterion}: ${r.state}`);
+      return {
+        verdicts: [{ id: "GR-g-1.1", verdict: "met", evidence: "listed" }],
+        model: "claude-opus-4-8",
+        latencyMs: 1,
+        usage: USAGE,
+      };
+    });
+    const out = await applyCompletionLedger(base());
+    expect(statesAtCall).toEqual(
+      expect.arrayContaining(["good table: met", "bad table: failed"]),
+    );
+    expect(
+      mockRunGrader.mock.calls[0]![0].verifiedGates!.map((g) => [
+        g.criterion,
+        g.evidence,
+      ]),
+    ).toEqual([["good table", "2 rows read"]]);
+    expect(out.taskStatus).toBe("completed_with_concerns");
+    _resetReadbacks();
+  });
+
+  it("a simple-class task leaves no collected row pending, plain manual rows included", async () => {
+    registerGradeSpecs("t1", PROSE, "do the thing");
+    declareGates("t1", [{ criterion: "operator confirmed" }], "submission");
+    await applyCompletionLedger(base({ taskDescription: "fix the typo in the README" }));
+    expect(mockRunGrader).not.toHaveBeenCalled();
+    const rows = listGates("t1");
+    expect(rows).toHaveLength(2);
+    for (const r of rows) {
+      expect(r).toMatchObject({
+        state: "abandoned",
+        abandon_reason: "not graded: simple",
+      });
+    }
+  });
+
+  it.each([
+    ["failed", { success: false, error: "x", durationMs: 1, output: { text: "partial" } }, null],
+    ["needs_context", undefined, null],
+    ["needs_context", undefined, "noted earlier"],
+  ])("an interrupted run (%s) closes its grade rows and leaves a plain manual row as it was (case %#)", async (taskStatus, result, earlier) => {
+    registerGradeSpecs("t1", PROSE, "do the thing");
+    declareGates("t1", [{ id: "M1", criterion: "operator confirmed" }], "submission");
+    getDatabase()
+      .prepare(`UPDATE task_gates SET evidence = ? WHERE gate_id = 'M1'`)
+      .run(earlier);
+    await applyCompletionLedger(base({ taskStatus, ...(result && { result }) }));
+    expect(mockRunGrader).not.toHaveBeenCalled();
+    const rows = listGates("t1");
+    expect(rows.find((r) => r.gate_id === "GR-g-1.1")).toMatchObject({
+      state: "abandoned",
+      abandon_reason: "not graded: interrupted",
+    });
+    expect(rows.find((r) => r.gate_id === "M1")).toMatchObject({
+      state: "pending",
+      abandon_reason: null,
+      evidence: earlier,
+      checked_at: null,
+    });
+  });
+
+  it("a task continued after an interrupted run is graded again and ends met", async () => {
+    const goals = [{ id: "g-1", completionCriteria: [PROSE[0]!.criterion] }];
+    syncGradeSpecs("t1", newGradeSpecPlan(), goals, "do the thing");
+    declareGates("t1", [{ id: "M1", criterion: "operator confirmed" }], "submission");
+    await applyCompletionLedger(base({ taskStatus: "needs_context" }));
+
+    // The resumed run plans afresh: the closed id is never reused.
+    syncGradeSpecs("t1", newGradeSpecPlan(), goals, "do the thing");
+    graderReturns([
+      { id: "GR-g-1.2", verdict: "met", evidence: "all three listed" },
+      { id: "M1", verdict: "met", evidence: "confirmation quoted" },
+    ]);
+    const out = await applyCompletionLedger(base());
+    expect(
+      Object.fromEntries(listGates("t1").map((r) => [r.gate_id, r.state])),
+    ).toEqual({ "GR-g-1.1": "abandoned", "GR-g-1.2": "met", M1: "met" });
+    expect(out.gates?.verdict).toBe("met");
+    expect(out.taskStatus).toBe("completed");
+  });
+
+  it("on the budget path a plain manual row handed to the grader is closed with the budget cause", async () => {
+    declareGates("t1", [{ id: "M1", criterion: "operator confirmed" }], "submission");
+    graderReturns(
+      [{ id: "M1", verdict: "pending", evidence: "grader budget exhausted" }],
+      { model: null, usage: null, costUsd: undefined, reason: "budget_exhausted" },
+    );
+    await applyCompletionLedger(base());
+    expect(mockRunGrader.mock.calls[0]![0].specs.map((s) => s.id)).toEqual(["M1"]);
+    expect(listGates("t1")[0]).toMatchObject({
+      gate_id: "M1",
+      state: "abandoned",
+      abandon_reason: "not graded: budget",
+    });
+  });
+
+  it.each([
+    ["budget", "budget_exhausted"],
+    ["unavailable", "grader_unavailable"],
+    ["undecided", "no_verdict"],
+    ["undecided", undefined],
+  ] as const)("a pending verdict closes the row, evidence kept, a graded row untouched: %s (%s)", async (cause, reason) => {
+    registerGradeSpecs("t1", PROSE, "do the thing");
+    declareGates("t1", [{ id: "G1", criterion: "operator confirmed" }], "submission");
+    graderReturns(
+      [
+        { id: "GR-g-1.1", verdict: "pending", evidence: "cannot tell" },
+        { id: "G1", verdict: "met", evidence: "confirmation quoted" },
+      ],
+      reason ? { reason } : {},
+    );
+    const out = await applyCompletionLedger(base());
+    const rows = listGates("t1");
+    expect(rows.find((r) => r.gate_id === "GR-g-1.1")).toMatchObject({
+      state: "abandoned",
+      abandon_reason: `not graded: ${cause}`,
+      evidence: "cannot tell",
+    });
+    expect(rows.find((r) => r.gate_id === "G1")!.state).toBe("met");
+    expect(out.gates?.verdict).toBe("unverified");
+    expect(out.taskStatus).toBe("completed");
+  });
+
+  it("a throw or a full pool closes the plain manual rows too", async () => {
+    declareGates("t1", [{ criterion: "operator confirmed" }], "submission");
+    mockRunGrader.mockRejectedValue(new Error("kaboom"));
+    await applyCompletionLedger(base());
+    expect(listGates("t1")[0]).toMatchObject({
+      state: "abandoned",
+      abandon_reason: "not graded: error",
+    });
+
+    const releases: Array<(r: GraderResult) => void> = [];
+    mockRunGrader.mockReset();
+    mockRunGrader.mockImplementation(
+      () => new Promise<GraderResult>((resolve) => releases.push(resolve)),
+    );
+    const inFlight = Array.from(
+      { length: MAX_CONCURRENT_SHADOW_GRADES },
+      (_, i) => {
+        registerGradeSpecs(`t-mcap-${i}`, PROSE, "do the thing");
+        return applyCompletionLedger(base({ taskId: `t-mcap-${i}` }));
+      },
+    );
+    await vi.waitFor(() =>
+      expect(mockRunGrader).toHaveBeenCalledTimes(MAX_CONCURRENT_SHADOW_GRADES),
+    );
+    declareGates("t2", [{ criterion: "operator confirmed" }], "submission");
+    const over = applyCompletionLedger(base({ taskId: "t2" }));
+    await vi.waitFor(() =>
+      expect(listGates("t2")[0]).toMatchObject({
+        state: "abandoned",
+        abandon_reason: "not graded: capacity",
+      }),
+    );
+    await over;
+    for (const r of releases) {
+      r({
+        verdicts: [{ id: "GR-g-1.1", verdict: "met", evidence: "listed" }],
+        model: "claude-opus-4-8",
+        latencyMs: 1,
+        usage: USAGE,
+      });
+    }
+    await Promise.all(inFlight);
+    await _drainShadowGradesForTests();
+  });
+
+  it("a read-back that could not be performed lowers `completed`, is told as unread and not as missing, and has its own count", async () => {
+    _resetReadbacks();
+    registerReadback("fake_write", async () => {
+      throw new Error("HTTP 403");
+    });
+    declareReadbackGate("t1", "fake_write", "k", "table written", { a: 1 });
+    const out = await applyCompletionLedger(base());
+    expect(listGates("t1")[0]).toMatchObject({
+      state: "abandoned",
+      abandon_reason: "not re-read: error",
+    });
+    expect(out.taskStatus).toBe("completed_with_concerns");
+    const text = (out.output as { text: string }).text;
+    expect(text).toMatch(/Sin releer.*table written/);
+    expect(text).not.toContain("No quedó");
+    expect(
+      (out.output as { gates: { readback: unknown } }).gates.readback,
+    ).toMatchObject({ total: 1, failed: 0, pending: 0, withdrawn: 0, not_reread: 1 });
+    expect(
+      traceNames("t1").find((t) => t.name === "gates.readback")!.attrs,
+    ).toMatchObject({ failed: 0, not_reread: 1, demoted: true });
+    _resetReadbacks();
   });
 
   it("reverifyChildLedger ignores a child's failed GR row (v1 demotes only, never fails the goal)", async () => {

@@ -19,6 +19,7 @@ import {
   readbackGateId,
   registerReadback,
   runReadback,
+  settleReadbacks,
   sha8,
   withdrawReadbackGate,
 } from "./readback.js";
@@ -482,9 +483,12 @@ describe("applyCompletionLedger — write-class enforce under shadow", () => {
     expect(formatSinReleer(listGates("t1"))).toBe(
       "⏳ Sin releer (no alcancé a verificar): KB x.md escrito",
     );
-    // Through the consumer: a shell gate declared FIRST burns the whole
-    // ledger budget, so the read-back (evaluated after it) is never run —
-    // the line must still reach the deliverable (R3 audit W2).
+    // Through the consumer: the read-back is tried first and its verifier
+    // throws; a slow shell gate then burns the whole ledger budget — the
+    // line must still reach the deliverable (R3 audit W2).
+    registerReadback("jarvis_file_write", async () => {
+      throw new Error("unreachable");
+    });
     getDatabase().prepare("DELETE FROM task_gates WHERE task_id='t1'").run();
     declareGates(
       "t1",
@@ -618,6 +622,112 @@ describe("reverifyChildLedger — R3 audit W3", () => {
     expect(v?.verdict).toBe("met");
     expect(v?.total).toBe(1);
     expect(calls).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("settleReadbacks", () => {
+  const declare = (tool: string, key = tool) =>
+    declareReadbackGate("t1", tool, key, `wrote ${key}`, { key });
+  const byCriterion = () =>
+    Object.fromEntries(listGates("t1").map((r) => [r.criterion, r]));
+
+  it("ends every open row met, failed or closed with the cause; settled rows and other gates untouched", async () => {
+    registerReadback("ok", async () => ({ ok: true, evidence: "seen" }));
+    registerReadback("bad", async () => ({ ok: false, evidence: "absent" }));
+    registerReadback("boom", async () => {
+      throw new Error("down");
+    });
+    registerReadback("mute", async () => ({ ok: true, evidence: " " }));
+    registerReadback("gone", async () => ({ ok: true, evidence: "x" }));
+    for (const t of ["ok", "bad", "boom", "mute", "gone"]) declare(t);
+    declare("ok", "retry");
+    declare("ok", "deleted");
+    withdrawReadbackGate("t1", "ok", "deleted", "deleted in the same task");
+    declareGates("t1", [{ id: "G1", criterion: "plain" }], "submission");
+    declareGates(
+      "t1",
+      [{ id: "RB-x", criterion: "garbled", kind: "manual", check: "readback:no" }],
+      "harness",
+    );
+    const db = getDatabase();
+    db.prepare(
+      "UPDATE task_gates SET state='failed', evidence='old' WHERE criterion='wrote retry'",
+    ).run();
+    db.prepare(
+      `UPDATE task_gates SET check_cmd='readback:{"tool":"nobody","data":{}}' WHERE criterion='wrote gone'`,
+    ).run();
+
+    expect(await settleReadbacks("t1")).toEqual({
+      met: 2,
+      failed: 1,
+      notReread: 4,
+    });
+    const rows = byCriterion();
+    expect(rows["wrote ok"]).toMatchObject({ state: "met", evidence: "seen" });
+    expect(rows["wrote retry"]).toMatchObject({ state: "met", evidence: "seen" });
+    expect(rows["wrote bad"]).toMatchObject({ state: "failed", evidence: "absent" });
+    for (const [criterion, cause] of [
+      ["wrote boom", "error"],
+      ["wrote mute", "no evidence"],
+      ["wrote gone", "no verifier"],
+      ["garbled", "unreadable"],
+    ]) {
+      expect(rows[criterion!]).toMatchObject({
+        state: "abandoned",
+        abandon_reason: `not re-read: ${cause}`,
+      });
+      expect(isWithdrawnReadback(rows[criterion!]!)).toBe(false);
+    }
+    expect(isWithdrawnReadback(rows["wrote deleted"]!)).toBe(true);
+    expect(rows["plain"]!.state).toBe("pending");
+  });
+
+  it("a verifier that never answers is closed as a time limit, not as a failed write", async () => {
+    registerReadback("slow", () => new Promise(() => {}));
+    declare("slow");
+    expect(await settleReadbacks("t1", 20)).toEqual({
+      met: 0,
+      failed: 0,
+      notReread: 1,
+    });
+    expect(listGates("t1")[0]).toMatchObject({
+      state: "abandoned",
+      abandon_reason: "not re-read: timeout",
+    });
+  });
+
+  it("once the budget is spent no further row is started; it is closed with the budget cause", async () => {
+    let clock = 0;
+    const started: unknown[] = [];
+    registerReadback("w", async (d) => {
+      started.push(d.key);
+      clock += 1000;
+      return { ok: true, evidence: "seen" };
+    });
+    declare("w", "first");
+    declare("w", "second");
+    expect(await settleReadbacks("t1", 1000, () => clock)).toEqual({
+      met: 1,
+      failed: 0,
+      notReread: 1,
+    });
+    expect(started).toHaveLength(1);
+    expect(
+      listGates("t1")
+        .map((r) => `${r.state} ${r.abandon_reason}`)
+        .sort(),
+    ).toEqual(["abandoned not re-read: budget", "met null"]);
+  });
+
+  it("does not throw when the store itself refuses", async () => {
+    registerReadback("w", async () => ({ ok: true, evidence: "seen" }));
+    declare("w");
+    getDatabase().exec("DROP TABLE task_gates");
+    expect(await settleReadbacks("t1")).toEqual({
+      met: 0,
+      failed: 0,
+      notReread: 0,
+    });
   });
 });
 

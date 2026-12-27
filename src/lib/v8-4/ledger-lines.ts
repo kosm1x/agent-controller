@@ -63,6 +63,39 @@ export function isLedgerLine(line: string): boolean {
   return LEDGER_LINE_PREFIXES.some((p) => t.startsWith(p));
 }
 
+/**
+ * Reserved surrender reasons: the harness could not settle the check, so the
+ * row is closed as `abandoned` but proves nothing. The first two are followed
+ * by `: <cause>`. The operator sees this text on the `Gates:` line.
+ */
+export const NOT_GRADED_REASON = "not graded";
+export const NOT_REREAD_REASON = "not re-read";
+export const NOT_EVALUATED_REASON = "not evaluated";
+
+/** Grade causes that surrender the row outright: the grade is not awaited any more. */
+export const NOT_GRADED_INTERRUPTED = `${NOT_GRADED_REASON}: interrupted`;
+export const NOT_GRADED_POOL_FULL = `${NOT_GRADED_REASON}: capacity`;
+
+/** True when the reason is a reserved one: the row is closed but NOT settled. */
+export function isReservedReason(reason: string | null | undefined): boolean {
+  return [NOT_GRADED_REASON, NOT_REREAD_REASON, NOT_EVALUATED_REASON].some(
+    (r) => reason === r || !!reason?.startsWith(`${r}: `),
+  );
+}
+
+/**
+ * True when a grade row closed with this reason still counts as an ungraded
+ * criterion, like a pending row: every reserved reason except the
+ * interrupted run and the full grader pool.
+ */
+export function countsAsUngraded(reason: string | null | undefined): boolean {
+  return (
+    isReservedReason(reason) &&
+    reason !== NOT_GRADED_INTERRUPTED &&
+    reason !== NOT_GRADED_POOL_FULL
+  );
+}
+
 export function isReadbackCheck(
   check_kind: string,
   check_cmd: string | null | undefined,
