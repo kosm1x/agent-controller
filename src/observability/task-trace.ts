@@ -129,8 +129,15 @@ export type TraceEventName =
   // show or the read failed. No event for an external caller
   | "memory.fragments"
   // The thread a chat run was given: {turns, chars: the turns before the
-  // current message, images: all user turns}
+  // current message, images: all user turns, pointers: the earlier replies
+  // shown as an opening with a pointer line; a reply that stays in the thread
+  // is counted again on each later turn}
   | "memory.thread"
+  // One of two views of the notes tools: {kind: partial, hits, words} = the
+  // search tried again with any of the words (hits after the cut to the limit,
+  // 0 = nothing found), or {kind: tail, fitted} = a long note was read, fitted
+  // = its end is in the answer — never text
+  | "memory.notes_view"
   // Recall floor (MEMORY_RECALL_FLOOR shadow|on), sqlite-backend.ts:
   // {mode, bank, returned, wouldDrop, rareTerms}, or {mode, bank, error: true}
   // when the rare-term lookup failed and the floor was skipped — counts only, never text

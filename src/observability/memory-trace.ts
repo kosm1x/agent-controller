@@ -9,6 +9,9 @@
  * A turn that gathers nothing records nothing about the gathered context. A
  * re-run records only drops of it, under its own task. A confirmed
  * continuation reuses a built description and records nothing about it.
+ *
+ * The notes tools record two of their views here too: a search answered by its
+ * any-word second try, and a long note read with or without its end.
  */
 
 import { shownTurn } from "../lib/turn-text.js";
@@ -152,6 +155,21 @@ export function traceFragments(
       chars: block.length,
     },
   }));
+}
+
+/**
+ * Records one view of the notes tools; a call outside a task records nothing.
+ * `hits` counts the results after the cut to the limit, `words` the words the
+ * second try searched with.
+ */
+export function traceNotesView(
+  taskId: string | undefined,
+  view:
+    | { kind: "partial"; hits: number; words: number }
+    | { kind: "tail"; fitted: boolean },
+): void {
+  if (!taskId) return;
+  emitQuietly(() => ({ taskId, name: "memory.notes_view", attrs: view }));
 }
 
 /**

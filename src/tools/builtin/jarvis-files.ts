@@ -27,6 +27,7 @@ import { currentExecutionContext } from "../../inference/execution-context.js";
 import { hasExternalTag } from "../../lib/external-kb-policy.js";
 import { declareReadbackGate, sha8 } from "../../lib/v8-4/readback.js";
 import { scrubSecrets } from "../../lib/secret-refs.js";
+import { traceNotesView } from "../../observability/memory-trace.js";
 import { checkArtifactProvenance } from "../../lib/v8-4/provenance-gate.js";
 import { autoLoadedRefusal, skillSaveRefusal } from "./unattended-writes.js";
 import {
@@ -83,7 +84,14 @@ function externalTagRefusal(
  */
 function withTail(content: string, envelope: Record<string, unknown>): string {
   const full = JSON.stringify({ ...envelope, tail: buildTail(content) });
-  return full.length > MAX_TOOL_RESULT_CHARS ? JSON.stringify(envelope) : full;
+  const fitted = full.length <= MAX_TOOL_RESULT_CHARS;
+  traceNotesView(callTaskId(), { kind: "tail", fitted });
+  return fitted ? full : JSON.stringify(envelope);
+}
+
+/** The task this tool call belongs to; undefined outside a run. */
+function callTaskId(): string | undefined {
+  return currentExecutionContext()?.taskId ?? currentRunTaskId();
 }
 
 export const jarvisFileReadTool: Tool = {
@@ -1007,7 +1015,14 @@ WORKFLOW: search → pick best match → jarvis_file_read(path, lines=<the range
       new Set(tokenizeQuery(query)).size >= 2 &&
       words.length >= 1 &&
       words.length <= MAX_PARTIAL_WORDS;
-    if (partial) results = visible(words.join(" "), true);
+    if (partial) {
+      results = visible(words.join(" "), true);
+      traceNotesView(callTaskId(), {
+        kind: "partial",
+        hits: results.length,
+        words: words.length,
+      });
+    }
 
     if (results.length === 0) {
       return `No files found matching "${query}" in the Knowledge Base.`;
