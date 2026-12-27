@@ -18,6 +18,7 @@ import { parseTweetId, readTweet } from "./web-read-tweet.js";
 
 const JINA_PREFIX = "https://r.jina.ai/";
 const TIMEOUT_MS = 15_000;
+const MAX_TIMEOUT_MS = 65_000; // the limit armed for timeout_s 60, the longest one
 const MAX_CONTENT = 5_000; // chars — halved from 10K to prevent token budget blow-outs when many tools are scoped
 
 const ENGINES = ["direct", "browser"];
@@ -119,18 +120,46 @@ function readerOptions(
   return { headers, timeoutMs, ...(note && { note }) };
 }
 
+/** Error result for a read that the local abort timer ended. */
+function timeLimitError(url: string, timeoutMs: number): string {
+  const advice =
+    timeoutMs < MAX_TIMEOUT_MS
+      ? "; pass timeout_s (up to 60) for a longer limit"
+      : "";
+  return JSON.stringify({
+    error: `Web read failed: time limit reached after ${timeoutMs / 1000} seconds${advice}`,
+    url,
+    timed_out: true,
+  });
+}
+
 async function extractPdfLocally(url: string): Promise<string> {
   try {
+    // Whole text: the cut is made here, so its length and path are reported
     const content = await extractPdfFromUrl(url, {
-      maxChars: MAX_CONTENT,
+      maxChars: Infinity,
       timeoutMs: TIMEOUT_MS,
     });
+    let trimmed = content;
+    let evictedFilePath: string | undefined;
+
+    if (content.length > MAX_CONTENT) {
+      const { preview, filePath } = evictToFile(
+        content,
+        "web-read-pdf",
+        MAX_CONTENT,
+      );
+      trimmed = preview;
+      evictedFilePath = filePath;
+    }
+
     return JSON.stringify({
       url,
-      content,
+      content: trimmed,
       chars: content.length,
-      truncated: false,
+      truncated: content.length > MAX_CONTENT,
       source: "local-pdf",
+      ...(evictedFilePath && { full_content_path: evictedFilePath }),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -517,6 +546,8 @@ AFTER READING: Cite the URL when reporting content. Distinguish between what the
         ...(note && { note }),
       });
     } catch (err) {
+      // Only the timer above aborts this controller
+      if (controller.signal.aborted) return timeLimitError(url, opts.timeoutMs);
       const message = err instanceof Error ? err.message : String(err);
       return JSON.stringify({ error: `Web read failed: ${message}`, url });
     } finally {

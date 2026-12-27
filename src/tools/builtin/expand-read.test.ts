@@ -327,6 +327,25 @@ describe("expand_read highlights", () => {
     expect("highlights_dropped" in r).toBe(false);
   });
 
+  it("returns null for a snippet text that is not a string and keeps the other fields", async () => {
+    const snippets = [
+      { source: "markdown", text: { big: "o".repeat(9_000) }, score: 0.9, location: { evidenceId: 1 } },
+      { source: "appendix", text: 12345, score: 0.8, location: { evidenceId: 2 } },
+      { source: "markdown", text: "plain passage", score: 0.7, location: { evidenceId: 3 } },
+    ];
+    mockFetch.mockResolvedValueOnce(
+      jsonRes(result({ data: { highlights: { query: "q", snippets } } })),
+    );
+    const r = await run({ url: PAGE, query: "q" });
+    const cite = (id: number) => `https://play.example/s/${SNAP}?id=${id}`;
+    expect(r.highlights).toEqual([
+      { text: null, score: 0.9, source: "markdown", cite: cite(1) },
+      { text: null, score: 0.8, source: "appendix", cite: cite(2) },
+      { text: "plain passage", score: 0.7, source: "markdown", cite: cite(3) },
+    ]);
+    expect("highlights_dropped" in r).toBe(false);
+  });
+
   it("skips null snippets without throwing", async () => {
     mockFetch.mockResolvedValueOnce(
       jsonRes(

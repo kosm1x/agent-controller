@@ -191,7 +191,7 @@ describe("list_dir with no entries listed", () => {
   it("a recursive listing with entries returns them and carries no message", async () => {
     h.state.answer = { cmd: "find", args: recursiveArgs(dir), stdout: `${dir}\n${dir}/a.txt\n` };
     const parsed = JSON.parse(await listDirTool.execute({ path: dir, recursive: true })) as Record<string, unknown>;
-    expect(parsed).toEqual({ path: dir, entries: [dir, `${dir}/a.txt`], total: 2 });
+    expect(parsed).toEqual({ path: dir, entries: [dir, `${dir}/a.txt`], total: 2, truncated: false });
     expect(parsed).not.toHaveProperty("message");
     expect(h.state.answer).toBeNull();
     expect(h.starts).toEqual([]);
@@ -200,7 +200,7 @@ describe("list_dir with no entries listed", () => {
   it("a listing with an entry returns it and carries no message", async () => {
     h.state.answer = { cmd: "ls", args: ["-1Ap", dir], stdout: "a.txt\n" };
     const parsed = JSON.parse(await listDirTool.execute({ path: dir })) as Record<string, unknown>;
-    expect(parsed).toEqual({ path: dir, entries: ["a.txt"], total: 1 });
+    expect(parsed).toEqual({ path: dir, entries: ["a.txt"], total: 1, truncated: false });
     expect(parsed).not.toHaveProperty("message");
     expect(h.state.answer).toBeNull();
     expect(h.starts).toEqual([]);

@@ -266,7 +266,7 @@ AFTER READING: When quoting, cite the snippet's \`cite\` link (the capture) rath
         (s): s is ExpandSnippet => !!s && typeof s === "object",
       );
       for (const s of valid) {
-        let text: unknown = s.text;
+        let text: string | null = null; // stays null for a text that is not a string
         let used = 0;
         if (typeof s.text === "string") {
           const kept = s.text.slice(0, MAX_SNIPPET_CHARS);

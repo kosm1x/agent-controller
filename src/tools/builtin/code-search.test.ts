@@ -136,6 +136,23 @@ describe("grep", () => {
     expect(small.truncated).toBe(false);
   });
 
+  it("reports truncated when only the character limit cut the text", async () => {
+    // 90 matches (under the default 100), about 18,000 characters.
+    writeFileSync(`${TEST_DIR}/wide.txt`, `needle ${"x".repeat(200)}\n`.repeat(90));
+    writeFileSync(`${TEST_DIR}/thin.txt`, "needle\n".repeat(90));
+    const wide = JSON.parse(
+      await grepTool.execute({ pattern: "needle", path: `${TEST_DIR}/wide.txt`, output_mode: "content" }),
+    );
+    expect(wide.total).toBe(90);
+    expect(wide.matches).toContain("(truncated, 90 total matches)");
+    expect(wide.truncated).toBe(true);
+    const thin = JSON.parse(
+      await grepTool.execute({ pattern: "needle", path: `${TEST_DIR}/thin.txt`, output_mode: "content" }),
+    );
+    expect(thin.total).toBe(90);
+    expect(thin.truncated).toBe(false);
+  });
+
   it("should return content mode with line numbers", async () => {
     const result = JSON.parse(
       await grepTool.execute({
@@ -751,6 +768,35 @@ describe("list_dir", () => {
       `${TEST_DIR}/subdir/nested.ts`,
     ]);
     expect(deep.total).toBe(5);
+  });
+
+  // The recursive listing holds the folder itself plus its files.
+  it.each([
+    ["flat, one line over the limit", false, 201, 200, true],
+    ["flat, exactly the limit", false, 200, 200, false],
+    ["flat, under the limit", false, 5, 5, false],
+    ["recursive, one line over the limit", true, 500, 500, true],
+    ["recursive, exactly the limit", true, 499, 500, false],
+    ["recursive, under the limit", true, 5, 6, false],
+  ])("says whether the listing was cut: %s", async (_label, recursive, files, shown, cut) => {
+    const dir = `${TEST_DIR}/many`;
+    mkdirSync(dir);
+    for (let i = 0; i < files; i++) writeFileSync(`${dir}/z${i}.txt`, "");
+    const r = JSON.parse(await listDirTool.execute({ path: dir, recursive }));
+    expect(r.entries).toHaveLength(shown);
+    expect(r.total).toBe(shown);
+    expect(r.truncated).toBe(cut);
+  });
+
+  it("a cut listing stays flagged when a hidden name brings it under the limit", async () => {
+    const dir = `${TEST_DIR}/many`;
+    mkdirSync(dir);
+    writeFileSync(`${dir}/id_rsa`, "");
+    for (let i = 0; i < 200; i++) writeFileSync(`${dir}/z${i}.txt`, "");
+    const r = JSON.parse(await listDirTool.execute({ path: dir }));
+    expect(r.entries).toHaveLength(199);
+    expect(r.total).toBe(199);
+    expect(r.truncated).toBe(true);
   });
 
   it("returns the execFileSync-shaped error for a missing directory", async () => {

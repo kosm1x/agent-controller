@@ -22,6 +22,7 @@ vi.mock("../../lib/pdf.js", () => ({ extractPdfFromUrl: vi.fn() }));
 import { webReadTool } from "./web-read.js";
 import { parseTweetId } from "./web-read-tweet.js";
 import { evictToFile } from "../../lib/eviction.js";
+import { extractPdfFromUrl } from "../../lib/pdf.js";
 import { stealthFetch } from "../../lib/stealth-browser.js";
 
 const mockFetch = vi.fn();
@@ -363,6 +364,132 @@ describe("web_read Jina errors", () => {
     expect(r.source).toBe("stealth-browser");
     expect(r.content).toBe("stealth content");
     expect(r.hint).toBeUndefined();
+  });
+});
+
+describe("web_read time limit", () => {
+  const URL_T = "https://example.com/slow";
+  // Never answers; rejects when the tool's own signal aborts, like fetch does
+  const hangingFetch = (_url: string, init: { signal: AbortSignal }) =>
+    new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () =>
+        reject(new DOMException("This operation was aborted", "AbortError")),
+      );
+    });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ["the default limit", {}, 15, true],
+    ["timeout_s 20", { timeout_s: 20 }, 25, true],
+    ["timeout_s 60, the longest", { timeout_s: 60 }, 65, false],
+  ])(
+    "%s: says the limit was reached and advises a longer one only if there is one",
+    async (_label, opt, seconds, advice) => {
+      mockFetch.mockImplementationOnce(hangingFetch);
+      const pending = webReadTool.execute({ url: URL_T, ...opt });
+      await vi.advanceTimersByTimeAsync(seconds * 1000);
+      const r = JSON.parse(await pending);
+      expect(Object.keys(r)).toEqual(["error", "url", "timed_out"]);
+      expect(r.url).toBe(URL_T);
+      expect(r.timed_out).toBe(true);
+      expect(r.error).toContain("time limit");
+      expect(r.error).toContain(`${seconds} seconds`);
+      if (advice) expect(r.error).toMatch(/timeout_s.*60/);
+      else expect(r.error).not.toMatch(/timeout_s|longer/);
+    },
+  );
+
+  it("a failure that is not the timer keeps the general error, without timed_out", async () => {
+    mockFetch.mockRejectedValueOnce(new Error("socket closed"));
+    const r = JSON.parse(await webReadTool.execute({ url: URL_T }));
+    expect(r).toEqual({ error: "Web read failed: socket closed", url: URL_T });
+  });
+});
+
+describe("web_read PDFs", () => {
+  const PDF_URL = "https://example.com/report.pdf";
+  const LONG = "p".repeat(7_000);
+
+  beforeEach(() => {
+    vi.mocked(extractPdfFromUrl).mockReset();
+    vi.mocked(evictToFile).mockClear();
+  });
+
+  const longResult = (url: string) => ({
+    url,
+    content: LONG.slice(0, 5_000),
+    chars: 7_000,
+    truncated: true,
+    source: "local-pdf",
+    full_content_path: "/tmp/evicted.txt",
+  });
+
+  it("a long PDF says it was cut, its whole length and where the rest is", async () => {
+    vi.mocked(extractPdfFromUrl).mockResolvedValueOnce(LONG);
+    const r = JSON.parse(await webReadTool.execute({ url: PDF_URL }));
+    expect(r).toEqual(longResult(PDF_URL));
+    expect(evictToFile).toHaveBeenCalledWith(LONG, "web-read-pdf", 5_000);
+    // The helper cuts at 50,000 by default, so the absence of a cut is explicit
+    expect(vi.mocked(extractPdfFromUrl).mock.calls[0][1]?.maxChars).toBe(Infinity);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("a short PDF is whole: not cut, no path", async () => {
+    vi.mocked(extractPdfFromUrl).mockResolvedValueOnce("short text");
+    const r = JSON.parse(await webReadTool.execute({ url: PDF_URL }));
+    expect(r).toEqual({
+      url: PDF_URL,
+      content: "short text",
+      chars: 10,
+      truncated: false,
+      source: "local-pdf",
+    });
+    expect(evictToFile).not.toHaveBeenCalled();
+  });
+
+  it("a PDF of exactly 5,000 characters is whole: not cut, no path", async () => {
+    const text = "p".repeat(5_000);
+    vi.mocked(extractPdfFromUrl).mockResolvedValueOnce(text);
+    const r = JSON.parse(await webReadTool.execute({ url: PDF_URL }));
+    expect(r).toEqual({
+      url: PDF_URL,
+      content: text,
+      chars: 5_000,
+      truncated: false,
+      source: "local-pdf",
+    });
+    expect(evictToFile).not.toHaveBeenCalled();
+  });
+
+  it("a long PDF whose text could not be saved says cut and gives no path", async () => {
+    vi.mocked(extractPdfFromUrl).mockResolvedValueOnce(LONG);
+    vi.mocked(evictToFile).mockReturnValueOnce({
+      preview: "head only",
+      filePath: undefined,
+    });
+    const raw = await webReadTool.execute({ url: PDF_URL });
+    const r = JSON.parse(raw);
+    expect(r.truncated).toBe(true);
+    expect(r.chars).toBe(7_000);
+    expect(r.content).toBe("head only");
+    expect(raw).not.toContain("full_content_path");
+  });
+
+  it("a PDF recognised by its content type gives the same result", async () => {
+    const url = "https://example.com/download";
+    mockFetch.mockResolvedValueOnce({
+      ...textRes("raw bytes"),
+      headers: new Headers({ "content-type": "application/pdf" }),
+    });
+    vi.mocked(extractPdfFromUrl).mockResolvedValueOnce(LONG);
+    const r = JSON.parse(await webReadTool.execute({ url }));
+    expect(r).toEqual(longResult(url));
   });
 });
 

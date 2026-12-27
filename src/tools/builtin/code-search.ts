@@ -570,7 +570,8 @@ TIPS:
       return JSON.stringify({
         matches: trimmed,
         total,
-        truncated: total > maxResults || capped || byteCapped,
+        truncated:
+          total > maxResults || capped || byteCapped || result.length > MAX_OUTPUT,
       });
     } catch (err) {
       const error = err as {
@@ -859,6 +860,7 @@ Returns entries sorted alphabetically with "/" suffix for directories.`,
 
     try {
       let output: string;
+      let truncated: boolean;
       if (recursive) {
         output = await list("find", [
           dirPath,
@@ -877,10 +879,12 @@ Returns entries sorted alphabetically with "/" suffix for directories.`,
         // Sort and limit
         const lines = output.trim().split("\n").sort();
         output = lines.slice(0, 500).join("\n");
+        truncated = lines.length > 500;
       } else {
         output = await list("ls", ["-1Ap", dirPath]);
         const lines = output.trim().split("\n");
         output = lines.slice(0, 200).join("\n");
+        truncated = lines.length > 200;
       }
 
       if (!output.trim()) {
@@ -902,7 +906,7 @@ Returns entries sorted alphabetically with "/" suffix for directories.`,
               recursive ? e : `${dirPath}/${e.replace(/\/$/, "")}`,
             ),
         );
-      return JSON.stringify({ path: dirPath, entries, total: entries.length });
+      return JSON.stringify({ path: dirPath, entries, total: entries.length, truncated });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return JSON.stringify({ error: message });
