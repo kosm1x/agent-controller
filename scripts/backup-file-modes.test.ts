@@ -287,6 +287,42 @@ describe("scripts/backup-state-bundle.sh", () => {
     expect(m.get("./evolution-log-snapshots/EVOLUTION-LOG-2026-12-13.md"), "a weekly copy").toBe("-rw-------");
   });
 
+  /** Written out here, not read from the script, so a name the script loses fails a case. */
+  const SMALL_FOLDERS = ["eval-gate", "private", "predeploy", "email-personas", "x-post-receipts", "grade-bench", "opus-bench", "sonnet-bench"];
+
+  it("bundles each small state folder with its nested files, their content and their modes", () => {
+    const { dest, copy } = prepareBundle("absent");
+    for (const name of SMALL_FOLDERS) {
+      const folder = join(root, "work", "repo", "data", name);
+      mkdirSync(join(folder, "nested"), { recursive: true });
+      writeFileSync(join(folder, "top.txt"), `top of ${name}\n`);
+      chmodSync(join(folder, "top.txt"), 0o600);
+      writeFileSync(join(folder, "nested", "inner.txt"), `inside ${name}\n`);
+      chmodSync(join(folder, "nested", "inner.txt"), 0o640);
+      chmodSync(folder, 0o700);
+    }
+    const { out, archive } = runBundle(dest, copy);
+    const m = members(archive);
+    for (const name of SMALL_FOLDERS) {
+      expect(out).toMatch(new RegExp(`^ {2}\\+ ${name} \\S+$`, "m"));
+      expect(m.get(`./${name}/`), `the folder ${name}`).toBe("drwx------");
+      expect(m.get(`./${name}/top.txt`), `the file in ${name}`).toBe("-rw-------");
+      expect(m.get(`./${name}/nested/inner.txt`), `the nested file in ${name}`).toBe("-rw-r-----");
+      expect(memberText(archive, `./${name}/top.txt`)).toBe(`top of ${name}\n`);
+      expect(memberText(archive, `./${name}/nested/inner.txt`)).toBe(`inside ${name}\n`);
+    }
+  });
+
+  it("with the small state folders absent the bundle still succeeds, names each one, and holds none", () => {
+    const { dest, copy } = prepareBundle("absent");
+    const { out, archive } = runBundle(dest, copy);
+    const names = [...members(archive).keys()];
+    for (const name of SMALL_FOLDERS) {
+      expect(out.split("\n")).toContain(`  - ${name} missing, not bundled`);
+      expect(names.filter((n) => n.startsWith(`./${name}/`)), `members of ${name}`).toEqual([]);
+    }
+  });
+
   const OLD_WORK = "jarvis-v8-work-20200101.tar.gz";
   const OLD_OTHER = "other-20200101.tar.gz";
   const RECENT_WORK = "jarvis-v8-work-20200102.tar.gz";

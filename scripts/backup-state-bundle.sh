@@ -104,7 +104,11 @@ STEP="state folders"
 # `archive` = retention archives (deleted task/run history from src/db/retention.ts);
 # it is the ONLY copy of that data and otherwise single-disk, so it must go offsite.
 # `evolution-log-snapshots` = the weekly dated copies of the evolution log.
-for sub in whatsapp-session jarvis graphify reflections archive evolution-log-snapshots; do
+# The rest, in order: the paid check's state (its reference numbers and its local key), the
+# operator's private settings, the copies taken before a deploy, the mail personas, the
+# posting receipts and three bench result folders. The first two of these hold secrets,
+# like the settings file bundled below.
+for sub in whatsapp-session jarvis graphify reflections archive evolution-log-snapshots eval-gate private predeploy email-personas x-post-receipts grade-bench opus-bench sonnet-bench; do
     src="${MC_DIR}/data/${sub}"
     if [ -d "$src" ]; then
         cp -a "$src" "${STAGE_DIR}/"

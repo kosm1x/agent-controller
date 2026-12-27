@@ -22,16 +22,16 @@ What an archive holds:
 | `mc.db` | The store: one file, taken with the store program's online backup while the service runs, and integrity-checked before it is packed |
 | `MANIFEST.txt` | When the archive was made and which commit of this repository was checked out |
 | a second `*.db` | The store of a sibling project, when present |
-| data folders | The chat channel's session, the notes mirror's working data, the knowledge graph, reflections, the archive folder and the evolution-log snapshots |
-| settings files | The service's settings; they hold live credentials, so an archive is as sensitive as the server itself |
+| data folders | The chat channel's session, the notes mirror's working data, the knowledge graph, reflections, the archive folder, the evolution-log snapshots, the paid check's state, the private settings, the pre-deploy copies, the mail personas, the posting receipts and the bench results |
+| settings files | The service's settings; they hold live credentials, so an archive is as sensitive as the server itself. Two of the data folders also hold secrets: a local key and private settings |
 
 What an archive does NOT hold:
 
 - The code. It comes from the repository.
 - The host's service definition and its schedule. They are to be added (a follow-up of the same
   ruling); until then, scenario B below rebuilds them by hand.
-- Some folders under `data/` that hold receipts, check results and local working files. They are
-  not needed to start the service. Whether any of them should join the copy is an open point.
+- A few loose log and note files that lie directly in `data/`. They are not needed to start
+  the service.
 - Anything that happened after 02:30 UTC of the archive's day.
 
 ## What a restore loses
