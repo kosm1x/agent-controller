@@ -96,7 +96,11 @@ Not proposed, and why: a general time limit per call (no call came near the back
 
 ## Rulings
 
-None yet.
+One at a time, in the operator's words.
+
+| # | Date | Answer | What follows |
+| --- | --- | --- | --- |
+| 1 | 2026-12-27 (morning, Mexico time) | "Yes to ruling one" | Built and committed the same day (`e9581e5d`, queue 4po); live with the next deploy. One point differs from the ruling's wording: a given-up tool server is counted, not kept in a status list, because nothing reads such a list. |
 
 ## What this review did not answer
 
