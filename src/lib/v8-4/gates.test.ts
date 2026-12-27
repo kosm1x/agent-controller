@@ -14,6 +14,7 @@ import {
   NOT_GRADED_POOL_FULL,
   NOT_GRADED_REASON,
   NOT_REREAD_REASON,
+  isReservedReason,
 } from "./ledger-lines.js";
 import {
   abandonPlanGatesForGoals,
@@ -33,6 +34,7 @@ import {
   parseGateSpecs,
   recordGateResult,
   renderGatesBlock,
+  syncPlanGates,
 } from "./gates.js";
 
 beforeEach(() => {
@@ -766,6 +768,231 @@ describe("gateSpecsFromGoal", () => {
     expect(by["g-10.1"]!.state).toBe("pending"); // "g-1." must not match "g-10."
     expect(by["S1"]!.state).toBe("pending"); // submission gates are never touched
     expect(abandonPlanGatesForGoals("t10", [], "x")).toBe(0);
+  });
+});
+
+describe("syncPlanGates", () => {
+  const T = "t-sync";
+  const check = (name: string, expect?: string) => ({
+    criterion: `${name} exists`,
+    check: `test -f ${name}`,
+    ...(expect !== undefined && { expect }),
+  });
+  const goal = (id: string, status: string, ...gates: object[]) => ({
+    id,
+    status,
+    metadata: { gates },
+  });
+  /** The rows the initial plan leaves, numbered from 1 per step. */
+  const declarePlan = (goals: ReturnType<typeof goal>[]) =>
+    declareGates(T, goals.flatMap((g) => gateSpecsFromGoal(g.id, g.metadata)), "plan");
+  const states = () => listGates(T).map((r) => [r.gate_id, r.state]);
+  const byId = () => Object.fromEntries(listGates(T).map((r) => [r.gate_id, r]));
+
+  it("withdraws the pending checks of an unfinished step the new plan dropped, with a plain reason", () => {
+    const old = [goal("s-1", "failed", check("a"), check("b")), goal("s-2", "pending", check("c"))];
+    declarePlan(old);
+    expect(syncPlanGates(T, old, [old[1]!])).toEqual({ kept: 1, added: 0, withdrawn: 2 });
+    expect(states()).toEqual([
+      ["s-1.1", "abandoned"],
+      ["s-1.2", "abandoned"],
+      ["s-2.1", "pending"],
+    ]);
+    const row = byId()["s-1.1"]!;
+    expect(row.abandon_reason).toMatch(/^plan changed/);
+    expect(isReservedReason(row.abandon_reason)).toBe(false);
+    expect(row.checked_at).not.toBeNull();
+  });
+
+  it("keeps the rows of a step the old plan completed, also when the new plan lacks it", () => {
+    const old = [goal("s-1", "completed", check("a"), check("b"))];
+    declarePlan(old);
+    recordGateResult(T, "s-1.1", { state: "met", evidence: "seen" });
+    expect(syncPlanGates(T, old, [])).toEqual({ kept: 0, added: 0, withdrawn: 0 });
+    expect(states()).toEqual([
+      ["s-1.1", "met"],
+      ["s-1.2", "pending"],
+    ]);
+  });
+
+  it("a kept step: the unchanged check stays, the rewritten one is withdrawn and its new form gets a higher number", () => {
+    const old = [goal("s-1", "failed", check("a"), check("b", "gt 1"))];
+    declarePlan(old);
+    const before = byId()["s-1.1"];
+    const next = [goal("s-1", "pending", check("a"), check("b", "gt 2"))];
+    expect(syncPlanGates(T, old, next)).toEqual({ kept: 1, added: 1, withdrawn: 1 });
+    expect(byId()["s-1.1"]).toEqual(before);
+    expect(states()).toEqual([
+      ["s-1.1", "pending"],
+      ["s-1.2", "abandoned"],
+      ["s-1.3", "pending"],
+    ]);
+    expect(byId()["s-1.3"]).toMatchObject({
+      criterion: "b exists",
+      check_cmd: "test -f b",
+      expect: "gt 2",
+      source: "plan",
+    });
+  });
+
+  it("declares a new step's checks once; a refused check lands abandoned; the same sync again changes nothing", () => {
+    const old = [goal("s-1", "failed", check("a"))];
+    declarePlan(old);
+    const next = [
+      old[0]!,
+      goal("s-2", "pending", check("c"), { criterion: "said so", check: "echo done" }),
+    ];
+    expect(syncPlanGates(T, old, next)).toEqual({ kept: 1, added: 2, withdrawn: 0 });
+    const after = listGates(T);
+    expect(states()).toEqual([
+      ["s-1.1", "pending"],
+      ["s-2.1", "pending"],
+      ["s-2.2", "abandoned"],
+    ]);
+    expect(byId()["s-2.2"]!.abandon_reason).toMatch(/literal-sourced/);
+    expect(syncPlanGates(T, old, next)).toEqual({ kept: 3, added: 0, withdrawn: 0 });
+    expect(syncPlanGates(T, next, next)).toEqual({ kept: 3, added: 0, withdrawn: 0 });
+    expect(listGates(T)).toEqual(after);
+  });
+
+  it("a settled failed row of an unfinished, dropped step stays failed", () => {
+    const old = [goal("s-1", "failed", check("a"))];
+    declarePlan(old);
+    recordGateResult(T, "s-1.1", { state: "failed", evidence: "exit 1" });
+    expect(syncPlanGates(T, old, [])).toEqual({ kept: 0, added: 0, withdrawn: 0 });
+    expect(byId()["s-1.1"]).toMatchObject({ state: "failed", evidence: "exit 1", abandon_reason: null });
+  });
+
+  it("a step id that comes back after its rows were withdrawn gets its new checks under fresh numbers", () => {
+    const first = [goal("s-1", "failed", check("a"), check("b"))];
+    const second = [goal("s-2", "failed", check("c"))];
+    const third = [goal("s-1", "pending", check("d"), check("e"))];
+    declarePlan(first);
+    syncPlanGates(T, first, second);
+    expect(syncPlanGates(T, second, third)).toEqual({ kept: 0, added: 2, withdrawn: 1 });
+    expect(states()).toEqual([
+      ["s-1.1", "abandoned"],
+      ["s-1.2", "abandoned"],
+      ["s-2.1", "abandoned"],
+      ["s-1.3", "pending"],
+      ["s-1.4", "pending"],
+    ]);
+    expect(byId()["s-1.3"]!.check_cmd).toBe("test -f d");
+  });
+
+  it("a check withdrawn by one sync that returns identical in the next is declared again, pending", () => {
+    const first = [goal("s-1", "failed", check("a"))];
+    const second = [goal("s-2", "failed")];
+    declarePlan(first);
+    expect(syncPlanGates(T, first, second)).toEqual({ kept: 0, added: 0, withdrawn: 1 });
+    expect(syncPlanGates(T, second, first)).toEqual({ kept: 0, added: 1, withdrawn: 0 });
+    expect(states()).toEqual([
+      ["s-1.1", "abandoned"],
+      ["s-1.2", "pending"],
+    ]);
+    expect(byId()["s-1.2"]!.check_cmd).toBe("test -f a");
+    expect(syncPlanGates(T, first, first)).toEqual({ kept: 1, added: 0, withdrawn: 0 });
+  });
+
+  it("a refused check the next sync carries again adds no second row", () => {
+    const old = [goal("s-1", "failed", { criterion: "said so", check: "echo done" })];
+    declarePlan(old);
+    const refused = listGates(T);
+    expect(refused).toHaveLength(1);
+    expect(refused[0]!.state).toBe("abandoned");
+    expect(syncPlanGates(T, old, old)).toEqual({ kept: 1, added: 0, withdrawn: 0 });
+    expect(listGates(T)).toEqual(refused);
+  });
+
+  it("two refused checks of one step with the same criterion get a row each, once; another refusal is a new row", () => {
+    const old = [goal("s-1", "failed")];
+    const refused = (word: string) => ({ criterion: "said so", check: `echo ${word}` });
+    const next = [goal("s-1", "pending", refused("one"), refused("two"))];
+    expect(syncPlanGates(T, old, next)).toEqual({ kept: 0, added: 2, withdrawn: 0 });
+    expect(states()).toEqual([
+      ["s-1.1", "abandoned"],
+      ["s-1.2", "abandoned"],
+    ]);
+    expect(syncPlanGates(T, next, next)).toEqual({ kept: 2, added: 0, withdrawn: 0 });
+    expect(listGates(T)).toHaveLength(2);
+    const third = [goal("s-1", "pending", refused("one"), refused("three"))];
+    expect(syncPlanGates(T, next, third)).toEqual({ kept: 1, added: 1, withdrawn: 0 });
+    expect(byId()["s-1.3"]!.abandon_reason).toMatch(/echo three/);
+  });
+
+  it("two refused checks with the same criterion and the same refusal reason still get a row each, once", () => {
+    const long = "x".repeat(5000);
+    const next = [
+      goal("s-1", "pending", { ...check("a", long) }, { ...check("a", long), check: "test -f b" }),
+    ];
+    expect(syncPlanGates(T, [], next)).toEqual({ kept: 0, added: 2, withdrawn: 0 });
+    const rows = listGates(T);
+    expect(rows.map((r) => r.state)).toEqual(["abandoned", "abandoned"]);
+    expect(rows[0]!.abandon_reason).toBe(rows[1]!.abandon_reason);
+    expect(syncPlanGates(T, next, next)).toEqual({ kept: 2, added: 0, withdrawn: 0 });
+    expect(listGates(T)).toEqual(rows);
+  });
+
+  it("a refused and a runnable check with the same criterion are two rows", () => {
+    const next = [
+      goal("s-1", "pending", { criterion: "a exists", check: "echo done" }, check("a")),
+    ];
+    expect(syncPlanGates(T, [], next)).toEqual({ kept: 0, added: 2, withdrawn: 0 });
+    expect(states()).toEqual([
+      ["s-1.1", "abandoned"],
+      ["s-1.2", "pending"],
+    ]);
+    expect(syncPlanGates(T, next, next)).toEqual({ kept: 2, added: 0, withdrawn: 0 });
+  });
+
+  it("a step the old goals name twice, once completed and once not, counts as completed", () => {
+    const done = goal("s-1", "completed", check("a"));
+    const reopened = goal("s-1", "pending", check("a"));
+    declarePlan([done]);
+    for (const old of [
+      [done, reopened],
+      [reopened, done],
+    ]) {
+      expect(syncPlanGates(T, old, [])).toEqual({ kept: 0, added: 0, withdrawn: 0 });
+    }
+    expect(states()).toEqual([["s-1.1", "pending"]]);
+  });
+
+  it("a sync whose last declaration is refused leaves every row as it was, the withdrawals included", () => {
+    const old = [goal("s-1", "failed", check("a"))];
+    declarePlan(old);
+    const before = listGates(T);
+    // A plan step may not take the harness's id namespace: its declaration throws.
+    const next = [goal("s-1", "pending", check("b")), goal("RB-1", "pending", check("c"))];
+    expect(() => syncPlanGates(T, old, next)).toThrow(/reserved/);
+    expect(listGates(T)).toEqual(before);
+  });
+
+  it("touches only this task's plan rows of that step: no other source, task or step whose id starts alike", () => {
+    const old = [goal("s-1", "failed", check("a"))];
+    declarePlan(old);
+    declareGates(T, [{ id: "s-1.7", ...check("mine") }], "submission");
+    declareGates(T, [{ id: "s-1.1.1", ...check("sub") }, { id: "s-10.1", ...check("ten") }], "plan");
+    declareGates(
+      T,
+      [{ id: "RB-1", criterion: "wrote", kind: "manual", check: 'readback:{"tool":"w","data":{}}' }],
+      "harness",
+    );
+    declareGates("t-other", [{ id: "s-1.1", ...check("a") }], "plan");
+    expect(syncPlanGates(T, old, [goal("s-1", "pending", check("z"))])).toEqual({
+      kept: 0,
+      added: 1,
+      withdrawn: 1,
+    });
+    expect(states()).toEqual([
+      ["s-1.1", "abandoned"],
+      ["s-1.7", "pending"],
+      ["s-1.1.1", "pending"],
+      ["s-10.1", "pending"],
+      ["RB-1", "pending"],
+      ["s-1.8", "pending"], // above every number in the store, whoever declared it
+    ]);
+    expect(listGates("t-other")[0]!.state).toBe("pending");
   });
 });
 

@@ -27,11 +27,15 @@ import {
   ruleOfTwoMcpPrefixes,
 } from "../rule-of-two.js";
 import { toolRegistry } from "../registry.js";
+import { gatesMode } from "../../lib/v8-4/gates.js";
+import { NOT_REREAD_REASON } from "../../lib/v8-4/ledger-lines.js";
 import {
   declareReadbackGate,
+  settleReadbackOf,
   sha8,
   withdrawReadbackGate,
 } from "../../lib/v8-4/readback.js";
+import { attributedTaskId } from "../../projects/capabilities.js";
 
 /** The five-field cron check schedule_task and update_schedule apply. */
 function hasFiveCronFields(cronExpr: string): boolean {
@@ -45,6 +49,43 @@ function hasFiveCronFields(cronExpr: string): boolean {
  */
 function isBackgroundCaller(): boolean {
   return Boolean(currentRunTaskId()) && currentRunOrigin().source === "background";
+}
+
+/**
+ * Declare the read-back of a stored edit: each set column still holds what the
+ * store wrote (hashes taken after the store rule). Same artifact key as
+ * schedule_task's gate: the latest write to this schedule in the task is the
+ * one to prove. Inside a run the completion stage settles it; an approved call
+ * runs after its task ended, so it is settled here, except under the gates mode
+ * `off`, where no read-back runs. Returns why the edit is not confirmed, in the
+ * operator's language, or null.
+ */
+async function editNotConfirmed(
+  scheduleId: string,
+  criterion: string,
+  stored: NonNullable<ReturnType<typeof updateSchedule>>,
+): Promise<string | null> {
+  const runTaskId = currentRunTaskId();
+  const taskId = runTaskId ?? attributedTaskId();
+  const artifactKey = `schedule:${scheduleId}`;
+  const declared = declareReadbackGate(
+    taskId,
+    "update_schedule",
+    artifactKey,
+    criterion,
+    {
+      schedule_id: scheduleId,
+      expect: Object.fromEntries(
+        Object.entries(stored).map(([column, value]) => [column, sha8(value)]),
+      ),
+    },
+  );
+  if (!declared || runTaskId || !taskId || gatesMode() === "off") return null;
+  const end = await settleReadbackOf(taskId, artifactKey);
+  if (end.state === "met") return null;
+  if (end.state === "failed") return end.detail;
+  const cause = end.detail.replace(NOT_REREAD_REASON, "").replace(/^: /, "");
+  return `no se pudo hacer la relectura${cause ? ` (${cause})` : ""}`;
 }
 
 /** A stored JSON array column (tools, gates) as an array; [] when it is not one. */
@@ -818,21 +859,20 @@ AFTER EDITING: tell the user which fields changed.`,
       );
     }
     const name = stored.name ?? schedule.name;
-    // Read-back: each set column still holds what the store wrote (hashes
-    // taken after the store rule). Same artifact key as schedule_task's gate:
-    // the latest write to this schedule in the task is the one to prove.
-    declareReadbackGate(
-      currentRunTaskId(),
-      "update_schedule",
-      `schedule:${scheduleId}`,
+    const notConfirmed = await editNotConfirmed(
+      scheduleId,
       `Schedule «${name}» editado (${changed.join(", ")})`,
-      {
-        schedule_id: scheduleId,
-        expect: Object.fromEntries(
-          Object.entries(stored).map(([column, value]) => [column, sha8(value)]),
-        ),
-      },
+      stored,
     );
+    if (notConfirmed !== null) {
+      return JSON.stringify({
+        error: `La edición de «${name}» se guardó, pero al leer de nuevo el schedule no quedó confirmada: ${notConfirmed}.`,
+        schedule_id: scheduleId,
+        name,
+        changed,
+        previous,
+      });
+    }
     return JSON.stringify({
       success: true,
       schedule_id: scheduleId,
@@ -903,7 +943,7 @@ DO NOT USE WHEN:
       // read-back is moot, not failed (R1 audit C1). The gate id comes from
       // the artifact key alone, so this withdraws update_schedule's gate too.
       withdrawReadbackGate(
-        currentRunTaskId(),
+        currentRunTaskId() ?? attributedTaskId(),
         "schedule_task",
         `schedule:${scheduleId}`,
         "deleted in the same task",

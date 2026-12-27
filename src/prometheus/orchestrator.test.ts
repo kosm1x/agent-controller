@@ -42,6 +42,7 @@ vi.mock("../lib/v8-4/gates.js", () => ({
   declareGates: vi.fn(() => 0),
   gateSpecsFromGoal: vi.fn(() => []),
   abandonPlanGatesForGoals: vi.fn(() => 0),
+  syncPlanGates: vi.fn(() => ({ kept: 0, added: 0, withdrawn: 0 })),
 }));
 
 // V9 W1: the real spec lifecycle, pinned to grader=shadow so the in-memory
@@ -79,7 +80,7 @@ import { plan, replan } from "./planner.js";
 import { executeGraph } from "./executor.js";
 import { reflect } from "./reflector.js";
 import { getEventBus, eventBus } from "../lib/event-bus.js";
-import { abandonPlanGatesForGoals } from "../lib/v8-4/gates.js";
+import { abandonPlanGatesForGoals, syncPlanGates } from "../lib/v8-4/gates.js";
 import type { IterationBudget } from "./budget.js";
 import { SpendMeter } from "./spend.js";
 
@@ -344,6 +345,116 @@ describe("orchestrate", () => {
       { id: "GR-g-1.3", criterion: "new criterion", origin: "prose" },
       { id: "GR-g-3.1", criterion: "fresh goal criterion", origin: "prose" },
     ]);
+  });
+
+  it("a replan syncs the plan gates once, with the goals of the old and of the new graph", async () => {
+    const graph = new GoalGraph();
+    graph.addGoal({ id: "g-1", description: "One", status: GoalStatus.COMPLETED });
+    graph.addGoal({ id: "g-2", description: "Two", status: GoalStatus.FAILED });
+    mockPlan.mockResolvedValueOnce({
+      graph,
+      usage: { promptTokens: 0, completionTokens: 0 },
+    });
+    const exec = makeExecResult();
+    exec.goalResults["g-2"] = {
+      ...exec.goalResults["g-2"]!,
+      ok: false,
+      error: "Goal g-2 timed out after 120000ms",
+    };
+    exec.summary = { ...exec.summary, completed: 1, failed: 1 };
+    mockExecuteGraph.mockResolvedValueOnce(exec);
+    const replanGraph = new GoalGraph();
+    replanGraph.addGoal({ id: "g-3", description: "Three", status: GoalStatus.COMPLETED });
+    mockReplan.mockResolvedValueOnce({
+      graph: replanGraph,
+      usage: { promptTokens: 0, completionTokens: 0 },
+    });
+    mockExecuteGraph.mockResolvedValueOnce(makeExecResult());
+    mockReflect.mockResolvedValueOnce({
+      result: makeReflection(),
+      usage: { promptTokens: 0, completionTokens: 0 },
+    });
+
+    await orchestrate("task-plan-gates-replan", "Analyze each slide in the deck");
+
+    expect(mockReplan).toHaveBeenCalledTimes(1);
+    const calls = vi
+      .mocked(syncPlanGates)
+      .mock.calls.filter((c) => c[0] === "task-plan-gates-replan");
+    expect(calls).toHaveLength(1);
+    const [, oldGoals, newGoals] = calls[0]!;
+    // The literal status is what the sync compares with.
+    expect(oldGoals.map((g) => [g.id, g.status])).toEqual([
+      ["g-1", "completed"],
+      ["g-2", "failed"],
+    ]);
+    expect(newGoals.map((g) => g.id)).toEqual(["g-3"]);
+  });
+
+  /** Queues a plan and its replans, one graph per pass; every pass but the last times out on g-2. */
+  const queuePasses = (graphs: GoalGraph[]) => {
+    const usage = { promptTokens: 0, completionTokens: 0 };
+    graphs.forEach((graph, i) => {
+      (i === 0 ? mockPlan : mockReplan).mockResolvedValueOnce({ graph, usage });
+      const exec = makeExecResult();
+      if (i < graphs.length - 1) {
+        exec.goalResults["g-2"] = {
+          ...exec.goalResults["g-2"]!,
+          ok: false,
+          error: "Goal g-2 timed out after 120000ms",
+        };
+        exec.summary = { ...exec.summary, completed: 1, failed: 1 };
+      }
+      mockExecuteGraph.mockResolvedValueOnce(exec);
+    });
+    mockReflect.mockResolvedValueOnce({ result: makeReflection(), usage });
+  };
+  const graphOf = (...goals: [string, GoalStatus][]) => {
+    const graph = new GoalGraph();
+    for (const [id, status] of goals) graph.addGoal({ id, description: id, status });
+    return graph;
+  };
+
+  it("a step completed in the first graph is handed to the second replan's sync as finished, whatever the middle graph says", async () => {
+    queuePasses([
+      graphOf(["g-1", GoalStatus.COMPLETED], ["g-2", GoalStatus.FAILED]),
+      graphOf(["g-1", GoalStatus.PENDING], ["g-2", GoalStatus.FAILED]),
+      graphOf(["g-3", GoalStatus.COMPLETED]),
+    ]);
+
+    await orchestrate("task-plan-gates-twice", "Analyze each slide in the deck");
+
+    expect(mockReplan).toHaveBeenCalledTimes(2);
+    const calls = vi
+      .mocked(syncPlanGates)
+      .mock.calls.filter((c) => c[0] === "task-plan-gates-twice");
+    expect(calls).toHaveLength(2);
+    expect(calls[1]![1].map((g) => [g.id, g.status])).toEqual([
+      ["g-1", "pending"],
+      ["g-2", "failed"],
+      ["g-1", "completed"],
+    ]);
+  });
+
+  it("a plan-gate sync that throws does not end the run: the grade specs are still synced and the run succeeds", async () => {
+    vi.mocked(syncPlanGates).mockImplementationOnce(() => {
+      throw new Error("ledger unavailable");
+    });
+    queuePasses([
+      graphOf(["g-1", GoalStatus.COMPLETED], ["g-2", GoalStatus.FAILED]),
+      graphOf(["g-3", GoalStatus.COMPLETED]),
+    ]);
+
+    const result = await orchestrate(
+      "task-plan-gates-throw",
+      "Analyze each slide in the deck",
+    );
+
+    expect(vi.mocked(syncPlanGates).mock.results.at(-1)?.type).toBe("throw");
+    expect(mockSyncGradeSpecs).toHaveBeenCalledTimes(2);
+    expect(mockExecuteGraph).toHaveBeenCalledTimes(2);
+    expect(result.success).toBe(true);
+    expect(result.exitReason).toBeUndefined();
   });
 
   it("flags completedWithConcerns when all goals completed but reflection graded below the gate", async () => {

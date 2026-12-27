@@ -342,12 +342,14 @@ export async function runReadback(
  * another, before anything reads the ledger as proof: `met` or `failed` with
  * the evidence, or `abandoned` with the reserved "not re-read" reason when
  * the read-back could not be performed, proved nothing it could quote, or the
- * budget was spent before its turn. Never throws.
+ * budget was spent before its turn. With `onlyGateId`, that row alone. Never
+ * throws.
  */
 export async function settleReadbacks(
   taskId: string,
   budgetMs = SETTLE_BUDGET_MS,
   now: () => number = Date.now,
+  onlyGateId?: string,
 ): Promise<{ met: number; failed: number; notReread: number }> {
   const counts = { met: 0, failed: 0, notReread: 0 };
   const giveUp = (gateId: string, cause: string) => {
@@ -361,7 +363,9 @@ export async function settleReadbacks(
     const deadline = now() + budgetMs;
     const open = listGates(taskId).filter(
       (r) =>
-        isReadbackRow(r) && (r.state === "pending" || r.state === "failed"),
+        isReadbackRow(r) &&
+        (r.state === "pending" || r.state === "failed") &&
+        (onlyGateId === undefined || r.gate_id === onlyGateId),
     );
     for (const row of open) {
       const left = deadline - now();
@@ -389,6 +393,30 @@ export async function settleReadbacks(
     log.warn({ err, taskId }, "read-backs not settled");
   }
   return counts;
+}
+
+/**
+ * Settle the one read-back row of `artifactKey` now, for a write no completion
+ * stage will follow. `detail` is the row's evidence, or the cause when it was
+ * not re-read. A row the store could not settle counts as not re-read. Never
+ * throws.
+ */
+export async function settleReadbackOf(
+  taskId: string,
+  artifactKey: string,
+): Promise<{ state: "met" | "failed" | "notReread"; detail: string }> {
+  const gateId = readbackGateId(artifactKey);
+  await settleReadbacks(taskId, SETTLE_BUDGET_MS, Date.now, gateId);
+  try {
+    const row = listGates(taskId).find((r) => r.gate_id === gateId);
+    if (row?.state === "met" || row?.state === "failed") {
+      return { state: row.state, detail: row.evidence ?? "no evidence" };
+    }
+    return { state: "notReread", detail: row?.abandon_reason ?? NOT_REREAD_REASON };
+  } catch (err) {
+    log.warn({ err, taskId }, "settled read-back not readable");
+    return { state: "notReread", detail: NOT_REREAD_REASON };
+  }
 }
 
 function capLines(items: string[], render: (s: string[]) => string): string {

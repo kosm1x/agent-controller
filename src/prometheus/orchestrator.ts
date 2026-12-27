@@ -31,6 +31,7 @@ import {
   abandonPlanGatesForGoals,
   declareGates,
   gateSpecsFromGoal,
+  syncPlanGates,
 } from "../lib/v8-4/gates.js";
 import {
   newGradeSpecPlan,
@@ -117,6 +118,7 @@ async function runOrchestration(
   );
 
   let replanCount = 0;
+  const finishedIds = new Set<string>();
   // The run's spend lives in `meter` (resumed totals included): tokens and
   // SDK-reported cost of plan, every goal reply, replan and reflect, so
   // heavy/swarm runners write real cost into cost_ledger. The model is the
@@ -317,6 +319,7 @@ async function runOrchestration(
           useOpus,
           stop,
         );
+        resyncPlanGates(taskId, graph, rg, replanCount, finishedIds);
         graph = rg;
         resyncGradeSpecs(
           taskId,
@@ -654,6 +657,40 @@ function announceReplan(
   console.log(
     `[orchestrator] Task ${taskId}: replanning (${replanCount}/${cfg.maxReplans}, ${vote.severity}): ${vote.reason}`,
   );
+}
+
+/** Re-syncs the plan's runnable gates with a replanned graph. Never throws: a ledger failure must not end the run. */
+function resyncPlanGates(
+  taskId: string,
+  oldGraph: GoalGraph,
+  newGraph: GoalGraph,
+  replanCount: number,
+  finishedIds: Set<string>,
+): void {
+  try {
+    // A replanned graph can carry a finished step under another status, so the
+    // steps completed in an earlier graph are handed over as completed too.
+    const earlier = [...finishedIds].map((id) => ({ id, status: "completed" }));
+    const oldGoals = oldGraph.getAll();
+    for (const goal of oldGoals) {
+      if (goal.status === "completed") finishedIds.add(goal.id);
+    }
+    const { added, withdrawn } = syncPlanGates(
+      taskId,
+      [...oldGoals, ...earlier],
+      newGraph.getAll(),
+    );
+    if (added > 0 || withdrawn > 0) {
+      log.info(
+        `[orchestrator] Task ${taskId}: replan ${replanCount} plan gates +${added} / -${withdrawn}`,
+      );
+    }
+  } catch (err) {
+    log.warn(
+      { err },
+      `[orchestrator] Task ${taskId}: plan gates not synced with replan ${replanCount}`,
+    );
+  }
 }
 
 /** Re-syncs the grade specs with a replanned graph. */

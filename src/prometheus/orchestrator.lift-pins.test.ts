@@ -39,6 +39,7 @@ vi.mock("../lib/v8-4/gates.js", () => ({
   declareGates: vi.fn(() => 0),
   gateSpecsFromGoal: vi.fn(() => []),
   abandonPlanGatesForGoals: vi.fn(() => 0),
+  syncPlanGates: vi.fn(() => ({ kept: 0, added: 0, withdrawn: 0 })),
 }));
 vi.mock("../lib/v8-4/grade-specs.js", () => ({
   newGradeSpecPlan: vi.fn(() => ({ zz: "plan" })),

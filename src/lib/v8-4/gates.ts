@@ -429,6 +429,135 @@ export function gateSpecsFromGoal(
   return out;
 }
 
+/** What the plan-gate sync needs of a planner goal. */
+interface PlanGateGoal {
+  id: string;
+  status: string;
+  metadata?: Record<string, unknown>;
+}
+
+const PLAN_CHANGED_REASON =
+  "plan changed — the new plan no longer carries this check";
+
+/** The `<n>` of a `<prefix><n>` gate id; null when the id is not of that step. */
+function planGateNumber(prefix: string, gateId: string): number | null {
+  if (!gateId.startsWith(prefix)) return null;
+  const n = gateId.slice(prefix.length);
+  return /^\d+$/.test(n) ? Number(n) : null;
+}
+
+/**
+ * Two checks are the same when criterion, check text and expect are equal. A
+ * refused check has no check text; its refusal reason (as stored) stands in.
+ */
+const checkKey = (
+  criterion: string,
+  check: string | null | undefined,
+  expect: string | null | undefined,
+  reason: string | null | undefined,
+): string =>
+  JSON.stringify([
+    criterion,
+    check ?? null,
+    expect ?? null,
+    check ? null : (reason?.slice(0, MAX_EVIDENCE) ?? null),
+  ]);
+
+const rowKey = (r: GateRow) =>
+  checkKey(r.criterion, r.check_cmd, r.expect, r.abandon_reason);
+const specKey = (s: GateSpec) =>
+  checkKey(s.criterion, s.check, s.expect, s.abandonReason);
+
+/**
+ * Bring the plan gates in line with a replanned graph. A pending check of an
+ * old step that was not completed is withdrawn when the new graph no longer
+ * carries it for that step; a settled row, and every row of a step the old
+ * graph holds as completed, stays. A check of the new graph that no row of its
+ * step carries (a row an earlier sync withdrew does not count) is declared
+ * under a number above every one the step has used: an existing id would be
+ * ignored and the check lost.
+ */
+export function syncPlanGates(
+  taskId: string,
+  oldGoals: readonly PlanGateGoal[],
+  newGoals: readonly PlanGateGoal[],
+  db: Database.Database = getDatabase(),
+): { kept: number; added: number; withdrawn: number } {
+  const counts = { kept: 0, added: 0, withdrawn: 0 };
+  const withdraw = db.prepare(
+    `UPDATE task_gates
+        SET state = 'abandoned', abandon_reason = ?, checked_at = datetime('now')
+      WHERE task_id = ? AND gate_id = ? AND source = 'plan' AND state = 'pending'`,
+  );
+  // By id prefix, not goal id: two long goal ids can share one prefix.
+  const finished = new Set(
+    oldGoals
+      .filter((g) => g.status === "completed")
+      .map((g) => planGateIdPrefix(g.id)),
+  );
+  const oldPrefixes = new Set(oldGoals.map((g) => planGateIdPrefix(g.id)));
+  const wanted = new Map<string, GateSpec[]>();
+  for (const goal of newGoals) {
+    const prefix = planGateIdPrefix(goal.id);
+    wanted.set(prefix, [
+      ...(wanted.get(prefix) ?? []),
+      ...gateSpecsFromGoal(goal.id, goal.metadata),
+    ]);
+  }
+  db.transaction(() => {
+    const rows = listGates(taskId, db);
+    const rowsOf = (prefix: string) =>
+      rows.filter((r) => planGateNumber(prefix, r.gate_id) !== null);
+    for (const prefix of oldPrefixes) {
+      if (finished.has(prefix)) continue;
+      const still = new Set((wanted.get(prefix) ?? []).map(specKey));
+      for (const row of rowsOf(prefix)) {
+        if (still.has(rowKey(row))) continue;
+        counts.withdrawn += withdraw.run(
+          PLAN_CHANGED_REASON,
+          taskId,
+          row.gate_id,
+        ).changes;
+      }
+    }
+    for (const [prefix, specs] of wanted) {
+      const own = rowsOf(prefix);
+      const carried = own
+        .filter(
+          (r) =>
+            r.source === "plan" &&
+            // Withdrawn by an earlier sync: abandoned is final, so a check
+            // that comes back needs a new row to be verified.
+            !(
+              r.state === "abandoned" &&
+              r.abandon_reason === PLAN_CHANGED_REASON
+            ),
+        )
+        .map(rowKey);
+      let last = Math.max(
+        0,
+        ...own.map((r) => planGateNumber(prefix, r.gate_id) ?? 0),
+      );
+      const fresh: GateSpec[] = [];
+      for (const spec of specs) {
+        const key = specKey(spec);
+        const at = carried.indexOf(key);
+        if (at !== -1) {
+          counts.kept++;
+          // Two refused checks can have equal reasons (not every reason quotes
+          // the check), so a refused row accounts for one refused check only.
+          if (!spec.check) carried.splice(at, 1);
+          continue;
+        }
+        if (spec.check) carried.push(key);
+        fresh.push({ ...spec, id: `${prefix}${++last}` });
+      }
+      counts.added += declareGates(taskId, fresh, "plan", db);
+    }
+  })();
+  return counts;
+}
+
 function resolveKind(spec: GateSpec): GateCheckKind {
   return spec.kind ?? (spec.check ? "shell" : "manual");
 }
