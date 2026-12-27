@@ -1,6 +1,6 @@
 # Jarvis Tool & Service Catalog
 
-> **Last updated**: 2026-10-26 (live registry 251 at the 05:23 UTC boot of build `1d1095e1`: `jina_search` added 2026-10-22 (4ah, `59c34a64`), builtin 163 → 164; the 2026-10-15 static enumeration below is otherwise unchanged. 2026-10-15: tool surface re-verified against code: static enumeration of the exported tool objects = **195** — builtin 151 + WordPress 10 + CRM 1 + `google_workspace_cli` 1 + Google 22 + memory 5 + skills 5; live registry **234** at the 2026-09-26 03:21 UTC boot, not re-measured since. Earlier: `expand_read` added 2026-10-15, CORE; `memory_forget` added 2026-09-12, CORE + confirm-gated; every tool description passes the not-for ratchet in `src/tools/description-lint.test.ts` or is pinned in its legacy list)
+> **Last updated**: 2026-10-26 (live registry 251 at the 05:23 UTC boot of build `1d1095e1`: `jina_search` added 2026-10-22 (4ah, `59c34a64`), builtin 163 → 164; the 2026-10-15 static enumeration below is otherwise unchanged. 2026-10-15: tool surface re-verified against code: static enumeration of the exported tool objects = **195** — builtin 151 + WordPress 10 + CRM 1 + `google_workspace_cli` 1 + Google 22 + memory 5 + skills 5; live registry **234** at the 2026-09-26 03:21 UTC boot, not re-measured since. Earlier: `expand_read` added 2026-10-15, CORE; `memory_forget` added 2026-09-12, CORE + confirm-gated; every tool description passes the not-for ratchet in `src/tools/description-lint.test.ts` or is pinned in its legacy list). 2026-12-27: always-on and group lists re-checked against the code; registry total from the service log; deferred counts not re-derived
 > **Source of truth for tool registration**: `src/tools/sources/builtin.ts` (+ `google.ts`, `memory.ts`, `skills.ts`, `mcp.ts`; wired in `src/index.ts`). **Source of truth for scope groups**: the `*_TOOLS` arrays in `src/messaging/scope.ts`
 > **Version history**: `docs/V7-ROADMAP.md`
 > **This doc**: structured reference — tools by version (evolution) AND by category (lookup). Read this to understand what Jarvis can call today and how it got here.
@@ -12,7 +12,7 @@
 | Dimension                       | Value                                                                                                                                                                                             |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Runners                         | 5 types: fast, nanoclaw, heavy (Prometheus), swarm, a2a                                                                                                                                           |
-| Total tools available to Jarvis | **251** — live registry per service log (2026-10-26 05:23 UTC boot, build `1d1095e1`; was 250 at the 2026-10-15 boot), 5 ToolSources: builtin 164 + mcp 58 + google 22 + memory 2 (KG/pgvector only; Hindsight backend off) + skills 5 (was 234 at the 2026-09-26 boot)              |
+| Total tools available to Jarvis | **256** — live registry per service log (2026-12-27 start, build 48561878), 5 ToolSources as each reported: builtin 167, mcp 89, google 22, memory 4 (Hindsight backend off), skills 5. Do not sum them: the mcp figure is a before/after difference of the whole registry, so it can count tools another source added meanwhile; without the 31 google, memory and skills tools it is 58, and 167 + 58 + 22 + 4 + 5 = 256 (was 251 at the 2026-10-26 boot, 234 at the 2026-09-26 boot) |
 | Tools gated by deferral         | 143 of the 195 static tools declare `deferred: true` (2026-10-15); MCP tools not counted                                                                                                          |
 | Scope groups                    | 35 regex groups (`DEFAULT_SCOPE_PATTERNS` in `src/messaging/scope.ts`); 26 classifier groups (`VALID_GROUPS` in `src/messaging/scope-classifier.ts`)                                              |
 | Core deps                       | 18 + 2 messaging (20 in `package.json`, 2026-09-26)                                                                                                                                               |
@@ -121,7 +121,7 @@ No new tools / adapters / scope entries during this window. Jarvis autonomous bu
 
 ## Current tool surface — by category
 
-Each tool has `deferred: true|false` controlling whether it loads at prompt-construction or only on scope activation. Read `CLAUDE.md` invariants for discipline; `src/tools/builtin/` is the handler source; `src/tools/sources/builtin.ts:BUILTIN_TOOLS` is the canonical registry array.
+Each tool has `deferred: true|false` controlling whether its schema is in the first prompt or loads only when the model asks for it (through `ToolSearch` on the live path). Scope decides which tools a run gets at all: on the live path a tool outside the run's list is not registered and cannot be called. Read `CLAUDE.md` invariants for discipline; `src/tools/builtin/` is the handler source; `src/tools/sources/builtin.ts:BUILTIN_TOOLS` is the canonical registry array.
 
 ### Always-loaded (core)
 
@@ -135,11 +135,13 @@ Each tool has `deferred: true|false` controlling whether it loads at prompt-cons
 - `user_fact_set` / `user_fact_list` / `user_fact_delete` — user profile
 - `memory_forget` — 2026-09-12, deferred, confirm-gated: invalidates the active knowledge-graph facts of a subject (temporal, history kept) and/or deletes ONE correction-loop entry `corrections/<12 hex>.md` from the pgvector KB via `pgDelete`; NOT for personal facts (`user_fact_delete`) or KB files (`jarvis_file_delete`)
 - `memory_search` — search one memory bank (`operational`, `jarvis`, `system`); not deferred; registered with any memory backend
-- `skill_save` / `skill_list` — reusable skill vault
+- `memory_inspect` — lists what the memory stores hold on a topic; read-only, deferred
+- `skill_save` / `skill_list` / `skill_describe` / `skill_load` — reusable skill vault (the last two deferred)
 - `file_read` — read `.txt`, `.docx`, downloaded attachments
 - `data_summarize` — deterministic row counts + column statistics over CSV/TSV/JSON/markdown tables (computed, never estimated)
 - `list_dir` — browse VPS filesystem
 - `task_history` — Jarvis queries its own past executions
+- `ritual_read` — full text of past ritual and scheduled reports
 - `jarvis_file_read` / `jarvis_file_list` — read / list the Jarvis knowledge base
 - `jarvis_file_search` / `jarvis_file_write` / `jarvis_file_update` / `jarvis_file_delete` / `jarvis_file_move` / `jarvis_files_batch_write` / `jarvis_files_batch_delete` — KB CRUD (always-on since 2026-05-07)
 - Exposing a KB row to the CRM (jarvis-pull): add the `external` tag with `jarvis_file_update` (`tags` replaces the list — keep the existing tags); remove the tag to hide it again. The `external` tag is added only on an operator chat root: `jarvis_file_write`, `jarvis_file_update` and `jarvis_files_batch_write` refuse it from background agents, scheduled, API, A2A and external runs (`{error: "the external tag is set only from an operator chat"}`). Rows under the 4 TV / media-market seed prefixes in `src/lib/external-kb-policy.ts` are visible without the tag.
@@ -225,7 +227,7 @@ Signals ingested from 8 sources, queryable.
 - `gemini_upload` / `gemini_research` / `gemini_audio_overview` — Gemini document upload, research with URL + local file support, podcast-style audio overview
 - `knowledge_map` / `knowledge_map_expand` — structured domain knowledge maps
 - The research group also adds `pdf_read` and `http_fetch`
-- `memory_store` / `memory_reflect` — Hindsight memory; registered and scoped only when the memory backend is `hindsight` (otherwise the memory ToolSource registers `memory_search`, `memory_kg_query` and `memory_forget`)
+- `memory_store` / `memory_reflect` — Hindsight memory; registered and scoped only when the memory backend is `hindsight` (otherwise the memory ToolSource registers `memory_search`, `memory_kg_query`, `memory_forget` and `memory_inspect`)
 
 ### Browser automation (scope group: `browser`)
 
@@ -237,7 +239,10 @@ MCP bridges to two browser stacks.
 ### Scheduling (scope group: `schedule`)
 
 - `schedule_task` — create a one-time or cron scheduled task
-- `list_schedules` (always-on) / `delete_schedule` — manage
+- `get_schedule` — read a single schedule's settings and task text
+- `update_schedule` — change an existing schedule, confirm-gated
+- `run_schedule` — start an extra run now, confirm-gated
+- `list_schedules` (always-on) / `delete_schedule` — list / remove
 - Static rituals (`src/rituals/scheduler.ts`, 2026-09-26): morning-briefing, nightly-close, evolution-log, market-morning-scan, market-eod-scan, pm-daily-rebalance (archived 2026-10-04, `enabled: false`), signal-intelligence, skill-evolution, weekly-review, day-narrative, overnight-tuning, autonomous-improvement, kb-backup, stale-artifact-prune, memory-consolidation, diff-digest (and others)
 
 ### CRM (scope group: `crm`)
@@ -390,6 +395,6 @@ From `src/messaging/scope.ts:DEFAULT_SCOPE_PATTERNS` (35 groups, 2026-09-26):
 
 `ads`, `alpha`, `backtest`, `browser`, `chart`, `coding`, `crm`, `destructive`, `diagram`, `finance`, `google`, `graph`, `intel`, `jarvis_write`, `kb_ingest`, `market_ritual`, `meta`, `northstar_journal`, `northstar_read`, `northstar_write`, `paper`, `pm_alpha`, `pm_paper`, `projects`, `research`, `schedule`, `seo`, `skills`, `social`, `specialty`, `teaching`, `utility`, `video`, `wordpress`, `xpoz`
 
-Each has a regex triggering on user message; matching groups load their associated tools into the prompt (the `*_TOOLS` arrays in the same file). ~52% token savings vs loading all 234 tools every turn.
+Each has a regex triggering on user message; matching groups add their tools to the run's list (the `*_TOOLS` arrays in the same file). ~52% token savings vs loading every tool (measured at 234 tools).
 
 The semantic classifier (`v6.4 CL1.1` — `src/messaging/scope-classifier.ts`; Jev runs first when enabled, operator ruling 2026-09-21) is the primary matcher; the regex patterns are fallback for classifier timeouts. NFC normalization is enforced at both entry points (Dim-5 C-SCP-1 fix).

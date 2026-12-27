@@ -1,31 +1,31 @@
 # Tool Hierarchy — Jarvis Agent Controller
 
-> How 234 tools are organized, scoped, and delivered to the LLM without blowing up the prompt.
-> Counts re-verified 2026-09-26 against `src/messaging/scope.ts` (`*_TOOLS` arrays), the static tool exports (194) and the live boot log (registry 234 = builtin 162 + MCP 43 + Google 22 + memory 2 + skills 5).
+> How 256 tools are organized, scoped, and delivered to the LLM without blowing up the prompt.
+> Counts re-verified 2026-09-26 against `src/messaging/scope.ts` (`*_TOOLS` arrays), the static tool exports (194) and the live boot log (registry 234 = builtin 162 + MCP 43 + Google 22 + memory 2 + skills 5). 2026-12-27: always-on and group lists re-checked against the code; registry total from the service log; deferred counts not re-derived
 
 ## The Problem
 
-234 tools × ~200 tokens each = ~47K tokens of tool schemas. With a 128K context window and ~20K tokens of system prompt + conversation history, sending all tool schemas would consume 50%+ of the budget on every message — most of it irrelevant.
+256 tools × ~200 tokens each = ~51K tokens of tool schemas. With a 128K context window and ~20K tokens of system prompt + conversation history, sending all tool schemas would consume 50%+ of the budget on every message — most of it irrelevant.
 
 ## The Solution: 4-Layer Hierarchy
 
 ```
-234 registered tools (live, 2026-09-26)
-├── Layer 1: ALWAYS ON (31 tools: CORE 15 + MISC 16) — every message
-├── Layer 2: SCOPE-GATED (193 names across the *_TOOLS arrays) — activated by topic detection
-├── Layer 3: DEFERRED (143 of 194 static tools) — name+description only, schema on demand
-└── Layer 4: CONDITIONAL (Google 22, gws 1, WordPress 10, CRM 1, Hindsight memory 2, MCP 43) — env/service gated at startup
+256 registered tools (live, 2026-12-27)
+├── Layer 1: ALWAYS ON (37 tools: CORE 22 + MISC 15) — every message
+├── Layer 2: SCOPE-GATED (195 further names across the scope arrays) — activated by topic detection
+├── Layer 3: DEFERRED (143 of 194 static tools, 2026-09-26) — not in the first prompt, schema on demand
+└── Layer 4: CONDITIONAL (Google 22, gws 1, WordPress 10, CRM 1, Hindsight memory 2, MCP 58 [256 minus the other four sources; the table below lists 43, the other 15 are not itemised]) — env/service gated at startup
 ```
 
-A message with no topic signal sees the 31 always-on tools: 29 static (20 full schema, 9 deferred — name only) + 2 LightPanda MCP tools (`browser__goto`, `browser__markdown`). Prompt-token figures are in the 2026-04-10 snapshot table below.
+A message with no topic signal is offered the 37 always-on tools: 35 static (23 loaded up front, 12 deferred) + 2 LightPanda MCP tools (`browser__goto`, `browser__markdown`). Prompt-token figures are in the 2026-04-10 snapshot table below.
 
 ---
 
 ## Layer 1: Always Active (CORE + MISC)
 
-**31 tools, every message** (the deferred ones among them send name+description only). These are the capabilities Jarvis needs regardless of topic.
+**37 tools, every message** (how the deferred ones among them are delivered: Layer 3). These are the capabilities Jarvis needs regardless of topic.
 
-### CORE_TOOLS (15)
+### CORE_TOOLS (22)
 
 | Tool               | Purpose                                                                               |
 | ------------------ | ------------------------------------------------------------------------------------- |
@@ -33,19 +33,26 @@ A message with no topic signal sees the 31 always-on tools: 29 static (20 full s
 | `user_fact_list`   | List known facts about user                                                           |
 | `user_fact_delete` | Remove a user fact                                                                    |
 | `memory_forget`    | Invalidate KG facts / delete a correction entry (deferred, confirm-gated, 2026-09-12) |
+| `memory_search`    | Search stored memories                                                                |
+| `memory_inspect`   | List what the memory stores hold on a topic (deferred, read-only)                     |
 | `web_search`       | Brave Search API                                                                      |
 | `web_read`         | Jina Reader (+ stealth browser CF fallback)                                           |
 | `exa_search`       | Exa neural search                                                                     |
+| `jina_search`      | Jina web search with page text (needs its API key)                                    |
+| `expand_read`      | Page fetch with citations (needs its API key)                                         |
 | `skill_save`       | Save a learned skill                                                                  |
 | `skill_list`       | List available skills                                                                 |
+| `skill_describe`   | Show one skill's details (deferred)                                                   |
+| `skill_load`       | Load one skill's content (deferred)                                                   |
 | `file_read`        | Read files (.txt, .docx, attachments)                                                 |
 | `data_summarize`   | Deterministic row counts + column stats over tabular data                             |
 | `list_dir`         | Browse filesystem                                                                     |
 | `task_history`     | Query own past executions                                                             |
+| `ritual_read`      | Full text of past ritual and scheduled reports                                        |
 | `jarvis_file_read` | Read from Jarvis knowledge base                                                       |
 | `jarvis_file_list` | List knowledge base files                                                             |
 
-### MISC_TOOLS (16)
+### MISC_TOOLS (15)
 
 | Tool                             | Purpose                             | Notes                      |
 | -------------------------------- | ----------------------------------- | -------------------------- |
@@ -68,7 +75,7 @@ A message with no topic signal sees the 31 always-on tools: 29 static (20 full s
 
 ## Layer 2: Scope-Gated Groups
 
-**193 tool names (incl. MCP) activated by topic detection.** Three classifiers run in priority order:
+**195 tool names beyond the always-on 37 (incl. MCP) activated by topic detection.** Three classifiers run in priority order:
 
 ### Classification Priority
 
@@ -102,7 +109,7 @@ A message with no topic signal sees the 31 always-on tools: 29 static (20 full s
 | `graph`                        | code graph                                                                  | graphify-code MCP (7)                                                                                                                                          | 7     |
 | `xpoz`                         | xpoz                                                                        | xpoz MCP (5)                                                                                                                                                   | 5     |
 | `social`                       | redes, X/Twitter, publica, tweet, menciones                                 | X/Twitter post, probe, mentions (SOCIAL_PUBLISH stub removed 2026-07-05)                                                                                       | 3     |
-| `schedule`                     | programa, reportes, cron, cada hora                                         | Schedule task, delete schedule                                                                                                                                 | 2     |
+| `schedule`                     | programa, reportes, cron, cada hora                                         | schedule_task, get_schedule, update_schedule, run_schedule, delete_schedule (`list_schedules` is MISC)                                                         | 5     |
 | `utility`                      | clima, weather, moneda, currency, tipo de cambio, geocode                   | weather_forecast, currency_convert, geocode_address, email_verify, file_convert                                                                                | 5     |
 | `crm`                          | CRM, Azteca (explicit only)                                                 | crm_query                                                                                                                                                      | 1     |
 | `northstar_read`               | metas, visión, objetivo, north star                                         | KB reads via jarvis_file_read (CORE)                                                                                                                           | 1     |
@@ -112,6 +119,7 @@ A message with no topic signal sees the 31 always-on tools: 29 static (20 full s
 | `northstar_journal`            | escribe diario, journal entry                                               | _(intent-only — jarvis_file_write in MISC handles writes)_                                                                                                     | 0     |
 | `jarvis_write`                 | escribe en KB                                                               | _(intent-only since 2026-05-07 — JARVIS_WRITE_TOOLS promoted to MISC)_                                                                                         | 0     |
 | `meta`                         | herramientas disponibles, diagnóstico                                       | **ALL groups activate** — full inventory                                                                                                                       | all   |
+| _(no group)_ `COMMUNITY_EMAIL_TOOLS` | _(channel policy, not topic)_ | Fixed list for public mailboxes, replaces the topic scope: web_search, exa_search, weather_forecast, currency_convert, geocode_address | 5 |
 
 Trigger keywords for the rows added 2026-09-26 are paraphrases; the authoritative regexes are `DEFAULT_SCOPE_PATTERNS` in `src/messaging/scope.ts`.
 
@@ -126,9 +134,13 @@ Trigger keywords for the rows added 2026-09-26 are paraphrases; the authoritativ
 
 ## Layer 3: Deferred Tools
 
-**143 of the 194 static tools are deferred** (2026-09-26; MCP tools not counted). The LLM sees name + description but NOT the parameter schema. This saves up to ~28,600 tokens per message (143 × ~200) when every group is in scope; a scoped message saves proportionally less.
+**143 of the 194 static tools are deferred** (2026-09-26; MCP tools not counted). Their schemas are not in the first prompt: on the Claude Agent SDK path with `TOOL_SEARCH_ENABLED` the model finds them through the SDK's `ToolSearch` tool; on the OpenAI-compatible path it sees a name + description catalog. This saves up to ~28,600 tokens per message (143 × ~200) when every group is in scope; a scoped message saves proportionally less.
 
 ### How Deferral Works
+
+**Claude Agent SDK path (live, `TOOL_SEARCH_ENABLED`):** tools without `deferred: true` load up front (`alwaysLoad: !deferred`). The model calls `ToolSearch` to load a deferred tool, then calls it with its schema. With the flag off, every tool in the run's list loads up front. Exception: `loadToolsUpFront`, see Deferral Exceptions.
+
+**OpenAI-compatible path:** the catalog and retry below.
 
 ```
 Round 1: LLM sees "gmail_read — Read a full email message"
@@ -158,10 +170,10 @@ Round 3: Tool executes normally
 
 Only tools WITHOUT `deferred: true` send full schemas:
 
-- CORE_TOOLS except `memory_forget`, `skill_describe` and `skill_load` (18)
+- CORE_TOOLS except `memory_forget`, `memory_inspect`, `skill_describe` and `skill_load` (18)
 - `gmail_send` (explicitly `deferred: false`)
 - `memory_store`, `memory_reflect` (2; registered only with the Hindsight backend)
-- Also non-deferred: `data_summarize`, `submit_report`, `market_quote`, `market_calendar`, `crm_query`, all 10 `wp_*`, `gdrive_list`, `gdocs_read_full`, `gsheets_read`, the coding core, and most MISC tools
+- Also non-deferred: `data_summarize`, `submit_report`, `market_quote`, `market_calendar`, `crm_query`, all 10 `wp_*`, `gdrive_list`, `gdocs_read_full`, `gsheets_read`, the coding core, `grep`, `glob`, `schedule_task`, `get_schedule`, `run_schedule`, `update_schedule`, and 5 MISC tools (`jarvis_file_search`, `jarvis_file_write`, `jarvis_file_update`, `list_schedules`, `project_list`)
 - Tools without the `deferred` property default to non-deferred
 
 ---
@@ -176,7 +188,7 @@ Tools only registered at startup if their service is configured:
 | `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` + `GOOGLE_REFRESH_TOKEN` | `google_workspace_cli` (1)                                                                                           |
 | `WP_SITES`                                                           | 10 WordPress tools                                                                                                   |
 | `CRM_API_TOKEN`                                                      | 1 CRM tool                                                                                                           |
-| Memory backend = `hindsight`                                         | `memory_store` / `memory_reflect` (2); `memory_search`, `memory_kg_query` and `memory_forget` on any backend         |
+| Memory backend = `hindsight`                                         | `memory_store` / `memory_reflect` (2); `memory_search`, `memory_kg_query`, `memory_forget` and `memory_inspect` on any backend |
 | Lightpanda MCP server running                                        | 10 browser tools                                                                                                     |
 | Playwright MCP server running                                        | 21 Playwright tools (lazy connect on first use)                                                                      |
 | graphify-code MCP server running                                     | 7 `graphify-code__*` tools                                                                                           |
@@ -186,7 +198,7 @@ Tools only registered at startup if their service is configured:
 
 ## Token Budget Impact
 
-> Snapshot from 2026-04-10 (172-tool registry; not re-derived for the 2026-09-26 counts — the no-topic baseline is now 31 always-on tools).
+> Snapshot from 2026-04-10 (172-tool registry; not re-derived for the 2026-09-26 counts — the no-topic baseline is 37 always-on tools as of 2026-12-27).
 
 | Scenario                  | Tools in Scope | Deferred | Full Schema | Prompt Tokens |
 | ------------------------- | -------------- | -------- | ----------- | ------------- |
@@ -221,7 +233,7 @@ Against TOKEN_BUDGET_FAST=28,000 and INFERENCE_CONTEXT_LIMIT=128,000.
 2. **Defer aggressively** — Name+description is usually enough for the LLM to decide IF it needs a tool. Full schema only when it commits to calling one
 3. **Mechanical over LLM** — URL injection and regex don't cost inference. Semantic classifier is an LLM call (8 s default timeout) — use it for ambiguous cases, not obvious ones
 4. **Never block delivery** — `gmail_send` is non-deferred because a round-trip delay on email delivery is unacceptable
-5. **Scope doesn't restrict** — If the LLM asks for a tool not in scope, the deferred catalog shows it exists. Scope is about token budget, not access control
+5. **Scope restricts on the live path** — On the Claude Agent SDK path only the tools in the run's list are registered and allowed (`buildMcpServer`, `sdkAllowedTools`); a tool outside it cannot be found by `ToolSearch` or called
 6. **API over browser** — Google Workspace URLs must route to authenticated API tools (gdocs_read, gsheets_read, gslides_read), never to browser**goto which hits auth walls. All Google read tools carry "DO NOT USE browser**goto" warnings
 
 ---
