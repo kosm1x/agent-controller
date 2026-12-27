@@ -11,7 +11,9 @@ import {
   currentRunTaskId,
   priorRunTools,
   recordRunTool,
+  runToolContext,
 } from "./rule-of-two.js";
+import { callRecordAttrs, countEarlierSameCalls } from "./call-record.js";
 import {
   UNRESOLVED_TARGET_TOOL_RE,
   hasRunWrites,
@@ -596,6 +598,8 @@ export class ToolRegistry {
         "destructive tool called",
       );
     }
+    // Counted here, so a call that throws or changes its arguments counts too.
+    const earlier = countEarlierSameCalls(name, args, runToolContext.getStore());
     // Ruling 3c: `{{SECRET_X}}` is filled in on a COPY handed to the tool
     // (allow-listed tools only), after every gate and recording point above;
     // `args` itself keeps the reference. What comes back is scrubbed of every
@@ -691,9 +695,10 @@ export class ToolRegistry {
       const resultChars = typeof result === "string" ? result.length : undefined;
       // Last: a throw above gets the catch's counts and row, so a call never
       // has two of either.
-      toolMetrics.record(name, elapsed, true);
+      toolMetrics.record(name, elapsed, outcome === "ok");
       recordToolExecution(outcome);
-      traceToolCompleted(name, elapsed, outcome, resultChars, attributedTo);
+      const extra = callRecordAttrs(name, args, result, earlier);
+      traceToolCompleted(name, elapsed, outcome, resultChars, attributedTo, extra);
       return result;
     } catch (err) {
       const elapsed = Date.now() - start;

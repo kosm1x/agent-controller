@@ -35,7 +35,10 @@ export type TraceEventName =
   | "tool.called"
   // One finished registry tool call, written by ToolRegistry.executeDirect
   // (2026-12-21): tool, latencyMs, {outcome: ok | error | thrown, result_chars?};
-  // never an argument value, result text or error text
+  // a returned call may add (callRecordAttrs) moved_out: true, repeat_n (earlier
+  // same calls in the run) and, for shell_exec, ending: exit_zero | exit_nonzero |
+  // time_limit | not_run | refused | unknown, exit_code?, heads? (command words
+  // of a closed list); never an argument value, result text or error text
   | "tool.completed"
   // Confirmation gate stopped a tool call on the SDK path (2026-09-29)
   | "tool.gated"

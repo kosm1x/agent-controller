@@ -18,6 +18,7 @@ import { getToolAnnotations } from "../tools/types.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { Tool } from "../tools/types.js";
 import { errMsg } from "../lib/err-msg.js";
+import { recordToolServerGivenUp } from "../observability/outcome-counters.js";
 import { getProject } from "../db/projects.js";
 import { projectCredentialByName } from "../lib/secret-refs.js";
 import { applyDeferredHeadRule } from "../projects/scope-groups.js";
@@ -702,6 +703,7 @@ export class McpManager {
         this.failedServers.delete(serverId);
         this.deathTimes.delete(serverId);
         this.abandonedServers.add(serverId);
+        recordToolServerGivenUp();
         continue;
       }
 

@@ -47,8 +47,8 @@ export function traceSecretRefRefused(
 
 /**
  * One finished registry tool call: its duration and, for a text result, its
- * length. Names, numbers and the outcome word only — never an argument value,
- * the result text or an error text.
+ * length. Names, numbers, flags and words of closed lists only — never an
+ * argument value, the result text or an error text.
  */
 export function traceToolCompleted(
   tool: string,
@@ -57,6 +57,8 @@ export function traceToolCompleted(
   resultChars?: number,
   /** The task the call is attributed to; read only when no context has one. */
   taskIdHint?: string,
+  /** More attributes of the call; they never replace the two written here. */
+  extra?: Readonly<Record<string, string | number | boolean>>,
 ): void {
   const taskId = traceTaskId() ?? taskIdHint;
   if (!taskId) return;
@@ -66,6 +68,7 @@ export function traceToolCompleted(
     tool,
     latencyMs,
     attrs: {
+      ...extra,
       outcome,
       ...(resultChars !== undefined && { result_chars: resultChars }),
     },

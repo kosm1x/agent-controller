@@ -899,6 +899,24 @@ export async function applyCompletionLedger(
   return outcome;
 }
 
+/** Failed and pending rows by kind of check; rows of other states are not counted. */
+export function openGateKinds(rows: readonly GateRow[]) {
+  const counts = {
+    failed_readback: 0,
+    failed_grade: 0,
+    failed_other: 0,
+    pending_readback: 0,
+    pending_grade: 0,
+    pending_other: 0,
+  };
+  for (const row of rows) {
+    if (row.state !== "failed" && row.state !== "pending") continue;
+    const kind = isReadbackRow(row) ? "readback" : isGradeRow(row) ? "grade" : "other";
+    counts[`${row.state}_${kind}`]++;
+  }
+  return counts;
+}
+
 /** The ledger half of `applyCompletionLedger`. Never throws (traced). */
 async function completionLedgerStage(
   args: CompletionLedgerArgs,
@@ -949,6 +967,7 @@ async function completionLedgerStage(
         shell_skipped: gates.shellSkipped,
         budget_exhausted: gates.budgetExhausted,
         status_before: taskStatus,
+        ...openGateKinds(gates.rows),
       },
     });
     if (output && typeof output === "object") {

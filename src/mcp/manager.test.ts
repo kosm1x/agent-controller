@@ -820,6 +820,28 @@ describe("McpManager dead-server recovery", () => {
     await manager.shutdown();
   });
 
+  it("the given-up count rises by one at the give-up, not at a failed reconnect", async () => {
+    const { register } = (await import("prom-client")).default;
+    const count = async () =>
+      (await register.getSingleMetric("mc_tool_server_given_up_total")!.get()).values[0].value;
+    const { manager, client } = await connected();
+    mockConnect.mockRejectedValue(new Error("spawn ENOENT"));
+    const connects = mockConnect.mock.calls.length;
+    const before = await count();
+
+    client.onclose!();
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(mockConnect.mock.calls.length).toBeGreaterThan(connects);
+    expect(manager.getFailedServerIds()).toEqual(["browser"]);
+    expect(await count()).toBe(before);
+
+    await vi.advanceTimersByTimeAsync(8 * 60_000);
+    expect(manager.getFailedServerIds()).toEqual([]);
+    expect(await count()).toBe(before + 1);
+
+    await manager.shutdown();
+  });
+
   it("(e) boot failure before setAlertFn → alert delivered once on setAlertFn", async () => {
     mockConnect.mockRejectedValue(new Error("Timeout"));
     const registry = new ToolRegistry();
