@@ -329,7 +329,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "efd5ef5d20ecaa286c8e7a5ef2a4bf926ce9aded5763c71eb560aee1b265826c",
-      "d4ac755f6907e4e3eb4bb62c59336e5ff94692ee9b9048e93d4460925b8fcefe",
+      "ad662b2504389d7c78296e70e50bf97513f14ef5d082fb43637f5c61ce2e26d8",
     ],
   },
   {
@@ -359,7 +359,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "0cd6a9965b50621febb053b283bfc42c3e740870ce9f90bab1335030f262b22a",
-      "8d2b29a4d192ad22a6f59009a51ea81be77e2b025947fa9270ccd583e9439674",
+      "76d6c762166a42168407d8f06e5643b64995311bc0ed756cf6f4196bcd04eb05",
     ],
   },
   {
@@ -380,7 +380,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "e3a474c5f1e88393044baf7000dc91944c4d4e410882e4eb54e715e84f130c61",
-      "850994186c4777d203d7583c6f8cdf256a6be994977d32fe7c84b3a82272834a",
+      "c5ae29887a5557d75cf236c8bd87ff1ac18e134465df40e0dcb0927b090f3106",
     ],
   },
   {
@@ -405,7 +405,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "7c40adffce247becb4640bb42047219cf754e1c3f99a78261751116c084f6899",
-      "3e91106eb046d36eebd784623a15cd9f33b6fe5c1123ab66f167aecad59f825c",
+      "2cba9d6c3e7a9aeb7bd745f4b2729bdbe46e3701391961aa877de31865393768",
     ],
   },
   {
@@ -430,7 +430,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "7c40adffce247becb4640bb42047219cf754e1c3f99a78261751116c084f6899",
-      "a8ff7b29476feb58cf46aaa9727a67dc77381e274167a0ff51429f5940a16c6d",
+      "f48d46e3f92df106e94539785980a43f8dd73685cf799b6bcafe2454034f15ef",
     ],
   },
   {
@@ -455,7 +455,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "074c56f14745a2823a0c7b74f4817d0ed0af18c596e4532476933b8515ab0718",
-      "11c1f967b40191da2944b3257f378c18b09b11559a86f8e7b090badfc1cd4bec",
+      "c6c08bdb2fd685f5990bd6df573a8fc2485784f785c93f5ad80bc085c6c392bc",
     ],
   },
   {
@@ -482,7 +482,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "00cdf7a59c342a48ceefb59c4857ef6035a27da619dcd1255b4d6e6264395858",
-      "5da70a6efccacec966d04bf021d06b0a5a93e873938a9bcc03e0515a26b0299c",
+      "67bac2cb2d7bb39ab3c00c327a179d53c295bf32e142d2814a01b7f89cd7a078",
     ],
   },
   {
@@ -507,7 +507,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "cc16b0d852493d17258c1d062436bb0ccdccef08776d6d85f923ae64dfddcb7e",
-      "4074f45c3a1af404026d801bde6947a405e145428cfb2617aad346afb7cc59d2",
+      "3f1186f4bbc75299a14ca3def4344a219739ef3649bf49b86b52cbc011ab4fc2",
     ],
   },
   {
@@ -534,7 +534,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "c7b73871610036fb22cffa4c1277e858780f3b186c14ff8f184b505c63217363",
-      "6287472c1247286adda523115ad54657523bab292f6afd92e0989d165b124497",
+      "f51855e6728ef64bf396e3a94a9058dc404c26797b127d2b1e7200d3446a7c7a",
     ],
   },
   {
@@ -555,7 +555,7 @@ const SHAPES: Shape[] = [
     calls: ["buildKnowledgeBaseSections", "recordInjectedEvidence", "emitTraceEvent memory.thread", "mentionsDenue"],
     digests: [
       "fb18bc04ea27a45fdc66c90856547a062b1ed67cf805bd1160dd8a44a09a5314",
-      "09078473ad9aa2fd4ec2423f84984a0fdfb6ae31e052c2332d08c47d2165e729",
+      "b23817dca83e57929a6c7a72c359c017338bb7ed239b5ed939ce008b9fade0b3",
     ],
   },
   {
@@ -580,7 +580,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "48089370c5201b99548571b0e036ef135d065108d7923b88e862040db189b251",
-      "8610547dcf4a728fb0d436420fd4ac9f689b305069697eba138f9f6d3948d987",
+      "d4b26bcb06f7c628b2882380e002f1ea611e0e85f3872139af308677b91a5a29",
     ],
   },
   {
@@ -601,7 +601,7 @@ const SHAPES: Shape[] = [
     ],
     digests: [
       "5f118867e941fe5c4b0310faa56c411ea15166e5bddadd053ae81564a286ec90",
-      "bb2ceffcfcd24b4948986feaff57406d531704342cb208755f4262b1e1cc2f6f",
+      "96e6f8a1f0bc8bba0f19f96a2626a5126d91f6fc98f2d2b531d2094512cfac33",
     ],
   },
   {

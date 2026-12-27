@@ -11,6 +11,7 @@
  * continuation reuses a built description and records nothing about it.
  */
 
+import { shownTurn } from "../lib/turn-text.js";
 import { emitTraceEvent, type TraceEvent } from "./task-trace.js";
 import {
   notePromptBlockDropped,
@@ -156,11 +157,19 @@ export function traceFragments(
 /**
  * Records the size of the thread a chat turn runs with. The last turn is the
  * current message: `turns` and `chars` count the ones before it, `images`
- * every image the model gets (user turns only, the current one included).
+ * every image the model gets (user turns only, the current one included),
+ * `pointers` the earlier replies shown as an opening with a pointer line, per
+ * turn: a reply that stays in the thread is counted again on each later turn.
  */
 export function traceThreadSize(
   taskId: string,
-  history: ReadonlyArray<{ role: string; content: string; imageUrl?: string }>,
+  history: ReadonlyArray<{
+    role: string;
+    content: string;
+    imageUrl?: string;
+    taskId?: unknown;
+    replyCut?: unknown;
+  }>,
 ): void {
   emitQuietly(() => {
     const earlier = history.slice(0, -1);
@@ -171,6 +180,8 @@ export function traceThreadSize(
         turns: earlier.length,
         chars: earlier.reduce((sum, t) => sum + t.content.length, 0),
         images: history.filter((t) => t.imageUrl && t.role === "user").length,
+        pointers: earlier.filter((t, i) => shownTurn(history, i) !== t.content)
+          .length,
       },
     };
   });
