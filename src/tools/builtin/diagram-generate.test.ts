@@ -30,6 +30,7 @@ vi.mock("node:fs", () => ({
   existsSync: mocks.existsSync,
   renameSync: mocks.renameSync,
   unlinkSync: mocks.unlinkSync,
+  mkdtempSync: () => "/nonexistent/mc-gh-config-test",
 }));
 
 vi.mock("../../inference/adapter.js", () => ({
@@ -395,6 +396,36 @@ describe("diagram_generate — security", () => {
     expect(seen!.argv[2]).toBe("-o");
     // No shell metachars reached argv.
     expect(seen!.argv.some((a) => a.includes("rm -rf"))).toBe(false);
+  });
+
+  it("dot gets the reduced env: PATH kept, a planted service variable absent", async () => {
+    mockDotSuccess();
+    process.env.ZZ_MM39_PLANTED = "plain-words";
+    try {
+      await diagramGenerateTool.execute({
+        description: "digraph G { A -> B; }",
+        format: "graphviz",
+        output_path: "/tmp/env.svg",
+      });
+      expect(mocks.execFile).toHaveBeenCalledTimes(1);
+      const { env } = mocks.execFile.mock.calls[0][2] as {
+        env?: Record<string, string>;
+      };
+      // Booleans only: a failing comparison never prints an env value.
+      expect({
+        envIsObject: typeof env === "object" && env !== null,
+        plantedAbsent: env !== undefined && !("ZZ_MM39_PLANTED" in env),
+        pathIsSet: typeof process.env.PATH === "string",
+        keepsPath: env?.PATH === process.env.PATH,
+      }).toEqual({
+        envIsObject: true,
+        plantedAbsent: true,
+        pathIsSet: true,
+        keepsPath: true,
+      });
+    } finally {
+      delete process.env.ZZ_MM39_PLANTED;
+    }
   });
 
   it("rejects bare directory path /tmp or /workspace (audit W4)", async () => {

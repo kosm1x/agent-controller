@@ -474,8 +474,34 @@ describe("video tools", () => {
       await videoTransitionPreviewTool.execute({ transition: "fade" });
       const [cmd, , opts] = mockExecFile.mock.calls[0];
       expect(cmd).toBe("ffmpeg");
-      expect(opts).toEqual({ timeout: 30_000 });
+      expect(opts).toEqual({ timeout: 30_000, env: expect.any(Object) });
       expect(stdinEnds.at(-1)).toHaveBeenCalledTimes(1);
+    });
+
+    it("ffmpeg gets the reduced env: PATH kept, a planted service variable absent", async () => {
+      mockExecFile.mockReturnValue("");
+      process.env.ZZ_MM39_PLANTED = "plain-words";
+      try {
+        await videoTransitionPreviewTool.execute({ transition: "fade" });
+        expect(mockExecFile).toHaveBeenCalledTimes(1);
+        const { env } = mockExecFile.mock.calls[0][2] as {
+          env?: Record<string, string>;
+        };
+        // Booleans only: a failing comparison never prints an env value.
+        expect({
+          envIsObject: typeof env === "object" && env !== null,
+          plantedAbsent: env !== undefined && !("ZZ_MM39_PLANTED" in env),
+          pathIsSet: typeof process.env.PATH === "string",
+          keepsPath: env?.PATH === process.env.PATH,
+        }).toEqual({
+          envIsObject: true,
+          plantedAbsent: true,
+          pathIsSet: true,
+          keepsPath: true,
+        });
+      } finally {
+        delete process.env.ZZ_MM39_PLANTED;
+      }
     });
 
     it("cleans up orphan MP4 on ffmpeg throw", async () => {
@@ -542,9 +568,45 @@ describe("video tools", () => {
       expect(mockExecFile).toHaveBeenCalledWith("du", ["-sb", workDir], {
         encoding: "utf-8",
         timeout: 5_000,
+        env: expect.any(Object),
       });
       expect(stdinEnds.at(-1)).toHaveBeenCalledTimes(1);
       expect(existsSync(workDir)).toBe(false);
+    });
+
+    it("`du` gets the reduced env: PATH kept, a planted service variable absent", async () => {
+      const jobId = randomUUID().slice(0, 8);
+      const workDir = join("/tmp", "video-jobs", jobId);
+      mkdirSync(workDir, { recursive: true });
+      mockDb.prepare.mockReturnValue({
+        all: vi.fn().mockReturnValue([{ job_id: jobId }]),
+        run: vi.fn(),
+        get: vi.fn(),
+      });
+      mockExecFile.mockReturnValueOnce(`4096\t${workDir}\n`);
+      process.env.ZZ_MM39_PLANTED = "plain-words";
+      try {
+        await videoJobCleanupTool.execute({});
+        expect(mockExecFile).toHaveBeenCalledTimes(1);
+        const { env } = mockExecFile.mock.calls[0][2] as {
+          env?: Record<string, string>;
+        };
+        // Booleans only: a failing comparison never prints an env value.
+        expect({
+          envIsObject: typeof env === "object" && env !== null,
+          plantedAbsent: env !== undefined && !("ZZ_MM39_PLANTED" in env),
+          pathIsSet: typeof process.env.PATH === "string",
+          keepsPath: env?.PATH === process.env.PATH,
+        }).toEqual({
+          envIsObject: true,
+          plantedAbsent: true,
+          pathIsSet: true,
+          keepsPath: true,
+        });
+      } finally {
+        delete process.env.ZZ_MM39_PLANTED;
+        rmSync(workDir, { recursive: true, force: true });
+      }
     });
 
     it("a failing `du` still removes the dir, with 0 bytes tallied", async () => {

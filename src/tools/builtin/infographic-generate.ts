@@ -32,6 +32,7 @@ import { randomUUID } from "node:crypto";
 import type { Tool } from "../types.js";
 import { checkOutputPath } from "./output-path.js";
 import { infer } from "../../inference/adapter.js";
+import { buildChildEnv } from "../../mcp/env-deny.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -201,6 +202,7 @@ async function writeInfographicFile(
       await execFileAsync("convert", [svgTmp, outputCheck.abs], {
         timeout: PNG_CONVERT_TIMEOUT_MS,
         maxBuffer: 10 * 1024 * 1024,
+        env: buildChildEnv(),
       });
     } catch (err) {
       try {

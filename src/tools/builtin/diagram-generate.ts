@@ -29,6 +29,7 @@ import type { Tool } from "../types.js";
 import { checkOutputPath } from "./output-path.js";
 import { infer } from "../../inference/adapter.js";
 import { svgHtmlSystemPrompt } from "./diagram-svg-prompt.js";
+import { buildChildEnv } from "../../mcp/env-deny.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -274,7 +275,7 @@ ${dslSource}`;
           await execFileAsync(
             "dot",
             ["-Tsvg", sourcePath, "-o", outputCheck.abs],
-            { timeout: DEFAULT_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 },
+            { timeout: DEFAULT_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024, env: buildChildEnv() },
           );
         } finally {
           // Audit W2: remove the DOT source temp regardless of render outcome.

@@ -20,6 +20,7 @@ const h = vi.hoisted(() => {
     unlinkSync: call("unlinkSync"),
     lstatSync: call("lstatSync"),
     readlinkSync: call("readlinkSync"),
+    mkdtempSync: () => "/nonexistent/mc-gh-config-test",
   });
   const cpStub = () => ({ execFile: call("execFile") });
   return { fx, call, fsStub, cpStub };

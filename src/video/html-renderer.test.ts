@@ -366,11 +366,40 @@ describe("html-renderer — renderHtmlComposition (mocked browser)", () => {
           "+faststart",
           outputPath,
         ],
-        { timeout: 120_000 },
+        { timeout: 120_000, env: expect.any(Object) },
       ],
     ]);
     expect(ffmpeg.stdinEnds[0]).toHaveBeenCalledTimes(1);
     rmSync(outputPath, { force: true });
+  });
+
+  it("ffmpeg gets the reduced env: PATH kept, a planted service variable absent", async () => {
+    const j = `${jobId}-ENV`;
+    process.env.ZZ_MM39_PLANTED = "plain-words";
+    try {
+      await renderHtmlComposition(sampleComposition(), j, {
+        fps: 24,
+        width: 640,
+        height: 480,
+        outputPath: join(TMP_HTML_DIR, `${j}.mp4`),
+      });
+      expect(ffmpeg.calls.length).toBe(1);
+      const { env } = ffmpeg.calls[0][2] as { env?: Record<string, string> };
+      // Booleans only: a failing comparison never prints an env value.
+      expect({
+        envIsObject: typeof env === "object" && env !== null,
+        plantedAbsent: env !== undefined && !("ZZ_MM39_PLANTED" in env),
+        pathIsSet: typeof process.env.PATH === "string",
+        keepsPath: env?.PATH === process.env.PATH,
+      }).toEqual({
+        envIsObject: true,
+        plantedAbsent: true,
+        pathIsSet: true,
+        keepsPath: true,
+      });
+    } finally {
+      delete process.env.ZZ_MM39_PLANTED;
+    }
   });
 
   it("a failing ffmpeg → 'ffmpeg concat failed: …' and the frames are removed", async () => {

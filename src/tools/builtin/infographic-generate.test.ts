@@ -32,6 +32,7 @@ vi.mock("node:fs", () => ({
   statSync: mocks.statSync,
   renameSync: mocks.renameSync,
   unlinkSync: mocks.unlinkSync,
+  mkdtempSync: () => "/nonexistent/mc-gh-config-test",
 }));
 
 vi.mock("node:child_process", () => ({
@@ -474,6 +475,37 @@ describe("infographic_generate — PNG output (v7.14.1)", () => {
     expect(seen!.argv[1]).toBe("/tmp/out.png");
     expect(result).toContain("format=png");
     expect(result).toContain("output: /tmp/out.png");
+  });
+
+  it("format=png: convert gets the reduced env: PATH kept, a planted service variable absent", async () => {
+    mockConvertOnce();
+    process.env.ZZ_MM39_PLANTED = "plain-words";
+    try {
+      await infographicGenerateTool.execute({
+        description:
+          "infographic list-column-done-list\ndata\n  lists\n    - label x\n",
+        format: "png",
+        output_path: "/tmp/env.png",
+      });
+      expect(mocks.execFile).toHaveBeenCalledTimes(1);
+      const { env } = mocks.execFile.mock.calls[0][2] as {
+        env?: Record<string, string>;
+      };
+      // Booleans only: a failing comparison never prints an env value.
+      expect({
+        envIsObject: typeof env === "object" && env !== null,
+        plantedAbsent: env !== undefined && !("ZZ_MM39_PLANTED" in env),
+        pathIsSet: typeof process.env.PATH === "string",
+        keepsPath: env?.PATH === process.env.PATH,
+      }).toEqual({
+        envIsObject: true,
+        plantedAbsent: true,
+        pathIsSet: true,
+        keepsPath: true,
+      });
+    } finally {
+      delete process.env.ZZ_MM39_PLANTED;
+    }
   });
 
   it("format=png defaults output extension to .png when output_path omitted", async () => {

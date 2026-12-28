@@ -22,6 +22,7 @@ import { promisify } from "util";
 import { formatFrameTime } from "./frame-clock.js";
 import type { ParsedHtmlComposition } from "./html-parser.js";
 import { errMsg } from "../lib/err-msg.js";
+import { buildChildEnv } from "../mcp/env-deny.js";
 
 // Async child (MCEventLoopBlock): the sync ffmpeg concat held the service's
 // event loop for up to 120 s. stdin is closed right after spawn, as
@@ -284,7 +285,7 @@ export async function renderHtmlComposition(
         "+faststart",
         outputPath,
       ],
-      { timeout: 120_000 },
+      { timeout: 120_000, env: buildChildEnv() },
     );
     p.child.stdin?.end();
     await p;

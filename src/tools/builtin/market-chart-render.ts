@@ -25,6 +25,7 @@ import { promisify } from "node:util";
 import type { Tool } from "../types.js";
 import { realResolve } from "./write-guard.js";
 import { errMsg } from "../../lib/err-msg.js";
+import { buildChildEnv } from "../../mcp/env-deny.js";
 import { getDataLayer } from "../../finance/data-layer.js";
 import { chartSvg } from "../../finance/chart-svg.js";
 import { sma, ema, bollingerBands, vwap } from "../../finance/indicators.js";
@@ -437,6 +438,7 @@ Output: JSON with the file path (under /tmp/ or /workspace/; default /tmp/chart-
       try {
         await execFileAsync("convert", [svgTmp, outputCheck.abs], {
           timeout: PNG_CONVERT_TIMEOUT_MS,
+          env: buildChildEnv(),
         });
       } catch (err) {
         try {

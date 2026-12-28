@@ -25,6 +25,7 @@ import { randomUUID } from "node:crypto";
 import type { Tool } from "../types.js";
 import { checkOutputPath } from "./output-path.js";
 import { getJarvisKbRoot } from "../../db/jarvis-fs.js";
+import { buildChildEnv } from "../../mcp/env-deny.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -378,6 +379,7 @@ First LibreOffice call takes 5-15s (cold start). Subsequent calls are fast.`,
       await execFileAsync(dispatch.entry.bin, argv, {
         timeout: DEFAULT_TIMEOUT_MS,
         maxBuffer: 10 * 1024 * 1024, // binaries are mostly silent; 10MB is plenty
+        env: buildChildEnv(),
       });
     } catch (err) {
       const e = err as Error & {

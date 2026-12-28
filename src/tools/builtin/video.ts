@@ -14,6 +14,7 @@ import { promisify } from "util";
 import type { Tool } from "../types.js";
 import { getDatabase, writeWithRetry } from "../../db/index.js";
 import { toMexTime } from "../../lib/timezone.js";
+import { buildChildEnv } from "../../mcp/env-deny.js";
 import type { VideoJobRow } from "../../video/types.js";
 import { VIDEO_PROFILES } from "../../video/types.js";
 import {
@@ -970,7 +971,7 @@ DO NOT USE WHEN:
           "yuv420p",
           outPath,
         ],
-        { timeout: 30_000 },
+        { timeout: 30_000, env: buildChildEnv() },
       );
       p.child.stdin?.end();
       await p;
@@ -1388,6 +1389,7 @@ Default: removes completed, failed or cancelled jobs that finished more than 24h
             const du = execFileAsync("du", ["-sb", workDir], {
               encoding: "utf-8",
               timeout: 5_000,
+              env: buildChildEnv(),
             });
             du.child.stdin?.end();
             const { stdout: stat } = await du;

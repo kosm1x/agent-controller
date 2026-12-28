@@ -125,6 +125,33 @@ describe("market_chart_render execute", () => {
     );
   });
 
+  it("PNG dispatch gives convert the reduced env: PATH kept, a planted service variable absent", async () => {
+    primeSuccessPath();
+    const { marketChartRenderTool } = await import("./market-chart-render.js");
+    process.env.ZZ_MM39_PLANTED = "plain-words";
+    try {
+      await marketChartRenderTool.execute({ symbol: "SPY", format: "png" });
+      expect(execFileMock).toHaveBeenCalledTimes(1);
+      const { env } = execFileMock.mock.calls[0][2] as {
+        env?: Record<string, string>;
+      };
+      // Booleans only: a failing comparison never prints an env value.
+      expect({
+        envIsObject: typeof env === "object" && env !== null,
+        plantedAbsent: env !== undefined && !("ZZ_MM39_PLANTED" in env),
+        pathIsSet: typeof process.env.PATH === "string",
+        keepsPath: env?.PATH === process.env.PATH,
+      }).toEqual({
+        envIsObject: true,
+        plantedAbsent: true,
+        pathIsSet: true,
+        keepsPath: true,
+      });
+    } finally {
+      delete process.env.ZZ_MM39_PLANTED;
+    }
+  });
+
   it("png_convert_failed surfaces when convert errors, cleans up tmp SVG", async () => {
     primeSuccessPath();
     execFileMock.mockImplementation(

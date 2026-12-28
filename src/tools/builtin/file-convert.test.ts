@@ -29,6 +29,7 @@ vi.mock("node:fs", () => ({
   lstatSync: mocks.lstatSync,
   realpathSync: mocks.realpathSync,
   renameSync: mocks.renameSync,
+  mkdtempSync: () => "/nonexistent/mc-gh-config-test",
 }));
 
 import { fileConvertTool } from "./file-convert.js";
@@ -483,6 +484,39 @@ describe("file_convert security — symlink + realpath (audit C1)", () => {
 
     expect(JSON.parse(out).error).toMatch(/realpath escapes/);
     expect(mocks.execFile).not.toHaveBeenCalled();
+  });
+});
+
+describe("file_convert security — child env", () => {
+  it("the converter gets the reduced env (PATH kept, a planted service variable absent); time and buffer limits unchanged", async () => {
+    execFileOnce();
+    process.env.ZZ_MM39_PLANTED = "plain-words";
+    try {
+      await fileConvertTool.execute({
+        input_path: "/tmp/doc.md",
+        target_format: "html",
+        output_path: "/tmp/doc.html",
+      });
+      expect(mocks.execFile).toHaveBeenCalledTimes(1);
+      const { env, ...rest } = mocks.execFile.mock.calls[0][2] as {
+        env?: Record<string, string>;
+      };
+      // Booleans only: a failing comparison never prints an env value.
+      expect({
+        envIsObject: typeof env === "object" && env !== null,
+        plantedAbsent: env !== undefined && !("ZZ_MM39_PLANTED" in env),
+        pathIsSet: typeof process.env.PATH === "string",
+        keepsPath: env?.PATH === process.env.PATH,
+      }).toEqual({
+        envIsObject: true,
+        plantedAbsent: true,
+        pathIsSet: true,
+        keepsPath: true,
+      });
+      expect(rest).toEqual({ timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
+    } finally {
+      delete process.env.ZZ_MM39_PLANTED;
+    }
   });
 });
 
