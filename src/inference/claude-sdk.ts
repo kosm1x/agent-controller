@@ -470,7 +470,7 @@ function gateSdkToolCall(
       // Operator ruling 2026-10-03: recorded so the dispatcher fails the run.
       noteUndeclaredRefusal(ctx, name, origin.source);
     } else {
-      trace("refused_cannot_ask", ctx.taskId);
+      trace("refused_cannot_ask", ctx.taskId, gate.reason);
     }
     return JSON.stringify({ error: gate.error });
   }

@@ -318,10 +318,29 @@ export const NEVER_UNATTENDED_TOOLS: ReadonlySet<string> = new Set([
 export const NO_FORGET_IN_BACKGROUND_ERROR =
   "Olvidar algo de la memoria requiere que el operador esté presente en el chat y lo confirme ahí. Esta tarea en segundo plano no puede hacerlo. No se ejecutó.";
 
+/**
+ * Outward tools that publish or push: a chat run that cannot ask the operator
+ * is refused them after a read of outside content. Only names that are not
+ * high-risk by tier; a high-risk tool is refused there anyway.
+ */
+const PUBLISH_OR_PUSH_TOOLS: ReadonlySet<string> = new Set([
+  "wp_publish",
+  "wp_media_upload",
+  "wp_settings",
+  "wp_plugins",
+  "git_push",
+  "gh_create_pr",
+  "gh_repo_create",
+]);
+
 export type ConfirmationGateDecision =
   | { action: "proceed" }
   | { action: "confirm"; reason?: "outside_read" }
-  | { action: "refuse"; error: string; reason?: "undeclared_tool" };
+  | {
+      action: "refuse";
+      error: string;
+      reason?: "undeclared_tool" | "outside_read";
+    };
 
 /**
  * True when a tool that reached the registry earlier in this run's tool
@@ -356,6 +375,9 @@ function readOutsideContent(
  *   that asks for its confirmation mark (asksInChatForMark): handled
  *   like a high-risk call below, with no reason unless the bullet above
  *   applies too.
+ * - not high-risk, a tool of PUBLISH_OR_PUSH_TOOLS, a chat run that cannot
+ *   ask, and an earlier read of outside content (readOutsideContent): handled
+ *   like a high-risk call below, and a refusal carries `reason: "outside_read"`.
  * - not high-risk (unless CONFIRMATION_ESCALATIONS says this call is — a
  *   schedule carrying a tool that needs approval — or a bullet above
  *   applies), a read call of a mixed tool (R2), or already unlocked: proceed.
@@ -416,8 +438,13 @@ export function confirmationGate(
     escalated = CONFIRMATION_ESCALATIONS.get(name)?.(args, registry) ?? [];
     if (!escalated.length) {
       const canAskHere = context.canAskOperator && !context.unattended;
+      const refusedHere =
+        context.chatOrigin &&
+        !context.canAskOperator &&
+        PUBLISH_OR_PUSH_TOOLS.has(name);
       const outsideRead =
-        canAskHere && OUTWARD_TOOLS.has(name) && readOutsideContent(registry);
+        ((canAskHere && OUTWARD_TOOLS.has(name)) || refusedHere) &&
+        readOutsideContent(registry);
       if (
         !outsideRead &&
         !(canAskHere && asksInChatForMark(registry, name))
@@ -443,6 +470,7 @@ export function confirmationGate(
             ? // An escalated schedule: `interactive: false` is refused too.
               noConfirmApiScheduleError(escalated)
             : NO_CONFIRM_CHANNEL_ERROR,
+      ...(reason && { reason }),
     };
   }
   return reason ? { action: "confirm", reason } : { action: "confirm" };

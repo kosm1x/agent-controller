@@ -70,7 +70,11 @@ async function gatedExecute(
       taskId: ctx.taskId,
       name: "tool.gated",
       tool: name,
-      attrs: { decision: "refused_cannot_ask", origin },
+      attrs: {
+        decision: "refused_cannot_ask",
+        origin,
+        ...(gate.reason && { reason: gate.reason }),
+      },
     });
   }
   return JSON.stringify({

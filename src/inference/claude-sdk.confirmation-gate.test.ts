@@ -334,6 +334,43 @@ describe("wrapTool confirmation gate (claude-sdk path)", () => {
     );
   });
 
+  it("after an outside read a push in a chat run that cannot ask is refused unexecuted, with the reason on its row", async () => {
+    reg.tiers.web_read = "low";
+    reg.tiers.git_push = "low";
+    const ctx = dispatcherCtx("t-push", true, { chatOrigin: true });
+    const text = await inRun(OPERATOR, ctx, () => {
+      recordRunTool("web_read");
+      return call("git_push", { remote: "origin" });
+    });
+    expect(JSON.parse(text)).toEqual({ error: NO_CONFIRM_IN_CHAT_ERROR });
+    expect(reg.execute).not.toHaveBeenCalled();
+    expect(ctx.getPendingConfirmation()).toBeNull();
+    expect(emitTraceMock).toHaveBeenLastCalledWith({
+      taskId: "t-push",
+      name: "tool.gated",
+      tool: "git_push",
+      attrs: {
+        decision: "refused_cannot_ask",
+        origin: "operator",
+        reason: "outside_read",
+      },
+    });
+  });
+
+  it("with no execution context a push is refused after an outside read and runs without one", async () => {
+    reg.tiers.web_read = "low";
+    reg.tiers.git_push = "low";
+    const push = () => call("git_push", { remote: "origin" });
+    const refused = await inRun(OPERATOR, null, () => {
+      recordRunTool("web_read");
+      return push();
+    });
+    expect(JSON.parse(refused)).toEqual({ error: NO_CONFIRM_IN_CHAT_ERROR });
+    expect(reg.execute).not.toHaveBeenCalled();
+    const ran = await inRun(OPERATOR, null, push);
+    expect(JSON.parse(ran)).toEqual({ ok: true, name: "git_push" });
+  });
+
   it("the unmarked upload tool asks unexecuted with one row and no reason where the run can ask; with no context and in the dispatcher's context it runs with no row", async () => {
     reg.tiers.gemini_upload = "low";
     const ctx = fastChatRoot("t-up");

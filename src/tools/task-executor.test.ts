@@ -28,6 +28,7 @@ import type { Tool, ToolAnnotations } from "./types.js";
 import {
   enterRunToolContext,
   recordRunTool,
+  OUTWARD_TOOLS,
   RULE_OF_TWO_CLASSIFICATION,
 } from "./rule-of-two.js";
 import {
@@ -747,7 +748,7 @@ describe("confirmationGate — an outward call after a read of outside content",
     ).toEqual({ action: "proceed" });
   });
 
-  it("a context that cannot ask proceeds after an outside read", () => {
+  it("a context that cannot ask proceeds after an outside read for an outward tool that does not publish or push", () => {
     for (const ctx of [
       new TaskExecutionContext("o", true, { chatOrigin: true }),
       new TaskExecutionContext("o", true, { chatOrigin: true, routerRoot: true }),
@@ -874,6 +875,131 @@ describe("confirmationGate — an outward call after a read of outside content",
       pendingTools: items.map((i) => i.toolName),
       executed: execute.mock.calls.length,
     }).toEqual({ pendingTools: ["gdocs_replace", "git_push"], executed: 0 });
+  });
+});
+
+describe("confirmationGate — publishing or pushing after an outside read in a chat run that cannot ask", () => {
+  const PUBLISH_OR_PUSH = [
+    "wp_publish",
+    "wp_media_upload",
+    "wp_settings",
+    "wp_plugins",
+    "git_push",
+    "gh_create_pr",
+    "gh_repo_create",
+  ];
+  const OTHER_NOT_HIGH = [
+    "gdrive_create",
+    "gdrive_move",
+    "gdrive_upload",
+    "calendar_create",
+    "calendar_update",
+    "gdocs_write",
+    "gdocs_replace",
+    "gsheets_write",
+    "gslides_create",
+    "gtasks_create",
+    "gemini_upload",
+    "gemini_audio_overview",
+  ];
+  const PROCEED = { action: "proceed" };
+  const REFUSED = {
+    action: "refuse",
+    error: NO_CONFIRM_IN_CHAT_ERROR,
+    reason: "outside_read",
+  };
+  /** Every name is registered and low tier; only web_read takes outside content. */
+  const registry = {
+    getEffectiveRiskTier: () => "low" as const,
+    has: () => true,
+    annotationsOf: (n: string) =>
+      ({ untrustedInputHint: n === "web_read" }) as ToolAnnotations,
+  };
+  type Facts = ConstructorParameters<typeof TaskExecutionContext>[2];
+  const run = (facts: Facts, interactive = true) =>
+    new TaskExecutionContext("p", interactive, facts);
+  const after = (prior: string[], name: string, ctx: TaskExecutionContext) =>
+    enterRunToolContext("run-p", () => {
+      for (const p of prior) recordRunTool(p);
+      return confirmationGate(registry, ctx, name, {});
+    });
+  /** Chat runs that cannot ask: a sub-task or retry, and a longer job on a chat root. */
+  const cannotAsk = () => [
+    run({ chatOrigin: true }),
+    run({ chatOrigin: true, routerRoot: true }),
+  ];
+
+  it("each of the seven is refused with the in-chat text and the outside-read reason", () => {
+    for (const ctx of cannotAsk())
+      for (const name of PUBLISH_OR_PUSH)
+        expect(after(["web_read"], name, ctx), name).toEqual(REFUSED);
+  });
+
+  it("the refused tools are exactly those seven, and every one of them is an outward tool", () => {
+    const refused = [
+      ...new Set([...Object.keys(RULE_OF_TWO_CLASSIFICATION), ...OUTWARD_TOOLS]),
+    ].filter(
+      (n) => after(["web_read"], n, run({ chatOrigin: true })).action === "refuse",
+    );
+    expect(refused.sort()).toEqual([...PUBLISH_OR_PUSH].sort());
+    expect(refused.filter((n) => !OUTWARD_TOOLS.has(n))).toEqual([]);
+  });
+
+  it("the twelve other not-high outward tools proceed", () => {
+    for (const ctx of cannotAsk())
+      for (const name of OTHER_NOT_HIGH) {
+        expect(OUTWARD_TOOLS.has(name), name).toBe(true);
+        expect(after(["web_read"], name, ctx), name).toEqual(PROCEED);
+      }
+  });
+
+  it("with no outside read in the session the seven proceed", () => {
+    for (const ctx of cannotAsk())
+      for (const name of PUBLISH_OR_PUSH) {
+        expect(after([], name, ctx), name).toEqual(PROCEED);
+        expect(after(["file_write"], name, ctx), name).toEqual(PROCEED);
+      }
+  });
+
+  it("a chat run that can ask is asked for every outward tool, not refused", () => {
+    for (const name of OUTWARD_TOOLS)
+      expect(after(["web_read"], name, askable("p")), name).toEqual({
+        action: "confirm",
+        reason: "outside_read",
+      });
+  });
+
+  it("runs with no chat origin, non-interactive runs and an unattended run with the can-ask fact proceed for the seven", () => {
+    for (const ctx of [
+      run({}),
+      run({ a2aOrigin: true }),
+      run({ chatOrigin: true }, false),
+      run({ chatOrigin: true, canAskOperator: true, unattended: true }),
+    ])
+      for (const name of PUBLISH_OR_PUSH)
+        expect(after(["web_read"], name, ctx), name).toEqual(PROCEED);
+  });
+
+  it("an already unlocked call of one of the seven proceeds", () => {
+    for (const name of PUBLISH_OR_PUSH) {
+      const ctx = run({ chatOrigin: true });
+      ctx.isDestructiveUnlocked = (n) => n === name;
+      expect(after(["web_read"], name, ctx), name).toEqual(PROCEED);
+    }
+  });
+
+  it("a high-risk tool is refused there with no reason, as before", () => {
+    const decision = enterRunToolContext("run-p", () => {
+      recordRunTool("web_read");
+      return confirmationGate(
+        { ...registry, getEffectiveRiskTier: () => "high" as const },
+        run({ chatOrigin: true }),
+        "gmail_send",
+        {},
+      );
+    });
+    expect(decision).toEqual({ action: "refuse", error: NO_CONFIRM_IN_CHAT_ERROR });
+    expect("reason" in decision).toBe(false);
   });
 });
 

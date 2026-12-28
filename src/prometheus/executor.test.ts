@@ -2053,6 +2053,50 @@ describe("executeGoal — the tool-loop legs pass the confirmation gate", () => 
     }
   });
 
+  it("a push after an outside read is refused unexecuted with the reason on its row, whether the gate refuses or would ask", async () => {
+    tier.mockImplementation(() => "low");
+    const annotations = vi.mocked(toolRegistry.annotationsOf);
+    annotations.mockImplementation(
+      (n) =>
+        (n === "web_read"
+          ? { untrustedInputHint: true }
+          : undefined) as unknown as ReturnType<typeof toolRegistry.annotationsOf>,
+    );
+    try {
+      for (const canAskOperator of [false, true]) {
+        mockInferWithTools.mockImplementationOnce(async (_m, _d, exec) => {
+          seen.push(await exec("git_push", { remote: "origin" }));
+          return okResult;
+        });
+        const ctx = new TaskExecutionContext("t-push", true, { chatOrigin: true, canAskOperator });
+        await enterRunToolContext("t-push", () => {
+          recordRunTool("web_read");
+          return runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+        });
+      }
+      expect(seen.map((s) => s === inChatRefusal)).toEqual([true, true]);
+      expect(execute).not.toHaveBeenCalled();
+      expect(gatedRows().map((r) => r.attrs)).toEqual(
+        Array(2).fill({
+          decision: "refused_cannot_ask",
+          origin: "background",
+          reason: "outside_read",
+        }),
+      );
+    } finally {
+      annotations.mockImplementation(() => undefined);
+    }
+  });
+
+  it("the row of a refusal the gate gives no reason for has no reason key", async () => {
+    callOnce();
+    const ctx = new TaskExecutionContext("t-plain", true, { chatOrigin: true });
+    await runWithExecutionContext(ctx, () => executeGoal(makeGoal(), ""));
+    expect(gatedRows().map((r) => Object.keys(r.attrs as object))).toEqual([
+      ["decision", "origin"],
+    ]);
+  });
+
   it("a chat run's call of a marked medium tool and of the unmarked upload tool each run, with no tool.gated row", async () => {
     tier.mockImplementation((n) => (n === "video_create" ? "medium" : "low"));
     const annotations = vi.mocked(toolRegistry.annotationsOf);
