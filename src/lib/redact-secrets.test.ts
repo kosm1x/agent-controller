@@ -75,6 +75,14 @@ const SHAPES: Array<[string, string, string]> = [
   ["JSON client_secret field", JSON.stringify({ client_secret: plainValue }), plainValue],
   ["JSON password field with spacing", `{"password": "${plainValue}"}`, plainValue],
   ["JSON authorization field", JSON.stringify({ authorization: opaque }), opaque],
+  ["JSON app_password field", JSON.stringify({ app_password: plainValue }), plainValue],
+  ["JSON db-password field", JSON.stringify({ "db-password": plainValue }), plainValue],
+  ["JSON webhook_secret field", JSON.stringify({ webhook_secret: plainValue }), plainValue],
+  ["JSON x_api_key field", JSON.stringify({ x_api_key: plainValue }), plainValue],
+  ["JSON smtp_app_password field", JSON.stringify({ smtp_app_password: plainValue }), plainValue],
+  ["JSON rsa_private_key field", JSON.stringify({ rsa_private_key: plainValue }), plainValue],
+  ["JSON db_passphrase field", JSON.stringify({ db_passphrase: plainValue }), plainValue],
+  ["JSON field name with eight parts before the base word", JSON.stringify({ a_b_c_d_e_f_g_h_password: plainValue }), plainValue],
 ];
 
 for (const row of SHAPES) if (row[1] === "") row[1] = `the value ${row[2]} was pasted`;
@@ -97,6 +105,16 @@ const ORDINARY: Array<[string, string]> = [
   ["stripe publishable key (public by design)", "publishable " + "pk" + "_live_" + A(24)],
   ["spanish prose", "Mañana revisamos la clave del proyecto con el equipo"],
   ["json without secret fields", JSON.stringify({ name: "deploy", count: 3, tags: ["a", "b"] })],
+  ["JSON password_hint field", JSON.stringify({ password_hint: "the name of the first office" })],
+  ["JSON app_password_hint field", JSON.stringify({ app_password_hint: "the name of the first office" })],
+  ["JSON mypassword field (no separator before the base word)", JSON.stringify({ mypassword: "is a common first guess" })],
+  [
+    "known limit: a JSON field name with nine parts before the base word",
+    JSON.stringify({ a_b_c_d_e_f_g_h_i_password: "the name of the first office" }),
+  ],
+  ["JSON secret_santa field", JSON.stringify({ secret_santa: "the draw is on Friday" })],
+  ["JSON keyboard field", JSON.stringify({ keyboard: "spanish layout with dead keys" })],
+  ["JSON passwords field", JSON.stringify({ passwords: "are changed every ninety days" })],
 ];
 
 /** Hex rows: ordinary for every entry point except the MCP full variant. */
@@ -193,6 +211,24 @@ describe("linear time on large input", () => {
     }
     const big = repeatTo(unit, 1_000_000);
     expect(cpuMsPerCall(() => redact(big))).toBeLessThan(1000);
+  });
+
+  // One opening quote, then a single run of word parts that never reaches a base word: a row of
+  // the table above repeats its quote, so it cannot make one run this long.
+  it.each(["any", "secret-like"] as const)("a long quoted compound name with no base word stays linear (%s)", (namedValues) => {
+    const redact = (text: string) => redactSecretText(text, { style: "generic", hexBlobs: true, namedValues });
+    const quotedRun = (len: number) => `"${repeatTo("ab_", len - 1)}`;
+    const g = growth4x(quotedRun, 25_000, redact);
+    expect(g.ratio, g.label).toBeLessThan(GROWTH_BOUND);
+    const big = quotedRun(1_000_000);
+    expect(cpuMsPerCall(() => redact(big))).toBeLessThan(1000);
+  });
+
+  it("a quoted run of 8 MB of two-character name parts does not throw and comes back unchanged", () => {
+    const text = `"${"a_".repeat(4_000_000)}word"`;
+    const out = redactSecretText(text, { style: "generic", hexBlobs: true });
+    // Compared to true, so a failure does not print the whole text.
+    expect(out === text).toBe(true);
   });
 });
 
@@ -306,6 +342,7 @@ describe("memory text — name-led rules fire only on secret-like values", () =>
     ["?key=foo&q=cdmx"],
     ['{"password": "Debe tener al menos 12 caracteres"}'],
     ['{"api_key": "pídela al operador"}'],
+    ['{"app_password": "Debe tener al menos 24 caracteres"}'],
     ["Authorization: Bearer token requerido para el endpoint"],
     ["API_TOKEN=disabled"],
     ["DB_PASSWORD=123456789012"],
@@ -324,6 +361,7 @@ describe("memory text — name-led rules fire only on secret-like values", () =>
     ["query-string token, rest kept", `?access_token=${v20}&q=x`, "?access_token=[REDACTED-SECRET]&q=x"],
     ["quoted assignment, quote kept", `apiKey="${v16}"`, 'apiKey="[REDACTED-SECRET]"'],
     ["JSON password field", `{"password":"${v12}"}`, '{"password":"[REDACTED-SECRET]"}'],
+    ["JSON compound password field", `{"app_password":"${v12}"}`, '{"app_password":"[REDACTED-SECRET]"}'],
     ["Authorization header", `Authorization: Bearer ${v30}`, "Authorization: Bearer [REDACTED-AUTH]"],
   ])("removed: %s", (_row, text, expected) => {
     expect(redactMemory(text)).toBe(expected);

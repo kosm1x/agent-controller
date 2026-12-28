@@ -298,10 +298,13 @@ export const SECRET_RULES: readonly SecretRule[] = [
   // is the safe side. Encoded values (base64 of an env dump) are out of
   // reach of any name rule.
   { kind: "SECRET", fn: redactSecretAssignments },
-  // JSON fields with secret names: name kept, value replaced.
+  // JSON fields with secret names: name kept, value replaced. A compound name
+  // (app_password, db-password) counts when it ends in one of the base words;
+  // each word part ends at its own `_` or `-`, so a name is read one way only.
+  // A name has at most eight parts before the base word.
   {
     kind: "SECRET",
-    re: /(?<pre>"(?:password|passphrase|secret|api_?key|apikey|client_secret|access_token|refresh_token|id_token|bearer_token|private_key|token_hash|authorization)"\s*:\s*")[^"]+(?=")/gi,
+    re: /(?<pre>"(?:password|passphrase|secret|api_?key|apikey|client_secret|access_token|refresh_token|id_token|bearer_token|private_key|token_hash|authorization|(?:[a-z0-9]+[_-]){1,8}(?:password|passphrase|secret|api_?key|private_key))"\s*:\s*")[^"]+(?=")/gi,
     keep: "pre",
   },
 ];

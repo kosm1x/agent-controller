@@ -200,12 +200,13 @@ export function isSecretEnvKey(name: string): boolean {
 
 /**
  * A copy of process.env with every secret-looking key removed, for handing to
- * the shell_exec child so it can't read mission-control's credentials.
+ * the shell_exec child so it can't read mission-control's credentials. A
+ * variable whose value holds a credential shape is removed too, whatever its name.
  */
 export function buildScrubbedEnv(): NodeJS.ProcessEnv {
   const scrubbed: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(scrubbed)) {
-    if (isSecretEnvKey(key)) delete scrubbed[key];
+  for (const [key, value] of Object.entries(scrubbed)) {
+    if (isSecretEnvKey(key) || (value && redactCredentials(value) !== value)) delete scrubbed[key];
   }
   return scrubbed;
 }
