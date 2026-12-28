@@ -297,12 +297,13 @@ export const RULE_OF_TWO_CLASSIFICATION: Readonly<
 
 /**
  * Tools with the untrusted-input flag whose calls do not make a later
- * outward call ask: readers of the operator's own workspace or of the
- * agent's own systems, and the dispatchers that reach them.
+ * outward call ask: the Drive file listing, readers of the CRM and of
+ * the agent's own systems, and the dispatchers that reach them. Readers of
+ * documents, sheets, slides and the calendar are not here: a shared file or
+ * an invitation can hold text written by someone else (ruling 2026-12-28).
  */
 export const NOT_OUTSIDE_CONTENT: ReadonlySet<string> = new Set([
-  "gdrive_list", "calendar_list", "gdocs_read", "gdocs_read_full",
-  "gsheets_read", "gslides_read", "google_workspace_cli",
+  "gdrive_list", "google_workspace_cli",
   "crm_query", "intel_query", "intel_alert_history",
   "vps_logs", "jarvis_diagnose", "jarvis_dev", "skill_run", "wp_raw_api",
 ]);
@@ -515,6 +516,11 @@ export interface RunToolContext {
    * on it instead of running to its own deadline after a cancel.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Live tool sets of the chat thread's turn before this one. Inherited by
+   * nested dispatches; absent for a background-origin root run.
+   */
+  readonly previousTurn?: readonly ReadonlySet<string>[];
 }
 
 /** V8.3 seam label for who initiated a run. */
@@ -568,9 +574,44 @@ export function enterRunToolContext<T>(
       // Explicit (root submission) > parent's (nested dispatch) > background.
       origin: origin ?? parent?.origin ?? BACKGROUND_ORIGIN,
       signal,
+      previousTurn: parent
+        ? parent.previousTurn
+        : enterThreadTurn(taskId, origin, toolsSoFar),
     },
     fn,
   );
+}
+
+interface ThreadTurn {
+  readonly taskId: string;
+  /** One live set per root run of the task (a fallback run enters again). */
+  readonly toolSets: Set<string>[];
+  readonly previous: readonly ReadonlySet<string>[];
+}
+
+/** Current turn of each chat thread. In memory: a service start forgets it. */
+const threadTurns = new Map<string, ThreadTurn>();
+
+/**
+ * Register a root run's tool set with its chat thread's current turn and
+ * return the tool sets of the turn before. A new task id starts a new turn;
+ * the same one joins the current turn. Background runs share one literal
+ * thread id, so they neither read nor write the map.
+ */
+function enterThreadTurn(
+  taskId: string,
+  origin: RunOrigin | undefined,
+  toolsSoFar: Set<string>,
+): readonly ReadonlySet<string>[] | undefined {
+  if (origin?.source !== "operator") return undefined;
+  const current = threadTurns.get(origin.threadId);
+  if (current?.taskId === taskId) {
+    current.toolSets.push(toolsSoFar);
+    return current.previous;
+  }
+  const previous = current?.toolSets ?? [];
+  threadTurns.set(origin.threadId, { taskId, toolSets: [toolsSoFar], previous });
+  return previous;
 }
 
 /**
@@ -594,6 +635,16 @@ export function outsideRunToolContext<T>(fn: () => T): T {
 export function priorRunTools(): readonly string[] | undefined {
   const store = runToolContext.getStore();
   return store ? Array.from(store.toolsSoFar) : undefined;
+}
+
+/**
+ * Tools the chat thread's previous turn called, read from its live sets (a
+ * tool recorded late counts). `[]` outside a run, in a background run and on
+ * a thread's first turn. Never part of `priorRunTools` or `taskRunTools`.
+ */
+export function previousTurnTools(): readonly string[] {
+  const sets = runToolContext.getStore()?.previousTurn ?? [];
+  return sets.flatMap((s) => Array.from(s));
 }
 
 export function recordRunTool(name: string): void {

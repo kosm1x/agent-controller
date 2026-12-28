@@ -694,7 +694,7 @@ describe("confirmationGate", () => {
 
 describe("confirmationGate — an outward call after a read of outside content", () => {
   const OUTSIDE = ["web_read", "gmail_read", "pdf_read", "browser__navigate"];
-  const OWN = ["gdocs_read", "gdrive_list", "google_workspace_cli", "crm_query"];
+  const OWN = ["gdrive_list", "google_workspace_cli", "crm_query"];
   const LOCAL = ["file_write", "jarvis_file_write", "memory_store", "shell_exec"];
   const OUTWARD = ["gdocs_replace", "gdocs_write", "gdrive_create", "git_push"];
   const tool = (name: string, extra: Partial<Tool> = {}): Tool => ({
@@ -876,6 +876,40 @@ describe("confirmationGate — an outward call after a read of outside content",
       executed: execute.mock.calls.length,
     }).toEqual({ pendingTools: ["gdocs_replace", "git_push"], executed: 0 });
   });
+
+  it("each reader of the operator's documents, sheets, slides and calendar makes an outward call ask", () => {
+    for (const read of [
+      "gdocs_read",
+      "gdocs_read_full",
+      "gsheets_read",
+      "gslides_read",
+      "calendar_list",
+    ]) {
+      const r = registry();
+      r.register(tool(read, { readOnlyHint: true }));
+      const decision = enterRunToolContext("run-o", () => {
+        recordRunTool(read);
+        return confirmationGate(r, askable("o"), "gdocs_replace", {});
+      });
+      expect(decision, read).toEqual(ASK_OUTSIDE);
+    }
+  });
+
+  it("asks when only the thread's previous turn read outside content, and not on the turn after that", () => {
+    const turn = (taskId: string, reads: string[]) =>
+      enterRunToolContext(
+        taskId,
+        () => {
+          for (const p of reads) recordRunTool(p);
+          return confirmationGate(registry(), askable("o"), "gdocs_replace", {});
+        },
+        { source: "operator", threadId: "gate-o" },
+      );
+    expect(turn("gate-o-1", ["web_read"])).toEqual(ASK_OUTSIDE);
+    expect(turn("gate-o-2", OWN)).toEqual(ASK_OUTSIDE);
+    // Turn 2 called only exempt readers, so turn 3 has nothing to ask about.
+    expect(turn("gate-o-3", [])).toEqual({ action: "proceed" });
+  });
 });
 
 describe("confirmationGate — publishing or pushing after an outside read in a chat run that cannot ask", () => {
@@ -986,6 +1020,24 @@ describe("confirmationGate — publishing or pushing after an outside read in a 
       ctx.isDestructiveUnlocked = (n) => n === name;
       expect(after(["web_read"], name, ctx), name).toEqual(PROCEED);
     }
+  });
+
+  it("after an outside read in the thread's previous turn the seven are refused and a workspace write proceeds", () => {
+    const origin = { source: "operator" as const, threadId: "gate-p" };
+    enterRunToolContext("gate-p-1", () => recordRunTool("web_read"), origin);
+    enterRunToolContext(
+      "gate-p-2",
+      () => {
+        for (const ctx of cannotAsk()) {
+          for (const name of PUBLISH_OR_PUSH)
+            expect(confirmationGate(registry, ctx, name, {}), name).toEqual(REFUSED);
+          expect(confirmationGate(registry, ctx, "gdocs_replace", {})).toEqual(
+            PROCEED,
+          );
+        }
+      },
+      origin,
+    );
   });
 
   it("a high-risk tool is refused there with no reason, as before", () => {

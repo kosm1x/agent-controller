@@ -28,6 +28,7 @@ import {
   currentRunOrigin,
   enterRunToolContext,
   outsideRunToolContext,
+  previousTurnTools,
   isRuleOfTwoClassified,
   registerRecordMcpRuleOfTwo,
   ruleOfTwoMcpPrefixes,
@@ -582,6 +583,129 @@ describe("Rule of Two — run-level composition (Layer 2)", () => {
   });
 });
 
+describe("Previous turn of a chat thread — previousTurnTools", () => {
+  // The map outlives a case, so each case uses its own thread ids.
+  const chat = (threadId: string) => ({ source: "operator" as const, threadId });
+  /** One root run: records `tools`, returns the previous-turn names it saw. */
+  const turn = (
+    taskId: string,
+    tools: string[],
+    origin?: Parameters<typeof enterRunToolContext>[2],
+  ) =>
+    enterRunToolContext(
+      taskId,
+      () => {
+        const seen = previousTurnTools();
+        for (const t of tools) recordRunTool(t);
+        return seen;
+      },
+      origin,
+    );
+
+  it("a run sees the tools of the thread's previous turn only; empty outside a run and on a first turn", () => {
+    expect(previousTurnTools()).toEqual([]);
+    expect(turn("one-1", ["web_read"], chat("t-one"))).toEqual([]);
+    expect(turn("one-2", ["crm_query"], chat("t-one"))).toEqual(["web_read"]);
+    expect(turn("one-3", [], chat("t-one"))).toEqual(["crm_query"]);
+    expect(turn("one-4", [], chat("t-one"))).toEqual([]);
+    expect(previousTurnTools()).toEqual([]);
+  });
+
+  it("a tool the previous run records late is seen, also after the next run started", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const first = enterRunToolContext(
+      "late-1",
+      async () => {
+        await gate;
+        recordRunTool("web_read");
+      },
+      chat("t-late"),
+    );
+    await enterRunToolContext(
+      "late-2",
+      async () => {
+        expect(previousTurnTools()).toEqual([]);
+        release();
+        await first;
+        expect(previousTurnTools()).toEqual(["web_read"]);
+      },
+      chat("t-late"),
+    );
+  });
+
+  it("another thread sees nothing and does not disturb the first", () => {
+    turn("a-1", ["web_read"], chat("t-a"));
+    expect(turn("b-1", ["gmail_read"], chat("t-b"))).toEqual([]);
+    expect(turn("a-2", [], chat("t-a"))).toEqual(["web_read"]);
+  });
+
+  it("a background run neither sees nor leaves anything", () => {
+    const background = { source: "background" as const, threadId: "t-bg" };
+    turn("bg-1", ["web_read"], chat("t-bg"));
+    expect(turn("bg-2", ["gmail_read"], background)).toEqual([]);
+    expect(turn("bg-3", [], chat("t-bg"))).toEqual(["web_read"]);
+    expect(turn("bg-4", ["web_read"], BACKGROUND_ORIGIN)).toEqual([]);
+    expect(turn("bg-5", ["web_read"])).toEqual([]);
+    expect(turn("bg-6", [], BACKGROUND_ORIGIN)).toEqual([]);
+  });
+
+  it("a nested run sees its parent's previous turn and does not replace the thread's turn", () => {
+    turn("n-1", ["web_read"], chat("t-n"));
+    enterRunToolContext(
+      "n-2",
+      () => {
+        recordRunTool("crm_query");
+        expect(turn("n-2-child", ["file_write"])).toEqual(["web_read"]);
+        // An explicit origin on a nested run changes nothing.
+        expect(turn("n-2-child-b", [], chat("t-n"))).toEqual(["web_read"]);
+        expect(previousTurnTools()).toEqual(["web_read"]);
+      },
+      chat("t-n"),
+    );
+    // The same task again: still turn 2, so still turn 1's tools.
+    expect(turn("n-2", [], chat("t-n"))).toEqual(["web_read"]);
+    expect(turn("n-3", [], chat("t-n"))).toEqual(["crm_query", "file_write"]);
+  });
+
+  it("a nested run with an operator origin on another thread keeps its parent's previous turn and starts no turn there", () => {
+    turn("x-1", ["web_read"], chat("t-x"));
+    enterRunToolContext(
+      "x-2",
+      () => {
+        expect(turn("x-2-child", ["gmail_read"], chat("t-y"))).toEqual([
+          "web_read",
+        ]);
+      },
+      chat("t-x"),
+    );
+    expect(turn("y-1", [], chat("t-y"))).toEqual([]);
+  });
+
+  it("a second root entry of the same task stays in the turn; the next turn sees the tools of both entries", () => {
+    turn("s-1", ["web_read"], chat("t-s"));
+    expect(turn("s-2", ["gmail_read"], chat("t-s"))).toEqual(["web_read"]);
+    expect(turn("s-2", ["pdf_read"], chat("t-s"))).toEqual(["web_read"]);
+    expect(turn("s-3", [], chat("t-s"))).toEqual(["gmail_read", "pdf_read"]);
+  });
+
+  it("priorRunTools and taskRunTools never hold a previous turn's name", () => {
+    turn("p-1", ["web_read"], chat("t-p"));
+    enterRunToolContext(
+      "p-2",
+      () => {
+        expect(previousTurnTools()).toEqual(["web_read"]);
+        expect(priorRunTools()).toEqual([]);
+        expect(taskRunTools()).toEqual([]);
+        recordRunTool("crm_query");
+        expect(priorRunTools()).toEqual(["crm_query"]);
+        expect(taskRunTools()).toEqual(["crm_query"]);
+      },
+      chat("t-p"),
+    );
+  });
+});
+
 describe("Outward ask — OUTWARD_TOOLS and NOT_OUTSIDE_CONTENT", () => {
   /** Every host tool that is not read-only and not in OUTWARD_TOOLS. */
   const NOT_OUTWARD = [
@@ -616,7 +740,8 @@ describe("Outward ask — OUTWARD_TOOLS and NOT_OUTSIDE_CONTENT", () => {
     "seo_content_brief", "seo_keyword_research", "seo_meta_generate", "seo_page_audit",
     "seo_robots_audit", "ads_audit", "ads_brand_dna", "ai_overview_track",
     "seo_llms_txt_generate", "seo_schema_generate", "pdf_read", "gdrive_download",
-    "kb_ingest_pdf_structured",
+    "kb_ingest_pdf_structured", "gdocs_read", "gdocs_read_full", "gsheets_read",
+    "gslides_read", "calendar_list",
   ];
 
   it("every host tool that is not read-only is classified outward or not; both lists name real tools", async () => {
@@ -651,7 +776,7 @@ describe("Outward ask — OUTWARD_TOOLS and NOT_OUTSIDE_CONTENT", () => {
       .map((t) => t.name);
     expect(
       readers.sort(),
-      "classify each new reader: add it to NOT_OUTSIDE_CONTENT (src/tools/rule-of-two.ts) if it reads the operator's own workspace or the agent's own systems, else to OUTSIDE_READERS in this test",
+      "classify each new reader: add it to NOT_OUTSIDE_CONTENT (src/tools/rule-of-two.ts) if it reads the CRM or the agent's own systems, else to OUTSIDE_READERS in this test",
     ).toEqual([...OUTSIDE_READERS].sort());
     for (const n of NOT_OUTSIDE_CONTENT)
       expect(resolveRuleOfTwo({ name: n }).untrustedInput, n).toBe(true);

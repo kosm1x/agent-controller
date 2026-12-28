@@ -21,6 +21,7 @@ import { recordMutationFromResult } from "../db/task-mutations.js";
 import {
   NOT_OUTSIDE_CONTENT,
   OUTWARD_TOOLS,
+  previousTurnTools,
   priorRunTools,
 } from "./rule-of-two.js";
 
@@ -344,14 +345,15 @@ export type ConfirmationGateDecision =
 
 /**
  * True when a tool that reached the registry earlier in this run's tool
- * session takes outside content: it carries the untrusted-input flag and is
- * not in NOT_OUTSIDE_CONTENT. False outside a run and for a name the registry
- * does not know.
+ * session, or in the chat thread's previous turn (its text is still in the
+ * conversation), takes outside content: it carries the untrusted-input flag
+ * and is not in NOT_OUTSIDE_CONTENT. False outside a run and for a name the
+ * registry does not know.
  */
 function readOutsideContent(
   registry: Pick<ToolRegistry, "annotationsOf">,
 ): boolean {
-  return (priorRunTools() ?? []).some(
+  return [...(priorRunTools() ?? []), ...previousTurnTools()].some(
     (n) =>
       !NOT_OUTSIDE_CONTENT.has(n) &&
       registry.annotationsOf(n)?.untrustedInputHint === true,
@@ -369,15 +371,17 @@ function readOutsideContent(
  *   carrying a tool that needs approval, which nobody authorized: refuse.
  * - not high-risk, an outward tool (OUTWARD_TOOLS), a context that can ask
  *   and is not unattended, and a tool that takes outside content reached the
- *   registry earlier in the run's tool session (readOutsideContent): handled
- *   like a high-risk call below, and an ask carries `reason: "outside_read"`.
+ *   registry earlier in the run's tool session or in the previous chat turn
+ *   (readOutsideContent): handled like a high-risk call below, and an ask
+ *   carries `reason: "outside_read"`.
  * - not high-risk, a context that can ask and is not unattended, and a tool
  *   that asks for its confirmation mark (asksInChatForMark): handled
  *   like a high-risk call below, with no reason unless the bullet above
  *   applies too.
  * - not high-risk, a tool of PUBLISH_OR_PUSH_TOOLS, a chat run that cannot
- *   ask, and an earlier read of outside content (readOutsideContent): handled
- *   like a high-risk call below, and a refusal carries `reason: "outside_read"`.
+ *   ask, and an earlier read of outside content, in this run or the previous
+ *   chat turn (readOutsideContent): handled like a high-risk call below, and a
+ *   refusal carries `reason: "outside_read"`.
  * - not high-risk (unless CONFIRMATION_ESCALATIONS says this call is — a
  *   schedule carrying a tool that needs approval — or a bullet above
  *   applies), a read call of a mixed tool (R2), or already unlocked: proceed.

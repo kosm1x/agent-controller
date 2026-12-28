@@ -361,13 +361,16 @@ describe("wrapTool confirmation gate (claude-sdk path)", () => {
     reg.tiers.web_read = "low";
     reg.tiers.git_push = "low";
     const push = () => call("git_push", { remote: "origin" });
-    const refused = await inRun(OPERATOR, null, () => {
+    // A thread remembers its previous turn's tools: each half has its own.
+    const readThread: RunOrigin = { ...OPERATOR, threadId: "telegram:push-read" };
+    const cleanThread: RunOrigin = { ...OPERATOR, threadId: "telegram:push-clean" };
+    const refused = await inRun(readThread, null, () => {
       recordRunTool("web_read");
       return push();
     });
     expect(JSON.parse(refused)).toEqual({ error: NO_CONFIRM_IN_CHAT_ERROR });
     expect(reg.execute).not.toHaveBeenCalled();
-    const ran = await inRun(OPERATOR, null, push);
+    const ran = await inRun(cleanThread, null, push);
     expect(JSON.parse(ran)).toEqual({ ok: true, name: "git_push" });
   });
 
