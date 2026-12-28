@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "fs";
 import { join } from "path";
 import { promisify } from "util";
 import type { Tool } from "../types.js";
+import { buildChildEnv } from "../../mcp/env-deny.js";
 
 const MC_DIR = "/root/claude/mission-control";
 const DB_PATH = join(MC_DIR, "data", "mc.db");
@@ -70,6 +71,7 @@ AFTER CHECKING: Report the key metrics concisely.`,
       const p = execFileAsync("uptime", {
         encoding: "utf-8",
         timeout: 5000,
+        env: buildChildEnv(),
       });
       p.child.stdin?.end();
       const uptime = (await p).stdout.trim();
@@ -83,6 +85,7 @@ AFTER CHECKING: Report the key metrics concisely.`,
       const p = execFileAsync("free", ["-h", "--si"], {
         encoding: "utf-8",
         timeout: 5000,
+        env: buildChildEnv(),
       });
       p.child.stdin?.end();
       const mem = (await p).stdout;
@@ -100,6 +103,7 @@ AFTER CHECKING: Report the key metrics concisely.`,
       const p = execFileAsync("df", ["-h", "/"], {
         encoding: "utf-8",
         timeout: 5000,
+        env: buildChildEnv(),
       });
       p.child.stdin?.end();
       const df = (await p).stdout;
@@ -119,6 +123,7 @@ AFTER CHECKING: Report the key metrics concisely.`,
         const p = execFileAsync("systemctl", ["is-active", svc], {
           encoding: "utf-8",
           timeout: 5000,
+          env: buildChildEnv(),
         });
         p.child.stdin?.end();
         const status = (await p).stdout.trim();
@@ -133,7 +138,7 @@ AFTER CHECKING: Report the key metrics concisely.`,
       const p = execFileAsync(
         "docker",
         ["ps", "--format", "{{.Names}}\t{{.Status}}", "--no-trunc"],
-        { encoding: "utf-8", timeout: 5000 },
+        { encoding: "utf-8", timeout: 5000, env: buildChildEnv() },
       );
       p.child.stdin?.end();
       const containers = (await p).stdout.trim();
@@ -160,7 +165,7 @@ AFTER CHECKING: Report the key metrics concisely.`,
           "%{http_code}",
           "http://localhost:8080/health",
         ],
-        { encoding: "utf-8", timeout: 5000 },
+        { encoding: "utf-8", timeout: 5000, env: buildChildEnv() },
       );
       p.child.stdin?.end();
       const health = (await p).stdout.trim();
@@ -366,7 +371,7 @@ Returns filtered log entries. Default: last 30 lines of mission-control.`,
         "journalctl",
         ["-u", service, "--no-pager", "-n", String(lineCount * 3)],
         // execFile always pipes stdio (the sync `stdio: [pipe x3]` is implied).
-        { encoding: "utf-8", timeout: 10_000 },
+        { encoding: "utf-8", timeout: 10_000, env: buildChildEnv() },
       );
       p.child.stdin?.end();
       const rawLogs = (await p).stdout;

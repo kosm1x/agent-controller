@@ -248,6 +248,24 @@ async function settleOrder(run: () => Promise<unknown>): Promise<string[]> {
   return order;
 }
 
+/** Runs `run` with a planted service variable: none of its `starts` children gets it. */
+async function expectReducedEnv(run: () => Promise<unknown>, starts: number): Promise<void> {
+  process.env.ZZ_MM43_PLANTED = "planted";
+  try {
+    await run();
+    expect(childImpl).toHaveBeenCalledTimes(starts);
+    expect(process.env.PATH).toBeTruthy();
+    for (const call of childImpl.mock.calls) {
+      const { env } = call.at(-1) as { env?: Record<string, string> };
+      expect(env !== undefined, `${call[0]} has an env`).toBe(true);
+      expect("ZZ_MM43_PLANTED" in env!, `${call[0]} gets the planted name`).toBe(false);
+      expect(env!.PATH === process.env.PATH, `${call[0]} gets the search path`).toBe(true);
+    }
+  } finally {
+    delete process.env.ZZ_MM43_PLANTED;
+  }
+}
+
 beforeEach(() => {
   execGroupKill.mockReset();
   execFileSync.mockClear();
@@ -258,6 +276,7 @@ beforeEach(() => {
   Object.assign(changed, { ahead: "src/x.ts\0", worktree: "", fail: false });
   // Every fs writer back to its throwing stub; the reads back to the real ones.
   for (const f of fsMock.stubs.values()) f.mockReset();
+  fsMock.stub("mkdtempSync").mockImplementation(() => "/nonexistent/mc-gh-config-test");
   fsMock.existsSync.mockReset();
   fsMock.statSync.mockReset().mockImplementation(fsMock.real.statSync);
   fsMock.readdirSync.mockReset().mockImplementation(fsMock.real.readdirSync);
@@ -344,7 +363,7 @@ describe("vps_deploy — hands the deploy to the operator, spawns nothing", () =
 describe("vps_status — children run async off the event loop (MCEventLoopBlock)", () => {
   it("healthy box → same dashboard text, same commands and options", async () => {
     expect(await vpsStatusTool.execute({})).toBe(STATUS_EXPECTED);
-    const opts = { encoding: "utf-8", timeout: 5000 };
+    const opts = { encoding: "utf-8", timeout: 5000, env: expect.any(Object) };
     expect(childImpl.mock.calls).toEqual([
       ["uptime", opts],
       ["free", ["-h", "--si"], opts],
@@ -392,6 +411,10 @@ describe("vps_status — children run async off the event loop (MCEventLoopBlock
     for (const end of stdinEnds) expect(end).toHaveBeenCalledTimes(1);
   });
 
+  it("starts all six children with the reduced environment", async () => {
+    await expectReducedEnv(() => vpsStatusTool.execute({}), 6);
+  });
+
   it("waits for a held-open `docker ps` and reports what it returns", async () => {
     let release!: (out: string) => void;
     childImpl.mockImplementation((...args: unknown[]) =>
@@ -421,11 +444,15 @@ describe("vps_logs — journalctl runs async, same output shape", () => {
       [
         "journalctl",
         ["-u", "mission-control", "--no-pager", "-n", "15"],
-        { encoding: "utf-8", timeout: 10_000 },
+        { encoding: "utf-8", timeout: 10_000, env: expect.any(Object) },
       ],
     ]);
     expect(stdinEnds).toHaveLength(1);
     expect(stdinEnds[0]).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts its one child with the reduced environment", async () => {
+    await expectReducedEnv(() => vpsLogsTool.execute({}), 1);
   });
 
   it("does not settle before a tick queued ahead of it (RED under execFileSync)", async () => {

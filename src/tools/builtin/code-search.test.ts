@@ -11,6 +11,8 @@ import { join } from "path";
 // Every search process the tool starts, in order: the byte-cap test asserts
 // on it to prove a cap hit never triggers a second search, on either engine.
 const spawned = vi.hoisted(() => [] as string[]);
+// ...and the options each one was started with.
+const spawnOpts = vi.hoisted(() => [] as Array<{ env?: Record<string, string> }>);
 // ...and the child objects, so a test can see how each one ended.
 const children = vi.hoisted(
   () => [] as Array<{ signalCode: string | null; exitCode: number | null }>,
@@ -26,6 +28,7 @@ vi.mock("child_process", async (importOriginal) => {
     ...actual,
     spawn: ((cmd: string, ...rest: unknown[]) => {
       spawned.push(cmd);
+      spawnOpts.push(rest[1] as (typeof spawnOpts)[number]);
       const bin =
         remapBins.get(cmd) ?? (missingBins.has(cmd) ? `mc-test-missing-${cmd}` : cmd);
       const child = (actual.spawn as (...a: unknown[]) => unknown)(bin, ...rest);
@@ -932,6 +935,41 @@ describe("NorthStar retired — grep / glob / list_dir refuse jarvis-kb/NorthSta
     symlinkSync(`${KB}/NorthStar`, link);
     const g = JSON.parse(await grepTool.execute({ pattern: "needle-ns", path: link }));
     expect(String(g.error)).toMatch(/NORTHSTAR_RETIRED/);
+  });
+});
+
+describe("search programs start with the reduced environment", () => {
+  beforeEach(() => {
+    mkdirSync(TEST_DIR, { recursive: true });
+    writeFileSync(`${TEST_DIR}/a.ts`, "const foo = 1;\n");
+  });
+  afterEach(() => {
+    delete process.env.ZZ_MM43_PLANTED;
+    missingBins.delete("fd");
+    rmSync(TEST_DIR, { recursive: true, force: true });
+  });
+
+  it("grep, glob and list_dir still find the file, and no program gets a planted variable", async () => {
+    process.env.ZZ_MM43_PLANTED = "planted";
+    missingBins.add("fd"); // the find walk, whether or not fd is installed
+    spawned.length = 0;
+    spawnOpts.length = 0;
+    const g = JSON.parse(await grepTool.execute({ pattern: "foo", path: TEST_DIR }));
+    const f = JSON.parse(await globTool.execute({ pattern: "*.ts", path: TEST_DIR }));
+    const l = JSON.parse(await listDirTool.execute({ path: TEST_DIR }));
+    expect(g.matches).toBe(`${TEST_DIR}/a.ts`);
+    expect(f.files).toHaveLength(1);
+    expect(f.files[0]).toMatch(/a\.ts$/);
+    expect(l.entries).toEqual(["a.ts"]);
+
+    expect(spawned).toEqual([...(HAS_RG ? ["rg"] : ["rg", "grep"]), "fd", "find", "ls"]);
+    expect(spawnOpts).toHaveLength(spawned.length);
+    expect(process.env.PATH).toBeTruthy();
+    spawnOpts.forEach(({ env }, i) => {
+      expect(env !== undefined, `${spawned[i]} has an env`).toBe(true);
+      expect("ZZ_MM43_PLANTED" in env!, `${spawned[i]} gets the planted name`).toBe(false);
+      expect(env!.PATH === process.env.PATH, `${spawned[i]} gets the search path`).toBe(true);
+    });
   });
 });
 

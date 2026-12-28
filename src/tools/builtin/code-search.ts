@@ -10,6 +10,7 @@ import { spawn } from "child_process";
 import { statSync } from "fs";
 import { resolve } from "path";
 import type { Tool } from "../types.js";
+import { buildChildEnv } from "../../mcp/env-deny.js";
 import { readDenylistReason, validatePathSafety } from "./immutable-core.js";
 import { kernelWalk } from "./write-guard.js";
 import { redactCredentials } from "../../api/mcp-server/redact.js";
@@ -110,6 +111,7 @@ function runCapped(
       child = spawn(cmd, args, {
         stdio: ["ignore", "pipe", "pipe"],
         ...(cwd !== undefined && { cwd }),
+        env: buildChildEnv(),
       });
     } catch (e) {
       const code = (e as { code?: string }).code;
