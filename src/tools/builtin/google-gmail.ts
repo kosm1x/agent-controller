@@ -24,6 +24,39 @@ function recipientParts(value: string): string[] {
     .filter((p) => p !== "");
 }
 
+/** The error text for a To/Cc value that is not text or holds a line break (it would add header lines), else null. */
+function addressFieldError(field: "to" | "cc", value: unknown): string | null {
+  if (typeof value === "string" && !/[\r\n]/.test(value)) return null;
+  return `The ${field} field must be text with the address or addresses on one line.`;
+}
+
+// Decode entities first so encoded tags become real tags and get stripped.
+// &amp; runs last to avoid double-decoding (&amp;lt; → &lt;, not <).
+// Then strip script/style with content, comments, then any remaining tags.
+// Tag pattern requires a letter after `<` so `5 < 10` and `Map<K,V>` survive.
+function plainTextBody(raw: string): string {
+  return raw
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&(?:apos|#39);/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) =>
+      String.fromCodePoint(parseInt(n, 16)),
+    )
+    .replace(/&amp;/gi, "&")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(
+      /<\/?[a-zA-Z][a-zA-Z0-9]*(?:\s+[a-zA-Z][\w-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*\s*\/?>/g,
+      "",
+    )
+    .replace(/\r\n|\r/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 /**
  * The `mail.unattended_send` record for a mail from a non-interactive run, or
  * null in an interactive run or outside a run. A stored routine's allowed
@@ -155,32 +188,11 @@ AFTER SENDING: Report the recipient, subject, and confirmation that the email wa
       return JSON.stringify({ error: "body must be a non-empty string" });
     }
     const cc = args.cc as string | undefined;
+    const addressError = addressFieldError("to", to) ?? (cc ? addressFieldError("cc", cc) : null);
+    if (addressError) return JSON.stringify({ error: addressError });
     const record = unattendedSendRecord(to, cc);
 
-    // Decode entities first so encoded tags become real tags and get stripped.
-    // &amp; runs last to avoid double-decoding (&amp;lt; → &lt;, not <).
-    // Then strip script/style with content, comments, then any remaining tags.
-    // Tag pattern requires a letter after `<` so `5 < 10` and `Map<K,V>` survive.
-    const body = rawBody
-      .replace(/&nbsp;/gi, " ")
-      .replace(/&(?:apos|#39);/gi, "'")
-      .replace(/&quot;/gi, '"')
-      .replace(/&lt;/gi, "<")
-      .replace(/&gt;/gi, ">")
-      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-      .replace(/&#x([0-9a-f]+);/gi, (_, n) =>
-        String.fromCodePoint(parseInt(n, 16)),
-      )
-      .replace(/&amp;/gi, "&")
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-      .replace(
-        /<\/?[a-zA-Z][a-zA-Z0-9]*(?:\s+[a-zA-Z][\w-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*\s*\/?>/g,
-        "",
-      )
-      .replace(/\r\n|\r/g, "\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
+    const body = plainTextBody(rawBody);
 
     try {
       const needsEncoding = /[^\x20-\x7E]/.test(subject);

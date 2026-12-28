@@ -162,20 +162,13 @@ describe("gmail_send records a mail sent from a non-interactive run", () => {
     ]);
   });
 
-  it("marks a line break in the header and still sends the mail", async () => {
+  it("refuses a line break in the header: no mail is sent and nothing is recorded", async () => {
     m.get.mockReturnValue({ email_to: "a@site.example" });
-    await inStoredRoutine({ to: "a@site.example\r\n" });
-    expect(events(), "case7-events").toEqual([
-      event({
-        kind: "stored",
-        routine: "sched-1",
-        recipients: 1,
-        outside: 0,
-        addresses: [],
-        breakInHeader: true,
-      }),
-    ]);
-    expect(m.googleFetch).toHaveBeenCalledTimes(1);
+    const result = await inStoredRoutine({ to: "a@site.example\r\n" });
+    expect(JSON.parse(result), "case7-result").toEqual({ error: expect.any(String) });
+    expect(events(), "case7-events").toEqual([]);
+    expect(m.prepare, "case7-lookup").not.toHaveBeenCalled();
+    expect(m.googleFetch).not.toHaveBeenCalled();
   });
 
   it("records a failed lookup without addresses and still sends the mail", async () => {
@@ -356,5 +349,104 @@ describe("gmail_send records a mail sent from a non-interactive run", () => {
     expect(attrs.kind).toBe("builtin");
     expect(attrs.routine, "case19-routine").toBe(id.slice(0, 64));
     expect(attrs.addresses, "case19-address").toEqual([to.slice(0, 200)]);
+  });
+});
+
+/** The one mail handed to the request stand-in: its header lines and its decoded body. */
+function sentMail(): { headerLines: string[]; body: string } {
+  expect(m.googleFetch).toHaveBeenCalledTimes(1);
+  const encoded = /\braw\W+([\w+/=-]+)/.exec(JSON.stringify(m.googleFetch.mock.calls[0]))?.[1];
+  const raw = Buffer.from(encoded ?? "", "base64").toString("utf8");
+  const end = raw.indexOf("\r\n\r\n");
+  return {
+    headerLines: raw.slice(0, end).split("\r\n"),
+    body: Buffer.from(raw.slice(end + 4), "base64").toString("utf8"),
+  };
+}
+
+describe("gmail_send cleans the body to plain text", () => {
+  it.each<[string, string, string]>([
+    [
+      "turns entities into characters",
+      "&quot;Q&quot; &apos;a&apos; &#39;b&#39; 5 &lt; 10 &gt; 2&nbsp;x &#233;&#xE9;",
+      "\"Q\" 'a' 'b' 5 < 10 > 2 x éé",
+    ],
+    [
+      "decodes the ampersand entity last, so nothing is decoded twice",
+      "A &amp; B, &amp;lt; and &amp;#65;",
+      "A & B, &lt; and &#65;",
+    ],
+    [
+      "removes comment, script and style blocks with their content",
+      'one<!-- hidden\nnote --> two<script type="x">let a = 1;</script> three<style>p{}</style> four',
+      "one two three four",
+    ],
+    [
+      "removes plain and encoded tags but keeps other angle brackets",
+      '<p class="x">Hello <b>you</b></p><br/> &lt;i&gt;there&lt;/i&gt; 5 < 10 Map<K,V>',
+      "Hello you there 5 < 10 Map<K,V>",
+    ],
+    [
+      "folds three or more line breaks and trims the outer blanks",
+      "  \r\n\r\na\r\n\r\n\r\n\r\nb\rc\n\nd \n ",
+      "a\n\nb\nc\n\nd",
+    ],
+  ])("%s", async (_name, body, expected) => {
+    await send({ to: "a@site.example", body } as Args);
+    expect(sentMail().body).toBe(expected);
+  });
+});
+
+describe("gmail_send refuses an address field that could add header lines", () => {
+  const good = "a@site.example";
+  const smuggled = (lineBreak: string) => `${good}${lineBreak}Bcc: b@other.example`;
+
+  it.each<[string, "to" | "cc", unknown]>([
+    ["to with a carriage return and line feed", "to", smuggled("\r\n")],
+    ["to with a lone line feed", "to", smuggled("\n")],
+    ["to with a lone carriage return", "to", smuggled("\r")],
+    ["to as a number", "to", 12345],
+    ["to as undefined", "to", undefined],
+    ["to as an array whose item holds a line break", "to", [smuggled("\r\n")]],
+    ["cc with a carriage return and line feed", "cc", smuggled("\r\n")],
+    ["cc with a lone line feed", "cc", smuggled("\n")],
+    ["cc with a lone carriage return", "cc", smuggled("\r")],
+    ["cc as an array whose item holds a line break", "cc", [smuggled("\r\n")]],
+  ])("%s", async (_name, field, value) => {
+    const args = { to: good, [field]: value } as unknown as Args;
+    for (const result of [await send(args), await inRun(unattended(), args)]) {
+      const { error, ...rest } = JSON.parse(result) as { error: string };
+      expect(rest).toEqual({});
+      expect(error).toMatch(new RegExp(`\\b${field}\\b`));
+      expect(error).not.toMatch(field === "to" ? /\bcc\b/ : /\bto\b/);
+      expect(error).not.toContain(String(value));
+      expect(error).not.toMatch(/Bcc|@|[\r\n]/);
+    }
+    expect(m.googleFetch).not.toHaveBeenCalled();
+    expect(events()).toEqual([]);
+    expect(m.prepare).not.toHaveBeenCalled();
+  });
+
+  const pair = "a@site.example, b@other.example";
+  const named = "Owner <a@site.example>";
+  it.each<[string, Record<string, unknown>, string[]]>([
+    ["a bare address", { to: good }, []],
+    ["two addresses with a comma", { to: pair }, []],
+    ["a display name with an address in angle brackets", { to: named }, []],
+    ["cc undefined", { to: good, cc: undefined }, []],
+    ["cc null", { to: good, cc: null }, []],
+    ["cc as the empty string", { to: good, cc: "" }, []],
+    ["a valid cc", { to: good, cc: pair }, [`Cc: ${pair}`]],
+  ])("still sends %s with the same header lines", async (_name, args, ccLines) => {
+    const result = await send(args as Args);
+    expect(JSON.parse(result)).not.toHaveProperty("error");
+    expect(sentMail().headerLines).toEqual([
+      "MIME-Version: 1.0",
+      `To: ${args.to as string}`,
+      "Subject: Synthetic subject",
+      "Content-Type: text/plain; charset=utf-8",
+      "Content-Transfer-Encoding: base64",
+      ...ccLines,
+    ]);
   });
 });
