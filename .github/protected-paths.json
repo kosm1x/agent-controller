@@ -77,6 +77,20 @@
     "src/mcp/manager.ts",
     "mcp-servers.json",
     "src/rituals/evolution-log-snapshot.ts",
+    "src/tools/builtin/unattended-writes.ts",
+    "src/inference/execution-context.ts",
+    "src/prometheus/executor.ts",
+    "src/tools/builtin/schedule.ts",
+    "src/tools/builtin/http.ts",
+    "src/tools/builtin/google-gmail.ts",
+    "src/tools/external-tool-guard.ts",
+    "src/lib/redact-secrets.ts",
+    "src/lib/v8-4/store-withhold.ts",
+    "src/observability/task-trace.ts",
+    "src/rituals/prometheus-alert-poller.ts",
+    "Dockerfile",
+    "docker-compose.yml",
+    "docker-compose.monitoring.yml",
     "package.json",
     "package-lock.json",
     ".npmrc",
@@ -89,6 +103,8 @@
     "src/tools/builtin/pm-shim/",
     ".github/",
     "scripts/git-hooks/",
-    "lint/"
+    "lint/",
+    "container/",
+    "monitoring/"
   ]
 }

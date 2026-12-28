@@ -248,6 +248,66 @@ describe("isImmutableCorePath", () => {
           .immutable,
       ).toBe(true);
     });
+
+    for (const file of [
+      "src/tools/builtin/unattended-writes.ts",
+      "src/inference/execution-context.ts",
+      "src/prometheus/executor.ts",
+      "src/tools/builtin/schedule.ts",
+      "src/tools/builtin/http.ts",
+      "src/tools/builtin/google-gmail.ts",
+      "src/tools/external-tool-guard.ts",
+      "src/lib/redact-secrets.ts",
+      "src/lib/v8-4/store-withhold.ts",
+      "src/observability/task-trace.ts",
+      "src/rituals/prometheus-alert-poller.ts",
+      "Dockerfile",
+      "docker-compose.yml",
+      "docker-compose.monitoring.yml",
+    ]) {
+      it(`blocks ${file} in the primary checkout`, () => {
+        const result = isImmutableCorePath(`${MC}${file}`);
+        expect(result.immutable).toBe(true);
+        expect(result.reason).toBe(`Immutable core file: ${file}`);
+      });
+    }
+
+    for (const root of [WT, CT]) {
+      it(`blocks a guard file, a cleaning file and a container definition under ${root}`, () => {
+        for (const file of [
+          "src/tools/builtin/unattended-writes.ts",
+          "src/lib/redact-secrets.ts",
+          "docker-compose.yml",
+        ]) {
+          expect(isImmutableCorePath(`${root}${file}`).immutable, file).toBe(true);
+        }
+      });
+    }
+
+    for (const root of [MC, WT, CT]) {
+      for (const prefix of ["container/", "monitoring/"]) {
+        it(`blocks files in ${root}${prefix} and its sub-folders`, () => {
+          for (const file of [`${prefix}x.yml`, `${prefix}sub/deeper/x.yml`]) {
+            const result = isImmutableCorePath(`${root}${file}`);
+            expect(result.immutable, file).toBe(true);
+            expect(result.reason, file).toBe(`Immutable core directory: ${prefix}`);
+          }
+        });
+      }
+
+      for (const file of [
+        "src/tools/builtin/schedule.test.ts",
+        "src/tools/builtin/http-extra.ts",
+        "Dockerfile.notes",
+        "docker-compose.override.yml",
+        "container-notes.md",
+        "monitoring.md",
+      ]) {
+        it(`allows the neighbour ${root}${file}`, () => {
+          expect(isImmutableCorePath(`${root}${file}`).immutable).toBe(false);
+        });
+      }
+    }
   });
 
   describe("allowed paths", () => {

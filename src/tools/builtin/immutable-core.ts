@@ -124,6 +124,23 @@ export const IMMUTABLE_FILES: string[] = [
   "mcp-servers.json",
   // Mechanical weekly copy.
   "src/rituals/evolution-log-snapshot.ts",
+  // Guard decisions made outside the write guards.
+  "src/tools/builtin/unattended-writes.ts",
+  "src/inference/execution-context.ts",
+  "src/prometheus/executor.ts",
+  "src/tools/builtin/schedule.ts",
+  "src/tools/builtin/http.ts",
+  "src/tools/builtin/google-gmail.ts",
+  "src/tools/external-tool-guard.ts",
+  // Cleaning of secrets out of stored text.
+  "src/lib/redact-secrets.ts",
+  "src/lib/v8-4/store-withhold.ts",
+  "src/observability/task-trace.ts",
+  "src/rituals/prometheus-alert-poller.ts",
+  // Container definitions.
+  "Dockerfile",
+  "docker-compose.yml",
+  "docker-compose.monitoring.yml",
   // Build, dependency and test settings.
   "package.json",
   "package-lock.json",
@@ -140,6 +157,8 @@ export const IMMUTABLE_PREFIXES: string[] = [
   ".github/", // CI workflows (the merge gate)
   "scripts/git-hooks/", // pre-commit gate
   "lint/", // CI lint job: linter settings, packages and lockfile
+  "container/", // container image files
+  "monitoring/", // settings of the monitoring containers
 ];
 
 /**
