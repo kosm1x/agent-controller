@@ -4,10 +4,11 @@
  * Every decision point emits a trace event visible in the dashboard SSE
  * stream: a tool call refused for a secret reference / rendered placeholder,
  * and a model request not sent because the outbound scrub could not run.
- * Also the `tool.completed` row of every finished registry tool call.
+ * Also the `tool.completed` row of every finished registry tool call, and the
+ * `tool.secret_ref_used` row of every use of a stored credential.
  * Keyed by the run's task id (execution context first, then the run-tool
  * context); outside a run there is no timeline to write to, so nothing is
- * emitted, except a `tool.completed` row whose caller names the task.
+ * emitted, except one of these two rows whose caller names the task.
  * Best-effort: `emitTraceEvent` never throws.
  */
 
@@ -42,6 +43,44 @@ export function traceSecretRefRefused(
     name: "tool.secret_ref_refused",
     tool,
     attrs: { tool, reason, stage },
+  });
+}
+
+/** How the destination of a credential relates to the site it was first used with. */
+export type SecretRefBinding =
+  /** In a shell command: the destination is not known. */
+  | "command"
+  /** A template tool call without a known host. */
+  | "no_host"
+  /** No site was recorded for this name: this host becomes it. */
+  | "first"
+  | "same"
+  | "other";
+
+/** One use of a stored credential: its name and host names only, never a value or a URL. */
+export function traceSecretRefUsed(
+  tool: string,
+  ref: string,
+  binding: SecretRefBinding,
+  host?: string,
+  /** The recorded site, when the host is another one. */
+  boundHost?: string,
+  /** The task the call is attributed to; read only when no context has one. */
+  taskIdHint?: string,
+): void {
+  const taskId = traceTaskId() ?? taskIdHint;
+  if (!taskId) return;
+  emitTraceEvent({
+    taskId,
+    name: "tool.secret_ref_used",
+    tool,
+    attrs: {
+      tool,
+      ref,
+      binding,
+      ...(host !== undefined && { host }),
+      ...(boundHost !== undefined && { bound_host: boundHost }),
+    },
   });
 }
 

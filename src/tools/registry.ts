@@ -36,6 +36,7 @@ import {
   traceSecretRefRefused,
   traceToolCompleted,
 } from "../lib/secret-ref-trace.js";
+import { noteSecretRefUse } from "../lib/secret-ref-hosts.js";
 import { errMsg } from "../lib/err-msg.js";
 import { attributedTaskId, isToolOfferedToCurrentRun } from "../projects/capabilities.js";
 import { createLogger } from "../lib/logger.js";
@@ -625,6 +626,7 @@ export class ToolRegistry {
     }
     // A confirmed call runs outside both contexts, attributed to its task.
     const attributedTo = attributedTaskId();
+    noteSecretRefUse(name, args, attributedTo);
     const start = Date.now();
     try {
       const result = scrubResult(await tool.execute(resolved.args));

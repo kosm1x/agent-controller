@@ -5,7 +5,12 @@
 import { describe, it, expect, vi } from "vitest";
 import client from "prom-client";
 import { ToolRegistry } from "./registry.js";
-import { resolveSecretRefs, scrubJsonText, scrubSecrets } from "../lib/secret-refs.js";
+import {
+  resolveRenderedPlaceholders,
+  resolveSecretRefs,
+  scrubJsonText,
+  scrubSecrets,
+} from "../lib/secret-refs.js";
 import { getToolAnnotations } from "./types.js";
 import type { Tool } from "./types.js";
 import {
@@ -58,13 +63,14 @@ import { skillSaveTool, skillListTool } from "./builtin/skills.js";
 import { skillDescribeTool } from "./builtin/skill-describe.js";
 import { skillLoadTool } from "./builtin/skill-load.js";
 import { skillRunTool } from "./builtin/skill-run.js";
-// The three replaced functions (resolveSecretRefs, scrubSecrets, scrubJsonText)
-// are pass-through spies over the real ones, so a test can force a secret-ref
+// The four replaced functions (resolveRenderedPlaceholders, resolveSecretRefs,
+// scrubSecrets, scrubJsonText) are pass-through spies over the real ones, so a test can force a secret-ref
 // refusal or give a scrub a synthetic replacement.
 vi.mock("../lib/secret-refs.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/secret-refs.js")>();
   return {
     ...actual,
+    resolveRenderedPlaceholders: vi.fn(actual.resolveRenderedPlaceholders),
     resolveSecretRefs: vi.fn(actual.resolveSecretRefs),
     scrubSecrets: vi.fn(actual.scrubSecrets),
     scrubJsonText: vi.fn(actual.scrubJsonText),
@@ -76,6 +82,9 @@ vi.mock("../observability/task-trace.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../observability/task-trace.js")>();
   return { ...actual, emitTraceEvent: vi.fn() };
 });
+// The recorder of credential destinations is a spy that stores nothing.
+vi.mock("../lib/secret-ref-hosts.js", () => ({ noteSecretRefUse: vi.fn() }));
+import { noteSecretRefUse } from "../lib/secret-ref-hosts.js";
 import { emitTraceEvent, type TraceEvent } from "../observability/task-trace.js";
 import { toolMetrics as pf8Metrics } from "../observability/tool-metrics.js";
 import { enterRunToolContext as inRun, currentRunTaskId as pf8RunTaskId } from "./rule-of-two.js";
@@ -2134,5 +2143,48 @@ describe("tool.completed trace row (PF8)", () => {
     expect(await rowsOf(async () => traceToolCompleted("zz_pf8_r", 1, "ok", 4, ""))).toEqual([]);
     const named = await rowsOf(async () => traceToolCompleted("zz_pf8_r", 1, "ok", 4, "t-pf8-r"));
     expect(named.map((r) => r.taskId)).toEqual(["t-pf8-r"]);
+  });
+
+  it("s: the credential recorder gets the arguments before substitution, before the tool runs", async () => {
+    const args = { url: "https://api.example.test/", key: "{{SECRET_ALPHA}}" };
+    vi.mocked(noteSecretRefUse).mockClear();
+    vi.mocked(resolveSecretRefs).mockReturnValueOnce({ args: { ...args, key: "made-up value" } });
+    let notedBefore = 0;
+    const reg = registryWith("http_fetch", () => {
+      notedBefore = vi.mocked(noteSecretRefUse).mock.calls.length;
+      return "done";
+    });
+    await rowsOf(async () => {
+      expect(await reg.execute("http_fetch", args)).toBe("done");
+    });
+    expect(vi.mocked(noteSecretRefUse).mock.calls).toEqual([["http_fetch", args, undefined]]);
+    expect(notedBefore).toBe(1);
+  });
+
+  it("u: a call outside both contexts hands the credential recorder the task it is attributed to", async () => {
+    vi.mocked(noteSecretRefUse).mockClear();
+    const reg = registryWith("http_fetch", () => "done");
+    const args = { url: "https://api.example.test/" };
+    await rowsOf(() => attributedTo("t-pf8-u", () => reg.execute("http_fetch", args)));
+    expect(vi.mocked(noteSecretRefUse).mock.calls).toEqual([["http_fetch", args, "t-pf8-u"]]);
+  });
+
+  it("v: the credential recorder gets the arguments as sent, not with a stored value put back", async () => {
+    const args = { url: "https://api.example.test/", body: "as sent" };
+    vi.mocked(noteSecretRefUse).mockClear();
+    vi.mocked(resolveRenderedPlaceholders).mockReturnValueOnce({ args: { ...args, body: "made-up value" } });
+    const ran: unknown[] = [];
+    const reg = registryWith("http_fetch", (a) => (ran.push(a), "done"));
+    await rowsOf(() => reg.execute("http_fetch", args));
+    expect(ran).toEqual([{ ...args, body: "made-up value" }]);
+    expect(vi.mocked(noteSecretRefUse).mock.calls).toEqual([["http_fetch", args, undefined]]);
+  });
+
+  it("t: the credential recorder is not called when the reference is refused", async () => {
+    vi.mocked(noteSecretRefUse).mockClear();
+    vi.mocked(resolveSecretRefs).mockReturnValueOnce({ error: '{"error":"refused"}', reason: "unknown_name" });
+    const reg = registryWith("http_fetch", () => "done");
+    expect(await reg.execute("http_fetch", { url: "https://api.example.test/" })).toContain("refused");
+    expect(noteSecretRefUse).not.toHaveBeenCalled();
   });
 });

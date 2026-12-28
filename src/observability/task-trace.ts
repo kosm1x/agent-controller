@@ -64,6 +64,9 @@ export type TraceEventName =
   // Ruling 3c (combined audit 2026-10-03): a secret reference / rendered
   // placeholder refused, and a model request not sent (scrub unavailable)
   | "tool.secret_ref_refused"
+  // One use of a stored credential in a tool call (2026-12-28): {tool, ref, binding:
+  // command | no_host | first | same | other, host?, bound_host?}; names only
+  | "tool.secret_ref_used"
   | "inference.scrub_unavailable"
   // SDK last line (2026-10-23): the fallback provider ran after the SDK
   // failed ({provider, model, reason: throw | auth | api_error, errorClass?})
