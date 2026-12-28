@@ -19,6 +19,12 @@ vi.mock("../../lib/secret-refs.js", async (importOriginal) => ({
   scrubSecrets: (t: string) => t.replaceAll(SCRUB_SYN, "[oculto]"),
 }));
 
+// Host names resolve to one public address without a real lookup.
+vi.mock("node:dns/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:dns/promises")>()),
+  lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+}));
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -108,6 +114,231 @@ describe("http_fetch — redirect SSRF guard", () => {
     expect(parsed.error).toBeTruthy();
     // Blocked before any network call.
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("http_fetch — what a redirect to another site receives", () => {
+  const ALL = {
+    authorization: "Bearer test-key",
+    "x-api-key": "test-key",
+    cookie: "session=test-key",
+    accept: "text/plain",
+  };
+  const REDUCED = { accept: "text/plain" };
+
+  /** Answers with each redirect in turn, then 200; returns what every hop received. */
+  function stubChain(...redirects: Array<[status: number, location: string]>) {
+    const hops: Array<{
+      url: string;
+      method?: string;
+      headers: Record<string, string>;
+      body: unknown;
+    }> = [];
+    const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
+      hops.push({
+        url,
+        method: init.method,
+        headers: Object.fromEntries(new Headers(init.headers).entries()),
+        body: init.body,
+      });
+      const redirect = redirects[hops.length - 1];
+      return redirect
+        ? new Response(null, {
+            status: redirect[0],
+            headers: { location: redirect[1] },
+          })
+        : new Response("done", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return hops;
+  }
+
+  async function run(args: Record<string, unknown>) {
+    return JSON.parse(await httpTool.execute(args)) as Record<string, unknown>;
+  }
+
+  it("another host: only the allowed headers go along, and the result says so", async () => {
+    const hops = stubChain([302, "https://b.example/next"]);
+    const result = await run({ url: "https://a.example/", headers: ALL });
+    expect(hops.map((h) => h.headers)).toEqual([ALL, REDUCED]);
+    expect(hops.map((h) => h.body)).toEqual([undefined, undefined]);
+    expect(result.status).toBe(200);
+    expect(result.headers_dropped_on_redirect).toBe(true);
+  });
+
+  it("same origin: every header goes along, no extra field", async () => {
+    const hops = stubChain([302, "/next"]);
+    const result = await run({ url: "https://a.example/", headers: ALL });
+    expect(hops.map((h) => h.headers)).toEqual([ALL, ALL]);
+    expect(hops.map((h) => h.body)).toEqual([undefined, undefined]);
+    expect(result.status).toBe(200);
+    expect(result).not.toHaveProperty("headers_dropped_on_redirect");
+  });
+
+  it("same host from http to https on default ports: every header goes along", async () => {
+    const hops = stubChain([302, "https://a.example/"]);
+    const result = await run({ url: "http://a.example/", headers: ALL });
+    expect(hops.map((h) => h.headers)).toEqual([ALL, ALL]);
+    expect(hops.map((h) => h.body)).toEqual([undefined, undefined]);
+    expect(result.status).toBe(200);
+    expect(result).not.toHaveProperty("headers_dropped_on_redirect");
+  });
+
+  it("same host from https to http: only the allowed headers go along", async () => {
+    const hops = stubChain([302, "http://a.example/"]);
+    const result = await run({ url: "https://a.example/", headers: ALL });
+    expect(hops.map((h) => h.headers)).toEqual([ALL, REDUCED]);
+    expect(hops.map((h) => h.body)).toEqual([undefined, undefined]);
+    expect(result.headers_dropped_on_redirect).toBe(true);
+  });
+
+  it.each([
+    ["https://a.example/", "https://a.example:8443/"],
+    ["http://a.example/", "https://a.example:8443/"],
+    ["http://a.example:8081/", "https://a.example/"],
+  ])("same host, another port (%s to %s): only the allowed headers go along", async (from, to) => {
+    const hops = stubChain([302, to]);
+    const result = await run({ url: from, headers: ALL });
+    expect(hops.map((h) => h.headers)).toEqual([ALL, REDUCED]);
+    expect(hops.map((h) => h.body)).toEqual([undefined, undefined]);
+    expect(result.headers_dropped_on_redirect).toBe(true);
+  });
+
+  it("back to the first site: the headers left out stay out", async () => {
+    const hops = stubChain(
+      [302, "https://b.example/"],
+      [302, "https://a.example/back"],
+    );
+    const result = await run({ url: "https://a.example/", headers: ALL });
+    expect(hops.map((h) => h.url)).toEqual([
+      "https://a.example/",
+      "https://b.example/",
+      "https://a.example/back",
+    ]);
+    expect(hops.map((h) => h.headers)).toEqual([ALL, REDUCED, REDUCED]);
+    expect(hops.map((h) => h.body)).toEqual([undefined, undefined, undefined]);
+    expect(result.headers_dropped_on_redirect).toBe(true);
+  });
+
+  it.each([307, 308])("%i with a body to another host is not followed", async (status) => {
+    const hops = stubChain([status, "https://b.example/hidden-path?q=hidden-query"]);
+    const result = await run({
+      url: "https://a.example/start",
+      method: "POST",
+      headers: ALL,
+      body: "test-body",
+    });
+    expect(hops).toHaveLength(1);
+    expect(hops[0].headers).toEqual(ALL);
+    expect(hops[0].body).toBe("test-body");
+    expect(Object.keys(result)).toEqual(["error", "url", "status"]);
+    expect(result.url).toBe("https://a.example/start");
+    expect(result.status).toBe(status);
+    expect(result.error).toMatch(/not followed.*body/);
+    expect(result.error).not.toContain("hidden");
+  });
+
+  it.each([
+    [307, 0],
+    [308, false],
+  ])("%i with the non-text body %s to another host is not followed", async (status, body) => {
+    const hops = stubChain([status, "https://b.example/hidden-path?q=hidden-query"]);
+    const result = await run({
+      url: "https://a.example/start",
+      method: "POST",
+      headers: ALL,
+      body,
+    });
+    expect(hops).toHaveLength(1);
+    expect(hops[0].headers).toEqual(ALL);
+    expect(hops[0].body).toBe(body);
+    expect(Object.keys(result)).toEqual(["error", "url", "status"]);
+    expect(result.url).toBe("https://a.example/start");
+    expect(result.status).toBe(status);
+    expect(result.error).toMatch(/not followed.*body/);
+    expect(result.error).not.toContain("hidden");
+  });
+
+  it.each([
+    ["an empty body", { body: "" }],
+    ["no body", {}],
+  ])("307 on a POST with %s to another host is followed with the allowed headers", async (_name, extra: { body?: string }) => {
+    const hops = stubChain([307, "https://b.example/"]);
+    const result = await run({
+      url: "https://a.example/",
+      method: "POST",
+      headers: ALL,
+      ...extra,
+    });
+    expect(hops.map((h) => h.method)).toEqual(["POST", "POST"]);
+    expect(hops.map((h) => h.headers)).toEqual([ALL, REDUCED]);
+    expect(hops.map((h) => h.body)).toEqual([extra.body, extra.body]);
+    expect(result.status).toBe(200);
+    expect(result.headers_dropped_on_redirect).toBe(true);
+  });
+
+  it("307 with a body to the same origin is followed with body and headers", async () => {
+    const hops = stubChain([307, "/next"]);
+    const result = await run({
+      url: "https://a.example/",
+      method: "POST",
+      headers: ALL,
+      body: "test-body",
+    });
+    expect(hops.map((h) => h.method)).toEqual(["POST", "POST"]);
+    expect(hops.map((h) => h.headers)).toEqual([ALL, ALL]);
+    expect(hops.map((h) => h.body)).toEqual(["test-body", "test-body"]);
+    expect(result.status).toBe(200);
+    expect(result).not.toHaveProperty("headers_dropped_on_redirect");
+  });
+
+  it("307 without a body to another host is followed with the allowed headers", async () => {
+    const hops = stubChain([307, "https://b.example/"]);
+    const result = await run({ url: "https://a.example/", headers: ALL });
+    expect(hops.map((h) => h.method)).toEqual(["GET", "GET"]);
+    expect(hops.map((h) => h.headers)).toEqual([ALL, REDUCED]);
+    expect(hops.map((h) => h.body)).toEqual([undefined, undefined]);
+    expect(result.status).toBe(200);
+    expect(result.headers_dropped_on_redirect).toBe(true);
+  });
+
+  it("header names in mixed case are treated the same", async () => {
+    const hops = stubChain([302, "https://b.example/"]);
+    const result = await run({
+      url: "https://a.example/",
+      headers: { Authorization: "Bearer test-key", Accept: "text/plain" },
+    });
+    expect(hops.map((h) => h.headers)).toEqual([
+      { authorization: "Bearer test-key", accept: "text/plain" },
+      REDUCED,
+    ]);
+    expect(hops.map((h) => h.body)).toEqual([undefined, undefined]);
+    expect(result.headers_dropped_on_redirect).toBe(true);
+  });
+
+  it("another host with nothing to leave out: no extra field", async () => {
+    const hops = stubChain([302, "https://b.example/"]);
+    const result = await run({ url: "https://a.example/", headers: REDUCED });
+    expect(hops.map((h) => h.headers)).toEqual([REDUCED, REDUCED]);
+    expect(hops.map((h) => h.body)).toEqual([undefined, undefined]);
+    expect(result.status).toBe(200);
+    expect(result).not.toHaveProperty("headers_dropped_on_redirect");
+  });
+
+  it("a blocked target is still reported as blocked when a body is present", async () => {
+    const hops = stubChain([307, "http://127.0.0.1/admin"]);
+    const result = await run({
+      url: "https://a.example/",
+      method: "POST",
+      headers: ALL,
+      body: "test-body",
+    });
+    expect(hops).toHaveLength(1);
+    expect(hops[0].headers).toEqual(ALL);
+    expect(hops[0].body).toBe("test-body");
+    expect(Object.keys(result)).toEqual(["error", "url"]);
+    expect(result.error).toMatch(/^Blocked redirect: /);
+    expect(result.url).toBe("http://127.0.0.1/admin");
   });
 });
 

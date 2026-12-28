@@ -12,6 +12,39 @@ const TIMEOUT_MS = 15_000;
 const MAX_BODY = 20_000; // chars
 const MAX_REDIRECTS = 5; // cap the redirect chain (H3)
 
+// The only caller headers another site gets; any other may carry a credential.
+const CROSS_SITE_HEADERS = new Set([
+  "accept",
+  "accept-language",
+  "user-agent",
+  "content-type",
+]);
+
+/** Same origin, or the same host going from plain http to https (default ports). */
+function isSameSite(fromUrl: string, toUrl: string): boolean {
+  const from = new URL(fromUrl);
+  const to = new URL(toUrl);
+  if (from.origin === to.origin) return true;
+  return (
+    from.hostname === to.hostname &&
+    from.protocol === "http:" &&
+    to.protocol === "https:" &&
+    from.port === "" &&
+    to.port === ""
+  );
+}
+
+/** The caller headers that may go to another site (names compared without case). */
+function crossSiteHeaders(
+  headers: Record<string, string>,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name]) =>
+      CROSS_SITE_HEADERS.has(name.toLowerCase()),
+    ),
+  );
+}
+
 export const httpTool: Tool = {
   name: "http_fetch",
   deferred: true,
@@ -93,7 +126,8 @@ BOUNDARIES:
     }
 
     const method = ((args.method as string) ?? "GET").toUpperCase();
-    const headers = (args.headers as Record<string, string>) ?? {};
+    let headers = (args.headers as Record<string, string>) ?? {};
+    let headersDropped = false;
     const body = args.body as string | undefined;
 
     const controller = new AbortController();
@@ -141,6 +175,7 @@ BOUNDARIES:
             body: trimmed,
             // Surface the final URL when a redirect chain was followed.
             ...(currentUrl !== url ? { finalUrl: currentUrl } : {}),
+            ...(headersDropped ? { headers_dropped_on_redirect: true } : {}),
           });
         }
 
@@ -175,6 +210,27 @@ BOUNDARIES:
         ) {
           currentMethod = "GET";
           currentBody = undefined;
+        }
+
+        // Another site gets neither the body nor the caller's other headers;
+        // headers left out here stay out for the rest of the chain.
+        if (!isSameSite(currentUrl, nextUrl)) {
+          if (
+            currentBody !== undefined &&
+            currentBody !== null &&
+            currentBody !== ""
+          ) {
+            return JSON.stringify({
+              error: `Redirect to another site (${new URL(nextUrl).host}) was not followed because the request carries a body. If that is intended, send the request to the new address directly.`,
+              url: currentUrl,
+              status: response.status,
+            });
+          }
+          const kept = crossSiteHeaders(headers);
+          if (Object.keys(kept).length < Object.keys(headers).length) {
+            headersDropped = true;
+          }
+          headers = kept;
         }
         currentUrl = nextUrl;
       }

@@ -102,11 +102,11 @@ export function createApp(): Hono {
   app.get("/dashboard", (c) => c.redirect("/dashboard/"));
   app.use("/dashboard/*", serveStatic({ root: "./public" }));
 
-  // Docs — static HTML index + llms.txt + raw markdown. Same gate as
-  // /metrics: the raw files include CLAUDE.md (architecture, paths, guard
-  // internals) and 8080 is UFW-open (audit 2026-09-22).
+  // Docs — static HTML index + llms.txt + raw markdown. Every caller needs
+  // the API key, also one on this machine or on a private network: the raw
+  // files describe the service's internals.
   app.get("/docs", (c) => c.redirect("/docs/"));
-  app.use("/docs/*", privateOrApiKeyAuth);
+  app.use("/docs/*", apiKeyAuth);
   app.use("/docs/*", serveStatic({ root: "./public" }));
   app.get("/docs/raw/:file", async (c) => {
     const file = c.req.param("file");
