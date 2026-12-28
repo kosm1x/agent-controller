@@ -30,8 +30,10 @@
  * a tool's calls that have no did-not-run gate row: the ledger SQL's
  * `guard_tools` (src/complaints/query.ts, every tool the run called, so a
  * set needs nothing more from it), tool.called rows minus tool.gated rows whose
- * decision is in GATED_NOT_RUN. There is no trace event for a call that ran,
- * so these known cases still count: a call that errored; a placeholder
+ * decision is in GATED_NOT_RUN. A finished-call row (tool.completed) exists
+ * only for newer runs and the guards do not read it: a count then means the
+ * same for every run of a window, and a closed guard stays closed. So these
+ * known cases still count: a call that errored; a placeholder
  * refusal on the first-call path (it is refused before the gate, so it leaves
  * no gate row, while the same refusal on the pending-card path does); sibling
  * calls after a turn-ending refusal (they never reach the gate); calls
