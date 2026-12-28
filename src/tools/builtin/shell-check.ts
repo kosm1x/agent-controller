@@ -45,6 +45,10 @@ export const DENY_COMMANDS = new Set([
   "truncate",
   "shred",
   "unlink",
+  // Bus clients: they can ask the service manager to start a unit, like the transient-unit program, also refused.
+  "busctl",
+  "dbus-send",
+  "gdbus",
 ]);
 
 /**
@@ -415,6 +419,9 @@ const SECRET_PATH_PATTERNS: { pattern: RegExp; reason: string }[] = [
   { pattern: /\/root\/claude\/Pulso-Aura-Upfront\/data\/backups\/\S/, reason: "backup copies are off-limits to the shell" }, // crm.db + messages.db copies
   // benchmark-{sonnet,opus}-tier.ts and grade-benchmark.ts full mc.db copies; relative like `data/mc.db` below.
   { pattern: /\/root\/claude\/mission-control\/data\/(?:sonnet|opus|grade)-bench\/\S|(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/(?:sonnet|opus|grade)-bench\/\S/, reason: "benchmark mc.db snapshots are off-limits to the shell" },
+  // Two private folders, the folder itself included: a recursive read of the bare folder reads everything in it.
+  { pattern: /\/root\/claude\/mission-control\/data\/private(?![\w.-])|(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/private(?![\w.-])/, reason: "the private settings folder is off-limits to the shell" },
+  { pattern: /\/root\/claude\/mission-control\/data\/eval-gate(?![\w.-])|(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/eval-gate(?![\w.-])/, reason: "the check-key folder is off-limits to the shell" },
   { pattern: /\/root\/claude\/mission-control\/data\/mc\.db/, reason: "mc.db (memories) is off-limits to the shell — all DB access goes through tools" },
   { pattern: /(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/mc\.db\b/, reason: "mc.db (memories) is off-limits to the shell — all DB access goes through tools" }, // `./data/mc.db` too (qa R14 W14-2); `../data/mc.db` is another file (qa R15 W15-2)
   { pattern: /\/opt\/supabase\/volumes\/api\/kong\.yml\b/, reason: "kong.yml (Supabase keys) is off-limits to the shell" },
