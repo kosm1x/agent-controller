@@ -11,9 +11,13 @@ import {
   parseTagsSafe,
   upsertFile,
 } from "./jarvis-fs.js";
+import { getDatabase, writeWithRetry } from "./index.js";
 import { errMsg } from "../lib/err-msg.js";
+import { createLogger } from "../lib/logger.js";
 
 const COMMIT_DB_URL = "https://db.mycommit.net/rest/v1";
+
+const log = createLogger("kb-backup");
 
 function getApiKey(): string | null {
   return process.env.COMMIT_DB_KEY ?? null;
@@ -140,17 +144,21 @@ export type BackupRead =
  * equal the rows before that page plus its total. Anything else, or the page
  * cap reached, is `{ incomplete: true }`. A non-ok answer is `{ status }`; no
  * key is null. The two details are selected only when the table has them.
+ * With `pathsOnly` the path column alone is asked for, so only `path` of each
+ * row is filled.
  */
 export async function readBackupRows(
   limits: { page: number; maxPages: number } = {
     page: BACKUP_PAGE,
     maxPages: BACKUP_MAX_PAGES,
   },
+  pathsOnly = false,
 ): Promise<BackupRead | null> {
   const apiKey = getApiKey();
   if (!apiKey) return null;
-  const detailColumns = await backupHasDetailColumns();
-  const select = detailColumns ? DETAIL_COLUMNS : BASE_COLUMNS;
+  const detailColumns = pathsOnly ? false : await backupHasDetailColumns();
+  const fullSelect = detailColumns ? DETAIL_COLUMNS : BASE_COLUMNS;
+  const select = pathsOnly ? "path" : fullSelect;
   const rows: BackupRow[] = [];
   let last: string | null = null;
   for (let page = 0; page < limits.maxPages; page++) {
@@ -275,8 +283,12 @@ export function writeBackupRow(row: BackupRow): void {
  * Sync all jarvis_files to the remote Postgres backup.
  * Pushes local rows as a merge-duplicates upsert with no updated_at compare:
  * when the backup already holds the row, the pushed values overwrite it.
+ * After the push, backup rows whose note is long gone are removed
+ * (`removeOldOrphans`); that step never changes the push result.
  */
-export async function syncKbToRemote(): Promise<BackupResult> {
+export async function syncKbToRemote(
+  now: Date = new Date(),
+): Promise<BackupResult> {
   const apiKey = getApiKey();
   if (!apiKey) {
     console.warn("[kb-backup] COMMIT_DB_KEY not configured, skipping sync");
@@ -387,6 +399,7 @@ export async function syncKbToRemote(): Promise<BackupResult> {
     `[kb-backup] Sync complete: ${pushed} pushed, ${errors} errors (${duration}ms)`,
   );
 
+  await removeOldOrphans(now);
   return { pushed, errors, duration_ms: duration };
 }
 
@@ -424,6 +437,113 @@ export async function deleteBackupRow(path: string): Promise<boolean> {
     );
   } catch {
     return false;
+  }
+}
+
+/** The `safeguard_state` key of the orphan map: backup path → ISO time first seen without a note. */
+const ORPHANS_KEY = "kb_backup_orphans_first_seen";
+/** How long a backup row outlives its note, so a mistaken delete can be undone. */
+const ORPHAN_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+/** Most rows one run removes. */
+const ORPHAN_MAX_REMOVALS = 50;
+
+/**
+ * The stored orphan map. A missing value, or one that is not a JSON object of
+ * ISO times, is an empty map, so every orphan starts its full wait again. A
+ * database that cannot be read throws.
+ */
+function readOrphanState(): Map<string, string> {
+  const row = getDatabase()
+    .prepare("SELECT value FROM safeguard_state WHERE key = ?")
+    .get(ORPHANS_KEY) as { value: string } | undefined;
+  try {
+    const parsed: unknown = JSON.parse(row?.value ?? "{}");
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return new Map();
+    }
+    const entries = Object.entries(parsed as Record<string, unknown>);
+    const valid = entries.every(
+      ([, t]) => typeof t === "string" && new Date(t).toISOString() === t,
+    );
+    return valid ? new Map(entries as Array<[string, string]>) : new Map();
+  } catch {
+    // not JSON, or a time that is no date: the same as no state
+    return new Map();
+  }
+}
+
+function writeOrphanState(firstSeen: Map<string, string>): void {
+  writeWithRetry(() => {
+    getDatabase()
+      .prepare(
+        `INSERT INTO safeguard_state (key, value, updated_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(ORPHANS_KEY, JSON.stringify(Object.fromEntries(firstSeen)));
+  });
+}
+
+/**
+ * Removes the backup rows that have been without a local note (orphans) for
+ * thirty days, counted from the first run that saw them so. Every doubt keeps
+ * the rows: an incomplete paths read, an empty local list or orphans above half
+ * of the backup (a local store that lost its notes) end the run with nothing
+ * changed, and nothing is removed before the state is written. The state is
+ * read first, so without a local database no request goes out. Never throws;
+ * the log lines hold counts only, and an error only by its name, because the
+ * message of a JSON error can quote paths.
+ */
+async function removeOldOrphans(now: Date): Promise<void> {
+  try {
+    const known = readOrphanState();
+    const read = await readBackupRows(undefined, true);
+    if (read === null || !("rows" in read)) {
+      log.warn("orphan rows kept: backup paths not read in full");
+      return;
+    }
+    const local = new Set(listFilePaths());
+    const orphans = read.rows.map((r) => r.path).filter((p) => !local.has(p));
+    if (local.size === 0 || orphans.length * 2 > read.rows.length) {
+      log.warn(
+        { orphans: orphans.length, rows: read.rows.length, notes: local.size },
+        "orphan rows kept: too few local notes for this backup",
+      );
+      return;
+    }
+
+    const firstSeen = new Map(
+      orphans.map((p) => [p, known.get(p) ?? now.toISOString()]),
+    );
+    writeOrphanState(firstSeen);
+
+    const due = [...firstSeen]
+      .filter(([, t]) => now.getTime() - Date.parse(t) >= ORPHAN_KEEP_MS)
+      .slice(0, ORPHAN_MAX_REMOVALS);
+    let removed = 0;
+    let notRemoved = 0;
+    for (const [path] of due) {
+      // A note can come back while the earlier removals run: its row stays.
+      if (!getFile(path)) {
+        if (!(await deleteBackupRow(path))) {
+          notRemoved++;
+          continue;
+        }
+        removed++;
+      }
+      firstSeen.delete(path);
+    }
+    if (due.length > notRemoved) writeOrphanState(firstSeen);
+    log.info(
+      { orphans: orphans.length, removed, notRemoved, waiting: firstSeen.size },
+      "orphan rows checked",
+    );
+  } catch (err) {
+    log.warn(
+      { error: err instanceof Error ? err.name : "unknown" },
+      "orphan rows check ended early",
+    );
   }
 }
 
