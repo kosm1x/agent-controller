@@ -20,6 +20,7 @@ import {
 } from "../../rituals/dynamic.js";
 import { toMexTime } from "../../lib/timezone.js";
 import { errMsg } from "../../lib/err-msg.js";
+import { currentExecutionContext } from "../../inference/execution-context.js";
 import {
   currentRunOrigin,
   currentRunTaskId,
@@ -44,8 +45,9 @@ function hasFiveCronFields(cronExpr: string): boolean {
 
 /**
  * A background run (cron, ritual, a run run_schedule started): refused by
- * run_schedule and update_schedule. No run context at all = the router's
- * confirmed call, which is not background.
+ * run_schedule and update_schedule; delete_schedule accepts only the run's own
+ * schedule. No run context at all = the router's confirmed call, which is not
+ * background.
  */
 function isBackgroundCaller(): boolean {
   return Boolean(currentRunTaskId()) && currentRunOrigin().source === "background";
@@ -935,6 +937,17 @@ DO NOT USE WHEN:
       return refuse(
         `No borré «${schedule.name}»: tiene una comprobación declarada por el operador y borrarlo la perdería. Para cambiarlo usa update_schedule, que conserva la comprobación; no crees otro en su lugar. Para detenerlo, el operador usa /rituales pausa ${schedule.name}. Para borrarlo de verdad, el operador ejecuta en el servidor: ./mc-ctl schedule-delete ${scheduleId}`,
       );
+    }
+    // A background run removes only the schedule it came from (a one-time job
+    // cleaning up after itself). One that cannot say where it came from
+    // removes nothing.
+    if (isBackgroundCaller()) {
+      const ownId = currentExecutionContext()?.originScheduleId;
+      if (!ownId || scheduleId !== ownId) {
+        return refuse(
+          "delete_schedule, desde una tarea en segundo plano (programada, ritual o automática), solo puede borrar el schedule al que pertenece esa tarea; cualquier otro se borra desde una conversación con el operador.",
+        );
+      }
     }
     const deleted = deleteSchedule(scheduleId);
 

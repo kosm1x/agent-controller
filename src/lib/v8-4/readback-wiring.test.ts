@@ -310,7 +310,8 @@ describe("write tools declare read-back gates inside a run", () => {
     const rows = listGates("task-sched");
     expect(rows).toHaveLength(1);
     expect(rows[0].state).toBe("pending");
-    await enterRunToolContext("task-sched", () => deleteScheduleTool.execute({ schedule_id: created, confirmed: true }));
+    // The removal comes from a conversation; a background run removes only its own schedule.
+    await enterRunToolContext("task-sched", () => deleteScheduleTool.execute({ schedule_id: created, confirmed: true }), { source: "operator", threadId: "telegram:1" });
     expect(listGates("task-sched")[0].state).toBe("abandoned");
   });
 

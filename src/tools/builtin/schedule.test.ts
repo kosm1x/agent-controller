@@ -31,6 +31,10 @@ import {
   enterRunToolContext,
   runToolContext,
 } from "../rule-of-two.js";
+import {
+  TaskExecutionContext,
+  runWithExecutionContext,
+} from "../../inference/execution-context.js";
 import { toolRegistry } from "../registry.js";
 import {
   deleteScheduleTool,
@@ -473,6 +477,114 @@ describe("delete_schedule — a schedule with a declared check", () => {
     expect((await deleteInChat("s1")).error).toContain(
       "/rituales pausa Reporte Pharma",
     );
+  });
+});
+
+describe("delete_schedule — callers (a background run removes only its own schedule)", () => {
+  const OWN_ONLY = /solo puede borrar el schedule al que pertenece/;
+
+  /** Delete inside a run of the given origin, with no execution context. */
+  async function deleteAs(
+    scheduleId: string,
+    origin: typeof BACKGROUND_ORIGIN | typeof CHAT_ORIGIN,
+  ) {
+    const raw = await enterRunToolContext(
+      "some-task",
+      () => deleteScheduleTool.execute({ schedule_id: scheduleId }),
+      origin,
+    );
+    return JSON.parse(raw as string) as Record<string, unknown>;
+  }
+
+  /** The same, inside an execution context that came from `originScheduleId`. */
+  function deleteFrom(
+    originScheduleId: string | undefined,
+    scheduleId: string,
+    origin: typeof BACKGROUND_ORIGIN | typeof CHAT_ORIGIN = BACKGROUND_ORIGIN,
+  ) {
+    return runWithExecutionContext(
+      new TaskExecutionContext("some-task", origin === CHAT_ORIGIN, {
+        originScheduleId,
+      }),
+      () => deleteAs(scheduleId, origin),
+    );
+  }
+
+  it("a background run removes the schedule it came from", async () => {
+    seedSteps("s1");
+    expect(await deleteFrom("s1", "s1")).toEqual({
+      success: true,
+      message: "Schedule s1 deleted.",
+    });
+    expect(row("s1")).toBeUndefined();
+  });
+
+  it("a background run is refused another schedule, both rows untouched, its id not repeated", async () => {
+    seedSteps("s1");
+    seedSteps("s2");
+    const before = [row("s1"), row("s2")];
+    const out = await deleteFrom("s1", "s2");
+    expect(out.error).toMatch(OWN_ONLY);
+    expect(out.error).not.toContain("s2");
+    expect(out.success).toBeUndefined();
+    expect([row("s1"), row("s2")]).toEqual(before);
+  });
+
+  it.each([
+    ["s1", "s10"],
+    ["s10", "s1"],
+  ])(
+    "a background run from %s is refused %s: the ids must be equal, both rows untouched",
+    async (own, other) => {
+      seedSteps(own);
+      seedSteps(other);
+      const before = [row(own), row(other)];
+      expect((await deleteFrom(own, other)).error).toMatch(OWN_ONLY);
+      expect([row(own), row(other)]).toEqual(before);
+    },
+  );
+
+  it("a background run whose context has no origin schedule is refused, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    expect((await deleteFrom(undefined, "s1")).error).toMatch(OWN_ONLY);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a background run with no execution context is refused, row untouched", async () => {
+    seedSteps("s1");
+    const before = row("s1");
+    expect((await deleteAs("s1", BACKGROUND_ORIGIN)).error).toMatch(OWN_ONLY);
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a background run's own schedule with a declared check keeps that refusal, row untouched", async () => {
+    seedSteps("s1");
+    getDatabase()
+      .prepare("UPDATE scheduled_tasks SET gates = ? WHERE schedule_id = 's1'")
+      .run(JSON.stringify([{ id: "G1" }]));
+    const before = row("s1");
+    expect((await deleteFrom("s1", "s1")).error).toMatch(
+      /comprobación declarada/,
+    );
+    expect(row("s1")).toEqual(before);
+  });
+
+  it("a conversation run removes a schedule other than its context's origin", async () => {
+    seedSteps("s1");
+    seedSteps("s2");
+    expect((await deleteFrom("s1", "s2", CHAT_ORIGIN)).success).toBe(true);
+    expect(row("s2")).toBeUndefined();
+    expect(row("s1")).toBeDefined();
+  });
+
+  it("no run context (the confirmed card) removes a schedule without a declared check", async () => {
+    seedSteps("s1");
+    const out = JSON.parse(
+      (await deleteScheduleTool.execute({ schedule_id: "s1" })) as string,
+    ) as Record<string, unknown>;
+    expect(out.success).toBe(true);
+    expect(row("s1")).toBeUndefined();
   });
 });
 
