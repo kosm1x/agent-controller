@@ -5,6 +5,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { Context, Next } from "hono";
 import { getConfig } from "../config.js";
+import { recordApiRefusal } from "./refusal-counter.js";
 
 /** Constant-time string comparison — no early-exit timing oracle. */
 function safeKeyCompare(provided: string, expected: string): boolean {
@@ -30,9 +31,11 @@ export async function apiKeyAuth(
 ): Promise<Response | void> {
   const key = c.req.header("X-Api-Key");
   if (!key) {
+    recordApiRefusal("no_key");
     return c.json({ error: "Missing X-Api-Key header" }, 401);
   }
   if (!safeKeyCompare(key, getConfig().apiKey)) {
+    recordApiRefusal("wrong_key");
     return c.json({ error: "Invalid API key" }, 403);
   }
   await next();

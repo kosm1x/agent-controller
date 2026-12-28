@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
+import client from "prom-client";
 import { closeDatabase, initDatabase } from "../../db/index.js";
 import { mcpAuth } from "./auth.js";
 
@@ -58,6 +59,26 @@ function makeApp() {
   return app;
 }
 
+async function refusals(): Promise<Record<string, number>> {
+  const metric = await client.register.getSingleMetric("mc_api_refusals_total")!.get();
+  return Object.fromEntries(metric.values.map((v) => [String(v.labels.reason), v.value]));
+}
+
+/** The refusal reasons that moved since the case began, with how much. */
+async function moved(): Promise<Record<string, number>> {
+  const now = await refusals();
+  return Object.fromEntries(
+    Object.keys(now)
+      .map((r): [string, number] => [r, now[r] - (atStart[r] ?? 0)])
+      .filter(([, n]) => n !== 0),
+  );
+}
+
+let atStart: Record<string, number>;
+beforeEach(async () => {
+  atStart = await refusals();
+});
+
 describe("mcpAuth middleware", () => {
   it("rejects requests with no Authorization header (401)", async () => {
     const app = makeApp();
@@ -65,6 +86,7 @@ describe("mcpAuth middleware", () => {
     expect(res.status).toBe(401);
     const body = (await res.json()) as ProbeBody;
     expect(body.error).toBe("missing_or_malformed_bearer");
+    expect(await moved()).toEqual({ no_token: 1 });
   });
 
   it("rejects malformed Authorization header (401)", async () => {
@@ -73,6 +95,7 @@ describe("mcpAuth middleware", () => {
       headers: { Authorization: "Basic abc123" },
     });
     expect(res.status).toBe(401);
+    expect(await moved()).toEqual({ no_token: 1 });
   });
 
   it("rejects unknown tokens (401)", async () => {
@@ -83,6 +106,7 @@ describe("mcpAuth middleware", () => {
     expect(res.status).toBe(401);
     const body = (await res.json()) as ProbeBody;
     expect(body.error).toBe("invalid_or_revoked_token");
+    expect(await moved()).toEqual({ wrong_token: 1 });
   });
 
   it("accepts valid tokens and populates mcpToken in context", async () => {
@@ -99,6 +123,7 @@ describe("mcpAuth middleware", () => {
       client: "claude-code-test",
       scope: "read_only",
     });
+    expect(await moved()).toEqual({});
   });
 
   it("rejects revoked tokens (401)", async () => {
@@ -110,6 +135,7 @@ describe("mcpAuth middleware", () => {
       headers: { Authorization: `Bearer ${TOKEN_B}` },
     });
     expect(res.status).toBe(401);
+    expect(await moved()).toEqual({ wrong_token: 1 });
   });
 
   it("touches last_used_at on successful auth", async () => {
@@ -138,6 +164,7 @@ describe("mcpAuth middleware", () => {
     expect(res.status).toBe(401);
     const body = (await res.json()) as ProbeBody;
     expect(body.error).toBe("missing_or_malformed_bearer");
+    expect(await moved()).toEqual({ no_token: 1 });
   });
 
   it("rejects tokens with exactly 31 chars (boundary)", async () => {
@@ -150,6 +177,7 @@ describe("mcpAuth middleware", () => {
     expect(res.status).toBe(401);
     const body = (await res.json()) as ProbeBody;
     expect(body.error).toBe("missing_or_malformed_bearer");
+    expect(await moved()).toEqual({ no_token: 1 });
   });
 
   // v7.7.1 W2 regression — expires_at enforcement
@@ -166,6 +194,7 @@ describe("mcpAuth middleware", () => {
     expect(res.status).toBe(401);
     const body = (await res.json()) as ProbeBody;
     expect(body.error).toBe("invalid_or_revoked_token");
+    expect(await moved()).toEqual({ wrong_token: 1 });
   });
 
   it("accepts tokens with expires_at in the future", async () => {

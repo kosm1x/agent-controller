@@ -14,6 +14,7 @@
  */
 
 import type { MiddlewareHandler } from "hono";
+import { recordApiRefusal } from "./refusal-counter.js";
 
 export interface ApiRateLimitOptions {
   windowMs: number;
@@ -76,6 +77,7 @@ export function apiRateLimit(options: ApiRateLimitOptions): MiddlewareHandler {
       const retryAfterSec = Math.ceil((oldest + windowMs - now) / 1000);
       c.header("Retry-After", String(Math.max(1, retryAfterSec)));
       windows.set(ip, recent);
+      recordApiRefusal("rate_limited");
       return c.json(
         {
           error: "rate_limit_exceeded",

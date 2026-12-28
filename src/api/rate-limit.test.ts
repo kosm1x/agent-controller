@@ -10,6 +10,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
+import client from "prom-client";
 import { apiRateLimit } from "./rate-limit.js";
 
 const T0 = Date.parse("2026-01-01T12:00:00.000Z");
@@ -91,6 +92,19 @@ describe("apiRateLimit — the budget inside one window", () => {
       maxPerWindow: MAX,
       retryAfterSec: 60,
     });
+  });
+
+  it("a request under the limit moves no refusal reason; the one over it moves only rate_limited, by 1", async () => {
+    const refusals = async (): Promise<Record<string, number>> => {
+      const metric = await client.register.getSingleMetric("mc_api_refusals_total")!.get();
+      return Object.fromEntries(metric.values.map((v) => [String(v.labels.reason), v.value]));
+    };
+    const app = makeApp();
+    const before = await refusals();
+    expect(await statuses(app, MAX, "10.0.0.2")).toEqual([200, 200, 200]);
+    expect(await refusals()).toEqual(before);
+    expect(await statuses(app, 1, "10.0.0.2")).toEqual([429]);
+    expect(await refusals()).toEqual({ ...before, rate_limited: before.rate_limited + 1 });
   });
 
   it("a request one millisecond inside the window still counts; at the window's edge it no longer does", async () => {

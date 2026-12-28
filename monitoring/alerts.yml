@@ -297,6 +297,35 @@ groups:
           summary: 'MC tool calls failing: {{ $value | humanizePercentage }} of calls in the last 30 min'
           description: 'More than 30% of the tool calls in the last 30 minutes returned an error or threw, over at least 10 calls, sustained 15m. Look first at the service log for the failing tools, then at the credentials or services those tools depend on.'
 
+      # At least one caller presented a wrong access key or a wrong token in the
+      # last 15 minutes. One is enough: the programs that belong here hold the
+      # right key. `> 0` means at least one, since the counter moves in whole
+      # steps; the alert clears by itself 15 minutes after the last one.
+      # Limit: only refusals are counted, so a wrong key sent to a page that
+      # answers without a key does not show here. A token that is too short or
+      # holds other characters counts as "no token": it shows in the burst
+      # rule below, not here.
+      - alert: MCApiWrongKey
+        expr: sum(increase(mc_api_refusals_total{reason=~"wrong_key|wrong_token"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: 'MC refused a caller with a wrong access key or token (last 15 min)'
+          description: 'At least one caller presented a wrong access key or token in the last 15 minutes and was refused. Look first for a program on this machine or its private networks that still holds an old key or token (an open dashboard page after a key change is one), and give it the current one. If no such program is found, treat it as someone trying keys and rotate the key.'
+
+      # At least 20 requests together were refused in the last 15 minutes for
+      # having no key or token, or for going over the request limit. A few are
+      # normal (a page opened without a key), hence the threshold. The count
+      # looks back 15 minutes, so the 5m only delays the notice a little.
+      - alert: MCApiRefusalBurst
+        expr: sum(increase(mc_api_refusals_total{reason=~"no_key|no_token|rate_limited"}[15m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'MC refused {{ $value | printf "%.0f" }} requests without a key or over the limit (last 15 min)'
+          description: 'At least 20 requests in the last 15 minutes came without an access key or token, or went over the request limit. Look first for a program or an open dashboard page of your own that lost its key or repeats its requests too fast. If there is none, someone outside is probably probing the service: check that it is not reachable from the internet.'
+
       # A channel kind had at least 3 failed direct sends in the last hour and
       # no send went out: scheduled and proactive messages are probably
       # not being delivered on it. Streamed chat replies are not counted, all

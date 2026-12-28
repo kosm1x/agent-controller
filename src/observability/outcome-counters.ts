@@ -12,7 +12,7 @@ import client from "prom-client";
 
 /** The registered counter of that name, or a new one: a test that resets
  *  modules evaluates this file again against the same default registry. */
-function counter<T extends string>(
+export function counter<T extends string>(
   name: string,
   help: string,
   labelNames: readonly T[],

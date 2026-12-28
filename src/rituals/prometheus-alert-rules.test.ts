@@ -352,6 +352,51 @@ describe("monitoring/alerts.yml", () => {
     });
   });
 
+  /** Checks that a rule reads only the refusal counter the service defines and
+   *  only reasons of its closed set, and returns those reasons. */
+  function refusalReasons(name: string): string[] {
+    const source = readFileSync(new URL("../api/refusal-counter.ts", import.meta.url), "utf8");
+    const list = /const API_REFUSAL_REASONS = \[([^\]]*)\]/.exec(source);
+    expect(list, "API_REFUSAL_REASONS in refusal-counter.ts").not.toBeNull();
+    const known = [...list![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    const expr = RULES.find((r) => r.alert === name)?.expr ?? "";
+    expect(expr.match(/\bmc_[a-z0-9_]+/g), name).toEqual(["mc_api_refusals_total"]);
+    expect(source).toContain('"mc_api_refusals_total"');
+    const used = /\breason=~"([^"]*)"/.exec(expr)?.[1].split("|") ?? [];
+    for (const v of used) expect(known, `${name} reason "${v}"`).toContain(v);
+    return used;
+  }
+
+  it("MCApiWrongKey: at least one wrong key or wrong token in 15 minutes, warning, right after MCToolCallsFailing", () => {
+    const rule = RULES.find((r) => r.alert === "MCApiWrongKey");
+    expect(rule).toEqual({
+      group: "mission-control",
+      alert: "MCApiWrongKey",
+      expr: 'sum(increase(mc_api_refusals_total{reason=~"wrong_key|wrong_token"}[15m])) > 0',
+      for: null,
+      severity: "warning",
+      summary: expect.stringContaining("wrong access key or token"),
+      problems: [],
+    });
+    expect(refusalReasons("MCApiWrongKey")).toEqual(["wrong_key", "wrong_token"]);
+    const names = RULES.map((r) => r.alert);
+    expect(names.indexOf("MCApiWrongKey")).toBe(names.indexOf("MCToolCallsFailing") + 1);
+  });
+
+  it("MCApiRefusalBurst: at least 20 refusals without a key, without a token or over the limit in 15 minutes, for 5m, warning", () => {
+    const rule = RULES.find((r) => r.alert === "MCApiRefusalBurst");
+    expect(rule).toEqual({
+      group: "mission-control",
+      alert: "MCApiRefusalBurst",
+      expr: 'sum(increase(mc_api_refusals_total{reason=~"no_key|no_token|rate_limited"}[15m])) >= 20',
+      for: "5m",
+      severity: "warning",
+      summary: expect.stringContaining("without a key or over the limit"),
+      problems: [],
+    });
+    expect(refusalReasons("MCApiRefusalBurst")).toEqual(["no_key", "no_token", "rate_limited"]);
+  });
+
   // The monitoring server refuses a rules file with a duplicate key or broken
   // indentation, which silences every rule in it, not just the damaged one.
   it("inside every rule, each key sits at its level's indent and no key repeats at the same level", () => {

@@ -18,6 +18,7 @@
 import type { MiddlewareHandler } from "hono";
 import { createHash } from "node:crypto";
 import { getDatabase } from "../../db/index.js";
+import { recordApiRefusal } from "../refusal-counter.js";
 import type { McpTokenInfo } from "./types.js";
 
 // Min length 32 characters — short tokens make probing cheap. Our issuer
@@ -30,6 +31,7 @@ export function mcpAuth(): MiddlewareHandler {
     const header = c.req.header("Authorization") ?? "";
     const match = header.match(BEARER_RE);
     if (!match) {
+      recordApiRefusal("no_token");
       return c.json({ error: "missing_or_malformed_bearer" }, 401);
     }
 
@@ -53,6 +55,7 @@ export function mcpAuth(): MiddlewareHandler {
       | undefined;
 
     if (!row) {
+      recordApiRefusal("wrong_token");
       return c.json({ error: "invalid_or_revoked_token" }, 401);
     }
 
