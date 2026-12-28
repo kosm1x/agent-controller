@@ -414,21 +414,21 @@ const SECRET_PATH_PATTERNS: { pattern: RegExp; reason: string }[] = [
   // file under it is refused, absolute or relative (the shell's default cwd IS mission-control), writes included, and
   // also as a short option's attached argument (`-T<path>`); the bare directory stays listable. Another repository's
   // `backups/` is named by its absolute path.
-  { pattern: /\/root\/claude\/mission-control\/backups\/\S|(?:(?<![\w/.-])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?backups\/\S/, reason: "backup copies are off-limits to the shell" },
+  { pattern: /\/root\/claude\/mission-control\/backups\/\S|(?=(?:\.\/)?backups\/)(?:(?<![\w/.-])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?backups\/\S/, reason: "backup copies are off-limits to the shell" },
   { pattern: /\/opt\/supabase\/backups\/\S/, reason: "backup copies are off-limits to the shell" }, // pg_dumps + state bundles (mc.db, .env)
   { pattern: /\/root\/claude\/Pulso-Aura-Upfront\/data\/backups\/\S/, reason: "backup copies are off-limits to the shell" }, // crm.db + messages.db copies
   // benchmark-{sonnet,opus}-tier.ts and grade-benchmark.ts full mc.db copies; relative like `data/mc.db` below.
-  { pattern: /\/root\/claude\/mission-control\/data\/(?:sonnet|opus|grade)-bench\/\S|(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/(?:sonnet|opus|grade)-bench\/\S/, reason: "benchmark mc.db snapshots are off-limits to the shell" },
+  { pattern: /\/root\/claude\/mission-control\/data\/(?:sonnet|opus|grade)-bench\/\S|(?=(?:\.\/)?data\/)(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/(?:sonnet|opus|grade)-bench\/\S/, reason: "benchmark mc.db snapshots are off-limits to the shell" },
   // Two private folders, the folder itself included: a recursive read of the bare folder reads everything in it.
-  { pattern: /\/root\/claude\/mission-control\/data\/private(?![\w.-])|(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/private(?![\w.-])/, reason: "the private settings folder is off-limits to the shell" },
-  { pattern: /\/root\/claude\/mission-control\/data\/eval-gate(?![\w.-])|(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/eval-gate(?![\w.-])/, reason: "the check-key folder is off-limits to the shell" },
+  { pattern: /\/root\/claude\/mission-control\/data\/private(?![\w.-])|(?=(?:\.\/)?data\/)(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/private(?![\w.-])/, reason: "the private settings folder is off-limits to the shell" },
+  { pattern: /\/root\/claude\/mission-control\/data\/eval-gate(?![\w.-])|(?=(?:\.\/)?data\/)(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/eval-gate(?![\w.-])/, reason: "the check-key folder is off-limits to the shell" },
   { pattern: /\/root\/claude\/mission-control\/data\/mc\.db/, reason: "mc.db (memories) is off-limits to the shell — all DB access goes through tools" },
-  { pattern: /(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/mc\.db\b/, reason: "mc.db (memories) is off-limits to the shell — all DB access goes through tools" }, // `./data/mc.db` too (qa R14 W14-2); `../data/mc.db` is another file (qa R15 W15-2)
+  { pattern: /(?=(?:\.\/)?data\/)(?:(?<![\w/.])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?data\/mc\.db\b/, reason: "mc.db (memories) is off-limits to the shell — all DB access goes through tools" }, // `./data/mc.db` too (qa R14 W14-2); `../data/mc.db` is another file (qa R15 W15-2)
   { pattern: /\/opt\/supabase\/volumes\/api\/kong\.yml\b/, reason: "kong.yml (Supabase keys) is off-limits to the shell" },
   // NorthStar retired (2026-11-03): any verb naming the KB mirror's NorthStar tree or the legacy
   // mission-control/data/jarvis/ mirror's (absolute, or relative from the default cwd), any casing, also after a
   // `..` hop inside either; same text-shaped residuals as above (a recursive read of the parent that never names it).
-  { pattern: /(?:\/jarvis-kb|(?:(?<![\w.-])|(?<=(?<!\S)-[A-Za-z]+))data\/jarvis)\/(?:\S*\/\.\.\/)?northstar(?![\w.-])/i, reason: NORTHSTAR_DISK_REASON },
+  { pattern: /(?:\/jarvis-kb|(?=data\/)(?:(?<![\w.-])|(?<=(?<!\S)-[A-Za-z]+))data\/jarvis)\/(?:\S*\/\.\.\/)?northstar(?![\w.-])/i, reason: NORTHSTAR_DISK_REASON },
 ];
 
 /** `.env`-shaped filenames: absolute, `~`/`$HOME`-headed, or a standalone
@@ -436,8 +436,8 @@ const SECRET_PATH_PATTERNS: { pattern: RegExp; reason: string }[] = [
  *  option's attached argument (`-T.env`, `-f/x/.env`). Same allow-by-
  *  membership rule as file_read (isBlockedEnvFile). A regex-escaped `\.env`
  *  is a pattern, not a path. */
-const ENV_ABS_RE = /(?:(?<![\w.\\-])|(?<=(?<!\S)-[A-Za-z]+))(\/(?:[\w.\/-]*\/)?\.env(?:[._-][\w.-]+)?)(?!\w)/g;
-const ENV_BARE_RE = /(?:(?<![\w.\/\\$@-])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?(\.env(?:[._-][\w.-]+)?)(?![\w\/])/g;
+const ENV_ABS_RE = /(?=\/)(?:(?<![\w.\\-])|(?<=(?<!\S)-[A-Za-z]+))(\/(?:[\w.\/-]*\/)?\.env(?:[._-][\w.-]+)?)(?!\w)/g;
+const ENV_BARE_RE = /(?=(?:\.\/)?\.env)(?:(?<![\w.\/\\$@-])|(?<=(?<!\S)-[A-Za-z]+))(?:\.\/)?(\.env(?:[._-][\w.-]+)?)(?![\w\/])/g;
 
 /** Unquoted heredoc bodies as index ranges. A bare `.env` inside one is
  *  skipped REGARDLESS of receiver — prose piped to `cat`/`tee` is data, and an
@@ -1380,7 +1380,7 @@ const PIP_VALUE_FLAGS = [
  * A pip setting by name: `PIP_TARGET=/usr`, `unset PIP_REQUIRE_VIRTUALENV`, `os.environ['PIP_X']` (a `$PIP_X` read normalizes away),
  * and after an option cluster: `env -uPIP_X`, `env -vuPIP_X`, `env -0uPIP_X` (getopt's attached value; pip fold 1 C1, fold 2).
  */
-const PIP_ENV_NAME_RE = /(?:(?<![A-Za-z0-9_])|(?<=^-[A-Za-z0-9]*))PIP_\w+/;
+const PIP_ENV_NAME_RE = /(?=PIP_)(?:(?<![A-Za-z0-9_])|(?<=^-[A-Za-z0-9]*))PIP_\w+/;
 /** `${PIP_X:=v}` sets the variable; matched on the RAW command (normalizeShellText folds it to its word). */
 const PIP_ASSIGN_DEFAULT_RE = /\$\{PIP_\w+:?=/;
 /** The verbs that take the location flags (pip fold 1 W3: `pip list --user` is a read). */
@@ -3005,7 +3005,7 @@ function validateCommandText(command: string, opts: { reentry?: boolean; cwd?: s
   // Split on shell separators to check each segment. A newline is a
   // separator too — a multi-line command used to be judged by line 1 only
   // (security audit, qa R1 C4).
-  const segments = spaceRedirections(sanitized).split(/\s*(?:\|\||&&|(?<![<>])\||;|(?<![<>])&(?!&|>)|\n)\s*/); // `2>&1` and `>|` are not separators (qa R12 C12-1, R13 C13-1); spaced AFTER the process-substitution check, which `x=>(1)` would trip
+  const segments = spaceRedirections(sanitized).split(/(?:(?<!\s)\s*)?(?:\|\||&&|(?<![<>])\||;|(?<![<>])&(?!&|>)|\n)\s*/); // `2>&1` and `>|` are not separators (qa R12 C12-1, R13 C13-1); spaced AFTER the process-substitution check, which `x=>(1)` would trip
 
   // cwd as the package-manager gate sees it: an absolute `cd` earlier in the
   // command moves it; otherwise shell_exec's default cwd (the primary checkout).
