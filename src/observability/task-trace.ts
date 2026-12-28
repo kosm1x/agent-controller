@@ -204,10 +204,15 @@ export type TraceEventName =
   | "write.verification_concern"
   // gmail_send sent a mail from a non-interactive run ({kind: stored | builtin
   // | other, routine: id or null, recipients: count, outside: count of
-  // recipients not among those saved with the stored routine (every recipient
-  // for builtin and other), addresses: up to 3 of those, breakInHeader}; or
-  // {kind, routine, recipients, error: lookup_failed})
+  // recipients not allowed (always 0 for stored and builtin, every recipient
+  // for other), addresses: up to 3 of those, breakInHeader})
   | "mail.unattended_send"
+  // gmail_send refused a mail from a stored schedule or a built-in routine
+  // ({kind: stored | builtin, routine: id, recipients: count, outside: count of
+  // recipients not allowed, addresses: up to 3 of those, reason: not_saved |
+  // lookup_failed}; outside can be 0 when an entry could not be compared;
+  // outside and addresses are absent for lookup_failed)
+  | "mail.unattended_refused"
   // file_write / file_edit / file_delete wrote, or shell_exec ran a command
   // with write targets, inside a run ({kind: chat | unattended | other, op:
   // write | edit | delete | shell, place: other | own | outside; project and

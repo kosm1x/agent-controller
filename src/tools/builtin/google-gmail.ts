@@ -81,15 +81,64 @@ function plainTextBody(raw: string): string {
     .trim();
 }
 
+/** The error text for a mail that a scheduled run may not send. */
+const UNATTENDED_REFUSAL =
+  "A scheduled run may mail only the recipients saved with it (its recipient field or an address written in its own instructions) and the operator; send again without the other recipients.";
+
 /**
- * The `mail.unattended_send` record for a mail from a non-interactive run, or
- * null in an interactive run or outside a run. A stored routine's allowed
- * recipients are the ones saved with it; any other run has none. Never throws.
+ * Every plain mail address written in a text as a whole word, lower-cased. A
+ * word ends at white space, a bracket, a double quote, a backtick, a comma or
+ * a semicolon; a leading `mailto:` and punctuation at both ends are dropped.
+ * An address that is only a part of a longer word does not count. The ends are
+ * trimmed by hand because a pattern would be slow on a long run of full stops.
  */
-function unattendedSendRecord(
-  to: string,
-  cc: string | undefined,
-): { taskId: string; attrs: Record<string, unknown> } | null {
+function addressesIn(text: string): string[] {
+  const punctuation = ".'!?*:";
+  const found: string[] = [];
+  for (const piece of text.split(/[\s,;<>()[\]{}"`]+/)) {
+    if (!piece.includes("@")) continue;
+    const word = piece.replace(/^mailto:/i, "");
+    let start = 0;
+    let end = word.length;
+    while (start < end && punctuation.includes(word.charAt(start))) start++;
+    while (end > start && punctuation.includes(word.charAt(end - 1))) end--;
+    const address = word.slice(start, end);
+    if (/^[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(address))
+      found.push(address.toLowerCase());
+  }
+  return found;
+}
+
+/** The recipients saved with a stored schedule: its recipient field and the addresses in its instruction text. */
+function savedRecipients(scheduleId: string | undefined): string[] {
+  const row = getDatabase()
+    .prepare("SELECT email_to, description FROM scheduled_tasks WHERE schedule_id = ?")
+    .get(scheduleId) as { email_to: string | null; description: string | null } | undefined;
+  return [...recipientParts(row?.email_to ?? ""), ...addressesIn(row?.description ?? "")];
+}
+
+type UnattendedRecord = { taskId: string; refused: boolean; attrs: Record<string, unknown> };
+
+/** Writes the trace event for an unattended mail; a failed write never changes the tool's result. */
+function traceUnattended(
+  name: "mail.unattended_send" | "mail.unattended_refused",
+  record: UnattendedRecord,
+): void {
+  try {
+    emitTraceEvent({ taskId: record.taskId, name, tool: "gmail_send", attrs: record.attrs });
+  } catch {
+    // best-effort: a failed record must not change the result of the call
+  }
+}
+
+/**
+ * The trace record for a mail from a non-interactive run and whether the mail
+ * is refused, or null in an interactive run or outside a run. A stored
+ * schedule may mail the recipients saved with it and the operator, a built-in
+ * routine only the operator; a failed lookup refuses. Any other run is never
+ * refused and has no allowed recipients. Never throws.
+ */
+function unattendedSendRecord(to: string, cc: string | undefined): UnattendedRecord | null {
   try {
     const ctx = currentExecutionContext();
     if (!ctx || ctx.interactive) return null;
@@ -99,33 +148,46 @@ function unattendedSendRecord(
     const kind = ritualId ? "builtin" : routine ? "stored" : "other";
     const header = `${to}${cc ? `,${cc}` : ""}`;
     const parts = recipientParts(header);
-    let allowed: string[] = [];
+    const allowed: string[] = [];
+    if (kind !== "other") {
+      const operator = getPrivateSetting("operator.mail")?.trim().toLowerCase();
+      if (operator) allowed.push(operator);
+    }
     if (kind === "stored") {
       try {
-        const row = getDatabase()
-          .prepare("SELECT email_to FROM scheduled_tasks WHERE schedule_id = ?")
-          .get(ctx.originScheduleId) as { email_to: string | null } | undefined;
-        allowed = recipientParts(row?.email_to ?? "");
+        allowed.push(...savedRecipients(ctx.originScheduleId));
       } catch {
         return {
           taskId: ctx.taskId,
-          attrs: { kind, routine, recipients: parts.length, error: "lookup_failed" },
+          refused: true,
+          attrs: { kind, routine, recipients: parts.length, reason: "lookup_failed" },
         };
       }
     }
     const outside = parts.filter((p) => !allowed.includes(p));
+    // recipientParts leaves out what follows the 50th part, a part ending in an empty <> and the text before a trailing <…>: none was compared, and that text may hold an address too. The Kelvin sign is lower-cased to a plain k, so a part with it is compared as another address.
+    const items = header.split(/[,;]/);
+    const uncompared =
+      header.includes("\u212a") ||
+      items.length > 50 ||
+      items.filter((p) => p.trim() !== "").length > parts.length ||
+      items.some((p) => {
+        const before = p.replace(/<[^<>]*>\s*$/, "");
+        return before !== p && /[@<>]/.test(before);
+      });
+    const refused = kind !== "other" && (outside.length > 0 || uncompared);
     const attrs = {
       kind,
       routine,
       recipients: parts.length,
       outside: outside.length,
       addresses: outside.slice(0, 3).map((a) => a.slice(0, 200)),
-      breakInHeader: /[\r\n]/.test(header),
+      ...(refused ? { reason: "not_saved" } : { breakInHeader: /[\r\n]/.test(header) }),
     };
     // Escaping and credential redaction can lengthen an address; keep the record, as the trace writer stores it, under its size cap.
     while (attrs.addresses.length > 0 && stringifyRedacted(attrs).length > 1800)
       attrs.addresses.pop();
-    return { taskId: ctx.taskId, attrs };
+    return { taskId: ctx.taskId, refused, attrs };
   } catch {
     return null;
   }
@@ -205,6 +267,10 @@ AFTER SENDING: Report the recipient, subject, and confirmation that the email wa
     const addressError = addressFieldError("to", to) ?? (cc ? addressFieldError("cc", cc) : null);
     if (addressError) return JSON.stringify({ error: addressError });
     const record = unattendedSendRecord(to, cc);
+    if (record?.refused) {
+      traceUnattended("mail.unattended_refused", record);
+      return JSON.stringify({ error: UNATTENDED_REFUSAL });
+    }
 
     const body = plainTextBody(rawBody);
 
@@ -237,18 +303,7 @@ AFTER SENDING: Report the recipient, subject, and confirmation that the email wa
         "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
         { method: "POST", body: { raw: encoded } },
       );
-      if (record) {
-        try {
-          emitTraceEvent({
-            taskId: record.taskId,
-            name: "mail.unattended_send",
-            tool: "gmail_send",
-            attrs: record.attrs,
-          });
-        } catch {
-          // best-effort: a failed record must not change the result of a sent mail
-        }
-      }
+      if (record) traceUnattended("mail.unattended_send", record);
 
       return JSON.stringify({
         sent: true,
