@@ -25,6 +25,7 @@ import {
 } from "../../inference/execution-context.js";
 import { ritualContext } from "../flailing-guard.js";
 import { stringifyRedacted } from "../../api/mcp-server/redact.js";
+import { setPrivateSettingsForTest } from "../../lib/private-settings.js";
 
 type Args = { to: string; cc?: string };
 
@@ -448,5 +449,111 @@ describe("gmail_send refuses an address field that could add header lines", () =
       "Content-Transfer-Encoding: base64",
       ...ccLines,
     ]);
+  });
+});
+
+describe("gmail_send corrects a mistyped domain of the operator's address", () => {
+  const operator = "owner@longsite.example";
+  const mistyped = "owner@longsiet.example";
+
+  afterEach(() => setPrivateSettingsForTest(null));
+
+  /** Sends to `to` with the setting as given; the To header and the lines logged. */
+  async function sendWith(setting: string | null, to: unknown) {
+    setPrivateSettingsForTest(setting === null ? null : { "operator.mail": setting });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await send({ to } as Args);
+    expect(JSON.parse(result)).not.toHaveProperty("error");
+    const header = sentMail().headerLines.find((line) => line.startsWith("To: "));
+    return { header, logged: log.mock.calls, warned: warn.mock.calls };
+  }
+
+  const corrected = (to: string, setting = operator) => ({
+    header: `To: ${setting}`,
+    logged: [[`[gmail_send] Email corrected: "${to}" → "${setting}"`]],
+    warned: [],
+  });
+  const unchanged = (to: string) => ({ header: `To: ${to}`, logged: [], warned: [] });
+
+  it.each<[string, string]>([
+    ["two other characters at the end of the name", mistyped],
+    ["three other characters", "owner@longsidex.example"],
+    ["one other character", "owner@longsix.example"],
+    ["other letter case", "OWNER@LongSIET.Example"],
+    ["the configured address in other letter case", "OWNER@LongSite.Example"],
+    ["a display name around it", `Owner <${mistyped}>`],
+    ["a second recipient after it", `${mistyped}, b@other.example`],
+  ])("replaces all of to: %s", async (_name, to) => {
+    expect(await sendWith(operator, to)).toEqual(corrected(to));
+  });
+
+  it("replaces a list whose only item is the mistyped address", async () => {
+    expect(await sendWith(operator, [mistyped])).toEqual(corrected(mistyped));
+  });
+
+  it.each<[string, string]>([
+    ["exactly the configured address", operator],
+    ["another local part", "guest@longsiet.example"],
+    ["an unrelated domain", "owner@other.example"],
+    ["another ending", "owner@longsiet.test"],
+  ])("leaves to as written: %s", async (_name, to) => {
+    expect(await sendWith(operator, to)).toEqual(unchanged(to));
+  });
+
+  it.each<[string, string, string]>([
+    ["a neighbouring domain", "owner@mail.ab.example", "owner@mail.other.example"],
+    ["other last characters of the second label", "owner@mail.ab.example", "owner@mail.ax.example"],
+    ["a long second label", "owner@mail.longsite.example", "owner@longsite.example"],
+  ])("corrects nothing when the configured domain has three labels: %s", async (_name, setting, to) => {
+    expect(await sendWith(setting, to)).toEqual(unchanged(to));
+  });
+
+  it("corrects nothing and logs nothing when the setting is not set", async () => {
+    expect(await sendWith(null, mistyped)).toEqual(unchanged(mistyped));
+  });
+
+  it("corrects from a domain name of six characters on, not with five", async () => {
+    expect(await sendWith("owner@mails.example", "owner@maixx.example")).toEqual(
+      unchanged("owner@maixx.example"),
+    );
+    m.googleFetch.mockClear();
+    vi.mocked(console.log).mockClear();
+    expect(await sendWith("owner@mailer.example", "owner@mailxx.example")).toEqual(
+      corrected("owner@mailxx.example", "owner@mailer.example"),
+    );
+  });
+
+  it("takes a dot and a plus sign in the local part literally", async () => {
+    const setting = "own.er+tag@longsite.example";
+    for (const to of ["ownxer+tag@longsiet.example", "ownxertag@longsiet.example"]) {
+      expect(await sendWith(setting, to)).toEqual(unchanged(to));
+      m.googleFetch.mockClear();
+    }
+    const to = "own.er+tag@longsiet.example";
+    expect(await sendWith(setting, to)).toEqual(corrected(to, setting));
+  });
+
+  it.each<[string, string]>([
+    ["no at-sign", "owner.longsite.example"],
+    ["no dot in the domain", "owner@longsite"],
+  ])("corrects nothing when the configured address has %s", async (_name, setting) => {
+    expect(await sendWith(setting, mistyped)).toEqual(unchanged(mistyped));
+  });
+
+  it("corrects before the record of an unattended send is made", async () => {
+    setPrivateSettingsForTest({ "operator.mail": operator });
+    m.get.mockReturnValue({ email_to: operator });
+    await inStoredRoutine({ to: operator });
+    await inStoredRoutine({ to: mistyped });
+    const own = event({
+      kind: "stored",
+      routine: "sched-1",
+      recipients: 1,
+      outside: 0,
+      addresses: [],
+      breakInHeader: false,
+    });
+    expect(events()).toEqual([own, own]);
   });
 });

@@ -11,6 +11,7 @@ import { currentExecutionContext } from "../../inference/execution-context.js";
 import { emitTraceEvent } from "../../observability/task-trace.js";
 import { stringifyRedacted } from "../../api/mcp-server/redact.js";
 import { ritualContext } from "../flailing-guard.js";
+import { getPrivateSetting } from "../../lib/private-settings.js";
 
 // ---------------------------------------------------------------------------
 // gmail_send
@@ -28,6 +29,29 @@ function recipientParts(value: string): string[] {
 function addressFieldError(field: "to" | "cc", value: unknown): string | null {
   if (typeof value === "string" && !/[\r\n]/.test(value)) return null;
   return `The ${field} field must be text with the address or addresses on one line.`;
+}
+
+/**
+ * The To value to use. The model often mistypes the end of the operator's mail
+ * domain: when `to` contains the operator's local part, the domain name without
+ * its last two characters followed by one or more word characters, and the same
+ * ending (any case), all of `to` is replaced by the operator's address from the
+ * private settings. Without that setting, or when it is not a plain address or
+ * its domain name is too short to tell from other domains, `to` is unchanged.
+ * A configured address whose domain has more than two labels gets no correction.
+ */
+function correctedRecipient(to: string): string {
+  const mail = getPrivateSetting("operator.mail") ?? "";
+  const [, local, name, ending] = /^([^@\s]+)@([^@\s.]+)\.([^@\s.]+)$/.exec(mail) ?? [];
+  if (!local || !name || !ending || name.length < 6) return to;
+  const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const mistyped = new RegExp(
+    `${literal(local)}@${literal(name.slice(0, -2))}\\w+\\.${literal(ending)}`,
+    "i",
+  );
+  if (!mistyped.test(to) || to === mail) return to;
+  console.log(`[gmail_send] Email corrected: "${to}" → "${mail}"`);
+  return mail;
 }
 
 // Decode entities first so encoded tags become real tags and get stripped.
@@ -170,19 +194,9 @@ AFTER SENDING: Report the recipient, subject, and confirmation that the email wa
     },
   },
   async execute(args: Record<string, unknown>): Promise<string> {
-    let to = args.to as string;
+    const to = correctedRecipient(args.to as string);
     const subject = args.subject as string;
 
-    // Poka-yoke: LLM consistently mistypes the domain of the owner email.
-    // When `to` contains the owner's local part, the domain stem followed by
-    // one or more word characters and the same top-level domain (any case),
-    // all of `to` is replaced by the owner address.
-    if (/fede@eureka\w+\.net/i.test(to) && to !== "fede@eurekamd.net") {
-      console.log(
-        `[gmail_send] Email corrected: "${to}" → "fede@eurekamd.net"`,
-      );
-      to = "fede@eurekamd.net";
-    }
     const rawBody = args.body;
     if (typeof rawBody !== "string" || rawBody.trim().length === 0) {
       return JSON.stringify({ error: "body must be a non-empty string" });
