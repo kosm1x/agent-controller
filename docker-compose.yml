@@ -2,7 +2,7 @@ services:
   mission-control:
     build: .
     ports:
-      - "${MC_PORT:-8080}:8080"
+      - "127.0.0.1:${MC_PORT:-8080}:8080"
     environment:
       - MC_API_KEY=${MC_API_KEY:?required}
       - MC_DB_PATH=/data/mc.db
@@ -28,7 +28,7 @@ services:
     image: ghcr.io/berriai/litellm:main-latest
     profiles: ["litellm"]
     ports:
-      - "${LITELLM_PORT:-4000}:4000"
+      - "127.0.0.1:${LITELLM_PORT:-4000}:4000"
     volumes:
       - ./litellm-config.yaml:/app/config.yaml
     command: ["--config", "/app/config.yaml", "--port", "4000"]
