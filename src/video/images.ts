@@ -8,6 +8,7 @@ import { writeFileSync, mkdirSync } from "fs";
 import { dirname } from "path";
 import { promisify } from "util";
 import { errMsg } from "../lib/err-msg.js";
+import { buildChildEnv } from "../mcp/env-deny.js";
 
 // Async child (MCEventLoopBlock): the sync placeholder ffmpeg held the
 // service's event loop for up to 15 s. stdin is closed right after spawn, as
@@ -168,7 +169,7 @@ export async function fetchImage(
       "1",
       outputPath,
     ],
-    { timeout: TIMEOUT_MS },
+    { timeout: TIMEOUT_MS, env: buildChildEnv() },
   );
   p.child.stdin?.end();
   await p;

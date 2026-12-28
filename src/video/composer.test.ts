@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach, afterAll } from "vitest";
-import { existsSync, mkdtempSync, rmSync } from "fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { buildOverlayFilterGraph } from "./composer.js";
@@ -236,5 +236,88 @@ describe("composeVideo — v7.4 S1.1 parallel scene-clip generation", () => {
         template: "landscape",
       }),
     ).rejects.toThrow(/scene 1 ffmpeg failed/);
+  });
+});
+
+describe("child env of every ffmpeg start", () => {
+  afterEach(() => {
+    childProcessMocks.execFile.mockReset();
+  });
+
+  /** Runs `call` with a planted service variable; one row of facts per start. */
+  async function startFactsOf(call: () => Promise<unknown>) {
+    childProcessMocks.execFile.mockImplementation(
+      (
+        _file: string,
+        _args: string[],
+        _opts: unknown,
+        cb: (e: Error | null, stdout?: string, stderr?: string) => void,
+      ) => setImmediate(() => cb(null, "", "")),
+    );
+    process.env.CHILD_ENV_TEST_PLANTED = "plain-words";
+    try {
+      await call();
+      const path = process.env.PATH;
+      return childProcessMocks.execFile.mock.calls.map(([cmd, , opts]) => {
+        const { env, timeout } = opts as {
+          env?: Record<string, string>;
+          timeout?: number;
+        };
+        return {
+          cmd,
+          timeout,
+          hasEnv: typeof env === "object" && env !== null,
+          plantedAbsent: !("CHILD_ENV_TEST_PLANTED" in (env ?? {})),
+          keepsPath: typeof path === "string" && env?.PATH === path,
+        };
+      });
+    } finally {
+      delete process.env.CHILD_ENV_TEST_PLANTED;
+    }
+  }
+  const reducedEnv = (timeout: number) => ({
+    cmd: "ffmpeg",
+    timeout,
+    hasEnv: true,
+    plantedAbsent: true,
+    keepsPath: true,
+  });
+
+  it("composeVideo: clip, concat and final encode get the reduced env and keep their time limits", async () => {
+    const { composeVideo } = await import("./composer.js");
+    const facts = await startFactsOf(() =>
+      composeVideo({
+        jobId: `env-${Date.now()}`,
+        script: {
+          title: "t",
+          scenes: [{ text: "a", duration: 1, imageQuery: "x" }],
+          totalDuration: 1,
+          language: "en",
+        },
+        imageFiles: ["/x/0.jpg"],
+        audioFile: "/x/a.mp3",
+        subtitleFile: "/nope/missing.srt",
+        template: "landscape",
+      }),
+    );
+    expect(facts).toEqual([120_000, 120_000, 240_000].map(reducedEnv));
+  });
+
+  it("composeOverlayVideo: crop, narration, music mix and final encode get the reduced env and keep their time limits", async () => {
+    const { composeOverlayVideo } = await import("./composer.js");
+    const music = join(sandbox.root, "music.mp3");
+    writeFileSync(music, "music");
+    const facts = await startFactsOf(() =>
+      composeOverlayVideo({
+        jobId: `env-overlay-${Date.now()}`,
+        backgroundVideo: "/x/bg.mp4",
+        imageFiles: ["/x/0.jpg"],
+        audioFiles: ["/x/a.mp3"],
+        durations: [1],
+        template: "portrait",
+        backgroundMusicPath: music,
+      }),
+    );
+    expect(facts).toEqual([120_000, 120_000, 120_000, 360_000].map(reducedEnv));
   });
 });

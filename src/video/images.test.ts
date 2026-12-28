@@ -78,10 +78,28 @@ describe("fetchImage — placeholder via async ffmpeg", () => {
           "1",
           out,
         ],
-        { timeout: 15_000 },
+        { timeout: 15_000, env: expect.any(Object) },
       ],
     ]);
     expect(child.stdinEnds[0]).toHaveBeenCalledTimes(1);
+  });
+
+  it("child env: the one start gets the reduced env, not the service env", async () => {
+    vi.stubEnv("CHILD_ENV_TEST_PLANTED", "plain-words");
+    await fetchImage("x", join(dir, "env.jpg"));
+    const path = process.env.PATH;
+    const facts = child.calls.map(([cmd, , opts]) => {
+      const env = (opts as { env?: Record<string, string> } | undefined)?.env;
+      return {
+        cmd,
+        hasEnv: typeof env === "object" && env !== null,
+        plantedAbsent: !("CHILD_ENV_TEST_PLANTED" in (env ?? {})),
+        keepsPath: typeof path === "string" && env?.PATH === path,
+      };
+    });
+    expect(facts).toEqual([
+      { cmd: "ffmpeg", hasEnv: true, plantedAbsent: true, keepsPath: true },
+    ]);
   });
 
   it("a failing ffmpeg rejects (the sync call threw)", async () => {

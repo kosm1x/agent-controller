@@ -10,6 +10,7 @@ import type { VideoScript } from "./types.js";
 import { VIDEO_PROFILES } from "./types.js";
 import { formatFrameTime } from "./frame-clock.js";
 import { runPool } from "./worker-pool.js";
+import { buildChildEnv } from "../mcp/env-deny.js";
 
 /** Frame rate for all S5d compositions. Stays at 24fps per profile lock-in. */
 const COMPOSER_FPS = 24;
@@ -75,7 +76,7 @@ export async function composeVideo(opts: {
         "24",
         task.clipPath,
       ],
-      { timeout: FFMPEG_TIMEOUT_MS },
+      { timeout: FFMPEG_TIMEOUT_MS, env: buildChildEnv() },
     );
     return task.clipPath;
   });
@@ -124,7 +125,7 @@ export async function composeVideo(opts: {
       "copy",
       rawVideo,
     ],
-    { timeout: FFMPEG_TIMEOUT_MS },
+    { timeout: FFMPEG_TIMEOUT_MS, env: buildChildEnv() },
   );
 
   // Step 4: Mix audio + burn subtitles
@@ -169,6 +170,7 @@ export async function composeVideo(opts: {
 
   await execFileAsync("ffmpeg", ffmpegArgs, {
     timeout: FFMPEG_TIMEOUT_MS * 2, // final encode gets more time
+    env: buildChildEnv(),
   });
 
   return outputFile;
@@ -255,7 +257,7 @@ export async function composeOverlayVideo(opts: {
       "-an",
       croppedBg,
     ],
-    { timeout: FFMPEG_TIMEOUT_MS },
+    { timeout: FFMPEG_TIMEOUT_MS, env: buildChildEnv() },
   );
 
   // Step 2: Concat per-scene audio into single narration track
@@ -278,7 +280,7 @@ export async function composeOverlayVideo(opts: {
       "copy",
       narrationFile,
     ],
-    { timeout: FFMPEG_TIMEOUT_MS },
+    { timeout: FFMPEG_TIMEOUT_MS, env: buildChildEnv() },
   );
 
   // Step 3: Build overlay filter graph with timed enable
@@ -319,7 +321,7 @@ export async function composeOverlayVideo(opts: {
         "192k",
         mixedAudio,
       ],
-      { timeout: FFMPEG_TIMEOUT_MS },
+      { timeout: FFMPEG_TIMEOUT_MS, env: buildChildEnv() },
     );
     audioInput = mixedAudio;
   } else {
@@ -354,7 +356,7 @@ export async function composeOverlayVideo(opts: {
       "-shortest",
       outputFile,
     ],
-    { timeout: FFMPEG_TIMEOUT_MS * 3 }, // 6 min for complex filter
+    { timeout: FFMPEG_TIMEOUT_MS * 3, env: buildChildEnv() }, // 6 min for complex filter
   );
 
   return outputFile;

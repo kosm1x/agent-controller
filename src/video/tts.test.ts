@@ -326,7 +326,7 @@ describe("generateNarration / generatePerSceneTTS — async children", () => {
           "--write-media",
           out,
         ],
-        { timeout: 30_000 },
+        { timeout: 30_000, env: expect.any(Object) },
       ],
     ]);
     expect(readFileSync(join(dir, "n.txt"), "utf-8")).toBe("Hola mundo.");
@@ -340,7 +340,7 @@ describe("generateNarration / generatePerSceneTTS — async children", () => {
     expect(mocks.execFile.mock.calls[1]).toEqual([
       "edge-tts",
       ["--voice", "en-US-AriaNeural", "--text", "Hi.", "--write-media", out],
-      { timeout: 30_000 },
+      { timeout: 30_000, env: expect.any(Object) },
     ]);
     expect(mocks.execFile).toHaveBeenCalledTimes(2);
   });
@@ -364,12 +364,12 @@ describe("generateNarration / generatePerSceneTTS — async children", () => {
     expect(calls.at(-2)).toEqual([
       "ffmpeg",
       ["-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "0.3", "-c:a", "libmp3lame", silence],
-      { timeout: 10_000 },
+      { timeout: 10_000, env: expect.any(Object) },
     ]);
     expect(calls.at(-1)).toEqual([
       "ffmpeg",
       ["-y", "-f", "concat", "-safe", "0", "-i", join(partsDir, "concat.txt"), "-c", "copy", out],
-      { timeout: 30_000 },
+      { timeout: 30_000, env: expect.any(Object) },
     ]);
     // Each child settles before the next one starts.
     expect(events.slice(-4)).toEqual([
@@ -406,7 +406,7 @@ describe("generateNarration / generatePerSceneTTS — async children", () => {
       "ffmpeg",
       // 15 words / 2.5 = 6 s (floor 5).
       ["-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "6", "-c:a", "libmp3lame", out],
-      { timeout: 30_000 },
+      { timeout: 30_000, env: expect.any(Object) },
     ]);
     expect(events.at(-1)).toBe("done placeholder");
   });
@@ -449,5 +449,54 @@ describe("generateNarration / generatePerSceneTTS — async children", () => {
       `ffmpeg -y -f lavfi -i anullsrc=r=44100:cl=mono -t 7 -c:a libmp3lame ${join(dir, "scene-001.mp3")}`,
     ]);
     expect(existsSync(join(dir, "scene-001.mp3"))).toBe(true);
+  });
+
+  /** Runs `call` with a planted service variable; one row of env facts per start. */
+  async function envFactsOf(call: () => Promise<unknown>) {
+    process.env.CHILD_ENV_TEST_PLANTED = "plain-words";
+    try {
+      await call();
+      const path = process.env.PATH;
+      return mocks.execFile.mock.calls.map(([cmd, , opts]) => {
+        const env = (opts as { env?: Record<string, string> } | undefined)?.env;
+        return {
+          cmd,
+          hasEnv: typeof env === "object" && env !== null,
+          plantedAbsent: !("CHILD_ENV_TEST_PLANTED" in (env ?? {})),
+          keepsPath: typeof path === "string" && env?.PATH === path,
+        };
+      });
+    } finally {
+      delete process.env.CHILD_ENV_TEST_PLANTED;
+    }
+  }
+  const reducedEnv = (cmd: string) => ({
+    cmd,
+    hasEnv: true,
+    plantedAbsent: true,
+    keepsPath: true,
+  });
+
+  it("child env: --file, the --text fallback and the silent placeholder all get the reduced env", async () => {
+    mocks.execFile
+      .mockImplementationOnce(fails)
+      .mockImplementationOnce(fails)
+      .mockImplementationOnce(writes("placeholder"));
+    const facts = await envFactsOf(() =>
+      generateNarration("Hola.", join(dir, "n.mp3"), "es"),
+    );
+    expect(facts).toEqual(["edge-tts", "edge-tts", "ffmpeg"].map(reducedEnv));
+  });
+
+  it("child env: every part, the silence gap and the concat of a long text get the reduced env", async () => {
+    mocks.execFile.mockImplementation(writes());
+    const sentence = `${"palabra ".repeat(120).trim()}.`;
+    const text = [sentence, sentence, sentence].join(" "); // 2 chunks
+    const facts = await envFactsOf(() =>
+      generateNarration(text, join(dir, "long.mp3"), "es"),
+    );
+    expect(facts).toEqual(
+      ["edge-tts", "edge-tts", "ffmpeg", "ffmpeg"].map(reducedEnv),
+    );
   });
 });

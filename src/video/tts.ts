@@ -163,7 +163,7 @@ async function edgeTts(
       "libmp3lame",
       silencePath,
     ],
-    { timeout: 10_000 },
+    { timeout: 10_000, env: buildChildEnv() },
   );
   silence.child.stdin?.end();
   await silence;
@@ -194,7 +194,7 @@ async function edgeTts(
       "copy",
       outputPath,
     ],
-    { timeout: TIMEOUT_MS },
+    { timeout: TIMEOUT_MS, env: buildChildEnv() },
   );
   concat.child.stdin?.end();
   await concat;
@@ -217,7 +217,7 @@ async function edgeTtsSingle(
     const p = execFileAsync(
       "edge-tts",
       ["--voice", voice, "--file", textFile, "--write-media", outputPath],
-      { timeout: TIMEOUT_MS },
+      { timeout: TIMEOUT_MS, env: buildChildEnv() },
     );
     p.child.stdin?.end();
     await p;
@@ -233,7 +233,7 @@ async function edgeTtsSingle(
         "--write-media",
         outputPath,
       ],
-      { timeout: TIMEOUT_MS },
+      { timeout: TIMEOUT_MS, env: buildChildEnv() },
     );
     p.child.stdin?.end();
     await p;
@@ -267,7 +267,7 @@ async function generateSilence(
       "libmp3lame",
       outputPath,
     ],
-    { timeout: TIMEOUT_MS },
+    { timeout: TIMEOUT_MS, env: buildChildEnv() },
   );
   p.child.stdin?.end();
   await p;
@@ -391,6 +391,7 @@ export async function listVoices(languageFilter?: string): Promise<VoiceInfo[]> 
     const p = execFileAsync("edge-tts", ["--list-voices"], {
       timeout: 15_000,
       encoding: "utf-8",
+      env: buildChildEnv(),
     });
     p.child.stdin?.end();
     const { stdout: output } = await p;

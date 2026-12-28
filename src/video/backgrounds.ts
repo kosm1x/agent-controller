@@ -28,6 +28,7 @@ import { promisify } from "util";
 import { errMsg } from "../lib/err-msg.js";
 import { safeFetch } from "../lib/url-safety.js";
 import { createLogger } from "../lib/logger.js";
+import { buildChildEnv } from "../mcp/env-deny.js";
 
 const log = createLogger("backgrounds");
 
@@ -187,7 +188,7 @@ async function probeDuration(filePath: string): Promise<number> {
     const p = execFileAsync(
       "ffprobe",
       ["-v", "quiet", "-print_format", "json", "-show_format", filePath],
-      { timeout: 15_000, encoding: "utf-8" },
+      { timeout: 15_000, encoding: "utf-8", env: buildChildEnv() },
     );
     p.child.stdin?.end();
     const { stdout: output } = await p;
@@ -309,7 +310,7 @@ async function runDownload(
             "--",
             url,
           ],
-          { timeout: 120_000 },
+          { timeout: 120_000, env: buildChildEnv() },
         );
         p.child.stdin?.end();
         await p;
@@ -414,7 +415,7 @@ export async function extractSubclip(
         "-an", // no audio from background video
         outputPath,
       ],
-      { timeout: 60_000 },
+      { timeout: 60_000, env: buildChildEnv() },
     );
     p.child.stdin?.end();
     await p;

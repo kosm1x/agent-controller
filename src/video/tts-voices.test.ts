@@ -118,6 +118,29 @@ describe("listVoices", () => {
     );
   });
 
+  it("child env: the one start gets the reduced env, not the service env", async () => {
+    arrangeTable();
+    process.env.CHILD_ENV_TEST_PLANTED = "plain-words";
+    try {
+      expect(await listVoices()).toHaveLength(6);
+      const path = process.env.PATH;
+      const facts = mocks.execFile.mock.calls.map(([cmd, , opts]) => {
+        const env = (opts as { env?: Record<string, string> } | undefined)?.env;
+        return {
+          cmd,
+          hasEnv: typeof env === "object" && env !== null,
+          plantedAbsent: !("CHILD_ENV_TEST_PLANTED" in (env ?? {})),
+          keepsPath: typeof path === "string" && env?.PATH === path,
+        };
+      });
+      expect(facts).toEqual([
+        { cmd: "edge-tts", hasEnv: true, plantedAbsent: true, keepsPath: true },
+      ]);
+    } finally {
+      delete process.env.CHILD_ENV_TEST_PLANTED;
+    }
+  });
+
   it("skips the two header lines and keeps the first data row", async () => {
     arrangeTable();
     const voices = await listVoices();

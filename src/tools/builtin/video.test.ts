@@ -173,6 +173,7 @@ describe("video tools", () => {
       expect(mockExecFile).toHaveBeenCalledWith("edge-tts", ["--list-voices"], {
         timeout: 15_000,
         encoding: "utf-8",
+        env: expect.any(Object),
       });
     });
   });

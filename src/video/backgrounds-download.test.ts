@@ -79,6 +79,31 @@ const outOf = (argv: string[]) => {
 };
 const ffprobeAnswer = (duration: string) =>
   JSON.stringify({ format: { duration } });
+/** Runs `call` with a planted service variable; one row of env facts per start. */
+async function envFactsOf(call: () => Promise<unknown>) {
+  process.env.CHILD_ENV_TEST_PLANTED = "plain-words";
+  try {
+    await call();
+    const path = process.env.PATH;
+    return mockExecFile.mock.calls.map(([cmd, , opts]) => {
+      const env = (opts as { env?: Record<string, string> } | undefined)?.env;
+      return {
+        cmd,
+        hasEnv: typeof env === "object" && env !== null,
+        plantedAbsent: !("CHILD_ENV_TEST_PLANTED" in (env ?? {})),
+        keepsPath: typeof path === "string" && env?.PATH === path,
+      };
+    });
+  } finally {
+    delete process.env.CHILD_ENV_TEST_PLANTED;
+  }
+}
+const reducedEnv = (cmd: string) => ({
+  cmd,
+  hasEnv: true,
+  plantedAbsent: true,
+  keepsPath: true,
+});
 
 describe("downloadBackground fetch paths", () => {
   beforeEach(() => {
@@ -190,7 +215,7 @@ describe("downloadBackground fetch paths", () => {
       YT,
     ]);
     expect(argv.indexOf("--max-filesize")).toBeLessThan(argv.indexOf("--"));
-    expect(opts).toEqual({ timeout: 120_000 });
+    expect(opts).toEqual({ timeout: 120_000, env: expect.any(Object) });
     expect(stdinEnds[0]).toHaveBeenCalledTimes(1);
   });
 
@@ -219,8 +244,18 @@ describe("downloadBackground fetch paths", () => {
     expect(mockExecFile.mock.calls[1].slice(0, 3)).toEqual([
       "ffprobe",
       ["-v", "quiet", "-print_format", "json", "-show_format", file],
-      { timeout: 15_000, encoding: "utf-8" },
+      { timeout: 15_000, encoding: "utf-8", env: expect.any(Object) },
     ]);
+  });
+
+  it("child env: yt-dlp and ffprobe get the reduced env, not the service env", async () => {
+    mockExecFile.mockImplementation((cmd: string, argv: string[]) =>
+      cmd === "yt-dlp"
+        ? later("", () => writeFileSync(outOf(argv), "video"))
+        : later(ffprobeAnswer("1")),
+    );
+    const facts = await envFactsOf(() => downloadBackground(slug(), YT, "c"));
+    expect(facts).toEqual([reducedEnv("yt-dlp"), reducedEnv("ffprobe")]);
   });
 
   it("a failing ffprobe caches the file with duration 0", async () => {
@@ -478,8 +513,17 @@ describe("extractSubclip — async ffmpeg", () => {
     ]);
     // 10 % skip of a 600 s clip = 60 s minimum start.
     expect(Number(argv[2])).toBeGreaterThanOrEqual(60);
-    expect(opts).toEqual({ timeout: 60_000 });
+    expect(opts).toEqual({ timeout: 60_000, env: expect.any(Object) });
     expect(stdinEnds[0]).toHaveBeenCalledTimes(1);
+  });
+
+  it("child env: the one ffmpeg start gets the reduced env, not the service env", async () => {
+    const { name, out } = cached(600);
+    mockExecFile.mockImplementation((_cmd: string, argv: string[]) =>
+      later("", () => writeFileSync(argv.at(-1)!, "clip")),
+    );
+    const facts = await envFactsOf(() => extractSubclip(name, 10, out));
+    expect(facts).toEqual([reducedEnv("ffmpeg")]);
   });
 
   it("a failing ffmpeg → null with the failure logged", async () => {
