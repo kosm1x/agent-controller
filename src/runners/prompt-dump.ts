@@ -16,6 +16,7 @@ import {
   mkdirSync,
   readdirSync,
   realpathSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "fs";
@@ -28,6 +29,7 @@ import { errMsg } from "../lib/err-msg.js";
 import { withholdForStore } from "../lib/v8-4/store-withhold.js";
 
 const MAX_DUMPS = 50;
+const MAX_DUMP_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
 /** Only files this module wrote; retention never touches anything else. */
 const DUMP_NAME = /^\d{8}T\d{9}-[^/]+\.md$/;
 
@@ -85,11 +87,23 @@ export function dumpPrompt(
     chmodSync(dir, 0o700); // mkdir's mode does not apply to an existing dir
     // Timestamp first so lexical order = chronological (retention below).
     const ts = now.toISOString().replace(/[-:.Z]/g, "");
-    writeFileSync(join(dir, `${ts}-${taskId}.md`), out, { mode: 0o600 });
+    const written = `${ts}-${taskId}.md`;
+    writeFileSync(join(dir, written), out, { mode: 0o600 });
 
     const files = readdirSync(dir).filter((f) => DUMP_NAME.test(f)).sort();
-    for (const f of files.slice(0, Math.max(0, files.length - MAX_DUMPS))) {
-      unlinkSync(join(dir, f));
+    const surplus = files.length - MAX_DUMPS;
+    for (const [i, f] of files.entries()) {
+      const path = join(dir, f);
+      try {
+        if (
+          i < surplus ||
+          (f !== written && now.getTime() - statSync(path).mtimeMs > MAX_DUMP_AGE_MS)
+        ) {
+          unlinkSync(path);
+        }
+      } catch {
+        // best-effort: one unreadable entry must not stop the rest; the next dump retries it
+      }
     }
   } catch (err) {
     console.warn(`[prompt-dump] skipped: ${errMsg(err)}`);

@@ -21,7 +21,6 @@ import { withholdForStore } from "./v8-4/store-withhold.js";
 // create or redirect it. MC_TOOL_RESULTS_DIR is an override (used by tests).
 const DEFAULT_EVICT_DIR = "/root/claude/mission-control/tool-results";
 const MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
-const CLEANUP_PROBABILITY = 0.1; // run cleanup ~10% of evictions to avoid I/O on every call
 
 /**
  * Evict oversized content to a temp file. Returns a truncated preview with
@@ -34,10 +33,8 @@ export function evictToFile(
   filenamePrefix: string,
   maxPreviewChars: number,
 ): { preview: string; filePath: string | undefined } {
-  // Probabilistic cleanup of old files
-  if (Math.random() < CLEANUP_PROBABILITY) {
-    cleanupOldFiles();
-  }
+  // Catches files whose removal timer was lost to a restart
+  cleanupOldFiles();
 
   let filePath: string | undefined;
   try {
@@ -47,7 +44,11 @@ export function evictToFile(
     filePath = join(dir, `${filenamePrefix}-${Date.now()}-${suffix}.txt`);
     // The spill file is a store: mailbox-password store rule
     // (store-withhold.ts). The preview below is the tool result and stays.
-    writeFileSync(filePath, withholdForStore(content), "utf-8");
+    writeFileSync(filePath, withholdForStore(content), {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    removeAfterMaxAge(filePath);
   } catch {
     // Disk full or permissions error — fall back to simple truncation
     return {
@@ -107,6 +108,17 @@ export function hasEvictedPath(result: string): boolean {
     result.includes(resolve(getEvictDir()) + "/") ||
     result.includes("data/tool-results/")
   );
+}
+
+/** Remove one eviction file once it reaches MAX_AGE_MS; never keeps the process alive. */
+function removeAfterMaxAge(filePath: string): void {
+  setTimeout(() => {
+    try {
+      unlinkSync(filePath);
+    } catch {
+      // best-effort: already deleted, or the clean-up at the next spill retries it
+    }
+  }, MAX_AGE_MS).unref();
 }
 
 /** Remove eviction files older than MAX_AGE_MS. */

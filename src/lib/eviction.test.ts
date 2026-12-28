@@ -1,5 +1,14 @@
 import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -120,6 +129,88 @@ describe("evictToFile", () => {
     const { filePath: path2 } = evictToFile(content, "test-unique", 100);
 
     expect(path1).not.toBe(path2);
+  });
+});
+
+describe("spill file age limit", () => {
+  const MINUTE = 60_000;
+  const HOUR = 60 * MINUTE;
+
+  /** Set a path's modification time back by `ms`. */
+  function age(path: string, ms: number): void {
+    const then = new Date(Date.now() - ms);
+    utimesSync(path, then, then);
+  }
+
+  it("writes the spill file readable by its owner only", () => {
+    const { filePath } = evictToFile("x".repeat(1000), "test-mode", 100);
+    expect(statSync(filePath!).mode & 0o777).toBe(0o600);
+  });
+
+  it("every spill removes files past the hour and keeps younger ones", () => {
+    mkdirSync(TEST_DIR, { recursive: true });
+    const folder = join(TEST_DIR, "a-folder");
+    const old = join(TEST_DIR, "old.txt");
+    const young = join(TEST_DIR, "young.txt");
+    mkdirSync(folder);
+    writeFileSync(old, "x");
+    writeFileSync(young, "x");
+    age(folder, 2 * HOUR);
+    age(old, 2 * HOUR);
+    age(young, 59 * MINUTE);
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.99);
+    try {
+      const { filePath } = evictToFile("x".repeat(1000), "test-clean", 100);
+      expect(existsSync(filePath!)).toBe(true);
+    } finally {
+      random.mockRestore();
+    }
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(young)).toBe(true);
+    expect(existsSync(folder)).toBe(true);
+  });
+
+  it("each file is removed at its own hour; a younger one stays", () => {
+    vi.useFakeTimers();
+    try {
+      const { filePath } = evictToFile("x".repeat(1000), "test-timer", 100);
+      expect(existsSync(filePath!)).toBe(true);
+      vi.advanceTimersByTime(30 * MINUTE);
+      const younger = evictToFile("x".repeat(1000), "test-timer", 100).filePath;
+      vi.advanceTimersByTime(30 * MINUTE - 1);
+      expect(existsSync(filePath!)).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(existsSync(filePath!)).toBe(false);
+      expect(existsSync(younger!)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a file already gone at the hour throws nothing", () => {
+    vi.useFakeTimers();
+    try {
+      const { filePath } = evictToFile("x".repeat(1000), "test-gone", 100);
+      rmSync(filePath!);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(() => vi.advanceTimersByTime(HOUR)).not.toThrow();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the removal timer does not keep the process alive", () => {
+    const spy = vi.spyOn(globalThis, "setTimeout");
+    try {
+      evictToFile("x".repeat(1000), "test-unref", 100);
+      expect(spy).toHaveBeenCalledTimes(1);
+      const timer = spy.mock.results[0].value as NodeJS.Timeout;
+      expect(timer.hasRef()).toBe(false);
+      clearTimeout(timer);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

@@ -8,6 +8,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "fs";
 import { join } from "path";
@@ -160,6 +161,96 @@ describe("dumpPrompt", () => {
     const files = readdirSync(dir);
     for (const f of other) expect(files).toContain(f);
     expect(files.filter((f) => /^\d{8}T\d{9}-/.test(f))).toHaveLength(50);
+  });
+
+  it("age limit: under 50 dumps, one older than 24 hours is removed, nothing else", () => {
+    const HOUR = 60 * 60 * 1000;
+    const expired = "20200101T000000000-expired.md";
+    const recent = "20200101T000000001-recent.md";
+    const other = "notes.md";
+    mkdirSync(dir);
+    for (const [f, hours] of [
+      [expired, 25],
+      [recent, 23],
+      [other, 25],
+    ] as const) {
+      writeFileSync(join(dir, f), "x");
+      const then = new Date(Date.now() - hours * HOUR);
+      utimesSync(join(dir, f), then, then);
+    }
+    dumpPrompt(dir, "task-12", messages);
+    const files = readdirSync(dir);
+    expect(files).toHaveLength(3);
+    expect(files).not.toContain(expired);
+    expect(files).toContain(recent);
+    expect(files).toContain(other);
+    expect(files.some((f) => f.endsWith("-task-12.md"))).toBe(true);
+  });
+
+  it("age limit: the dump just written stays even when its file time looks old", () => {
+    const ahead = Date.now() + 48 * 60 * 60 * 1000;
+    vi.useFakeTimers({ toFake: ["Date"], now: ahead });
+    try {
+      dumpPrompt(dir, "task-13", messages);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(onlyFile()).toContain("# task task-13 ");
+  });
+
+  describe("an entry that cannot be read or removed does not stop retention", () => {
+    // Sorts before every other dump, so retention meets it first.
+    const stuck = "20200101T000000000-stuck.md";
+
+    /** Dump-named files whose modification time is `hours` back. */
+    function seedDumps(count: number, hours: number): string[] {
+      const then = new Date(Date.now() - hours * 60 * 60 * 1000);
+      return Array.from({ length: count }, (_, i) => {
+        const f = `20200101T000001${String(i).padStart(3, "0")}-old.md`;
+        writeFileSync(join(dir, f), "x");
+        utimesSync(join(dir, f), then, then);
+        return f;
+      });
+    }
+
+    it("dangling link: the expired dumps are removed, the new one is saved", () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      mkdirSync(dir);
+      symlinkSync(join(root, "missing"), join(dir, stuck));
+      const old = seedDumps(3, 25);
+      dumpPrompt(dir, "task-14", messages);
+      const files = readdirSync(dir);
+      for (const f of old) expect(files).not.toContain(f);
+      expect(files.some((f) => f.endsWith("-task-14.md"))).toBe(true);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("dangling link: the count rule still removes the surplus", () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      mkdirSync(dir);
+      symlinkSync(join(root, "missing"), join(dir, stuck));
+      const young = seedDumps(52, 1);
+      dumpPrompt(dir, "task-15", messages);
+      expect(readdirSync(dir)).not.toContain(stuck); // the oldest name is surplus itself
+      const files = readdirSync(dir).filter((f) => f !== stuck);
+      expect(files).toHaveLength(50);
+      for (const f of young.slice(0, 3)) expect(files).not.toContain(f);
+      expect(files.some((f) => f.endsWith("-task-15.md"))).toBe(true);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("expired folder: the expired dumps are removed, nothing thrown", () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      mkdirSync(join(dir, stuck), { recursive: true });
+      const then = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      utimesSync(join(dir, stuck), then, then);
+      const old = seedDumps(3, 25);
+      expect(() => dumpPrompt(dir, "task-16", messages)).not.toThrow();
+      const files = readdirSync(dir);
+      for (const f of old) expect(files).not.toContain(f);
+      expect(files.some((f) => f.endsWith("-task-16.md"))).toBe(true);
+      expect(warn).not.toHaveBeenCalled();
+    });
   });
 
   it("relative path → writes nothing, one warn", () => {
