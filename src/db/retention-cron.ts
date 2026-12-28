@@ -89,7 +89,7 @@ export function runRetentionTick(log: RetentionLog = DEFAULT_LOG): void {
   // Design audit D5: per-turn telemetry tables ride the same tick.
   try {
     const t = pruneTelemetry();
-    if (t.scopeTelemetry + t.recallAudit > 0) {
+    if (t.scopeTelemetry + t.recallAudit + t.approvalDetails > 0) {
       log.info("telemetry retention", t);
     }
   } catch (err) {

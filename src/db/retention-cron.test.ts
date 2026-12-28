@@ -33,7 +33,7 @@ const ZERO: RetentionReport = {
 beforeEach(() => {
   vi.clearAllMocks();
   mockRunTasksRetention.mockReturnValue(ZERO);
-  mockPruneTelemetry.mockReturnValue({ scopeTelemetry: 0, recallAudit: 0 });
+  mockPruneTelemetry.mockReturnValue({ scopeTelemetry: 0, recallAudit: 0, approvalDetails: 0 });
   mockPruneTraceEvents.mockReturnValue(0);
 });
 
@@ -60,6 +60,15 @@ describe("runRetentionTick", () => {
       ratedCaseKept: 2,
       tasksDeleted: 0,
     });
+  });
+
+  it("logs the telemetry line when only the details of old confirmations were blanked", () => {
+    const counts = { scopeTelemetry: 0, recallAudit: 0, approvalDetails: 4 };
+    mockPruneTelemetry.mockReturnValue(counts);
+    const info = vi.fn();
+    runRetentionTick({ info, warn: () => {} });
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info).toHaveBeenCalledWith("telemetry retention", counts);
   });
 
   it("stays silent on an all-zero sweep", () => {

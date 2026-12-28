@@ -613,11 +613,95 @@ describe("pruneTelemetry (design audit D5)", () => {
       ).run(t);
     }
     const r = pruneTelemetry(NOW);
-    expect(r).toEqual({ scopeTelemetry: 2, recallAudit: 1 });
+    expect(r).toEqual({ scopeTelemetry: 2, recallAudit: 1, approvalDetails: 0 });
     expect(db.prepare("SELECT created_at FROM scope_telemetry").all()).toEqual([{ created_at: RECENT }]);
     expect(db.prepare("SELECT created_at FROM recall_audit ORDER BY created_at").all()).toEqual([
       { created_at: D120 },
       { created_at: RECENT },
     ]);
+  });
+});
+
+describe("pruneTelemetry — details of answered confirmations (operator ruling 2026-12-28)", () => {
+  // NOW - 90 d is 2026-04-06T12:00:00.000Z. The rows around it share its date,
+  // where a `T` and a space at position 10 sort differently.
+  const AT_CUTOFF = "2026-04-06T12:00:00.000Z";
+  const ONE_SECOND_OLDER = "2026-04-06T11:59:59.000Z";
+  const ONE_SECOND_YOUNGER = "2026-04-06T12:00:01.000Z";
+  const ASKED = "2026-01-01T00:00:00.000Z";
+  const ARGS = '{"text":"made-up text"}';
+
+  function insertApproval(
+    decidedAt: string | null,
+    args = ARGS,
+    summary: string | null = "made-up summary",
+  ): number {
+    return Number(
+      db
+        .prepare(
+          `INSERT INTO tool_approvals (thread_key, tool, args_sha256, args_json, summary, requested_at, decided_at, decision, approver, task_id)
+           VALUES ('thread-zz', 'tool_zz', 'sha-zz', ?, ?, ?, ?, ?, ?, 'task-zz-1')`,
+        )
+        .run(
+          args,
+          summary,
+          ASKED,
+          decidedAt,
+          decidedAt ? "confirmed" : "pending",
+          decidedAt ? "approver-zz" : null,
+        ).lastInsertRowid,
+    );
+  }
+  const approval = (id: number) =>
+    db.prepare("SELECT * FROM tool_approvals WHERE id = ?").get(id) as Record<string, unknown>;
+
+  it("blanks args_json and summary at ninety days and a second, and changes no other column", () => {
+    const id = insertApproval(ONE_SECOND_OLDER);
+    const before = approval(id);
+    expect(before).toMatchObject({ args_json: ARGS, summary: "made-up summary" });
+    expect(pruneTelemetry(NOW).approvalDetails).toBe(1);
+    expect(approval(id)).toEqual({ ...before, args_json: "{}", summary: null });
+  });
+
+  it.each([
+    ["ninety days less a second", ONE_SECOND_YOUNGER],
+    ["exactly ninety days", AT_CUTOFF],
+  ])("keeps the details at %s, however old the question is", (_age, decidedAt) => {
+    const id = insertApproval(decidedAt);
+    const before = approval(id);
+    expect(pruneTelemetry(NOW).approvalDetails).toBe(0);
+    expect(approval(id)).toEqual(before);
+  });
+
+  it("never touches a pending row, whatever its age", () => {
+    const id = insertApproval(null);
+    const before = approval(id);
+    expect(pruneTelemetry(NOW).approvalDetails).toBe(0);
+    expect(approval(id)).toEqual(before);
+  });
+
+  it("a second run blanks 0", () => {
+    insertApproval(ONE_SECOND_OLDER);
+    expect(pruneTelemetry(NOW).approvalDetails).toBe(1);
+    expect(pruneTelemetry(NOW).approvalDetails).toBe(0);
+  });
+
+  it("counts a row that still holds either detail, not one already blank", () => {
+    insertApproval(ONE_SECOND_OLDER, "{}", null);
+    const onlySummary = insertApproval(ONE_SECOND_OLDER, "{}");
+    const onlyArgs = insertApproval(ONE_SECOND_OLDER, ARGS, null);
+    expect(pruneTelemetry(NOW).approvalDetails).toBe(2);
+    for (const id of [onlySummary, onlyArgs]) {
+      expect(approval(id)).toMatchObject({ args_json: "{}", summary: null });
+    }
+  });
+
+  it("leaves the two telemetry counts as they were", () => {
+    db.prepare("INSERT INTO scope_telemetry (message, created_at) VALUES ('m', ?)").run(OLD);
+    db.prepare(
+      "INSERT INTO recall_audit (bank, query, source, created_at) VALUES ('b', 'q', 's', ?)",
+    ).run(OLD);
+    for (let i = 0; i < 3; i++) insertApproval(ONE_SECOND_OLDER);
+    expect(pruneTelemetry(NOW)).toEqual({ scopeTelemetry: 1, recallAudit: 1, approvalDetails: 3 });
   });
 });

@@ -164,6 +164,11 @@ function ratedCaseTaskIds(db: ReturnType<typeof getDatabase>): Set<string> {
  */
 const SCOPE_TELEMETRY_RETENTION_DAYS = 90;
 const RECALL_AUDIT_RETENTION_DAYS = 180;
+/**
+ * Operator ruling 2026-12-28: this long after the answer, a `tool_approvals`
+ * row loses its details (args_json, summary); the record itself stays.
+ */
+const APPROVAL_DETAILS_RETENTION_DAYS = 90;
 
 function cutoffFor(now: Date, days: number): string {
   return new Date(now.getTime() - days * 86_400_000)
@@ -172,10 +177,15 @@ function cutoffFor(now: Date, days: number): string {
     .slice(0, 19);
 }
 
-export function pruneTelemetry(now = new Date()): { scopeTelemetry: number; recallAudit: number } {
+export function pruneTelemetry(now = new Date()): {
+  scopeTelemetry: number;
+  recallAudit: number;
+  approvalDetails: number;
+} {
   const db = getDatabase();
   let scopeTelemetry = 0;
   let recallAudit = 0;
+  let approvalDetails = 0;
   // The rows of a request an active rated case resolves to stay; a row
   // without a task is pruned by age as before.
   writeWithRetry(() => {
@@ -191,7 +201,18 @@ export function pruneTelemetry(now = new Date()): { scopeTelemetry: number; reca
       .prepare("DELETE FROM recall_audit WHERE created_at < ?")
       .run(cutoffFor(now, RECALL_AUDIT_RETENTION_DAYS)).changes;
   });
-  return { scopeTelemetry, recallAudit };
+  // decided_at is stored in the ISO `T…Z` form, so the cut-off is too (not
+  // cutoffFor's). A pending row has no decided_at and never matches.
+  writeWithRetry(() => {
+    approvalDetails = db
+      .prepare(
+        "UPDATE tool_approvals SET args_json = '{}', summary = NULL WHERE decided_at < ? AND (args_json <> '{}' OR summary IS NOT NULL)",
+      )
+      .run(
+        new Date(now.getTime() - APPROVAL_DETAILS_RETENTION_DAYS * 86_400_000).toISOString(),
+      ).changes;
+  });
+  return { scopeTelemetry, recallAudit, approvalDetails };
 }
 
 /**
