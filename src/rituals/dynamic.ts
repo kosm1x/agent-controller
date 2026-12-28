@@ -23,6 +23,7 @@ import { withholdForStore } from "../lib/v8-4/store-withhold.js";
 import { PAUSE_SCHEDULE_TAG } from "../messaging/deliverable-filter.js";
 import { cronMatchesAt } from "./cron-next.js";
 import { applyRitualDeliveryPolicy } from "./delivery-policy.js";
+import { operatorMail, operatorMailConfigured } from "./operator-contact.js";
 import {
   consumeDeferralIds,
   deferredBlock,
@@ -490,8 +491,8 @@ export async function executeScheduleNow(
 
   let deliveryInstructions = "";
   if (schedule.delivery === "email" || schedule.delivery === "both") {
-    deliveryInstructions += `\n\nEnvía el resultado por email usando gmail_send a ${schedule.email_to ?? "fede@eurekamd.net"} con asunto "${schedule.email_subject ?? schedule.name} — ${todayLabel}".`;
-    if (!tools.includes("gmail_send")) tools.push("gmail_send");
+    deliveryInstructions += `\n\nEnvía el resultado por email usando gmail_send a ${schedule.email_to ?? operatorMail()} con asunto "${schedule.email_subject ?? schedule.name} — ${todayLabel}".`;
+    if (!tools.includes("gmail_send") && (schedule.email_to !== null || operatorMailConfigured())) tools.push("gmail_send");
   }
   if (schedule.delivery === "telegram" || schedule.delivery === "both") {
     deliveryInstructions +=
@@ -624,8 +625,8 @@ async function checkAndExecuteSchedules(): Promise<void> {
       // Build task description with delivery instructions
       let deliveryInstructions = "";
       if (schedule.delivery === "email" || schedule.delivery === "both") {
-        deliveryInstructions += `\n\nEnvía el resultado por email usando gmail_send a ${schedule.email_to ?? "fede@eurekamd.net"} con asunto "${schedule.email_subject ?? schedule.name} — ${todayLabel}".`;
-        if (!tools.includes("gmail_send")) tools.push("gmail_send");
+        deliveryInstructions += `\n\nEnvía el resultado por email usando gmail_send a ${schedule.email_to ?? operatorMail()} con asunto "${schedule.email_subject ?? schedule.name} — ${todayLabel}".`;
+        if (!tools.includes("gmail_send") && (schedule.email_to !== null || operatorMailConfigured())) tools.push("gmail_send");
       }
       if (schedule.delivery === "telegram" || schedule.delivery === "both") {
         deliveryInstructions +=
@@ -900,8 +901,8 @@ async function retryScheduledTask(
 
   let deliveryInstructions = "";
   if (schedule.delivery === "email" || schedule.delivery === "both") {
-    deliveryInstructions += `\n\nIMPORTANT: THIS IS A RETRY — the previous attempt failed to send email. You MUST call gmail_send to ${schedule.email_to ?? "fede@eurekamd.net"} with subject "${schedule.email_subject ?? schedule.name} — ${todayLabel}". Do NOT skip the email step.`;
-    if (!tools.includes("gmail_send")) tools.push("gmail_send");
+    deliveryInstructions += `\n\nIMPORTANT: THIS IS A RETRY — the previous attempt failed to send email. You MUST call gmail_send to ${schedule.email_to ?? operatorMail()} with subject "${schedule.email_subject ?? schedule.name} — ${todayLabel}". Do NOT skip the email step.`;
+    if (!tools.includes("gmail_send") && (schedule.email_to !== null || operatorMailConfigured())) tools.push("gmail_send");
   }
 
   const dateContext = buildDateContext(now);
