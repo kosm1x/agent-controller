@@ -970,6 +970,7 @@ External pattern sources: Crucix (delta engine, alerts), aden-hive/hive (compact
 
 ## Recent Changes
 
+| 2026-12-29 (06:27) | Usability ruling 4, first half, built and audited: a stop declines the open card, a yes that says more keeps the card and asks once, and spoken answers are heard (a spoken yes only for an action declared not destructive). The second half (a late yes shows the expired card again) is held back after review. Live with the next deploy. | queue 4qb |
 | 2026-12-29 (03:33) | Usability ruling 3 built and audited in two pieces: a late answer arrives as a new message with a pointer in the hourglass, progress lines say minutes and steps, a stop during preparation is honoured, a stop word with a slash works, and a system cancel is explained in one plain line. Live with the next deploy. | queue 4qa |
 | 2026-12-29 (01:55) | Usability ruling 2 built and audited: the chat formatter turns tables into plain lines and links into tappable text, drops rule lines, and closes its tags in every part of a long reply. Replayed on thirty days of stored replies: none is left with raw table rows or link syntax, no address changed. Live with the next deploy, together with ruling 1. | queue 4pz |
 | 2026-12-29 (00:56) | Usability ruling 1 built and audited: the routines command passes the chat channel when typed as printed, other unknown slash text gets one Spanish line, the silence texts name the two pushes that still arrive, and a cut mailed push no longer points to a terminal command. Live with the next deploy. | queue 4py |
