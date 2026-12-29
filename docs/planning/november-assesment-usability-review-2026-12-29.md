@@ -103,7 +103,7 @@ One at a time, in the operator's words.
 
 | # | Date | Answer | What follows |
 | --- | --- | --- | --- |
-| 1 | 2026-12-28 (evening, Mexico time) | "Yes" | In work: built in a scratch copy, then a separate audit. It touches no protected file and nothing the model sees. |
+| 1 | 2026-12-28 (evening, Mexico time) | "Yes" | Built and audited the same evening (queue 4py); live with the next deploy. It touches no protected file and no prompt or tool text. One line it shortens, the end of a cut push that was also mailed, is read by the morning message as content when that push is held. Proof owed: the first use of the command as printed, and a control record after a silence. |
 
 ## What this review did not answer
 
