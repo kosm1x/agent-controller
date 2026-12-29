@@ -6,6 +6,10 @@
  */
 
 const TG_MAX_LENGTH = 4096;
+// Kept free in a split chunk for the closing tags of whatever is open there.
+const TG_CLOSING_ROOM = 64;
+// Longer (escaped) urls stay plain text: a tag cannot be split across chunks.
+const TG_MAX_HREF = 2048;
 
 const escapeHtml = (s: string): string =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -63,6 +67,116 @@ export function formatForWhatsApp(text: string): string {
   return result;
 }
 
+/** Bold, italic and strikethrough, on text that is already HTML-escaped. */
+function telegramEmphasis(text: string): string {
+  return (
+    text
+      .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
+      // Only match single * that aren't part of <b> tags or bullet points
+      .replace(/(?<![<\/b])\*(?!\*|  )(.+?)\*(?!\*)/g, "<i>$1</i>")
+      .replace(/~~(.+?)~~/g, "<s>$1</s>")
+  );
+}
+
+const tableCells = (line: string): string[] =>
+  line
+    .trim()
+    .replace(/^\||\|$/g, "")
+    .split("|")
+    .map((cell) => cell.trim());
+
+const isTableSeparator = (line: string | undefined): boolean =>
+  !!line?.includes("|") &&
+  tableCells(line).every((cell) => /^:?-+:?$/.test(cell));
+
+/** One table as phone-readable lines; empty cells print nothing. */
+function renderTelegramTable(header: string[], rows: string[][]): string {
+  const labels = header.map(telegramEmphasis);
+  const wide = header.length > 2;
+  const blocks = rows.map(([first, ...others]) => {
+    // Same as headers: no ** inside a cell that is bold as a whole
+    const name = telegramEmphasis(first.replace(/\*\*(.+?)\*\*/g, "$1"));
+    const lines = others.map((cell, i) => {
+      const label = wide && cell ? labels[i + 1] : "";
+      return (label ? `${label}: ` : "") + telegramEmphasis(cell);
+    });
+    return [name && `<b>${name}</b>`, ...lines]
+      .filter(Boolean)
+      .join(wide ? "\n" : ": ");
+  });
+  if (!wide) blocks.unshift(labels.filter(Boolean).join(": "));
+  return blocks.filter(Boolean).join(wide ? "\n\n" : "\n");
+}
+
+/** Replace every table (header, separator, 1+ body rows) by its held lines. */
+function replaceTables(text: string, hold: (html: string) => string): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    let end = i + 2;
+    if (lines[i].includes("|") && isTableSeparator(lines[i + 1])) {
+      while (lines[end]?.includes("|")) end++;
+    }
+    if (end === i + 2) {
+      out.push(lines[i]);
+      continue;
+    }
+    const rows = lines.slice(i + 2, end).map(tableCells);
+    out.push(hold(renderTelegramTable(tableCells(lines[i]), rows)));
+    i = end - 1;
+  }
+  return out.join("\n");
+}
+
+/** Nothing but tags and whitespace: Telegram refuses such a message. */
+const isBlankHtml = (html: string): boolean =>
+  !html.replace(/<[^>]+>/g, "").trim();
+
+/**
+ * Split Telegram HTML so that every chunk is valid alone: tags open at a cut
+ * are closed there and reopened in the next chunk. Cuts at a blank line, else
+ * at a line or sentence end, else anywhere but inside a tag or an entity.
+ */
+function splitTelegramHtml(html: string): string[] {
+  const chunks: string[] = [];
+  let open: string[] = [];
+  let rest = html;
+  while (open.join("").length + rest.length > TG_MAX_LENGTH) {
+    const prefix = open.join("");
+    const room = TG_MAX_LENGTH - TG_CLOSING_ROOM - prefix.length;
+    let cut = rest.lastIndexOf("\n\n", room);
+    if (cut <= 0) {
+      const ends = rest.slice(0, room + 1).matchAll(/\n|(?<=[.!?])\s/g);
+      for (const end of ends) cut = end.index;
+    }
+    if (cut <= 0) {
+      cut = rest
+        .slice(0, room)
+        .replace(/(?:<[^>]*|&[a-z]*|[\uD800-\uDBFF])$/, "").length;
+    }
+    const head = prefix + rest.slice(0, cut);
+    open = [];
+    for (const [tag] of head.matchAll(/<[^>]+>/g)) {
+      if (tag.startsWith("</")) open.pop();
+      else open.push(tag);
+    }
+    const closing = open.map((tag) => tag.replace(/^<([a-z]+).*$/, "</$1>"));
+    if (!isBlankHtml(head)) chunks.push(head + closing.reverse().join(""));
+
+    // Closing tags right after the cut are already written; drop them (no
+    // empty <pre></pre> chunk) along with the separator.
+    rest = rest
+      .slice(cut)
+      .replace(/^((?:\s*<\/[a-z]+>)*)(?:\s*$|\n+| +)?/, (_m, closed: string) => {
+        open.length -= closed.split("</").length - 1;
+        return "";
+      });
+  }
+  const last = open.join("") + rest;
+  if (!isBlankHtml(last) || !chunks.length) chunks.push(last);
+  return chunks;
+}
+
 /**
  * Convert standard markdown to Telegram HTML formatting.
  * Returns array of strings (split at 4096 char limit).
@@ -74,13 +188,15 @@ export function formatForTelegram(text: string): string[] {
   if (!text) return [""];
 
   // Strip spurious backslash escapes from LLM output (Qwen/GLM artifact)
-  let result = text.replace(/\\([_*\[\]()~>#+\-=|{}.!`])/g, "$1");
+  let result = text
+    .replace(/\u0000/g, "")
+    .replace(/\\([_*\[\]()~>#+\-=|{}.!`])/g, "$1");
 
   // Code spans are literal: lift fenced blocks and inline code out BEFORE any
   // markdown rule runs, restore them last. Without this a ```bash fence paired
   // with the closing fence as one inline span and "# …" lines inside became
-  // <b> headers (task 8964, 2026-09-01). Placeholders use NUL, which LLM text
-  // never contains.
+  // <b> headers (task 8964, 2026-09-01). Placeholders use NUL, removed from
+  // the text above.
   const spans: string[] = [];
   const hold = (html: string): string => `\u0000${spans.push(html) - 1}\u0000`;
   result = result.replace(/```[^\n`]*\n([\s\S]*?)\n?```/g, (_m, body: string) =>
@@ -93,6 +209,26 @@ export function formatForTelegram(text: string): string[] {
   // Escape HTML entities (before adding our own tags)
   result = escapeHtml(result);
 
+  // Links: [text](http…) → <a>, held so no later rule can touch the url. The
+  // url may hold one level of (parentheses).
+  result = result.replace(
+    /\[([^\[\]\n]+)\]\((https?:\/\/(?:[^\s()\u0000]|\([^\s()\u0000]*\))+)\)/gi,
+    (match, label: string, url: string) => {
+      const href = url.replace(/"/g, "&quot;");
+      if (href.length > TG_MAX_HREF) return match;
+      return hold(`<a href="${href}">${telegramEmphasis(label)}</a>`);
+    },
+  );
+
+  result = replaceTables(result, hold);
+
+  // Rule lines (---, ***, ___) go, keeping the wider of the gaps around them
+  result = result.replace(
+    /(\n*)^[ \t]*([-*_])(?:[ \t]*\2){2,}[ \t]*$(\n*)/gm,
+    (_m, before: string, _mark, after: string) =>
+      before && after && (before.length > after.length ? before : after),
+  );
+
   // Headers: ## Header → <b>Header</b>
   // Strip any **bold** markers inside the header to avoid double-bolding
   result = result.replace(/^#{1,6}\s+(.+)$/gm, (_match, content) => {
@@ -100,35 +236,16 @@ export function formatForTelegram(text: string): string[] {
     return `<b>${clean}</b>`;
   });
 
-  // Bold: **text** → <b>text</b>
-  result = result.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+  result = telegramEmphasis(result);
 
-  // Italic: *text* (single asterisk, not inside bold tags)
-  // Only match single * that aren't part of <b> tags or bullet points
-  result = result.replace(/(?<![<\/b])\*(?!\*|  )(.+?)\*(?!\*)/g, "<i>$1</i>");
-
-  // Strikethrough: ~~text~~ → <s>text</s>
-  result = result.replace(/~~(.+?)~~/g, "<s>$1</s>");
-
-  // Restore the code spans held above.
-  result = result.replace(
-    /\u0000(\d+)\u0000/g,
-    (_m, i: string) => spans[Number(i)],
-  );
-
-  // A fenced block straddling a split leaves an unclosed <pre>, which Telegram
-  // rejects — close it at the cut and reopen in the next chunk (the 6 chars of
-  // headroom keep the closing tag inside the limit).
-  const chunks = splitMessage(result, TG_MAX_LENGTH - 6);
-  for (let i = 0; i < chunks.length - 1; i++) {
-    const opens = (chunks[i].match(/<pre>/g) ?? []).length;
-    const closes = (chunks[i].match(/<\/pre>/g) ?? []).length;
-    if (opens > closes) {
-      chunks[i] += "</pre>";
-      chunks[i + 1] = "<pre>" + chunks[i + 1];
-    }
-  }
-  return chunks;
+  // Restore the spans held above (a table or link may hold others inside).
+  const restore = (html: string): string =>
+    html.replace(/\u0000(\d+)\u0000/g, (_m, i: string) =>
+      restore(spans[Number(i)]),
+    );
+  const html = restore(result);
+  // A reply of only rule lines (or empty cells) is sent as its plain text
+  return splitTelegramHtml(isBlankHtml(html) ? escapeHtml(text) : html);
 }
 
 /**
