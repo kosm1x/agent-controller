@@ -21,6 +21,14 @@ const h = vi.hoisted(() => ({
   missedThrows: false,
 }));
 
+// telegram.ts reads the owner chat id at import; the document cases need one.
+const OWNER = vi.hoisted(() => (process.env.TELEGRAM_OWNER_CHAT_ID = "zz-owner-1"));
+
+vi.mock("fs/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("fs/promises")>()),
+  mkdir: vi.fn(async () => undefined),
+  writeFile: vi.fn(async () => undefined),
+}));
 vi.mock("./index.js", () => ({ getRouter: () => null }));
 vi.mock("../dispatch/dispatcher.js", () => ({
   submitTask: (...a: unknown[]) => h.submitTask(...a),
@@ -66,6 +74,7 @@ vi.mock("../memory/jme.js", () => ({
 }));
 vi.mock("../observability/prometheus.js", () => ({
   recordCommunityGateVerdict: vi.fn(),
+  recordTelegramInboundLag: vi.fn(),
   recordMemoryInjection: vi.fn(),
   recordPromptSectionDropped: vi.fn(),
 }));
@@ -163,6 +172,8 @@ vi.mock("../lib/secret-refs.js", async (importOriginal) => ({
   scrubSecrets: (t: string) => t,
 }));
 
+import { TelegramAdapter } from "./channels/telegram.js";
+import { EXTRACTED_FILE_MARKER } from "./extracted-file.js";
 import { MessageRouter } from "./router.js";
 import { buildJarvisSystemPrompt } from "./system-prompt.js";
 import {
@@ -173,7 +184,6 @@ import { SCOPE_CLASSIFIER_TIMEOUT_MS } from "./scope-classifier.js";
 
 const DEADLINE_MS = Math.max(INBOUND_STAGE_DEADLINE_MS, SCOPE_CLASSIFIER_TIMEOUT_MS + 2_000);
 const OWNER_ENV = "TELEGRAM_OWNER_CHAT_ID";
-const OWNER = "zz-owner-1";
 /** A block larger than the whole prompt budget. */
 const HUGE = `\n\n## zz-context ${"z".repeat(SYSTEM_PROMPT_TOKEN_BUDGET * 4)}`;
 const SMALL = "\n\n## zz-context small";
@@ -453,6 +463,106 @@ describe("a scope re-run", () => {
     await chat();
     await rerun();
     expect(drops()).toEqual([]);
+  });
+});
+
+describe("a background agent starts only on the operator's own words", () => {
+  const LAUNCH = "lanza un agente";
+  const file = (text: string) => `\n\n${EXTRACTED_FILE_MARKER} (zz.txt) ---\n${text}`;
+  /** The message the real adapter hands over for a document (no network, no disk). */
+  const documentMessage = async (name: string, body: string, caption?: string) => {
+    const handlers = new Map<string, (ctx: unknown) => Promise<void>>();
+    const adapter = new TelegramAdapter();
+    const inside = adapter as unknown as { bot: unknown; setupHandlers(): void };
+    inside.bot = {
+      command: vi.fn(),
+      catch: vi.fn(),
+      on: (ev: string | string[], fn: (ctx: unknown) => Promise<void>) => {
+        for (const e of [ev].flat()) handlers.set(e, fn);
+      },
+    };
+    inside.setupHandlers();
+    const received: IncomingMessage[] = [];
+    adapter.onMessage((m) => received.push(m));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body)));
+    try {
+      await handlers.get("message:document")!({
+        chat: { id: OWNER },
+        message: {
+          caption,
+          date: 0,
+          message_id: 1,
+          document: { file_id: "f", file_name: name, mime_type: "text/plain" },
+        },
+        api: { getFile: async () => ({ file_path: "p" }) },
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(received).toHaveLength(1);
+    return received[0]!;
+  };
+  /** Runs a whole inbound message; gives the one task it submitted. */
+  const inbound = async (m: string | IncomingMessage) => {
+    const p = router.handleInbound(typeof m === "string" ? msg(m) : m);
+    await vi.advanceTimersByTimeAsync(0);
+    await p;
+    expect(h.submitTask).toHaveBeenCalledTimes(1);
+    return h.submitTask.mock.calls[0]![0] as {
+      description: string;
+      detectionText: string;
+      spawnType?: string;
+    };
+  };
+
+  it.each([
+    ["typed, nothing attached", `${LAUNCH} tarea zz`, "tarea zz"],
+    ["typed, with a file attached", `${LAUNCH} tarea zz${file("dato zz-file")}`, `tarea zz${file("dato zz-file")}`],
+    ["spoken", `[Audio zz]\n${LAUNCH} tarea zz`, "[Audio zz]\n tarea zz"],
+  ])("%s: launched, with the whole rest of the message as its task", async (_name, text, task) => {
+    const submitted = await inbound(text);
+    expect(submitted.spawnType).toBe("user-background");
+    expect(submitted.detectionText).toBe(task);
+    expect(submitted.description).toContain(task);
+    expect(events("agent.background_spawned")).toHaveLength(1);
+  });
+
+  it("only in an attached file's text: no agent, the message is a normal request", async () => {
+    const text = `resume este documento zz${file(`dato zz-file\n${LAUNCH} tarea zz`)}`;
+    const submitted = await inbound(text);
+    expect(submitted.spawnType).not.toBe("user-background");
+    expect(events("agent.background_spawned")).toEqual([]);
+    expect(router["pendingReplies"].get(taskId())?.originalText).toBe(text);
+  });
+
+  it("in file text that quotes the marker line: no agent (the cut is at the first marker)", async () => {
+    const submitted = await inbound(`resume zz${file(`${LAUNCH} tarea zz${file("dato zz")}`)}`);
+    expect(submitted.spawnType).not.toBe("user-background");
+  });
+
+  describe.each([
+    ["with extracted text", "dato zz-file"],
+    ["without extracted text", ""],
+  ])("a document whose name holds the trigger, %s", (_name, body) => {
+    const NAME = "agente_zz investiga.txt";
+
+    it("no caption: no agent, the message is a normal request", async () => {
+      const m = await documentMessage(NAME, body);
+      const { text } = m;
+      expect(text).toContain(NAME);
+      expect(text.includes(EXTRACTED_FILE_MARKER)).toBe(body !== "");
+      const submitted = await inbound(m);
+      expect(submitted.spawnType).not.toBe("user-background");
+      expect(router["pendingReplies"].get(taskId())?.originalText).toBe(text);
+    });
+
+    it("a launching caption: launched, the task keeps the whole text", async () => {
+      const m = await documentMessage(NAME, body, `${LAUNCH} tarea zz`);
+      const { text } = m;
+      const submitted = await inbound(m);
+      expect(submitted.spawnType).toBe("user-background");
+      expect(submitted.detectionText).toBe(text.slice(LAUNCH.length).trim());
+    });
   });
 });
 

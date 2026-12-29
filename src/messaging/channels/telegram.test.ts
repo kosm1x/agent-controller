@@ -4,7 +4,9 @@
  * have a real source path — previously discarded after text extraction).
  */
 
+import { writeFile } from "fs/promises";
 import { describe, it, expect, vi } from "vitest";
+import type { IncomingMessage } from "../types.js";
 
 // telegram.ts reads the owner chat id at import; the document test needs one.
 const OWNER = vi.hoisted(() => {
@@ -288,6 +290,55 @@ describe("document handler writes EXTRACTED_FILE_MARKER before the file text (th
     expect(at).toBeGreaterThan(-1);
     expect(text.slice(0, at)).toBe("resúmelo\n\n");
     expect(text.slice(at)).toContain("Fuente: DENUE 05/2026");
+  });
+
+  const M = EXTRACTED_FILE_MARKER;
+  const UNREAD = `[No se pudo extraer texto del archivo "zz.txt" — archivo guardado en PATH]`;
+  const LOST = `[No se pudo extraer contenido del archivo "zz.txt"]`;
+  const IMAGE = { file_name: "zz.png", mime_type: "image/png" };
+  it.each<[string, string | undefined, string, boolean, string, object?]>([
+    ["caption, no text, not saved", "pide zz", "", false, `pide zz\n\n${LOST}`],
+    ["no caption, text, not saved", undefined, "dato zz", false, `El usuario envió un archivo: "zz.txt".\n\n${M} "zz.txt" ---\ndato zz\n--- Fin del archivo ---\n\nAnaliza el contenido y responde.`],
+    ["caption, image", "pide zz", "zz", true, "pide zz", IMAGE],
+    ["no caption, image", undefined, "zz", true, "El usuario envió una imagen. Descríbela y responde.", IMAGE],
+    ["caption, text", "pide zz", "dato zz", true, `pide zz\n\n${M} "zz.txt" ---\ndato zz\n--- Fin del archivo ---\n(Archivo original guardado en PATH)`],
+    ["caption, text, not saved", "pide zz", "dato zz", false, `pide zz\n\n${M} "zz.txt" ---\ndato zz\n--- Fin del archivo ---`],
+    ["caption, no text", "pide zz", "", true, `pide zz\n\n${UNREAD}`],
+    ["no caption, text", undefined, "dato zz", true, `El usuario envió un archivo: "zz.txt".\n\n${M} "zz.txt" ---\ndato zz\n--- Fin del archivo ---\n(Archivo original guardado en PATH)\n\nAnaliza el contenido y responde.`],
+    ["no caption, no text", undefined, "", true, `El usuario envió un archivo: "zz.txt".\n\n${UNREAD}\n\nAnaliza el contenido y responde.`],
+    ["no caption, no text, not saved", undefined, "", false, `El usuario envió un archivo: "zz.txt".\n\n${LOST}\n\nAnaliza el contenido y responde.`],
+  ])("%s: the exact text, and the sender's words apart", async (_name, caption, body, saved, expected, type) => {
+    const handlers = new Map<string, (ctx: unknown) => Promise<void>>();
+    const adapter = new TelegramAdapter();
+    (adapter as unknown as { bot: unknown }).bot = {
+      command: vi.fn(),
+      catch: vi.fn(),
+      on: (ev: string | string[], fn: (ctx: unknown) => Promise<void>) => {
+        for (const e of [ev].flat()) handlers.set(e, fn);
+      },
+    };
+    (adapter as unknown as { setupHandlers(): void }).setupHandlers();
+    const received: IncomingMessage[] = [];
+    adapter.onMessage((m) => received.push(m));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body)));
+    if (!saved) vi.mocked(writeFile).mockRejectedValueOnce(new Error("zz-disk-full"));
+    try {
+      await handlers.get("message:document")!({
+        chat: { id: OWNER },
+        message: {
+          caption,
+          date: 0,
+          message_id: 1,
+          document: { file_id: "f", file_name: "zz.txt", mime_type: "text/plain", ...type },
+        },
+        api: { getFile: vi.fn(async () => ({ file_path: "p" })) },
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(received).toHaveLength(1);
+    expect(received[0]!.text.replace(/\/tmp\/jarvis-downloads\/[^\s\])]+/g, "PATH")).toBe(expected);
+    expect(received[0]!.operatorText).toBe(caption ?? "");
   });
 });
 

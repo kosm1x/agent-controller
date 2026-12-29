@@ -864,6 +864,7 @@ export class TelegramAdapter implements ChannelAdapter {
           channel: "telegram",
           from: chatId,
           text: redactBotToken(text),
+          operatorText: redactBotToken(caption),
           imageUrl,
           timestamp: new Date(ctx.message.date * 1000),
           replyTo: String(ctx.message.message_id),

@@ -19,6 +19,11 @@ export interface IncomingMessage {
   channel: ChannelName;
   from: string; // JID (WhatsApp) or chat ID (Telegram)
   text: string;
+  /**
+   * Set when the adapter wrote about an attached file in `text`: only what the
+   * sender wrote ("" without a caption). Read by the background-agent trigger.
+   */
+  operatorText?: string;
   timestamp: Date;
   replyTo?: string; // Message ID for threading
   /** The message this one answers: its text or caption, and whether this service sent it. */

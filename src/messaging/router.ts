@@ -1614,8 +1614,8 @@ export class MessageRouter {
 
   /**
    * Background-agent spawn (BACKGROUND_AGENT_RE). Returns true whenever the
-   * trigger matched on a turn that is not a non-owner turn (spawned, capped,
-   * empty task, or errored — all handled).
+   * trigger matched in the operator's own words on a turn that is not a
+   * non-owner turn (spawned, capped, empty task, or errored — all handled).
    */
   private async interceptBackgroundAgentSpawn(
     msg: IncomingMessage,
@@ -1627,7 +1627,11 @@ export class MessageRouter {
       return false;
     }
     // Background agents: "lanza un agente", "investiga en background"
-    if (BACKGROUND_AGENT_RE.test(msg.text)) {
+    // Only the operator's words, typed or spoken: an attached file's name or
+    // text starts none, but stays in the task. An adapter that does not hand
+    // the words over apart gets the cut at the first EXTRACTED_FILE_MARKER.
+    const ownWords = msg.operatorText ?? msg.text.split(EXTRACTED_FILE_MARKER)[0]!;
+    if (BACKGROUND_AGENT_RE.test(ownWords)) {
       try {
         const db = getDatabase();
         const running = db
