@@ -116,6 +116,8 @@ export const EMAILED_SHARE = { pushes: 1, words: EMAILED_PUSH_WORD_CAP + 30 } as
 export const RITUAL_WORD_CAPS: ReadonlyMap<string, number> = new Map([
   ["nightly-close", 250],
 ]);
+/** Ends a cut push whose full text was mailed (every capped anchor is). */
+const IN_THE_MAIL = "📄 Completo en el correo.";
 
 export function isAnchor(ritualId: string, opts: DeliveryOptions): boolean {
   if (ritualId === "nightly-close") return true;
@@ -475,10 +477,10 @@ export function applyRitualDeliveryPolicy(
     const explicitCap = RITUAL_WORD_CAPS.get(ritualId);
     if (anchor) {
       if (explicitCap !== undefined) {
-        text = capWords(text, explicitCap, `📄 Completo en el correo · mc-ctl task ${taskId}`);
+        text = capWords(text, explicitCap, IN_THE_MAIL);
       }
     } else if (emailed) {
-      text = capWords(text, explicitCap ?? EMAILED_PUSH_WORD_CAP, `📄 Completo en el correo · mc-ctl task ${taskId}`);
+      text = capWords(text, explicitCap ?? EMAILED_PUSH_WORD_CAP, IN_THE_MAIL);
     } else if (
       countWords(withoutWithheldLine(text)) >
       (explicitCap ?? TELEGRAM_PUSH_WORD_CAP)

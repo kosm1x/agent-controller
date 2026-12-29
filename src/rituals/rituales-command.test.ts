@@ -202,6 +202,18 @@ describe("handleRitualesCommand", () => {
     expect(activeMuteUntil(GLOBAL_MUTE_ID, NOW)).toBeNull();
   });
 
+  it("the silence reply says the two anchor pushes still arrive", () => {
+    const out = handleRitualesCommand("/rituales silencio hasta 15:00", NOW)!;
+    expect(out.startsWith("🔇 Silencio hasta")).toBe(true);
+    expect(out).toContain("se incluye en el Morning Sync. El Morning Sync y el cierre nocturno llegan de todos modos.");
+  });
+
+  it("the list's mute line says the same", () => {
+    handleRitualesCommand("/rituales silencio hasta 15:00", NOW);
+    const line = renderList(listRitualEntries(NOW), NOW).split("\n").find((l) => l.startsWith("🔇"));
+    expect(line).toContain("va al Morning Sync. El Morning Sync y el cierre nocturno llegan de todos modos.");
+  });
+
   it("non-commands return null", () => {
     expect(handleRitualesCommand("hola", NOW)).toBeNull();
   });

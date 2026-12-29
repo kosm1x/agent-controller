@@ -22,6 +22,7 @@ import {
 } from "../../inference/transcription.js";
 import { errMsg } from "../../lib/err-msg.js";
 import { createLogger } from "../../lib/logger.js";
+import { RITUALES_RE } from "../../rituals/rituales-pattern.js";
 import { EXTRACTED_FILE_MARKER } from "../extracted-file.js";
 import { createHandledUpdates } from "./handled-updates.js";
 import {
@@ -721,16 +722,20 @@ export class TelegramAdapter implements ChannelAdapter {
 
     this.bot.on("message:text", (ctx) => {
       if (!this.messageHandler) return;
-      // Slash commands stay dropped, except `/loop` (the router's unlimited-
-      // task prefix — an unregistered command, so it falls through to here).
-      if (
-        ctx.message.text.startsWith("/") &&
-        !/^\/loop\b/i.test(ctx.message.text)
-      )
-        return;
-
       const chatId = String(ctx.chat.id);
       if (chatId !== OWNER_CHAT_ID) return;
+      // Of the slash texts only `/rituales` and `/loop` (unregistered, so they
+      // fall through to here) go on to the router; any other gets one line back.
+      if (
+        ctx.message.text.startsWith("/") &&
+        !RITUALES_RE.test(ctx.message.text) &&
+        !/^\/loop\b/i.test(ctx.message.text)
+      ) {
+        void ctx.reply(
+          "No conozco ese comando. Los que funcionan: /rituales, /loop, /ping y /chatid. Cualquier otra cosa, escríbela como mensaje normal, sin la diagonal.",
+        );
+        return;
+      }
       logInboundLag(ctx.message.date, ctx.message.message_id);
 
       this.messageHandler({

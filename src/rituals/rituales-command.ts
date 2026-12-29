@@ -27,6 +27,7 @@ import {
   setMutedUntil,
   setRitualPaused,
 } from "./ritual-controls.js";
+import { RITUALES_RE } from "./rituales-pattern.js";
 
 export interface RitualEntry {
   n: number;
@@ -168,7 +169,7 @@ export function parseUntil(raw: string, now: Date, tz = RITUALS_TIMEZONE): Date 
 
 // --- commands ---------------------------------------------------------------
 
-export const RITUALES_RE = /^\/?rituales\b/i;
+export { RITUALES_RE };
 
 export type RitualesCommand =
   | { kind: "list" }
@@ -215,7 +216,7 @@ export function renderList(entries: RitualEntry[], now = new Date()): string {
   });
   const mute = activeMuteUntil(GLOBAL_MUTE_ID, now);
   const head = "🗓 Rituales (hora MX)";
-  const tail = mute ? `\n🔇 Silencio hasta ${fmtMx(new Date(mute))} — lo que llegue va al Morning Sync.` : "";
+  const tail = mute ? `\n🔇 Silencio hasta ${fmtMx(new Date(mute))} — lo que llegue va al Morning Sync. El Morning Sync y el cierre nocturno llegan de todos modos.` : "";
   const pending = pendingDeferrals();
   const queued =
     pending.length > 0
@@ -255,7 +256,7 @@ export function handleRitualesCommand(text: string, now = new Date()): string | 
       const until = parseUntil(cmd.until, now);
       if (!until) return "Hora no válida. Ej: /rituales silencio hasta 15:00 (o 3pm, o mañana).";
       setMutedUntil(GLOBAL_MUTE_ID, until);
-      return `🔇 Silencio hasta ${fmtMx(until)}. Los rituales siguen corriendo; lo que llegue se incluye en el Morning Sync.`;
+      return `🔇 Silencio hasta ${fmtMx(until)}. Los rituales siguen corriendo; lo que llegue se incluye en el Morning Sync. El Morning Sync y el cierre nocturno llegan de todos modos.`;
     }
     case "unmute":
       setMutedUntil(GLOBAL_MUTE_ID, null);

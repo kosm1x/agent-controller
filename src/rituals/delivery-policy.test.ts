@@ -422,7 +422,7 @@ describe("Phase 5 seam — ledger columns and reading budget (5.6, plan-literal)
     expect(d.deliver).toBe(true);
     const [body, pointer] = d.text.split("\n\n📄 ");
     expect(body.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(EMAILED_PUSH_WORD_CAP);
-    expect(pointer).toBe("Completo en el correo · mc-ctl task t1");
+    expect(pointer).toBe("Completo en el correo.");
   });
 
   // 4az c (2026-11-08): weekly-review emails the full review, so it is an
@@ -434,7 +434,7 @@ describe("Phase 5 seam — ledger columns and reading budget (5.6, plan-literal)
     expect(d.deliver).toBe(true);
     const [body, pointer] = d.text.split("\n\n📄 ");
     expect(body.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(EMAILED_PUSH_WORD_CAP);
-    expect(pointer).toBe("Completo en el correo · mc-ctl task t-week");
+    expect(pointer).toBe("Completo en el correo.");
     expect(budgetUsed(DAY)).toMatchObject({ pushes: 1, emailedPushes: 1 });
     const later = applyRitualDeliveryPolicy("signal-intelligence", "t-dig", "palabra ".repeat(50).trim(), { now: NOW });
     expect(later).toMatchObject({ deliver: false, reason: "budget" });
@@ -679,7 +679,7 @@ describe("Phase 5 seam — sent-before (5.1/5.2), word cap (5.3), signal lead (5
     expect(d.deliver).toBe(true);
     const [body, pointer] = d.text.split("\n\n📄 ");
     expect(body.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(250);
-    expect(pointer).toBe("Completo en el correo · mc-ctl task t1");
+    expect(pointer).toBe("Completo en el correo.");
     expect(d.text).not.toContain("línea 39");
     // A short close is untouched.
     const short = applyRitualDeliveryPolicy("nightly-close", "t2", "Cierre breve.", { now: NOW });
@@ -767,7 +767,7 @@ describe("word cap after the reply check: the password-withheld line survives wh
     const digest = `- clave del buzón: ${P}\n${Array.from({ length: 80 }, (_, i) => `- señal ${i} con ocho palabras en la línea aquí`).join("\n")}\n\n${L}`;
     const d = applyRitualDeliveryPolicy("signal-intelligence", "t1", digest, { now: NOW });
     expect({ deliver: d.deliver, reason: d.reason }).toEqual({ deliver: true, reason: "default" });
-    expect(d.text.endsWith(`📄 Completo en el correo · mc-ctl task t1\n\n${L}`)).toBe(true);
+    expect(d.text.endsWith(`📄 Completo en el correo.\n\n${L}`)).toBe(true);
     expect(lines(d.text)).toBe(1);
     expect(words(d.text.split("\n\n📄 ")[0])).toBeLessThanOrEqual(EMAILED_PUSH_WORD_CAP);
   });

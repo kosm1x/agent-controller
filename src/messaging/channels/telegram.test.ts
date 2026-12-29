@@ -291,13 +291,14 @@ describe("document handler writes EXTRACTED_FILE_MARKER before the file text (th
   });
 });
 
-describe("text handler: `/loop` reaches the router, other slash text is dropped", () => {
-  it("passes `/loop …` through; `/other`, `/loops` stay dropped; plain text passes", () => {
+describe("text handler: `/rituales` and `/loop` reach the router, other slash text gets one line", () => {
+  /** Sends the texts from one chat; what was passed on, what was replied. */
+  function send(texts: string[], chatId: string | undefined = OWNER) {
     const handlers = new Map<string, (ctx: unknown) => void>();
-    const commands: string[] = [];
+    const commands = new Map<string, (ctx: unknown) => void>();
     const adapter = new TelegramAdapter();
     (adapter as unknown as { bot: unknown }).bot = {
-      command: vi.fn((name: string) => commands.push(name)),
+      command: vi.fn((name: string, fn: (ctx: unknown) => void) => commands.set(name, fn)),
       catch: vi.fn(),
       on: vi.fn((ev: string | string[], fn: (ctx: unknown) => void) => {
         for (const e of [ev].flat()) handlers.set(e, fn);
@@ -306,25 +307,56 @@ describe("text handler: `/loop` reaches the router, other slash text is dropped"
     (adapter as unknown as { setupHandlers(): void }).setupHandlers();
     const received: string[] = [];
     adapter.onMessage((m) => received.push(m.text));
-    for (const text of [
-      "/loop Ordena la carpeta de pruebas",
-      "/LOOP Ordena la carpeta",
-      "/other algo",
-      "/loops algo",
-      "hola",
-    ]) {
+    const reply = vi.fn((_line: string) => Promise.resolve());
+    for (const text of texts) {
       handlers.get("message:text")!({
-        chat: { id: OWNER },
+        chat: { id: chatId },
         message: { text, date: 0, message_id: 1 },
+        reply,
       });
     }
-    expect(received).toEqual([
+    return { received, reply, commands };
+  }
+
+  it("passes `/rituales …` (as printed, any case), `/loop …` and plain text on unchanged, with no reply", () => {
+    const texts = [
+      "/rituales completo 42",
+      "/RITUALES COMPLETO 42",
       "/loop Ordena la carpeta de pruebas",
       "/LOOP Ordena la carpeta",
       "hola",
-    ]);
-    // The registered commands are untouched (and `loop` is not one of them).
-    expect(commands).toEqual(["ping", "chatid"]);
+    ];
+    const { received, reply } = send(texts);
+    expect(received).toEqual(texts);
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it.each(["/other algo", "/loops algo", "/ritualesco completo 42"])(
+    "`%s` from the owner is not passed on and gets exactly one reply",
+    (text) => {
+      const { received, reply } = send([text]);
+      expect(received).toEqual([]);
+      expect(reply).toHaveBeenCalledTimes(1);
+      const line = reply.mock.calls[0]![0];
+      for (const name of ["/rituales", "/loop", "/ping", "/chatid"]) expect(line).toContain(name);
+      expect(line.length).toBeLessThanOrEqual(200);
+    },
+  );
+
+  it("slash text from another chat gets silence and is not passed on", () => {
+    const { received, reply } = send(["/other algo", "/rituales completo 42"], "999");
+    expect(received).toEqual([]);
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it("the registered commands are still only `ping` and `chatid`, and answer the owner alone", () => {
+    const { commands } = send([]);
+    expect([...commands.keys()]).toEqual(["ping", "chatid"]);
+    const reply = vi.fn();
+    for (const fn of commands.values()) fn({ chat: { id: "999" }, reply });
+    expect(reply).not.toHaveBeenCalled();
+    for (const fn of commands.values()) fn({ chat: { id: OWNER }, reply });
+    expect(reply.mock.calls).toEqual([["Mission Control online."], [`Chat ID: ${OWNER}`]]);
   });
 });
 
