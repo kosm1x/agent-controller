@@ -8,6 +8,8 @@ import {
   getPendingConfirmation,
   clearPendingConfirmation,
   detectConfirmationResponse,
+  isPlainYes,
+  voiceTranscript,
 } from "./confirmations.js";
 import {
   CONFIRM_CARD_MAX,
@@ -371,6 +373,156 @@ describe("detectConfirmationResponse", () => {
       expect(src).not.toMatch(/\|para\|/);
       expect(src).toMatch(/para\\s\+ya/);
     });
+  });
+});
+
+describe("isPlainYes: a yes that says nothing else", () => {
+  it.each([
+    "sí",
+    "Sí.",
+    "sí, sí",
+    "sí por favor",
+    "sí, porfa",
+    "por favor",
+    "ok, gracias",
+    "sí, muchas gracias Jarvis",
+    "yes please",
+    "yes, thank you!",
+    "claro que sí",
+    "sí, envíalo",
+    "ok, dale… ¡adelante!",
+    "[Grupo: 1, De: 2]\nsí, dale",
+    "sí, está bien",
+    "si esta bien",
+    "sí, correcto",
+    "sí, todo bien",
+    "sí, así está bien",
+    "sí, tal cual",
+    "sí, así es",
+    "sí, envíalo ya",
+    "sí, ahora mismo",
+    "sí, perfecto, gracias",
+    "sí, exacto",
+    "sí, de acuerdo",
+    "sí, por supuesto",
+    "sí, desde luego",
+    "sí, va",
+    "sí, vale",
+    "sí 👍",
+    "sí 👍🏽❤️",
+    "sí, 🙏 gracias",
+    "sí al 1",
+    "sí, el 1",
+    "sí al primero",
+    "sí, la primera",
+    "sí ✅",
+    "si, si, si",
+  ])("«%s» is plain", (text) => {
+    expect(detectConfirmationResponse(text)).toBe("confirm");
+    expect(isPlainYes(text)).toBe(true);
+  });
+
+  it.each([
+    "sí, pero mándalo a otro",
+    "sí al 2",
+    "sí al 1 y al 2",
+    "sí al 1.5",
+    "sí, a la 1",
+    "sí, el 1 de enero",
+    "sí, el segundo",
+    "sí, está bien, pero mañana",
+    "sí, correcto, aunque cambia el título",
+    "sí, si está bien",
+    "ok, si ya está bien",
+    "sí, ya no",
+    "sí, ahora no",
+    "sí, perfecto, no",
+    "sí, ya está",
+    "sí, a las 5",
+    "sí, todo",
+    "sí 👍 pero mañana",
+    "si, si si está bien",
+    "sí, porque si",
+    "sí, dos",
+    "sí, opción 2",
+    "sí, 11",
+    "sí, pásaselo",
+    "sí, envíaselo a Ana",
+    "sí, no",
+    "sí. Cancela",
+    "si quieres",
+    "por favor busca el clima",
+    "sí, haz lo otro",
+    "ok y luego bórralo",
+    "sí jarvisito",
+    "[Grupo: 1, De: 2]\nsí, mañana",
+  ])("«%s» opens as a yes and says more", (text) => {
+    expect(detectConfirmationResponse(text)).toBe("confirm");
+    expect(isPlainYes(text)).toBe(false);
+  });
+
+  // The bar: two fixed tables. The test only narrows, so a form that is in
+  // neither table and is not known asks once, by design.
+  const MUST_BE_PLAIN = [
+    "sí", "si", "Sí.", "si.", "Sí!", "si!!", "SÍ", "SI", "sí 👍", "sí 👌🏽",
+    "sí, listo", "sí, seguro", "sí, confirmado", "sí, bien", "sí, me parece bien",
+    "sí, por fa", "sí, plis", "yes, sure", "sí, ejecútalo", "sí, hágalo",
+    "sí, gracias", "sí por favor", "si si", "claro que sí", "claro que si, gracias",
+    "claro que si dale", "sí Jarvis, dale", "sí, envíalo ya", "sí, bórralo ahora", "sí al 1",
+    "ok, bien gracias", "sí, está bien", "sí, vale, bien", "claro que si", "claro que si está bien",
+    "sí, listo ya", "ok, confirmado gracias",
+  ];
+  it.each(MUST_BE_PLAIN.flatMap((t) => [t, `sí, ${t}`]))("bar: «%s» must be plain", (text) => {
+    expect(detectConfirmationResponse(text)).toBe("confirm");
+    expect(isPlainYes(text)).toBe(true);
+  });
+
+  it.each([
+    "sí, si confirmo", "dale si ok",
+    "sí, 2", "sí, el 1 de enero", "sí, el 1/2", "sí, 1.5", "sí, al 1.5", "sí, 1%", "sí, al 1%", "sí, $1", "sí, $100",
+    "sí, 1", "sí 1️⃣", "sí, uno", "sí, opción 1", "sí, opción uno",
+    "sí?", "sí, ¿seguro?", "sí, seguro?", "sí, ¿listo",
+    "sí, envíaselo", "sí, bórraselos",
+    "sí, pero mañana", "sí, a las 5", "sí, y borra el otro",
+    "sí, listo 👎", "sí :)", "sí - dale", "sí, *dale*",
+    "sí, hazlo bien", "sí, escríbelo bien", "sí, cámbialo bien", "sí, bórralas, bien", "dale bien",
+    "ok, que si está bien", "confirmo que si está bien",
+    "sí, ya listo", "ok ya confirmado",
+    "sí, vaya", "sí, yaya",
+  ])("bar: «%s» must ask", (text) => {
+    expect(detectConfirmationResponse(text)).toBe("confirm");
+    expect(isPlainYes(text)).toBe(false);
+  });
+
+  it.each(["👎", "❌", "🚫", "⛔", "🛑", "✋", "🙅", "\u2717", "\u2718", "\u2716", "\u274E", "\u{1F91A}"])(
+    "bar: a yes with the refusing symbol %s must ask: spaced, with a skin tone, glued",
+    (symbol) => {
+      const forms = [`sí ${symbol}`, `sí ${symbol}\uFE0F`, `sí ${symbol}🏽`, `sí${symbol}`, `sí, listo${symbol}`];
+      expect(forms.filter(isPlainYes)).toEqual([]);
+    },
+  );
+
+  it("bar: «dile que si puede» is no plain yes", () => {
+    expect(isPlainYes("dile que si puede")).toBe(false);
+  });
+
+  it("a question mark in the group's name is not the message's", () => {
+    expect(isPlainYes("[Grupo: ¿Qué?, De: 2]\nsí")).toBe(true);
+  });
+});
+
+describe("voiceTranscript", () => {
+  const HEADER = "[Audio: 3s, 12KB, confianza 98%]";
+  it.each([
+    ["the telegram shape", `${HEADER}\n\nTranscripción:\nSí.`, "Sí."],
+    ["no label line", `${HEADER}\nno`, "no"],
+    ["an opening exclamation mark", `${HEADER}\n\nTranscripción:\n¡Sí!`, "Sí!"],
+    ["a group message", `[Grupo: 1, De: 2]\n${HEADER}\n\nTranscripción:\nno`, "no"],
+    ["a caption", `sí\n\n${HEADER}\n\nTranscripción:\nno`, null],
+    ["no transcript", "[Audio: 3s — no se pudo transcribir]", null],
+    ["a typed message", "sí", null],
+  ])("%s", (_, text, expected) => {
+    expect(voiceTranscript(text)).toBe(expected);
   });
 });
 

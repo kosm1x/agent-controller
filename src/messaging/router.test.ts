@@ -481,7 +481,7 @@ import {
   getTaskConfirmedFigures,
   _resetThreadPins,
 } from "./thread-pins.js";
-import { submitTask } from "../dispatch/dispatcher.js";
+import { cancelTask, submitTask } from "../dispatch/dispatcher.js";
 import {
   _resetPendingConfirmationsForTests,
   getPendingConfirmation,
@@ -11064,6 +11064,312 @@ describe("confirmation gate → router: store, confirm, continue (2026-09-29)", 
     } finally {
       dbAll.mockReset().mockImplementation(() => []);
     }
+  });
+
+  describe("a card hears a stop, a yes that says more, and a voice message", () => {
+    const STOPPED = "Detenido: rechacé la tarjeta y no se ejecutó nada de ella.";
+    const ASK =
+      "No ejecuté nada: tu respuesta dice algo más que «sí». Responde solo «sí» para ejecutarlo como se muestra, o «no» para descartarlo y pídemelo de otra forma.";
+    const TYPED =
+      "No ejecuté nada: esta tarjeta necesita una respuesta escrita. Escribe «sí» para ejecutarla o «no» para descartarla.";
+    const voice = (transcript: string, caption = "") =>
+      `${caption && `${caption}\n\n`}[Audio: 3s, 12KB, confianza 98%]\n\nTranscripción:\n${transcript}`;
+    /** Say one message and return the texts sent for it. */
+    const answer = async (text: string) => {
+      const before = waAdapter.sentMessages.length;
+      await say(text);
+      await vi.advanceTimersByTimeAsync(0);
+      return waAdapter.sentMessages.slice(before).map((m) => m.text);
+    };
+    const runs = () => gatedExec.executeGatedCapability.mock.calls.length;
+    const isOpen = () => getPendingConfirmation(tk) !== null;
+    /** The bound values of every declined write (decision, approver, row ids). */
+    const declinedWrites = () => approvalUpdates("declined").map((c) => c.slice(1));
+    const dayLogged = (text: string) =>
+      dbRun.mock.calls.some(
+        (c) => JSON.stringify(c).includes("day-logs") && JSON.stringify(c).includes(text),
+      );
+    const refusals = () =>
+      tracedEvents("confirmation.partial_reply_refused").map((e) => e.attrs);
+    /** One tool's own hint for the rest of the case. */
+    const hint = (destructiveHint: boolean, tool = "wp_delete") => {
+      const realGet = toolRegistry.get.bind(toolRegistry);
+      getSpy = vi.spyOn(toolRegistry, "get").mockImplementation((name: string) =>
+        name === tool
+          ? ({ name, destructiveHint } as unknown as ReturnType<typeof realGet>)
+          : realGet(name),
+      );
+    };
+    let getSpy: { mockRestore: () => void } | undefined;
+
+    beforeEach(() => {
+      dbAll.mockImplementation((sql: string) =>
+        sql.includes("INSERT INTO tool_approvals") ? [{ id: 501 }] : [],
+      );
+    });
+    afterEach(() => {
+      getSpy?.mockRestore();
+      getSpy = undefined;
+      dbAll.mockReset().mockImplementation(() => []);
+    });
+
+    it("both fixed lines fit 160 characters", () => {
+      expect([ASK.length <= 160, TYPED.length <= 160]).toEqual([true, true]);
+    });
+
+    it("a stop with nothing running declines the card: one reply, the record of a typed no, a later yes runs nothing", async () => {
+      await gatedTurn();
+      await say("no");
+      const typedNo = declinedWrites();
+      expect(typedNo).toEqual([["declined", OWNER, 501]]);
+      dbRun.mockClear();
+
+      await gatedTurn();
+      expect(await answer("para")).toEqual([STOPPED]);
+      expect(declinedWrites()).toEqual(typedNo);
+      expect(isOpen()).toBe(false);
+      expect(dayLogged(STOPPED)).toBe(true);
+      expect(_testThreadEntries(tk).at(-1)!.text).toBe(`User: para\nJarvis: ${STOPPED}`);
+
+      queueTask("task-late");
+      await answer("sí");
+      expect(runs()).toBe(0);
+      const tags = vi.mocked(submitTask).mock.calls.flatMap((c) => c[0].tags ?? []);
+      expect(tags).not.toContain("confirm-continuation");
+    });
+
+    it("a stop drops the declined card's continuation: the same action carded again runs and resumes nothing", async () => {
+      await gatedTurn();
+      await say("para");
+      storePendingConfirmation(tk, "wp_delete", { id: 7 }, "wp_delete(id: 7)");
+      await answer("sí");
+      expect(runs()).toBe(1);
+      expect(submitTask).toHaveBeenCalledTimes(1);
+    });
+
+    it("a stop with a card and a running request: one reply, both effects", async () => {
+      queueTask("task-running");
+      await say("revisa las ventas del trimestre y arma un resumen con tablas");
+      await gatedTurn();
+      vi.mocked(cancelTask).mockClear();
+      expect(await answer("cancela")).toEqual([`${STOPPED} También detuve 1 tarea.`]);
+      expect(vi.mocked(cancelTask).mock.calls).toEqual([["task-running"]]);
+      expect(declinedWrites()).toHaveLength(1);
+      expect(isOpen()).toBe(false);
+    });
+
+    it("a stop declines a card with several actions whole", async () => {
+      dbAll.mockImplementation((sql: string) =>
+        sql.includes("INSERT INTO tool_approvals") ? [{ id: 501 }, { id: 502 }] : [],
+      );
+      await listTurn([DOC_A, DOC_B]);
+      expect(await answer("detente")).toEqual([STOPPED]);
+      expect(declinedWrites()).toEqual([["declined", OWNER, 501, 502]]);
+      expect(isOpen()).toBe(false);
+      expect(refusals()).toEqual([]);
+    });
+
+    it("a stop with no card answers as before and writes no reply to the day log", async () => {
+      expect(await answer("para")).toEqual(["Detenido: no había tareas activas."]);
+      expect(dayLogged("no había tareas activas")).toBe(false);
+      expect(declinedWrites()).toEqual([]);
+    });
+
+    it.each(["sí", "sí, por favor", "sí gracias, Jarvis", "sí, envíalo", "ok, claro", "dale, adelante!",
+      "sí, está bien", "sí, correcto", "sí, todo bien", "sí, así está bien", "sí, tal cual", "sí, envíalo ya",
+      "sí 👍", "sí, 🙏", "sí al primero",
+      "si", "si si", "sí ✅", "claro que si, gracias",
+      "sí, listo", "sí, seguro", "sí, confirmado", "sí, bien", "sí, me parece bien", "sí, por fa", "sí, plis",
+      "yes, sure", "sí, ejecútalo", "sí, hágalo"])(
+      "«%s» runs the action of a destructive card at once",
+      async (yes) => {
+        hint(true);
+        await gatedTurn();
+        queueTask("task-cont");
+        const sent = await answer(yes);
+        expect(runs()).toBe(1);
+        expect(sent).not.toContain(ASK);
+        expect(isOpen()).toBe(false);
+      },
+    );
+
+    it("a yes that says more runs nothing and asks once; a plain yes then runs it and resumes the request", async () => {
+      await gatedTurn();
+      expect(await answer("sí, pero mándalo a otro")).toEqual([ASK]);
+      expect([runs(), isOpen()]).toEqual([0, true]);
+      expect(refusals()).toEqual([{ items: 1, reason: "yes_says_more" }]);
+      expect(dayLogged("tu respuesta dice algo más")).toBe(true);
+      expect(_testThreadEntries(tk).at(-1)!.text).toBe(`User: sí, pero mándalo a otro\nJarvis: ${ASK}`);
+      queueTask("task-cont");
+      await answer("sí");
+      expect(runs()).toBe(1);
+      expect(tracedEvents("confirmation.continuation_started")).toHaveLength(1);
+    });
+
+    it.each(["sí, está bien, pero mañana", "sí, a las 5", "sí al 2", "sí, perfecto, no", "sí, si está bien",
+      "sí, si confirmo", "dale si ok", "sí, 2", "sí, listo 👎",
+      "sí 👎", "sí ❌", "sí 🚫", "sí ⛔", "sí 🛑", "sí ✋", "sí 🙅",
+      "sí \u2717", "sí \u2718", "sí \u2716", "sí \u274E", "sí \u{1F91A}", "sí ✋🏽", "sí, listo👎",
+      "sí :)", "sí - dale", "sí, *dale*", "sí, 1", "sí, opción uno", "sí, bórraselo",
+      "sí, el 1 de enero", "sí, 1.5", "sí, 1%", "sí, $1", "sí, ¿seguro?", "sí, y borra el otro"])(
+      "«%s» runs nothing and gets the question",
+      async (text) => {
+        hint(true);
+        await gatedTurn();
+        expect(await answer(text)).toEqual([ASK]);
+        expect([runs(), isOpen()]).toEqual([0, true]);
+      },
+    );
+
+    it.each(["👍", "sí👎"])("«%s» does not open as a yes: it runs nothing and gets no question", async (text) => {
+      await gatedTurn();
+      queueTask("task-other");
+      expect(await answer(text)).not.toContain(ASK);
+      expect(runs()).toBe(0);
+    });
+
+    it.each(["sí al 1", "sí al primero"])("«%s» on a card with several actions runs nothing", async (text) => {
+      await listTurn([DOC_A, DOC_B]);
+      expect(await answer(text)).toEqual([partialReplyRefusal(2)]);
+      expect([runs(), isOpen()]).toEqual([0, true]);
+    });
+
+    it("after the question a plain no declines the card", async () => {
+      await gatedTurn();
+      await say("sí, pero mándalo a otro");
+      expect(await answer("no")).toEqual(["Cancelado."]);
+      expect([runs(), isOpen(), declinedWrites().length]).toEqual([0, false, 1]);
+    });
+
+    it("a second yes that says more drops the card and is handled as a request; a new card is asked about again", async () => {
+      await gatedTurn();
+      await say("sí, pero mándalo a otro");
+      const superseded = approvalUpdates("superseded").length;
+      queueTask("task-other");
+      expect(await answer("sí, pero cambia el título del post")).not.toContain(ASK);
+      expect([runs(), isOpen()]).toEqual([0, false]);
+      expect(approvalUpdates("superseded")).toHaveLength(superseded + 1);
+      expect(submitTask).toHaveBeenCalledTimes(2);
+      await gatedTurn();
+      expect(await answer("sí, pero mándalo a otro")).toEqual([ASK]);
+    });
+
+    it("the question does not extend the card's time", async () => {
+      await gatedTurn();
+      await vi.advanceTimersByTimeAsync(4 * 60 * 1000);
+      await say("sí, pero mándalo a otro");
+      await vi.advanceTimersByTimeAsync(60 * 1000);
+      expect(waAdapter.sentMessages.at(-1)!.text).toBe(NOTICE_7);
+      expect(isOpen()).toBe(false);
+    });
+
+    it("on a destructive card a yes over 30 characters is still an unclear answer, not a question", async () => {
+      hint(true);
+      await gatedTurn();
+      queueTask("task-other");
+      expect(await answer("sí, pero antes revisa que el post sea ese")).not.toContain(ASK);
+      expect([runs(), isOpen()]).toEqual([0, false]);
+    });
+
+    it("a spoken no declines a destructive card like a typed no", async () => {
+      hint(true);
+      await gatedTurn();
+      expect(await answer(voice("No."))).toEqual(["Cancelado."]);
+      expect(declinedWrites()).toEqual([["declined", OWNER, 501]]);
+      expect([runs(), isOpen()]).toEqual([0, false]);
+    });
+
+    it("a spoken no declines a card with several actions; a spoken yes on it asks for a typed answer", async () => {
+      await listTurn([DOC_A, DOC_B]);
+      expect(await answer(voice("Sí."))).toEqual([TYPED]);
+      expect([runs(), isOpen()]).toEqual([0, true]);
+      expect(await answer(voice("No."))).toEqual(["Cancelado."]);
+      expect([runs(), isOpen()]).toEqual([0, false]);
+    });
+
+    it("a spoken yes on a card with several actions asks for a typed answer even when the tool is not destructive", async () => {
+      await listTurn([DOC_A, DOC_B]);
+      hint(false, GWS);
+      expect(await answer(voice("Sí."))).toEqual([TYPED]);
+      expect([runs(), isOpen()]).toEqual([0, true]);
+    });
+
+    it.each(["Para.", "¡Para ya!", "Déjalo."])("a spoken «%s» declines a card like a spoken no", async (stop) => {
+      hint(true);
+      await gatedTurn();
+      expect(await answer(voice(stop))).toEqual(["Cancelado."]);
+      expect(declinedWrites()).toEqual([["declined", OWNER, 501]]);
+      expect([runs(), isOpen()]).toEqual([0, false]);
+      await listTurn([DOC_A, DOC_B]);
+      expect(await answer(voice(stop))).toEqual(["Cancelado."]);
+      expect([runs(), isOpen()]).toEqual([0, false]);
+    });
+
+    it("a spoken stop leaves a running request alone, with a card and without one", async () => {
+      queueTask("task-running");
+      await say("revisa las ventas del trimestre y arma un resumen con tablas");
+      await gatedTurn();
+      vi.mocked(cancelTask).mockClear();
+      expect(await answer(voice("Para."))).toEqual(["Cancelado."]);
+      vi.mocked(submitTask).mockClear();
+      queueTask("task-voice");
+      const sent = await answer(voice("Para."));
+      for (const line of ["Cancelado.", STOPPED]) expect(sent).not.toContain(line);
+      expect(submitTask).toHaveBeenCalledTimes(1);
+      expect(cancelTask).not.toHaveBeenCalled();
+    });
+
+    it("a spoken yes runs a card with one action that is not destructive; one that says more gets the question", async () => {
+      hint(false);
+      await gatedTurn();
+      expect(await answer(voice("Sí, pero mándalo a otro."))).toEqual([ASK]);
+      expect(runs()).toBe(0);
+      queueTask("task-cont");
+      await answer(voice("¡Sí, por favor!"));
+      expect(runs()).toBe(1);
+      expect(isOpen()).toBe(false);
+    });
+
+    it("a spoken yes on a destructive card runs nothing, every time; the card keeps its time and a typed yes runs it", async () => {
+      hint(true);
+      await gatedTurn();
+      await vi.advanceTimersByTimeAsync(4 * 60 * 1000);
+      expect(await answer(voice("Sí."))).toEqual([TYPED]);
+      expect(await answer(voice("Sí, adelante."))).toEqual([TYPED]);
+      expect([runs(), isOpen()]).toEqual([0, true]);
+      expect(refusals()).toEqual(Array(2).fill({ items: 1, reason: "typed_answer_needed" }));
+      queueTask("task-cont");
+      await answer("sí");
+      expect(runs()).toBe(1);
+      expect(tracedEvents("confirmation.continuation_started")).toHaveLength(1);
+
+      await gatedTurn();
+      await vi.advanceTimersByTimeAsync(4 * 60 * 1000);
+      await say(voice("Sí."));
+      await vi.advanceTimersByTimeAsync(60 * 1000);
+      expect(waAdapter.sentMessages.at(-1)!.text).toBe(NOTICE_7);
+    });
+
+    it("a spoken yes for a tool the registry does not know asks for a typed answer", async () => {
+      await gatedTurn();
+      expect(await answer(voice("Sí."))).toEqual([TYPED]);
+      expect([runs(), isOpen()]).toEqual([0, true]);
+    });
+
+    it.each([
+      ["other content", voice("Mejor dime cómo va el tráfico del sitio esta semana.")],
+      ["a yes under a caption", voice("Sí.", "nota para el equipo")],
+      ["a no under a caption", voice("No.", "nota para el equipo")],
+      ["no transcript", "[Audio: 3s — no se pudo transcribir]"],
+    ])("a voice message with %s drops the card and is handled as a request", async (_, text) => {
+      hint(false);
+      await gatedTurn();
+      queueTask("task-other");
+      const sent = await answer(text);
+      for (const line of [ASK, TYPED, "Cancelado."]) expect(sent).not.toContain(line);
+      expect([runs(), isOpen(), declinedWrites().length]).toEqual([0, false, 0]);
+      expect(submitTask).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe("a confirmed action leaves one start and one end record", () => {

@@ -78,6 +78,8 @@ import {
   markApprovalItemsDeclined,
   rearmPendingConfirmationsAtBoot,
   detectConfirmationResponse,
+  isPlainYes,
+  voiceTranscript,
   argsSha256,
   confirmedActionStarted,
   confirmedActionEnded,
@@ -1158,6 +1160,12 @@ const LOOP_INLINE_RE = /(?:^|\s)\/loop\b/i;
 // handlers) and file text under EXTRACTED_FILE_MARKER — cut at either.
 const LOOP_AUDIO_HEADER_RE = /^\[Audio\b/m;
 const LOOP_GROUP_HEADER_RE = /^\[Grupo:.*\]\s*\n?/i;
+/** Reply to a yes that says more on a card with one action; the card stays open. */
+const PLAIN_YES_LINE =
+  "No ejecuté nada: tu respuesta dice algo más que «sí». Responde solo «sí» para ejecutarlo como se muestra, o «no» para descartarlo y pídemelo de otra forma.";
+/** Reply to a spoken yes on a card that only a typed yes confirms; the card stays open. */
+const TYPED_ANSWER_LINE =
+  "No ejecuté nada: esta tarjeta necesita una respuesta escrita. Escribe «sí» para ejecutarla o «no» para descartarla.";
 const LOOP_TURN_LINE =
   "\n[MODO /loop — sin límite de turnos ni de tiempo: continúa hasta TERMINAR la tarea completa; el operador puede detenerte con «Para».]";
 const LOOP_USAGE =
@@ -2036,6 +2044,7 @@ export class MessageRouter {
     // must not leave a stray bracket that defeats the ^-anchored match.
     const text = msg.text.replace(/^\[Grupo:.*\]\s*\n?/i, "").trim();
     if (isStopText(text)) {
+      const cardDeclined = this.declineOpenCard(msg, tk);
       // Phase 4.4: cancel ALL running tasks for this THREAD, not just the
       // first match — "Para" means everything stops (#11367–11369).
       // R1 audit C3: scope is the thread key, mirroring threadKey() — a
@@ -2051,11 +2060,13 @@ export class MessageRouter {
       cancelled += this.stopPreparations(tk);
 
       // One line. Never a clarifying question, never a greeting (4.4).
-      const reply =
-        cancelled > 0
+      const reply = cardDeclined
+        ? `Detenido: rechacé la tarjeta y no se ejecutó nada de ella.${cancelled > 0 ? ` También detuve ${cancelled} ${cancelled === 1 ? "tarea" : "tareas"}.` : ""}`
+        : cancelled > 0
           ? `Detenido: ${cancelled} ${cancelled === 1 ? "tarea cancelada" : "tareas canceladas"}.`
           : "Detenido: no había tareas activas.";
       this.sendToChannel(msg.channel, msg.from, reply);
+      if (cardDeclined) appendDayLog("JARVIS", reply);
       pushToThread(tk, `User: ${msg.text}\nJarvis: ${reply}`);
       // R3 audit C2: persist the stop exchange — pushToThread is in-memory
       // only, so without this retain the `stops_honoured` metric (and any
@@ -2084,9 +2095,55 @@ export class MessageRouter {
     return false;
   }
 
+  /** A stop declines the thread's open card, as a typed no does; false when none is open. */
+  private declineOpenCard(msg: IncomingMessage, tk: string): boolean {
+    if (!getPendingConfirmation(tk)) return false;
+    this.confirmationResumes.delete(tk);
+    resolvePendingConfirmation(
+      tk,
+      "declined",
+      (msg.metadata?.senderJid as string | undefined) ?? msg.from,
+    );
+    return true;
+  }
+
+  /** Cards whose one question about a yes that said more was asked. */
+  private askedForPlainYes = new WeakSet<PendingConfirmation>();
+
   /**
-   * Pending high-risk tool confirmation. Returns true on confirm/decline
-   * (handled); false when nothing pending or response unclear (stale cleared).
+   * Answer a message that decides nothing: nothing runs, and the card stays
+   * open with its continuation and its remaining time. Returns true (handled).
+   */
+  private keepCardOpen(
+    msg: IncomingMessage,
+    tk: string,
+    card: PendingConfirmation,
+    resume: ConfirmationResume | undefined,
+    reply: string,
+    reason?: "yes_says_more" | "typed_answer_needed",
+  ): true {
+    if (resume) this.confirmationResumes.set(tk, resume);
+    this.sendToChannel(msg.channel, msg.from, reply);
+    // USER line already day-logged at the top of handleInbound.
+    appendDayLog("JARVIS", reply);
+    pushToThread(tk, `User: ${msg.text}\nJarvis: ${reply}`);
+    emitTraceEvent({
+      taskId:
+        card.taskId ??
+        (card.approvalId !== undefined
+          ? `approval:${card.approvalId}`
+          : `approval:${tk}`),
+      name: "confirmation.partial_reply_refused",
+      tool: card.toolName,
+      attrs: { items: card.items.length, ...(reason && { reason }) },
+    });
+    return true;
+  }
+
+  /**
+   * Pending high-risk tool confirmation. Returns true when the reply decided
+   * the card or was answered with the card kept open; false when nothing is
+   * pending or the response is unclear (stale cleared).
    */
   private async interceptPendingConfirmation(
     msg: IncomingMessage,
@@ -2099,15 +2156,29 @@ export class MessageRouter {
     const resume = this.confirmationResumes.get(tk);
     this.confirmationResumes.delete(tk);
     if (pendingConf) {
-      // Ruling a (2026-10-18): a card of N>1 items is answered with an exact
-      // literal only; the confirm/decline matchers are not consulted.
-      const literal =
-        pendingConf.items.length > 1
-          ? isWholeCardLiteral(msg.text, pendingConf.items.length)
-          : undefined;
       // Destructive ops require stricter matching — a broad action verb
       // ("dale", "súbelo") in incidental utterances must NOT accidentally
       // confirm an irreversible operation. F5 carve-out per v7.6 audit.
+      const destructive = toolRegistry.get(pendingConf.toolName)?.destructiveHint;
+      const strict = destructive === true;
+      // A spoken no or stop declines any card; a spoken yes only confirms a card with
+      // one action whose tool is declared not destructive (unknown = typed).
+      const spoken = voiceTranscript(msg.text);
+      const heard =
+        spoken === null
+          ? null
+          : isStopText(spoken)
+            ? "decline"
+            : detectConfirmationResponse(spoken, { strict });
+      if (heard === "confirm" && (destructive !== false || pendingConf.items.length > 1)) {
+        return this.keepCardOpen(msg, tk, pendingConf, resume, TYPED_ANSWER_LINE, "typed_answer_needed");
+      }
+      // Ruling a (2026-10-18): a typed answer to a card of N>1 items is an
+      // exact literal only; the confirm/decline matchers are not consulted.
+      const literal =
+        pendingConf.items.length > 1 && heard === null
+          ? isWholeCardLiteral(msg.text, pendingConf.items.length)
+          : undefined;
       const confResponse =
         literal !== undefined
           ? literal === "yes"
@@ -2115,33 +2186,24 @@ export class MessageRouter {
             : literal === "no"
               ? "decline"
               : null
-          : detectConfirmationResponse(msg.text, {
-              strict:
-                toolRegistry.get(pendingConf.toolName)?.destructiveHint === true,
-            });
+          : (heard ?? detectConfirmationResponse(msg.text, { strict }));
       if (literal === null) {
         // Any other message on an N-item card runs NOTHING and the card
         // stays pending (not superseded: the operator is mid-decision), with
         // its continuation; a new request needs «no» first.
-        if (resume) this.confirmationResumes.set(tk, resume);
-        const reply = partialReplyRefusal(pendingConf.items.length);
-        this.sendToChannel(msg.channel, msg.from, reply);
-        // USER line already day-logged at the top of handleInbound.
-        appendDayLog("JARVIS", reply);
-        pushToThread(tk, `User: ${msg.text}\nJarvis: ${reply}`);
-        emitTraceEvent({
-          taskId:
-            pendingConf.taskId ??
-            (pendingConf.approvalId !== undefined
-              ? `approval:${pendingConf.approvalId}`
-              : `approval:${tk}`),
-          name: "confirmation.partial_reply_refused",
-          tool: pendingConf.toolName,
-          attrs: { items: pendingConf.items.length },
-        });
-        return true;
+        return this.keepCardOpen(msg, tk, pendingConf, resume, partialReplyRefusal(pendingConf.items.length));
       }
-      if (confResponse === "confirm") {
+      // A yes that says more runs nothing: asked about once per card, then
+      // handled as any unclear answer.
+      const saysMore =
+        literal === undefined &&
+        confResponse === "confirm" &&
+        !isPlainYes(spoken ?? msg.text);
+      if (saysMore && !this.askedForPlainYes.has(pendingConf)) {
+        this.askedForPlainYes.add(pendingConf);
+        return this.keepCardOpen(msg, tk, pendingConf, resume, PLAIN_YES_LINE, "yes_says_more");
+      }
+      if (confResponse === "confirm" && !saysMore) {
         // Record who approved what (tool_approvals) and re-check the args
         // hash; null means nothing valid is pending — execute NOTHING.
         // Approver = the PERSON (group sender JID), not the room (msg.from is

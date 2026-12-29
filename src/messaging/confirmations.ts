@@ -1128,7 +1128,8 @@ export interface DetectOptions {
 /**
  * Detect if a user message is a confirmation or decline of a pending operation.
  * Only checks short messages (< 60 chars lax / < 30 chars strict) to avoid
- * false positives. Returns null for ambiguous or unrelated messages.
+ * false positives. Returns null for ambiguous or unrelated messages. "confirm"
+ * means the message OPENS as a yes; `isPlainYes` tells if it says more.
  */
 export function detectConfirmationResponse(
   text: string,
@@ -1142,4 +1143,66 @@ export function detectConfirmationResponse(
   if (confirmRe.test(stripped)) return "confirm";
   if (DECLINE_PATTERNS.test(stripped)) return "decline";
   return null;
+}
+
+/** What a yes may carry besides confirming words. Closed list: each entry adds no instruction. */
+const YES_FILLER_RE = new RegExp(
+  `^(?:${[
+    // courtesy and the assistant's name
+    "porfa|por\\s+fa|plis|please|(?:(?:muchas|mil)\\s+)?gracias|thanks|thank\\s+you|que\\s+s[ií]|jarvis",
+    // agreement
+    "(?:as[ií]\\s+)?(?:est[aá]\\s+bien|tal\\s+cual)|(?:todo\\s+|me\\s+parece\\s+)?bien|as[ií]\\s+es|correcto|perfecto|exacto|de\\s+acuerdo|por\\s+supuesto|desde\\s+luego|va|vale|listo|seguro|confirmado|sure",
+    // do it, whatever it is; and hurry
+    "ejec[uú]talo|h[aá]galo|ya|ahora(?:\\s+mismo)?",
+    // the card's only action, by its number
+    "(?:al|el)\\s+(?:1|primero)|la\\s+primera",
+  ].join("|")})(?=[\\s.,!?]|$)`,
+  "i",
+);
+
+/** Stripped before judging: some punctuation and emoji, but no symbol that refuses. */
+const YES_SYMBOLS_RE =
+  /[;:¡¿…]|(?![👎❌🚫⛔🛑✋🙅\u2717\u2718\u2716\u274E\u{1F91A}])[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u200D\uFE0F]/gu;
+
+/** An unaccented "si" after the first word and before another one: an "if", not
+ *  a second yes. Not the one in "claro que si, gracias". */
+const YES_CONDITION_RE =
+  /(?<=[\s.,!?])(?<!\bclaro\s+que\s+)si[\s.,!?]+(?!si(?:[\s.,!?]|$))[^\s.,!?]/i;
+
+/** Known words that say more together: "hazlo bien" (do it properly; "vale,
+ *  bien" is no verb), "ya listo" (already done). */
+const YES_PAIR_RE =
+  /(?:(?<!\bva)l[aeo]s?[\s.,!?]+bien|\bya[\s.,!?]+(?:listo|confirmado))(?=[\s.,!?]|$)/i;
+
+/**
+ * Whether a message that `detectConfirmationResponse` reads as "confirm" says
+ * nothing else: only confirming words (any the matcher knows, whatever the
+ * tool), the fillers above, emoji and punctuation; never a question. It only
+ * narrows: what it does not know says more, and the user is asked once.
+ * For cards with ONE action: a card with several takes exact literals only.
+ */
+export function isPlainYes(text: string): boolean {
+  let rest = text.replace(/^\[Grupo:.*?\]\n?/i, "");
+  if (/[?¿]/.test(rest)) return false;
+  rest = rest.replace(YES_SYMBOLS_RE, " ").trim();
+  if (YES_CONDITION_RE.test(rest) || YES_PAIR_RE.test(rest)) return false;
+  for (;;) {
+    rest = rest.replace(/^[\s.,!?]+/, "");
+    if (rest === "") return true;
+    const next = rest.replace(CONFIRM_PATTERNS, "").replace(YES_FILLER_RE, "");
+    if (next === rest) return false;
+    rest = next;
+  }
+}
+
+/**
+ * The transcript of a voice message that has no caption (the adapters put it
+ * under an `[Audio…]` header line); null for any other message.
+ */
+export function voiceTranscript(text: string): string | null {
+  const spoken = text
+    .replace(/^\[Grupo:.*?\]\n?/i, "")
+    .match(/^\s*\[Audio\b[^\]\n]*\]\s*(?:Transcripción:\s*)?¡?([\s\S]*)$/i)?.[1]
+    .trim();
+  return spoken ? spoken : null;
 }
