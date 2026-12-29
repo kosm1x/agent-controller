@@ -34,6 +34,7 @@
  * TELEGRAM_OWNER_CHAT_ID (whichever are configured).
  */
 import { getRouter } from "../messaging/index.js";
+import { spanishAlertText } from "./prometheus-alert-texts.js";
 
 const DEFAULT_PROM_URL = "http://127.0.0.1:9090";
 const QUERY_TIMEOUT_MS = 10_000;
@@ -75,7 +76,10 @@ export interface NotifiedAlert {
   fingerprint: string;
   name: string;
   severity: string;
+  /** What is happening and what to do, in Spanish. */
   summary: string;
+  /** What the resolved notice says; built while firing, when labels and value are known. */
+  resolvedText: string;
   /**
    * Epoch ms when this alert was last ANNOUNCED (initial firing or a reminder).
    * Drives the re-alert cadence: a still-firing critical re-nags once
@@ -106,7 +110,11 @@ function toNotified(alert: PromAlert, now: number): NotifiedAlert {
     fingerprint: alertFingerprint(alert),
     name: labels.alertname ?? "alert",
     severity: labels.severity ?? "none",
-    summary: ann.summary ?? ann.description ?? labels.alertname ?? "alert",
+    ...spanishAlertText(
+      labels,
+      alert.value,
+      ann.summary ?? ann.description ?? labels.alertname ?? "alert",
+    ),
     notifiedAt: now,
   };
 }
@@ -182,7 +190,7 @@ export function planAlertNotifications(
   return { newlyFiring, reminders, resolved, nextNotified };
 }
 
-/** Max alert lines rendered per section before collapsing to "…and N more". */
+/** Max alerts rendered per section before collapsing to "…y N más". */
 const MAX_LINES_PER_SECTION = 20;
 
 /** Compose the operator-facing message for a batch of firing + resolved alerts.
@@ -195,32 +203,32 @@ export function formatAlertMessage(
 ): string {
   const lines: string[] = [];
   if (newlyFiring.length > 0) {
-    lines.push(`🚨 ${newlyFiring.length} alert(s) firing:`);
+    lines.push(`🚨 Alertas activas: ${newlyFiring.length}`);
     for (const a of newlyFiring.slice(0, MAX_LINES_PER_SECTION)) {
       lines.push(`${SEVERITY_EMOJI[a.severity] ?? "⚪"} ${a.summary}`);
     }
     if (newlyFiring.length > MAX_LINES_PER_SECTION) {
-      lines.push(`…and ${newlyFiring.length - MAX_LINES_PER_SECTION} more`);
+      lines.push(`…y ${newlyFiring.length - MAX_LINES_PER_SECTION} más`);
     }
   }
   if (reminders.length > 0) {
     if (lines.length > 0) lines.push("");
-    lines.push(`⏰ ${reminders.length} still firing (reminder):`);
+    lines.push(`⏰ Recordatorio, siguen activas: ${reminders.length}`);
     for (const a of reminders.slice(0, MAX_LINES_PER_SECTION)) {
       lines.push(`${SEVERITY_EMOJI[a.severity] ?? "⚪"} ${a.summary}`);
     }
     if (reminders.length > MAX_LINES_PER_SECTION) {
-      lines.push(`…and ${reminders.length - MAX_LINES_PER_SECTION} more`);
+      lines.push(`…y ${reminders.length - MAX_LINES_PER_SECTION} más`);
     }
   }
   if (resolved.length > 0) {
     if (lines.length > 0) lines.push("");
-    lines.push(`✅ ${resolved.length} resolved:`);
+    lines.push(`✅ Alertas resueltas: ${resolved.length}`);
     for (const a of resolved.slice(0, MAX_LINES_PER_SECTION)) {
-      lines.push(`• ${a.name}`);
+      lines.push(`• ${a.resolvedText}`);
     }
     if (resolved.length > MAX_LINES_PER_SECTION) {
-      lines.push(`…and ${resolved.length - MAX_LINES_PER_SECTION} more`);
+      lines.push(`…y ${resolved.length - MAX_LINES_PER_SECTION} más`);
     }
   }
   return lines.join("\n");

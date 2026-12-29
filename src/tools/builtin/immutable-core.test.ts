@@ -261,6 +261,7 @@ describe("isImmutableCorePath", () => {
       "src/lib/v8-4/store-withhold.ts",
       "src/observability/task-trace.ts",
       "src/rituals/prometheus-alert-poller.ts",
+      "src/rituals/prometheus-alert-texts.ts",
       "Dockerfile",
       "docker-compose.yml",
       "docker-compose.monitoring.yml",

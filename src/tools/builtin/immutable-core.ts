@@ -137,6 +137,7 @@ export const IMMUTABLE_FILES: string[] = [
   "src/lib/v8-4/store-withhold.ts",
   "src/observability/task-trace.ts",
   "src/rituals/prometheus-alert-poller.ts",
+  "src/rituals/prometheus-alert-texts.ts", // wording of the system alerts the poller sends
   // Container definitions.
   "Dockerfile",
   "docker-compose.yml",

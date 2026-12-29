@@ -48,6 +48,7 @@ function notifiedMapAt(
       name: a.labels.alertname!,
       severity: a.labels.severity!,
       summary: a.annotations.summary!,
+      resolvedText: a.annotations.summary!,
       notifiedAt,
     });
   }
@@ -193,6 +194,7 @@ describe("formatAlertMessage", () => {
     name,
     severity: sev,
     summary,
+    resolvedText: `${summary} (resolved text)`,
     notifiedAt: 0,
   });
 
@@ -201,14 +203,15 @@ describe("formatAlertMessage", () => {
       [fire("CritCPU", "critical", "CPU > 95%")],
       [],
     );
-    expect(msg).toContain("🚨 1 alert(s) firing:");
+    expect(msg).toContain("🚨 Alertas activas: 1");
     expect(msg).toContain("🔴 CPU > 95%");
   });
 
-  it("renders resolved by name", () => {
+  it("renders resolved by its resolved text, not by the internal name", () => {
     const msg = formatAlertMessage([], [fire("HighCPU", "warning", "x")]);
-    expect(msg).toContain("✅ 1 resolved:");
-    expect(msg).toContain("• HighCPU");
+    expect(msg).toContain("✅ Alertas resueltas: 1");
+    expect(msg).toContain("• x (resolved text)");
+    expect(msg).not.toContain("HighCPU");
   });
 
   it("renders both sections together", () => {
@@ -217,17 +220,17 @@ describe("formatAlertMessage", () => {
       [fire("B", "critical", "b")],
     );
     expect(msg).toContain("🟠 a fires");
-    expect(msg).toContain("✅ 1 resolved:");
-    expect(msg).toContain("• B");
+    expect(msg).toContain("✅ Alertas resueltas: 1");
+    expect(msg).toContain("• b (resolved text)");
   });
 
-  it("caps a long firing section with '…and N more' (qa-N1)", () => {
+  it("caps a long firing section with '…y N más' (qa-N1)", () => {
     const many = Array.from({ length: 25 }, (_, i) =>
       fire(`A${i}`, "warning", `summary ${i}`),
     );
     const msg = formatAlertMessage(many, []);
-    expect(msg).toContain("🚨 25 alert(s) firing:");
-    expect(msg).toContain("…and 5 more"); // 25 − 20 cap
+    expect(msg).toContain("🚨 Alertas activas: 25");
+    expect(msg).toContain("…y 5 más"); // 25 − 20 cap
     expect(msg).not.toContain("summary 24"); // 21st+ item not rendered inline
   });
 });
@@ -283,7 +286,7 @@ describe("runPrometheusAlertPoll", () => {
       sent: true,
     });
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0]![0]).toContain("Salón x LOGGED OUT");
+    expect(send.mock.calls[0]![0]).toContain("El WhatsApp del salón x ");
 
     const r2 = await runPrometheusAlertPoll({ fetchAlerts, send });
     expect(r2).toMatchObject({ newlyFiring: 0, resolved: 0, sent: false });
@@ -308,7 +311,8 @@ describe("runPrometheusAlertPoll", () => {
     expect(send).toHaveBeenCalledTimes(1);
     const msg = send.mock.calls[0]![0];
     expect(msg).toContain("Ritual loop wedged");
-    expect(msg).not.toContain("Swap high");
+    expect(msg).toContain("Alertas activas: 1");
+    expect(msg).not.toContain("corto de memoria");
   });
 
   it("a warning that starts firing AFTER startup is still announced (seed is startup-only)", async () => {
@@ -323,7 +327,7 @@ describe("runPrometheusAlertPoll", () => {
       send,
     });
     expect(r.newlyFiring).toBe(1);
-    expect(send.mock.calls[0]![0]).toContain("Swap high");
+    expect(send.mock.calls[0]![0]).toContain("corto de memoria");
   });
 
   it("announces a resolution when the alert clears", async () => {
@@ -335,7 +339,7 @@ describe("runPrometheusAlertPoll", () => {
       send,
     });
     expect(r).toMatchObject({ resolved: 1, sent: true });
-    expect(send.mock.calls[1]![0]).toContain("✅ 1 resolved:");
+    expect(send.mock.calls[1]![0]).toContain("✅ Alertas resueltas: 1");
   });
 
   it("does NOT commit state when send fails → retries the same batch next tick", async () => {
@@ -500,6 +504,7 @@ describe("formatAlertMessage — reminder section", () => {
     name,
     severity: sev,
     summary,
+    resolvedText: `${summary} (resolved text)`,
     notifiedAt: 0,
   });
 
@@ -509,7 +514,7 @@ describe("formatAlertMessage — reminder section", () => {
       [],
       [fire("SalonWhatsAppLoggedOut", "critical", "Salón x LOGGED OUT")],
     );
-    expect(msg).toContain("⏰ 1 still firing (reminder):");
+    expect(msg).toContain("⏰ Recordatorio, siguen activas: 1");
     expect(msg).toContain("🔴 Salón x LOGGED OUT");
     expect(msg).not.toContain("🚨"); // not mislabeled as newly-firing
   });
@@ -558,8 +563,13 @@ describe("runPrometheusAlertPoll — re-alert cadence (env + injected clock)", (
     });
     expect(r3).toMatchObject({ reminders: 1, sent: true });
     expect(send).toHaveBeenCalledTimes(2);
-    expect(send.mock.calls[1]![0]).toContain("still firing (reminder)");
-    expect(send.mock.calls[1]![0]).toContain("Salón x LOGGED OUT");
+    expect(send.mock.calls[1]![0]).toBe(
+      [
+        "⏰ Recordatorio, siguen activas: 1",
+        "🔴 El WhatsApp del salón x lleva más de una hora con la sesión cerrada.",
+        "→ No se arregla solo: hay que volver a vincularlo hoy mismo.",
+      ].join("\n"),
+    );
   });
 
   it("ALERT_RENOTIFY_HOURS=0 keeps pure notify-once across a long gap", async () => {
