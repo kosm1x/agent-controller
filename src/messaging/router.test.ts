@@ -4324,7 +4324,7 @@ describe("MessageRouter", () => {
       expect(waAdapter.sentMessages.map((m) => m.text)).toEqual([
         expect.stringContaining("Recibido"),
         SCOPE_RERUN_NOTICE,
-        "Sigo trabajando en eso...",
+        "Sigo trabajando en eso — 2 min.",
       ]);
       expect(waAdapter.sentMessages[2].to).toBe("owner@s.whatsapp.net");
     });

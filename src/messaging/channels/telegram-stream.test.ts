@@ -27,6 +27,19 @@ vi.mock("../../lib/logger.js", async (importOriginal) => {
   };
 });
 
+// The real formatter, unless a case makes it throw.
+const formatter = vi.hoisted(() => ({ throws: false }));
+vi.mock("../formatter.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../formatter.js")>();
+  return {
+    ...actual,
+    formatForTelegram: (text: string) => {
+      if (formatter.throws) throw new Error("formatting failed");
+      return actual.formatForTelegram(text);
+    },
+  };
+});
+
 /** The one text finalize() rejects with when the reply was not delivered in full. */
 const NOT_DELIVERED = "streamed reply was not delivered";
 
@@ -237,13 +250,13 @@ describe("TelegramStreamController onShow", () => {
   });
 });
 
-// The last-resort send cuts the reply to Telegram's limit after the reply
-// check: a kept placeholder still ends with the full line, once, inside the
-// same limit; a text without the placeholder is cut exactly as before.
+// The last resort sends the whole reply in the formatter's chunks: a kept
+// placeholder and its line both arrive, the line whole and once.
 describe("TelegramStreamController.finalize() last resort: the password-withheld line", () => {
   const P = PASSWORD_WITHHELD_PLACEHOLDER;
   const L = PASSWORD_WITHHELD_LINE;
-  async function lastResort(fullText: string): Promise<string> {
+  /** The messages the last resort sent. */
+  async function lastResort(fullText: string): Promise<string[]> {
     const { bot } = fakeBot();
     bot.api.editMessageText.mockRejectedValue(new Error("edit refused"));
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -257,29 +270,35 @@ describe("TelegramStreamController.finalize() last resort: the password-withheld
     } finally {
       errSpy.mockRestore();
     }
-    return String(bot.api.sendMessage.mock.calls.at(-1)![1]);
+    return bot.api.sendMessage.mock.calls.slice(1).map((c) => String(c[1]));
   }
+  const zs = (sent: string[]) => sent.join("").split("z").length - 1;
 
-  it("a long reply with a kept placeholder ends with the full line once, within 4000 characters", async () => {
+  it("a long reply with a kept placeholder arrives whole and ends with the full line once", async () => {
     const sent = await lastResort(`Clave: ${P}\n${"z".repeat(5000)}\n\n${L}`);
-    expect(sent.length).toBeLessThanOrEqual(4000);
-    expect(sent.startsWith(`Clave: ${P}\n`)).toBe(true);
-    expect(sent.endsWith(`\n\n${L}`)).toBe(true);
-    expect(sent.split(L)).toHaveLength(2);
+    expect(Math.max(...sent.map((t) => t.length))).toBeLessThanOrEqual(4096);
+    expect(sent[0].startsWith(`Clave: ${P}`)).toBe(true);
+    expect(sent.at(-1)!.endsWith(L)).toBe(true);
+    expect(sent.join("\n").split(L)).toHaveLength(2);
+    expect(zs(sent)).toBe(5000 + zs([P, L]));
   });
 
-  it("a placeholder past the cut leaves no line", async () => {
+  it("a placeholder past the first 4000 characters still arrives with its line", async () => {
     const sent = await lastResort(`${"z".repeat(5000)} ${P}\n\n${L}`);
-    expect(sent).toBe("z".repeat(4000 - L.length - 2));
+    expect(sent.join("\n").replace(L, "").split(P)).toHaveLength(2);
+    expect(sent.join("\n").split(L)).toHaveLength(2);
+    expect(zs(sent)).toBe(5000 + zs([P, L]));
   });
 
   it("a reply within the limit that ends with the line is sent unchanged", async () => {
     const text = `Clave: ${P}\n\n${L}`;
-    expect(await lastResort(text)).toBe(text);
+    expect(await lastResort(text)).toEqual([text]);
   });
 
-  it("a reply without the placeholder is cut at 4000 as before", async () => {
-    expect(await lastResort("z".repeat(5000))).toBe("z".repeat(4000));
+  it("a reply without the placeholder arrives in full, not cut at 4000", async () => {
+    const sent = await lastResort("z".repeat(5000));
+    expect(sent.length).toBeGreaterThan(1);
+    expect(sent.join("")).toBe("z".repeat(5000));
   });
 });
 
@@ -580,5 +599,242 @@ describe("TelegramStreamController: one outbound send counted per finalized repl
     await Promise.resolve();
     expect(edits.at(-1)).toBe("⏳");
     expect(recordOutboundSend).not.toHaveBeenCalled();
+  });
+});
+
+// A progress line stands below the placeholder: an edit would land above it.
+describe("TelegramStreamController: a late reply and the last resort", () => {
+  const POINTER = "Respuesta abajo ↓";
+  const threeChunks = Array.from(
+    { length: 150 },
+    (_, i) => `Línea ${i}: ` + "palabra ".repeat(8),
+  ).join("\n");
+  type Call = { op: "send" | "edit"; text: string; html: boolean };
+
+  /** A bot that notes every call that worked, in order; `refuse` makes one fail. */
+  function setup(refuse: (call: Call) => boolean = () => false) {
+    const shown: Call[] = [];
+    const act = async (op: Call["op"], text: string, opts?: object) => {
+      const call = { op, text, html: opts !== undefined };
+      if (refuse(call)) throw new Error("refused");
+      shown.push(call);
+      return { message_id: 777 };
+    };
+    const bot = {
+      api: {
+        sendMessage: (_c: string, text: string, opts?: object) =>
+          act("send", text, opts),
+        editMessageText: (_c: string, _id: number, text: string, opts?: object) =>
+          act("edit", text, opts),
+      },
+    };
+    const onShow = vi.fn();
+    const ctl = new TelegramStreamController(
+      bot as unknown as ConstructorParameters<typeof TelegramStreamController>[0],
+      "12345",
+      onShow,
+    );
+    return { ctl, shown, onShow };
+  }
+  /** Each of the 150 lines is in the chat once, in order. */
+  function expectWholeOnce(shown: Call[]): void {
+    const all = shown.map((c) => c.text).join("\n");
+    expect([...all.matchAll(/Línea (\d+):/g)].map((m) => Number(m[1]))).toEqual(
+      Array.from({ length: 150 }, (_, i) => i),
+    );
+  }
+  function expectCountedOnce(outcome: "sent" | "failed"): void {
+    expect(recordOutboundSend.mock.calls).toEqual([["telegram", outcome]]);
+  }
+
+  beforeEach(() => {
+    recordOutboundSend.mockReset();
+    logWarn.mockReset();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    formatter.throws = false;
+    vi.restoreAllMocks();
+  });
+
+  it("late: every chunk is a new message, then one edit makes the placeholder a pointer; counted and shown once", async () => {
+    const { ctl, shown, onShow } = setup();
+    await ctl.sendPlaceholder("⏳");
+    ctl.markLate();
+    onShow.mockClear();
+    await ctl.finalize(threeChunks);
+    expect(shown.map((c) => c.op)).toEqual(["send", "send", "send", "send", "edit"]);
+    expect(shown[1].html).toBe(true);
+    expectWholeOnce(shown);
+    expect(shown.at(-1)).toEqual({ op: "edit", text: POINTER, html: false });
+    expect(POINTER.length).toBeLessThanOrEqual(25);
+    expect(onShow).toHaveBeenCalledTimes(1);
+    expectCountedOnce("sent");
+    expect(ctl.deliveryNote).toEqual({
+      way: "new",
+      chunks: 3,
+      waited_s: expect.any(Number),
+      outcome: "sent",
+    });
+  });
+
+  it("late: a pointer edit that fails changes nothing", async () => {
+    const { ctl, shown } = setup((c) => c.op === "edit");
+    await ctl.sendPlaceholder("⏳");
+    ctl.markLate();
+    await expect(ctl.finalize("Publicado.")).resolves.toBeUndefined();
+    expect(shown.map((c) => c.text)).toEqual(["⏳", "Publicado."]);
+    expectCountedOnce("sent");
+  });
+
+  it("late with no placeholder in the chat: sent fresh, no edit", async () => {
+    const { ctl, shown } = setup((c) => c.text === "⏳");
+    await ctl.sendPlaceholder("⏳");
+    ctl.markLate();
+    await ctl.finalize("Publicado.");
+    expect(shown).toEqual([{ op: "send", text: "Publicado.", html: true }]);
+    expectCountedOnce("sent");
+  });
+
+  it("the mark survives reset()", async () => {
+    const { ctl, shown } = setup();
+    await ctl.sendPlaceholder("⏳");
+    ctl.markLate();
+    ctl.reset("⏳");
+    await ctl.finalize("Publicado.");
+    expect(shown.slice(2).map((c) => [c.op, c.text])).toEqual([
+      ["send", "Publicado."],
+      ["edit", POINTER],
+    ]);
+  });
+
+  it("not late: the placeholder becomes the reply and there is no note", async () => {
+    const { ctl, shown } = setup();
+    await ctl.sendPlaceholder("⏳");
+    await ctl.finalize("Publicado.");
+    expect(shown.slice(1)).toEqual([{ op: "edit", text: "Publicado.", html: true }]);
+    expect(ctl.deliveryNote).toBeUndefined();
+  });
+
+  it("late but asked to stay in place (a stop): the edit, no new message, no note", async () => {
+    const { ctl, shown } = setup();
+    await ctl.sendPlaceholder("⏳");
+    ctl.markLate();
+    await ctl.finalize("Detenido.", { inPlace: true });
+    expect(shown.slice(1)).toEqual([{ op: "edit", text: "Detenido.", html: true }]);
+    expect(ctl.deliveryNote).toBeUndefined();
+  });
+
+  /** Refuses the second chunk (it holds line 70) the first `times` times. */
+  const refuseSecond = (times: number) => {
+    let left = times;
+    return (c: Call) => c.text.includes("Línea 70:") && left-- > 0;
+  };
+
+  it.each([
+    { way: "edit", late: false },
+    { way: "new", late: true },
+  ])("$way: chunk 2 of 3 fails both ways, the last resort sends chunks 2 and 3 once", async ({ way, late }) => {
+    const { ctl, shown } = setup(refuseSecond(2));
+    await ctl.sendPlaceholder("⏳");
+    if (late) ctl.markLate();
+    await expect(ctl.finalize(threeChunks)).resolves.toBeUndefined();
+    const parts = shown.filter((c) => c.text.includes("Línea"));
+    expect(parts.map((c) => c.html)).toEqual([true, false, false]);
+    expectWholeOnce(shown);
+    expect(shown.at(-1)!.text === POINTER).toBe(late);
+    expectCountedOnce("sent");
+    expect(logWarn).not.toHaveBeenCalled();
+    expect(ctl.deliveryNote).toMatchObject({
+      way,
+      chunks: 3,
+      resumed_from: 2,
+      outcome: "sent",
+    });
+  });
+
+  it.each([
+    { way: "edit", late: false },
+    { way: "new", late: true },
+  ])("$way: the last resort fails too: rejects, failed once, one warn line, no pointer", async ({ way, late }) => {
+    const { ctl, shown } = setup(refuseSecond(3));
+    await ctl.sendPlaceholder("⏳");
+    if (late) ctl.markLate();
+    await expect(ctl.finalize(threeChunks)).rejects.toMatchObject({
+      message: NOT_DELIVERED,
+    });
+    expect(shown.filter((c) => c.text.includes("Línea"))).toHaveLength(1);
+    expect(shown.some((c) => c.text === POINTER)).toBe(false);
+    expectCountedOnce("failed");
+    expect(logWarn).toHaveBeenCalledTimes(1);
+    expect(ctl.deliveryNote).toMatchObject({ way, resumed_from: 2, outcome: "failed" });
+  });
+
+  it("the formatting throws: the raw text goes out in full, no piece above 4000 characters, no pair split", async () => {
+    formatter.throws = true;
+    const { ctl, shown } = setup();
+    await ctl.sendPlaceholder("⏳");
+    const raw = "a <b> c " + "😀".repeat(3000) + " fin";
+    await ctl.finalize(raw);
+    const pieces = shown.slice(1).map((c) => c.text);
+    expect(pieces.join("")).toBe(raw);
+    for (const p of pieces) {
+      expect(p.length).toBeLessThanOrEqual(4000);
+      expect(/[\uD800-\uDFFF]/u.test(p)).toBe(false); // no half pair
+    }
+    expectCountedOnce("sent");
+  });
+
+  const rich =
+    '[el informe](https://example.com/a?x=1&y=2) con a < b && c > "d" y &lt; literal';
+  const richPlain =
+    'el informe (https://example.com/a?x=1&y=2) con a < b && c > "d" y &lt; literal';
+
+  it.each([
+    { way: "edit", late: false },
+    { way: "new", late: true },
+  ])("$way: nothing delivered yet: the last resort sends the raw text, links and signs as written", async ({ late }) => {
+    let left = 2; // the first chunk, formatted and plain
+    const { ctl, shown } = setup((c) => c.text.includes("informe") && left-- > 0);
+    await ctl.sendPlaceholder("⏳");
+    if (late) ctl.markLate();
+    await ctl.finalize(`**Listo** ${rich}`);
+    expect(shown[1]).toEqual({ op: "send", text: `**Listo** ${rich}`, html: false });
+    expect(shown).toHaveLength(late ? 3 : 2);
+  });
+
+  it("a long raw text is cut at a line break, not inside a line", async () => {
+    const { ctl, shown } = setup((c) => c.op === "edit");
+    await ctl.sendPlaceholder("⏳");
+    await ctl.finalize(threeChunks);
+    const lines = shown.slice(1).flatMap((c) => c.text.split("\n"));
+    expect(lines).toEqual(threeChunks.split("\n"));
+  });
+
+  it.each([
+    { by: "the last resort", times: 2 },
+    { by: "the chunk's own plain copy", times: 1 },
+  ])("a chunk sent plain by $by keeps the link address and shows no entity code", async ({ times }) => {
+    const { ctl, shown } = setup(refuseSecond(times));
+    await ctl.sendPlaceholder("⏳");
+    await ctl.finalize(threeChunks.replace("Línea 70:", `Línea 70: ${rich}`));
+    const plain = shown.filter((c) => c.text.includes("Línea 70:"));
+    expect(plain).toHaveLength(1);
+    expect(plain[0].html).toBe(false);
+    expect(plain[0].text).toContain(`Línea 70: ${richPlain}`);
+  });
+
+  it("chunk 2 goes out plain, chunk 3 fails both ways: the last resort sends chunk 3 only", async () => {
+    const second = refuseSecond(1);
+    let third = 2;
+    const { ctl, shown } = setup(
+      (c) => second(c) || (c.text.includes("Línea 149:") && third-- > 0),
+    );
+    await ctl.sendPlaceholder("⏳");
+    await ctl.finalize(threeChunks);
+    expect(shown.slice(1).map((c) => c.html)).toEqual([true, false, false]);
+    expectWholeOnce(shown);
+    expect(ctl.deliveryNote).toMatchObject({ chunks: 3, resumed_from: 3 });
+    expectCountedOnce("sent");
   });
 });

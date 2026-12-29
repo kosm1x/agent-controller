@@ -9,7 +9,6 @@
 import type { Bot } from "grammy";
 import { errMsg } from "../../lib/err-msg.js";
 import { createLogger } from "../../lib/logger.js";
-import { cutKeepingWithheldLine } from "../../lib/v8-4/password-gate.js";
 import { recordOutboundSend } from "../../observability/outcome-counters.js";
 import { formatForTelegram } from "../formatter.js";
 import { redactBotToken } from "./telegram.js";
@@ -20,6 +19,40 @@ const EDIT_THROTTLE_MS = 1_500;
 const MAX_MSG_LENGTH = 4_000; // leave margin below Telegram's 4096 limit
 const TYPING_INDICATOR = "▍";
 const NOT_DELIVERED = "streamed reply was not delivered";
+/** What the placeholder becomes once a late reply stands below it. */
+const LATE_POINTER = "Respuesta abajo ↓";
+
+const ENTITIES: Record<string, string> = {
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&amp;": "&",
+};
+
+/** A formatted chunk as plain text, for when HTML is refused: a link becomes
+ *  `text (address)`, the tags go, then the entity codes become characters. */
+const plainText = (chunk: string): string =>
+  chunk
+    .replace(/<a href="([^"]*)">([\s\S]*?)<\/a>/g, "$2 ($1)")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&(?:lt|gt|quot|amp);/g, (code) => ENTITIES[code]);
+
+/** Raw text in pieces of at most 2000 code points (so at most 4000 characters,
+ *  no surrogate pair split), cut at a line break where there is one. */
+const rawPieces = (text: string): string[] =>
+  text.match(/\S[\s\S]{0,1999}(?=\n|$)|\S[\s\S]{0,1999}/gu) ?? [text];
+
+/** How an unusual delivery went: numbers and fixed words only. */
+interface DeliveryNote {
+  /** new = new messages because the chat had moved on; edit = over the placeholder. */
+  way: "new" | "edit";
+  chunks: number;
+  /** Whole seconds since this controller was made (just before the placeholder). */
+  waited_s: number;
+  /** The chunk (from 1) the last resort started at; absent when it did not run. */
+  resumed_from?: number;
+  outcome: "sent" | "failed";
+}
 
 export class TelegramStreamController {
   private bot: Bot;
@@ -29,6 +62,13 @@ export class TelegramStreamController {
   private lastEditTime = 0;
   private editTimer: ReturnType<typeof setTimeout> | null = null;
   private finalized = false;
+  private late = false;
+  /** Just before the placeholder: the operator's wait starts here. */
+  readonly createdAt = Date.now();
+  /** Chunks of the final reply that are in the chat. */
+  private delivered = 0;
+  /** Set by finalize() for a late reply or when the last resort ran, sent or not. */
+  deliveryNote?: DeliveryNote;
   /** Called synchronously whenever this controller shows the chat new text. */
   private onShow?: () => void;
 
@@ -57,14 +97,28 @@ export class TelegramStreamController {
   }
 
   /**
+   * A message was sent below the placeholder: an edit of it would now land
+   * above that message and give no alert, so finalize() sends the reply as new
+   * messages. Kept across reset().
+   */
+  markLate(): void {
+    this.late = true;
+  }
+
+  /**
    * Finalize with the complete response text (from task result).
    * Applies HTML formatting. This is the last edit — uses the guard-modified
    * text if hallucination guard fired.
+   * After markLate() the reply goes out as new messages and the placeholder
+   * then becomes a pointer to it; `inPlace` keeps the edit even then.
    * The reply is counted once as an outbound send, however many chunks it has.
    * The promise rejects when the reply was not delivered in full, so that the
    * caller can send it another way; part of it may already be in the chat.
    */
-  async finalize(fullText: string): Promise<void> {
+  async finalize(
+    fullText: string,
+    opts: { inPlace?: boolean } = {},
+  ): Promise<void> {
     // Once only: with no placeholder a second call would send a second copy.
     if (this.finalized) return;
     this.finalized = true;
@@ -93,27 +147,33 @@ export class TelegramStreamController {
       return;
     }
 
+    const late = this.late && !opts.inPlace;
+    let chunks: string[] | undefined;
     let plainFallbacks = 0;
     try {
-      const chunks = formatForTelegram(fullText);
-      // Edit the existing message with the first chunk (HTML formatted)
-      await this.bot.api
-        .editMessageText(this.chatId, this.messageId, chunks[0], {
-          parse_mode: "HTML",
-        })
-        .catch(async () => {
-          // Fallback: plain text if HTML fails
-          plainFallbacks++;
-          const plain = chunks[0].replace(/<[^>]+>/g, "");
-          await this.bot.api.editMessageText(
-            this.chatId,
-            this.messageId!,
-            plain,
-          );
-        });
+      chunks = formatForTelegram(fullText);
+      if (!late) {
+        const first = chunks[0];
+        // Edit the existing message with the first chunk (HTML formatted)
+        await this.bot.api
+          .editMessageText(this.chatId, this.messageId, first, {
+            parse_mode: "HTML",
+          })
+          .catch(async () => {
+            // Fallback: plain text if HTML fails
+            plainFallbacks++;
+            await this.bot.api.editMessageText(
+              this.chatId,
+              this.messageId!,
+              plainText(first),
+            );
+          });
+        this.delivered = 1;
+      }
 
       // Send remaining chunks as new messages (for long responses)
-      plainFallbacks += await this.sendChunks(chunks, 1);
+      plainFallbacks += await this.sendChunks(chunks, this.delivered);
+      if (late) this.noteDelivery(late, chunks.length, "sent");
 
       console.log(
         `[telegram-stream] Finalized ${chunks.length} chunk(s) to ${this.chatId} (msgId=${this.messageId}${plainFallbacks ? `, ${plainFallbacks} HTML→plain fallback` : ""})`,
@@ -122,24 +182,59 @@ export class TelegramStreamController {
       recordOutboundSend("telegram", "sent");
     } catch (err) {
       console.error("[telegram-stream] Finalize failed:", err);
-      // Last resort: send as new message
-      try {
-        // The withheld-password line stays whole inside the same limit.
-        await this.bot.api.sendMessage(
-          this.chatId,
-          cutKeepingWithheldLine(fullText, (t, room) =>
-            t.slice(0, 4000 - room),
-          ),
-        );
-        recordOutboundSend("telegram", "sent");
-      } catch (lastErr) {
-        recordOutboundSend("telegram", "failed");
-        log.warn(
-          `[telegram-stream] Last-resort send failed: ${redactBotToken(errMsg(lastErr))}`,
-        );
-        throw new Error(NOT_DELIVERED);
-      }
+      // Nothing in the chat yet (or the formatting threw): the raw text, which
+      // loses nothing. Otherwise the chunks that are missing, as plain text.
+      await this.lastResort(
+        chunks && this.delivered > 0
+          ? chunks.slice(this.delivered).map(plainText)
+          : rawPieces(fullText),
+        late,
+      );
     }
+    if (late) {
+      // Only now is the whole reply out.
+      this.bot.api
+        .editMessageText(this.chatId, this.messageId, LATE_POINTER)
+        .catch(() => {
+          /* best-effort: the reply itself is already in the chat */
+        });
+    }
+  }
+
+  /** Send what is left of the reply as new messages, or reject. */
+  private async lastResort(rest: string[], late: boolean): Promise<void> {
+    const count = this.delivered + rest.length;
+    const resumedFrom = this.delivered + 1;
+    try {
+      for (const [i, text] of rest.entries()) {
+        if (i > 0) await new Promise((r) => setTimeout(r, 200));
+        await this.bot.api.sendMessage(this.chatId, text);
+      }
+      this.noteDelivery(late, count, "sent", resumedFrom);
+      recordOutboundSend("telegram", "sent");
+    } catch (lastErr) {
+      this.noteDelivery(late, count, "failed", resumedFrom);
+      recordOutboundSend("telegram", "failed");
+      log.warn(
+        `[telegram-stream] Last-resort send failed: ${redactBotToken(errMsg(lastErr))}`,
+      );
+      throw new Error(NOT_DELIVERED);
+    }
+  }
+
+  private noteDelivery(
+    late: boolean,
+    chunks: number,
+    outcome: DeliveryNote["outcome"],
+    resumedFrom?: number,
+  ): void {
+    this.deliveryNote = {
+      way: late ? "new" : "edit",
+      chunks,
+      waited_s: Math.round((Date.now() - this.createdAt) / 1000),
+      ...(resumedFrom !== undefined && { resumed_from: resumedFrom }),
+      outcome,
+    };
   }
 
   /** Send `chunks[from..]` as new messages; returns the HTML→plain fallback count. */
@@ -150,9 +245,9 @@ export class TelegramStreamController {
         .sendMessage(this.chatId, chunks[i], { parse_mode: "HTML" })
         .catch(async () => {
           plainFallbacks++;
-          const plain = chunks[i].replace(/<[^>]+>/g, "");
-          await this.bot.api.sendMessage(this.chatId, plain);
+          await this.bot.api.sendMessage(this.chatId, plainText(chunks[i]));
         });
+      this.delivered = i + 1;
       if (i < chunks.length - 1) {
         await new Promise((r) => setTimeout(r, 200));
       }

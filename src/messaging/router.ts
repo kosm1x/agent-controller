@@ -1937,7 +1937,15 @@ export class MessageRouter {
           clearTimeout(pending.abandonTimer);
           // Stop streaming if active
           if (pending.streamController) {
-            pending.streamController.finalize("🛑 Detenido.").catch(() => {});
+            // In place even after a progress line: the operator is in the chat
+            // and the stop's own reply below is already a new message.
+            this.traceDelivery(
+              taskId,
+              pending.streamController,
+              pending.streamController
+                .finalize("🛑 Detenido.", { inPlace: true })
+                .catch(() => {}),
+            );
           }
           this.pendingReplies.delete(taskId);
           cancelled++;
@@ -3709,7 +3717,7 @@ export class MessageRouter {
 
         // Finalize streaming message or send fresh
         if (pending.streamController) {
-          pending.streamController.finalize(resultText).catch((err) => {
+          this.finalizeStream(taskId, pending.streamController, resultText, (err) => {
             console.error("[router] Stream finalize failed:", err);
             void this.sendLLMReplyToChannel(
               pending.channel,
@@ -3841,7 +3849,7 @@ export class MessageRouter {
       emitTraceEvent({ taskId, name: "reply.empty_fallback" });
       const fallback = "✓";
       if (pending.streamController) {
-        pending.streamController.finalize(fallback).catch(() => {
+        this.finalizeStream(taskId, pending.streamController, fallback, () => {
           this.sendToChannel(pending.channel, pending.to, fallback, taskId);
         });
       } else {
@@ -4139,7 +4147,7 @@ export class MessageRouter {
       const shown = deliveredRunnerText
         ? this.filterForDelivery(failMsg, "stream:failed")
         : failMsg;
-      pending.streamController.finalize(shown).catch(sendFresh);
+      this.finalizeStream(taskId, pending.streamController, shown, sendFresh);
     } else {
       sendFresh();
     }
@@ -4307,11 +4315,14 @@ export class MessageRouter {
     finalTimer: ReturnType<typeof setTimeout>;
     abandonTimer: ReturnType<typeof setTimeout>;
   } {
+    const armedAt = Date.now();
+    const progress = (lead: string, tail?: string): void =>
+      this.sendProgressLine(taskId, channel, to, armedAt, lead, tail);
     // A scope re-run arms the same interim line: the first run's timers are
     // cleared on completion, so a first run under 2 min never sent it and the
     // re-run's first progress line was the 5-min one (2026-10-18).
     const interimTimer = setTimeout(() => {
-      this.sendToChannel(channel, to, "Sigo trabajando en eso...");
+      progress("Sigo trabajando en eso");
     }, TASK_TIMEOUT_INTERIM_MS);
 
     const finalTimer = setTimeout(() => {
@@ -4321,11 +4332,7 @@ export class MessageRouter {
         // The SDK path can take 5-10 minutes for heavy tasks (gdocs_write,
         // Playwright crawls). Deleting here causes the actual result to be
         // silently dropped when it arrives seconds later.
-        this.sendToChannel(
-          channel,
-          to,
-          "Sigo trabajando, esto está tomando más de lo esperado...",
-        );
+        progress("Sigo trabajando, esto está tomando más de lo esperado");
       }
     }, TASK_TIMEOUT_FINAL_MS);
 
@@ -4335,22 +4342,15 @@ export class MessageRouter {
     // Node's clearTimeout cancels an interval handle too, so the existing
     // clear sites need no change.
     if (opts.unlimited) {
-      const startedAt = Date.now();
       const abandonTimer = setInterval(() => {
         if (!this.pendingReplies.get(taskId)) return;
-        const min = Math.round((Date.now() - startedAt) / 60_000);
-        this.sendToChannel(
-          channel,
-          to,
-          `Sigo en /loop — ${min} min. «Para» lo detiene.`,
-        );
+        progress("Sigo en /loop", " «Para» lo detiene.");
       }, LOOP_NUDGE_MS);
       return { interimTimer, finalTimer, abandonTimer };
     }
     const abandonMs = isCodingTask
       ? TASK_TIMEOUT_ABANDON_CODING_MS
       : TASK_TIMEOUT_ABANDON_MS;
-    const armedAt = Date.now();
     const fireAbandon = (): void => {
       const pending = this.pendingReplies.get(taskId);
       if (!pending) return;
@@ -4363,12 +4363,7 @@ export class MessageRouter {
       // 1088d73d: "Se agotó el tiempo" at 11 min, result at 12.9 min, no
       // pending → handleTaskCompleted returned silently). Say so, re-arm.
       if (this.taskStillRunning(taskId)) {
-        const min = Math.round((Date.now() - armedAt) / 60_000);
-        this.sendToChannel(
-          channel,
-          to,
-          `Sigo trabajando — ${min} min. Te aviso cuando termine.`,
-        );
+        progress("Sigo trabajando", " Te aviso cuando termine.");
         pending.abandonTimer = setTimeout(fireAbandon, abandonMs);
         return;
       }
@@ -4377,7 +4372,7 @@ export class MessageRouter {
       const line = "Se agotó el tiempo. Puedes intentar de nuevo.";
       // A re-run owns the ⏳ placeholder — close it instead of leaving it.
       if (opts.stream) {
-        opts.stream.finalize(line).catch(() => {
+        this.finalizeStream(taskId, opts.stream, line, () => {
           this.sendToChannel(channel, to, line);
         });
       } else {
@@ -4386,6 +4381,68 @@ export class MessageRouter {
     };
     const abandonTimer = setTimeout(fireAbandon, abandonMs);
     return { interimTimer, finalTimer, abandonTimer };
+  }
+
+  /**
+   * One progress line below the placeholder: the minutes waited and, when there
+   * are any, the steps so far. From here on the reply goes out as a new message.
+   */
+  private sendProgressLine(
+    taskId: string,
+    channel: ChannelName,
+    to: string,
+    armedAt: number,
+    lead: string,
+    tail = "",
+  ): void {
+    // A re-run arms its timers again but keeps the controller: the wait goes on.
+    const stream = this.pendingReplies.get(taskId)?.streamController;
+    stream?.markLate();
+    const min = Math.round((Date.now() - (stream?.createdAt ?? armedAt)) / 60_000);
+    const steps = this.stepsDone(taskId);
+    const done =
+      steps > 0 ? `, ${steps} ${steps === 1 ? "paso" : "pasos"}` : "";
+    this.sendToChannel(channel, to, `${lead} — ${min} min${done}.${tail}`);
+  }
+
+  /** Tool calls this task has made so far; 0 when the read fails. */
+  private stepsDone(taskId: string): number {
+    try {
+      const row = getDatabase()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM task_trace_events WHERE task_id = ? AND name = 'tool.called'",
+        )
+        .get(taskId) as { n: number } | undefined;
+      return row?.n ?? 0;
+    } catch {
+      return 0; // the progress line goes out with the minutes alone
+    }
+  }
+
+  /** Finalize a streamed reply; `resend` when it was not delivered in full. */
+  private finalizeStream(
+    taskId: string,
+    stream: TelegramStreamController,
+    text: string,
+    resend: (err: unknown) => void,
+  ): void {
+    this.traceDelivery(taskId, stream, stream.finalize(text).catch(resend));
+  }
+
+  /** Once `done`, record a delivery that was not one plain edit of the placeholder. */
+  private traceDelivery(
+    taskId: string,
+    stream: TelegramStreamController,
+    done: Promise<void>,
+  ): void {
+    void done.then(() => {
+      if (stream.deliveryNote)
+        emitTraceEvent({
+          taskId,
+          name: "reply.stream_delivery",
+          attrs: { ...stream.deliveryNote },
+        });
+    });
   }
 
   /** The task row is still in flight (a terminal or missing row ⇒ false). */
@@ -4823,7 +4880,7 @@ export class MessageRouter {
         });
         const line = scopeMissFallbackLine("error");
         if (stream) {
-          stream.finalize(line).catch(() => {
+          this.finalizeStream(taskId, stream, line, () => {
             this.sendToChannel(pending.channel, pending.to, line);
           });
         } else {

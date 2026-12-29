@@ -176,6 +176,11 @@ export type TraceEventName =
   | "reply.filtered"
   // The reply text was empty; the fallback ack was sent instead
   | "reply.empty_fallback"
+  // A streamed Telegram reply that was not one plain edit of its placeholder: it
+  // went out as new messages after a progress line, or the last resort ran
+  // ({way: new | edit, chunks, waited_s, resumed_from?: the chunk (from 1) the
+  // last resort started at, absent when it did not run, outcome: sent | failed})
+  | "reply.stream_delivery"
   // A confirmation card was stored for the operator's next message ({items, continuation})
   | "confirmation.card_stored"
   // The scope-ask gate's choice for the reply ({decision: rerun | no_group | restricted | deliver_as_is, missing, groups})
