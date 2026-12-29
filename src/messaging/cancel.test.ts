@@ -1,26 +1,27 @@
 import { describe, it, expect } from "vitest";
+import { isStopText } from "./stop-pattern.js";
 
 /**
  * v6.2 S2: Task cancellation tests.
  *
- * Tests the cancel intent regex and abort signal behavior.
+ * Tests the stop patterns (isStopText) and abort signal behavior.
  * Router integration is tested via the regex pattern matching
  * (the router itself requires full messaging stack to test).
  */
 
-// Cancel intent regexes — must match the ones in router.ts (Phase 4.4)
-const CANCEL_INTENT_RE =
-  /^(cancela|detente|para|alto|stop|cancel|aborta|déjalo|dejalo)((\s+|,\s*)(ya|ahora|todo|todas?|eso|esto|la\s+tarea|las\s+tareas|todas\s+las\s+tareas|por\s+favor|porfa|please))*\s*[.!]*\s*$/i;
-const CANCEL_LEADING_RE = /^detente\b[\s,.!—:-]|^alto\s*[,.!—:;-]/i;
-const isCancel = (t: string): boolean =>
-  CANCEL_INTENT_RE.test(t.trim()) || CANCEL_LEADING_RE.test(t.trim());
-
 describe("cancel intent detection", () => {
-  it("test regexes mirror the ones in router.ts (drift guard)", async () => {
+  it("the stop patterns live in stop-pattern.ts alone; router and adapter use it (drift guard)", async () => {
     const { readFileSync } = await import("node:fs");
-    const src = readFileSync(new URL("./router.ts", import.meta.url), "utf-8");
-    expect(src).toContain(CANCEL_INTENT_RE.source);
-    expect(src).toContain(CANCEL_LEADING_RE.source);
+    const read = (file: string) =>
+      readFileSync(new URL(file, import.meta.url), "utf-8");
+    // One fragment of each pattern: a copy anywhere else would contain it.
+    const fragments = ["detente|para|alto", "^detente\\b"];
+    for (const f of fragments) expect(read("./stop-pattern.ts")).toContain(f);
+    for (const file of ["./router.ts", "./channels/telegram.ts"]) {
+      const src = read(file);
+      for (const f of fragments) expect(src).not.toContain(f);
+      expect(src).toMatch(/import \{ isStopText \} from "\.{1,2}\/stop-pattern\.js";/);
+    }
   });
 
   describe("matches valid cancel commands", () => {
@@ -61,9 +62,17 @@ describe("cancel intent detection", () => {
 
     for (const cmd of validCancels) {
       it(`matches "${cmd}"`, () => {
-        expect(isCancel(cmd)).toBe(true);
+        expect(isStopText(cmd)).toBe(true);
+      });
+      it(`matches "/${cmd.trim()}"`, () => {
+        expect(isStopText(`/${cmd.trim()}`)).toBe(true);
       });
     }
+  });
+
+  it("one leading slash only", () => {
+    for (const t of ["//para", "/ para", "/", "/rituales", "/loop para"])
+      expect(isStopText(t)).toBe(false);
   });
 
   describe("does NOT match non-cancel messages", () => {
@@ -87,7 +96,8 @@ describe("cancel intent detection", () => {
 
     for (const msg of notCancels) {
       it(`does NOT match "${msg}"`, () => {
-        expect(isCancel(msg)).toBe(false);
+        expect(isStopText(msg)).toBe(false);
+        expect(isStopText(`/${msg}`)).toBe(false);
       });
     }
   });

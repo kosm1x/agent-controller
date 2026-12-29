@@ -24,6 +24,7 @@ import { errMsg } from "../../lib/err-msg.js";
 import { createLogger } from "../../lib/logger.js";
 import { RITUALES_RE } from "../../rituals/rituales-pattern.js";
 import { EXTRACTED_FILE_MARKER } from "../extracted-file.js";
+import { isStopText } from "../stop-pattern.js";
 import { createHandledUpdates } from "./handled-updates.js";
 import {
   recordTelegramInboundLag,
@@ -724,10 +725,11 @@ export class TelegramAdapter implements ChannelAdapter {
       if (!this.messageHandler) return;
       const chatId = String(ctx.chat.id);
       if (chatId !== OWNER_CHAT_ID) return;
-      // Of the slash texts only `/rituales` and `/loop` (unregistered, so they
-      // fall through to here) go on to the router; any other gets one line back.
+      // Of the slash texts only a stop, `/rituales` and `/loop` (unregistered, so
+      // they fall through to here) go on to the router; any other gets one line back.
       if (
         ctx.message.text.startsWith("/") &&
+        !isStopText(ctx.message.text) &&
         !RITUALES_RE.test(ctx.message.text) &&
         !/^\/loop\b/i.test(ctx.message.text)
       ) {

@@ -343,8 +343,26 @@ describe("text handler: `/rituales` and `/loop` reach the router, other slash te
     },
   );
 
+  it.each(["/para", "/PARA", "/Detente ya", "/stop", "/cancela todo."])(
+    "a stop with a slash, `%s`, reaches the router as typed, with no reply",
+    (text) => {
+      const { received, reply } = send([text]);
+      expect(received).toEqual([text]);
+      expect(reply).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["/para el viernes", "/cancela agente", "/parar", "//para"])(
+    "`%s` is not a stop: one reply, not passed on",
+    (text) => {
+      const { received, reply } = send([text]);
+      expect(received).toEqual([]);
+      expect(reply).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("slash text from another chat gets silence and is not passed on", () => {
-    const { received, reply } = send(["/other algo", "/rituales completo 42"], "999");
+    const { received, reply } = send(["/other algo", "/rituales completo 42", "/para"], "999");
     expect(received).toEqual([]);
     expect(reply).not.toHaveBeenCalled();
   });

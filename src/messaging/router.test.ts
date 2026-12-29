@@ -12271,7 +12271,7 @@ describe("non-owner turns", () => {
     });
     await settle();
     expect(wa.sentMessages.map((m) => m.text)).toContain(
-      "Tarea cancelada (sintético).",
+      "Tu solicitud se canceló: algo la detuvo antes de terminar. Si todavía la necesitas, mándamela de nuevo.",
     );
     expect(retainTags().some((t) => t.includes("conversation"))).toBe(false);
     expect(outcome).not.toHaveBeenCalled();

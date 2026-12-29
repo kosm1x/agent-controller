@@ -99,6 +99,7 @@ import {
 } from "./open-work.js";
 import { liveThreadStart, rememberThreadClear, threadWindowStart } from "./thread-clear.js";
 import { SESSION_IDLE_THRESHOLD_MS } from "./session-summary.js";
+import { isStopText } from "./stop-pattern.js";
 import { TelegramStreamController } from "./channels/telegram-stream.js";
 import {
   isProactiveTask,
@@ -320,19 +321,6 @@ const CONTEXT_CLEAR_RE =
   /^(limpia\s+(?:tu\s+)?contexto|clear\s+context|contexto\s+limpio|borra\s+(?:el\s+)?contexto)\s*/i;
 const BACKGROUND_AGENT_RE =
   /\b(lanza\s+(?:un\s+)?agente|investiga\s+en\s+background|averigua\s+mientras|agente.*investig[ae])\b/i;
-/** Phase 4.4 hard stop. Standalone stop-verbs, optionally followed by
- *  BOUNDED qualifiers ("para ya", "cancela todo", "detente por favor").
- *  Free-tail matching is deliberately NOT allowed for `para`/`cancela` —
- *  "Para el viernes…" is a preposition and "Cancela la reunión…" is a
- *  calendar op, not a task stop (see CANCEL_LEADING_RE for the verbs that
- *  ARE unambiguous with a tail). #11367–11369: stops must never get a
- *  clarifying question back. */
-const CANCEL_INTENT_RE =
-  /^(cancela|detente|para|alto|stop|cancel|aborta|déjalo|dejalo)((\s+|,\s*)(ya|ahora|todo|todas?|eso|esto|la\s+tarea|las\s+tareas|todas\s+las\s+tareas|por\s+favor|porfa|please))*\s*[.!]*\s*$/i;
-/** Stop-verbs unambiguous even with a free tail: "Detente, cambio de plan",
- *  "Alto — eso no era lo que pedí". `alto` needs punctuation after it —
- *  "alto rendimiento" is an adjective, not a stop. */
-const CANCEL_LEADING_RE = /^detente\b[\s,.!—:-]|^alto\s*[,.!—:;-]/i;
 const CONTINUATION_RE =
   /^(contin[uú]a|sigue|termin[ae]|completa|finaliza|acaba|resume|continúe|continue)\b/i;
 
@@ -449,6 +437,26 @@ interface PendingReply {
   /** Set when a stop written in chat cancels this task; the stop's own reply is then the only message. */
   stoppedFromChat?: true;
 }
+
+/** A request being prepared: handed to submitInboundTask, not in pendingReplies yet. */
+interface Preparation {
+  tk: string;
+  /** Its hourglass, once that is in the chat; before, there is nothing to close. */
+  stream?: TelegramStreamController;
+  /** The preparation is done and the task goes out: from here a stop needs its id. */
+  submitting?: true;
+  stopped?: true;
+}
+
+/** Why the system cancelled a request, by `cancelled_by`, in the operator's words. */
+const SYSTEM_CANCEL_WHY: Record<string, string | undefined> = {
+  signal: "se interrumpió a medio camino",
+  db: "quedó marcada como cancelada antes de terminar",
+  api: "la detuvieron desde fuera de este chat",
+  "hung-run": "llevaba demasiado tiempo sin avanzar",
+};
+const systemCancelLine = (cancelledBy = ""): string =>
+  `Tu solicitud se canceló: ${SYSTEM_CANCEL_WHY[cancelledBy] ?? "algo la detuvo antes de terminar"}. Si todavía la necesitas, mándamela de nuevo.`;
 
 /**
  * Operator ruling R1 (2026-09-29): after a confirmed high-risk action runs,
@@ -1904,7 +1912,115 @@ export class MessageRouter {
     return true;
   }
 
-  /** Task-cancel intent (CANCEL_INTENT_RE) — aborts the active task for this channel. Returns true when handled (stop). */
+  /** End one running task for a stop written in chat. */
+  private stopPendingTask(taskId: string, pending: PendingReply): void {
+    // Abort the running inference loop
+    if (pending.abortController) {
+      pending.abortController.abort();
+    }
+    // Cancel in the DB (cascades to subtasks)
+    pending.stoppedFromChat = true;
+    cancelTask(taskId);
+    // Clean up timers
+    clearTimeout(pending.interimTimer);
+    clearTimeout(pending.finalTimer);
+    clearTimeout(pending.abandonTimer);
+    // Stop streaming if active
+    if (pending.streamController) {
+      this.traceDelivery(
+        taskId,
+        pending.streamController,
+        this.closeStopped(pending.streamController),
+      );
+    }
+    this.pendingReplies.delete(taskId);
+  }
+
+  /**
+   * Put the stop text into a hourglass. In place even after a progress line:
+   * the operator is in the chat and the stop's own reply is already a new message.
+   */
+  private closeStopped(stream: TelegramStreamController): Promise<void> {
+    return stream.finalize("🛑 Detenido.", { inPlace: true }).catch(() => {});
+  }
+
+  /** Requests between handleInbound's hand-over and their entry in pendingReplies. */
+  private preparing = new Map<IncomingMessage, Preparation>();
+
+  /** Mark every request of the thread that is still being prepared as stopped; returns how many. */
+  private stopPreparations(tk: string): number {
+    let stopped = 0;
+    for (const [msg, prep] of this.preparing) {
+      if (prep.tk !== tk || prep.stopped) continue;
+      prep.stopped = true;
+      stopped++;
+      if (prep.stream) void this.closeStopped(prep.stream);
+      // Once submitted, the cancelled-task handler keeps the exchange.
+      if (!prep.submitting) this.keepStoppedRequest(msg, tk);
+    }
+    return stopped;
+  }
+
+  /** Keep the message of a request stopped before it had a task, as handleTaskCancelled does for a task. */
+  private keepStoppedRequest(msg: IncomingMessage, tk: string): void {
+    // A non-owner turn's exchange is not stored.
+    if (isNonOwnerTurn(msg, this.channels.get(msg.channel)?.mode)) return;
+    this.endWithoutReply(
+      {
+        channel: msg.channel,
+        to: msg.from,
+        originalText: msg.text,
+        imageUrl: msg.imageUrl,
+        tk,
+      } as PendingReply, // no timers: none was armed yet
+      "cancelled",
+      statusToOutcomeTag("cancelled"),
+    );
+  }
+
+  /** Records how far the preparation got; true when a stop arrived and it must end here. */
+  private stoppedWhilePreparing(
+    msg: IncomingMessage,
+    reached: Pick<Preparation, "stream" | "submitting">,
+  ): boolean {
+    const prep = this.preparing.get(msg);
+    if (!prep) return false;
+    if (!prep.stopped) {
+      Object.assign(prep, reached);
+      return false;
+    }
+    // A stop that came before the hourglass was in the chat could not close it.
+    if (reached.stream) void this.closeStopped(reached.stream);
+    return true;
+  }
+
+  /** The task is in pendingReplies: a stop that came during the submit ends it now. */
+  private endPreparation(msg: IncomingMessage, taskId: string): void {
+    const stopped = this.preparing.get(msg)?.stopped;
+    this.preparing.delete(msg);
+    const pending = this.pendingReplies.get(taskId);
+    if (stopped && pending) this.stopPendingTask(taskId, pending);
+  }
+
+  /** submitInboundTask, findable by a stop of the same thread until the task is registered. */
+  private async prepareAndSubmit(
+    msg: IncomingMessage,
+    tk: string,
+    ...rest: [feedbackTaskId: string | null, lastChannelActivityMs?: number]
+  ): Promise<void> {
+    this.preparing.set(msg, { tk });
+    try {
+      await this.submitInboundTask(msg, tk, ...rest);
+    } finally {
+      // Still marked = no task was registered (endPreparation takes the mark):
+      // a stop that came during the submit left the message to a handler that never ran.
+      const prep = this.preparing.get(msg);
+      this.preparing.delete(msg);
+      if (prep?.stopped && prep.submitting) this.keepStoppedRequest(msg, tk);
+    }
+  }
+
+  /** Task-cancel intent (isStopText) — aborts the active task for this channel. Returns true when handled (stop). */
   private interceptTaskCancel(msg: IncomingMessage, tk: string): boolean {
     // --- v6.2 S2: Task cancellation from Telegram ---
     // Detect cancel intent: "cancela", "detente", "para", "stop", "cancel"
@@ -1915,7 +2031,7 @@ export class MessageRouter {
     // Greedy to the line's LAST `]` (R2 info): a group name containing `]`
     // must not leave a stray bracket that defeats the ^-anchored match.
     const text = msg.text.replace(/^\[Grupo:.*\]\s*\n?/i, "").trim();
-    if (CANCEL_INTENT_RE.test(text) || CANCEL_LEADING_RE.test(text)) {
+    if (isStopText(text)) {
       // Phase 4.4: cancel ALL running tasks for this THREAD, not just the
       // first match — "Para" means everything stops (#11367–11369).
       // R1 audit C3: scope is the thread key, mirroring threadKey() — a
@@ -1924,33 +2040,11 @@ export class MessageRouter {
       let cancelled = 0;
       for (const [taskId, pending] of this.pendingReplies.entries()) {
         if (pending.tk === tk) {
-          // Abort the running inference loop
-          if (pending.abortController) {
-            pending.abortController.abort();
-          }
-          // Cancel in the DB (cascades to subtasks)
-          pending.stoppedFromChat = true;
-          cancelTask(taskId);
-          // Clean up timers
-          clearTimeout(pending.interimTimer);
-          clearTimeout(pending.finalTimer);
-          clearTimeout(pending.abandonTimer);
-          // Stop streaming if active
-          if (pending.streamController) {
-            // In place even after a progress line: the operator is in the chat
-            // and the stop's own reply below is already a new message.
-            this.traceDelivery(
-              taskId,
-              pending.streamController,
-              pending.streamController
-                .finalize("🛑 Detenido.", { inPlace: true })
-                .catch(() => {}),
-            );
-          }
-          this.pendingReplies.delete(taskId);
+          this.stopPendingTask(taskId, pending);
           cancelled++;
         }
       }
+      cancelled += this.stopPreparations(tk);
 
       // One line. Never a clarifying question, never a greeting (4.4).
       const reply =
@@ -2638,6 +2732,7 @@ export class MessageRouter {
           this.noteSend(msg.channel, msg.from),
         );
         await streamController.sendPlaceholder("⏳").catch(() => {});
+        if (this.stoppedWhilePreparing(msg, { stream: streamController })) return;
       }
     }
 
@@ -2721,6 +2816,7 @@ export class MessageRouter {
       ),
     ]);
     clock.mark("staged_ms");
+    if (this.stoppedWhilePreparing(msg, { submitting: true })) return;
 
     // User profile facts + projects — injected on every turn that is not a
     // non-owner turn. Profile + projects never read the message (stable,
@@ -3093,6 +3189,7 @@ export class MessageRouter {
         restricted,
       },
     });
+    this.endPreparation(msg, result.taskId);
 
     console.log(
       `[router] Inbound from ${msg.channel} → task ${result.taskId} (${result.agentType})`,
@@ -3196,7 +3293,7 @@ export class MessageRouter {
     // an intercepted one (a greeting on the fast path) must not use up the gap.
     const lastChannelActivityMs = this.channelActivityMs.get(msg.channel);
     if (!nonOwner) this.channelActivityMs.set(msg.channel, Date.now());
-    await this.submitInboundTask(msg, tk, feedbackTaskId, lastChannelActivityMs);
+    await this.prepareAndSubmit(msg, tk, feedbackTaskId, lastChannelActivityMs);
   }
 
   /**
@@ -4245,13 +4342,16 @@ export class MessageRouter {
     // tailored message so the operator isn't left wondering why their
     // request went silent. User-initiated cancels (e.g. /cancel command)
     // already produced their own UX so we stay quiet there.
-    if (
-      data.cancelled_by &&
-      data.cancelled_by !== "user" &&
-      !pending.stoppedFromChat
-    ) {
-      const cancelMsg = `Tarea cancelada (${data.reason ?? data.cancelled_by}).`;
-      this.sendToChannel(pending.channel, pending.to, cancelMsg);
+    if (data.cancelled_by !== "user" && !pending.stoppedFromChat) {
+      const cancelMsg = systemCancelLine(data.cancelled_by);
+      const sendFresh = () =>
+        this.sendToChannel(pending.channel, pending.to, cancelMsg);
+      // Into the hourglass when there is one, as the failure path does.
+      if (pending.streamController) {
+        this.finalizeStream(taskId, pending.streamController, cancelMsg, sendFresh);
+      } else {
+        sendFresh();
+      }
     }
 
     // Outcome-aware retain (queue item #7 part 1, 2026-05-07): cancelled tasks
