@@ -30,6 +30,8 @@ import { join } from "node:path";
 import { getDatabase } from "../db/index.js";
 import { errMsg } from "../lib/err-msg.js";
 import { getRouter } from "../messaging/index.js";
+import { RITUALS_TIMEZONE } from "./config.js";
+import { formatFire } from "./cron-next.js";
 
 const WARN_WINDOW_MS = 72 * 3_600_000;
 const RENOTIFY_MS = 24 * 3_600_000;
@@ -56,22 +58,24 @@ export function classifyLogin(creds: unknown, now: number): LoginState {
   };
 }
 
-export function formatLoginMessage(state: LoginState, now: number): string {
+export function formatLoginMessage(state: LoginState, _now: number): string {
   if (state.kind === "dead") {
-    return "🔴 Model login is DEAD — every Jarvis model call fails until you run `claude /login` on the VPS.";
+    return "🔴 La sesión de Jarvis con su modelo de IA terminó. Jarvis puede no responder o responder peor hasta que la renueves. Hazlo cuanto antes, aunque siga respondiendo: en la terminal del servidor escribe `claude /login` y sigue los pasos que aparecen.";
   }
   if (state.kind === "expiring") {
-    const hours = Math.floor((state.expiresAt - now) / 3_600_000);
-    const when = new Date(state.expiresAt).toISOString().slice(0, 16);
-    return `🟡 Model login expires in ${hours} h (${when.replace("T", " ")} UTC). Run \`claude /login\` on the VPS before then — after it, every Jarvis model call fails.`;
+    const when = formatFire(new Date(state.expiresAt), RITUALS_TIMEZONE);
+    return `🟡 La sesión de Jarvis con su modelo de IA termina el ${when} (tu hora local). Después, Jarvis puede no responder o responder peor hasta que la renueves. Hazlo antes de esa hora: escribe \`claude /login\` en la terminal del servidor y sigue los pasos que aparecen.`;
   }
   return "";
 }
 
 export function formatRenewedMessage(expiresAt: number, now: number): string {
-  const days = Math.floor((expiresAt - now) / DAY_MS);
-  const when = new Date(expiresAt).toISOString().slice(0, 16);
-  return `🟢 Model login renewed — good until ${when.replace("T", " ")} UTC (${days} days).`;
+  const when = formatFire(new Date(expiresAt), RITUALS_TIMEZONE);
+  // Carries the step itself: the expiry warning may be throttled for up to 24 h.
+  if (expiresAt - now <= WARN_WINDOW_MS) {
+    return `🟢 La sesión de Jarvis con su modelo de IA se renovó, pero solo dura hasta el ${when} (tu hora local). Después, Jarvis puede no responder. Renuévala otra vez antes de esa hora: escribe \`claude /login\` en la terminal del servidor y sigue los pasos que aparecen.`;
+  }
+  return `🟢 La sesión de Jarvis con su modelo de IA se renovó y dura hasta el ${when} (tu hora local). No tienes que renovarla ahora: te llegará un aviso cuando falten ${WARN_WINDOW_MS / DAY_MS} días o menos, o si termina antes.`;
 }
 
 /** The watch's durable numbers. Both methods may throw. */
