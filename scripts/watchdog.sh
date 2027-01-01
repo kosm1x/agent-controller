@@ -173,9 +173,9 @@ for svc in mission-control; do
     systemctl restart "$svc"
     sleep 5
     if systemctl is-active --quiet "$svc"; then
-      alert "$svc was down (2 probes, 10s apart), restarted successfully"
+      alert "Jarvis ($svc) no aparecía encendido en dos revisiones seguidas y lo mandé reiniciar. Ya está encendido otra vez y no tienes que hacer nada, salvo que otro aviso pida revisarlo."
     else
-      alert "$svc is DOWN and restart FAILED — manual intervention needed"
+      alert "Jarvis ($svc) no aparecía encendido, lo mandé reiniciar y poco después seguía igual. Alguien tiene que revisarlo en el servidor ahora, salvo que otro aviso diga que ya responde."
     fi
   fi
 done
@@ -213,7 +213,7 @@ if [ "$MC_HEALTH" != "200" ]; then
   elif UNIT_STATE=$(unit_switched_off); then
     echo "$LOG_PREFIX unit is $UNIT_STATE — NO restart (MC health HTTP $MC_HEALTH_RETRY)"
     maybe_alert /var/lib/mc-watchdog-unit-off-alert \
-      "MC health failed twice (HTTP $MC_HEALTH then $MC_HEALTH_RETRY) and the unit is $UNIT_STATE — NOT restarting it"
+      "Jarvis no respondió bien en dos revisiones (códigos $MC_HEALTH y $MC_HEALTH_RETRY) y no lo reinicié porque su arranque está desactivado (estado: $UNIT_STATE). Si no lo apagaste a propósito, alguien tiene que activarlo en el servidor ahora."
   else
     systemctl restart mission-control
     # A slow start can outlast one probe, so up to six, until the first 200.
@@ -222,7 +222,7 @@ if [ "$MC_HEALTH" != "200" ]; then
       MC_HEALTH2=$(mc_probe)
       [ "$MC_HEALTH2" = "200" ] && break
     done
-    alert "MC health failed twice (HTTP $MC_HEALTH then $MC_HEALTH_RETRY, 10s apart), restarted. Now: HTTP $MC_HEALTH2"
+    alert "Jarvis no respondió bien en dos revisiones con una pausa de 10 segundos entre ellas (códigos $MC_HEALTH y $MC_HEALTH_RETRY) y lo mandé reiniciar. Código de ahora: $MC_HEALTH2. Si es 200 ya responde y no tienes que hacer nada, si es otro alguien tiene que revisarlo en el servidor ahora."
   fi
 else
   # The service answers, so the next switch-off gets a notice of its own.
@@ -255,7 +255,7 @@ if [ "$DISK_PCT" -gt 90 ]; then
   docker system prune -f > /dev/null 2>&1 || true
   docker buildx prune -f > /dev/null 2>&1 || true
   NEW_DISK=$(df / | tail -1 | awk '{print $5}' | tr -d '%')
-  alert "Disk at ${DISK_PCT}%, ran cleanup (journal vacuum→200M, docker system+buildx prune). Now ${NEW_DISK}%"
+  alert "El disco del servidor estaba lleno al ${DISK_PCT} por ciento e intenté una limpieza automática de registros viejos y archivos sin uso. Ahora está al ${NEW_DISK} por ciento. Si sigue arriba de 90, hay que liberar espacio en el servidor hoy."
 fi
 
 # --- Check 6 (CRM container prerequisites) REMOVED 2026-06-15 ---
@@ -269,7 +269,7 @@ fi
 # Measured 2026-10-29: 525 MB file, freelist 1.7 % — it is live data
 # (tasks.description 130 MB, conversation_embeddings 97 MB), not dead pages.
 # Two alerts: A = freelist >= 20 % (VACUUM INTO would help), B = size >= 1 GB
-# (live growth; VACUUM would not). NEVER auto-VACUUM here: it rewrites the
+# (size alone; VACUUM helps there only when A fires too). NEVER auto-VACUUM here: it rewrites the
 # irreplaceable DB and needs ~2x disk.
 MC_DB=/root/claude/mission-control/data/mc.db
 if JANITOR_STATE=$(kb_janitor_running); then
@@ -279,13 +279,29 @@ elif [ -f "$MC_DB" ]; then
   PCT=$(sqlite3 -readonly "$MC_DB" "SELECT freelist_count*100/page_count FROM pragma_freelist_count, pragma_page_count;" 2>/dev/null || true)
   [[ "$PCT" =~ ^[0-9]+$ ]] || { PCT=""; echo "$LOG_PREFIX WARNING: mc.db freelist probe failed"; }
   if [ -n "$PCT" ] && [ "$PCT" -ge 20 ] && [ "$MC_DB_MB" -ge 200 ]; then
-    VAC_COPY="/root/claude-backups/mc-vacuumed-$(date +%F).db"
+    # The steps for whoever does it at the server (the notice leaves them out):
+    # mission-control stays stopped from before the first command until after the swap: a
+    # write made after the copy is not in it. Put the day's date for YYYY-MM-DD in both.
+    # Set the maintenance hold first (docs/RESTORE-RUNBOOK.md): without a fresh hold file this
+    # watchdog starts the stopped service again within minutes. The hold lasts 30 minutes by
+    # default, or the minutes written in the file, 120 at most (a larger number counts as 30);
+    # it must outlast all the work.
+    # Run the second command only if the first gave no error. If the copy file already exists
+    # the first one fails, and the second would print `ok` for that OLD copy: move that file
+    # aside and start again from the first command.
+    # sqlite3 /root/claude/mission-control/data/mc.db "VACUUM INTO '/root/claude-backups/mc-vacuumed-YYYY-MM-DD.db'"
+    # sqlite3 /root/claude-backups/mc-vacuumed-YYYY-MM-DD.db "INSERT INTO jarvis_files_fts(jarvis_files_fts) VALUES('rebuild'); PRAGMA integrity_check;"
+    # The rebuild is there because VACUUM can renumber jarvis_files rowids. Then swap the new
+    # file in, with no mc.db-wal/-shm left beside it. Never auto-VACUUM.
+    # Swap only if the integrity check printed exactly `ok`; anything else: keep the old file
+    # in place. In the swap, move the old mc.db and its two side files (-wal, -shm) aside
+    # together; never delete them.
     maybe_alert /var/lib/mc-watchdog-db-freelist-alert \
-      "mc.db at ${MC_DB_MB} MB with ${PCT}% of pages on the freelist — reclaim with: sqlite3 ${MC_DB} \"VACUUM INTO '${VAC_COPY}'\" then sqlite3 ${VAC_COPY} \"INSERT INTO jarvis_files_fts(jarvis_files_fts) VALUES('rebuild'); PRAGMA integrity_check;\" (VACUUM can renumber jarvis_files rowids), swap it in with mission-control stopped and no mc.db-wal/-shm left beside it. Never auto-VACUUM."
+      "La base de datos de Jarvis pesa ${MC_DB_MB} MB y el ${PCT} por ciento es espacio vacío. Esta semana hay que compactarla a mano en el servidor, con Jarvis apagado."
   fi
   if [ "$MC_DB_MB" -ge 1000 ]; then
     maybe_alert /var/lib/mc-watchdog-db-alert \
-      "mc.db at ${MC_DB_MB} MB of live data (freelist ${PCT:-?}%). Retention is working; the growth is per-turn prompt size (tasks.description) and conversation_embeddings (tier-2 vectors never pruned) — review those, VACUUM will not help."
+      "La base de datos de Jarvis ya pesa ${MC_DB_MB} MB (aviso desde 1000, espacio vacío: ${PCT:-?} por ciento). En una medición anterior, lo que más ocupaba eran los textos de las tareas y los datos de búsqueda de las conversaciones. Compactarla no evita que vuelva a crecer. Esta semana hay que revisar en el servidor qué ocupa tanto."
   fi
 fi
 
@@ -304,7 +320,7 @@ if [ -d "$SB_DIR" ]; then
   SB_LATEST=$(find "$SB_DIR" -maxdepth 1 -name '*.sql.gz' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
   if [ -z "$SB_LATEST" ]; then
     maybe_alert /var/lib/mc-watchdog-sb-alert \
-      "Supabase backups dir empty — pg_dump has never run or all dumps were removed"
+      "No hay ninguna copia de la base de datos Supabase en la carpeta de copias del servidor. Puede que la copia diaria esté fallando o que se hayan borrado todas. Hay que revisarlo en el servidor hoy."
   else
     SB_AGE_S=$(( $(date +%s) - $(stat -c %Y "$SB_LATEST") ))
     SB_AGE_H=$(( SB_AGE_S / 3600 ))
@@ -312,18 +328,18 @@ if [ -d "$SB_DIR" ]; then
     SB_NAME=$(basename "$SB_LATEST")
     if [ "$SB_AGE_H" -gt 36 ]; then
       maybe_alert /var/lib/mc-watchdog-sb-alert \
-        "Supabase latest pg_dump is ${SB_AGE_H}h old (${SB_NAME}, threshold 36h) — 4 AM UTC backup cron may have failed"
+        "La última copia de la base de datos Supabase (${SB_NAME}) tiene ${SB_AGE_H} horas y el límite es 36. Puede que haya fallado la copia diaria de las 10 de la noche, hora de México. Hay que revisarlo en el servidor hoy."
     elif [ "$SB_AGE_S" -ge 0 ] && [ "$SB_AGE_S" -lt 900 ]; then
       : # backup likely still writing (file <15min old); next tick re-checks.
       # The `-ge 0` guard prevents a future-dated mtime (clock skew, manual touch)
       # from muting every Check 8 alert forever.
     elif [ "$SB_SIZE" -lt 1048576 ]; then
       maybe_alert /var/lib/mc-watchdog-sb-alert \
-        "Supabase latest pg_dump suspiciously small: ${SB_NAME} is ${SB_SIZE} bytes (expected >=1 MB)"
+        "La última copia de la base de datos Supabase (${SB_NAME}) es demasiado pequeña: pesa ${SB_SIZE} bytes y se espera al menos 1 MB. Puede estar incompleta. Hay que revisarla en el servidor hoy."
     fi
   fi
 else
-  alert "/opt/supabase/backups directory missing — Supabase backup path broken"
+  alert "No existe la carpeta de las copias de la base de datos Supabase, así que ahí no hay ninguna copia guardada. Alguien tiene que arreglarlo en el servidor ahora."
 fi
 
 # --- Check 8b: MC state bundle freshness ---
@@ -341,7 +357,7 @@ if [ -d "$SB_DIR" ]; then
   MB_PREV=$(sed -n 2p <<< "$MB_NEWEST_TWO")
   if [ -z "$MB_LATEST" ]; then
     maybe_alert /var/lib/mc-watchdog-bundle-alert \
-      "MC state bundle missing — no mission-control-*.tar.gz in $SB_DIR. backup-state-bundle.sh (02:30 UTC cron) has never run or all bundles were removed"
+      "No hay ninguna copia de los datos de Jarvis en la carpeta de copias. Puede que la copia diaria de las 8:30 de la noche, hora de México, esté fallando o que se hayan borrado todas. Hay que revisarlo en el servidor hoy."
   else
     MB_AGE_S=$(( $(date +%s) - $(stat -c %Y "$MB_LATEST") ))
     MB_AGE_H=$(( MB_AGE_S / 3600 ))
@@ -351,13 +367,13 @@ if [ -d "$SB_DIR" ]; then
     MB_PREV_SIZE=$(stat -c %s "$MB_PREV" 2>/dev/null || echo 0)
     if [ "$MB_AGE_H" -gt 30 ]; then
       maybe_alert /var/lib/mc-watchdog-bundle-alert \
-        "MC state bundle is ${MB_AGE_H}h old (${MB_NAME}, threshold 30h) — 02:30 UTC backup-state-bundle cron may have failed"
+        "La última copia de los datos de Jarvis (${MB_NAME}) tiene ${MB_AGE_H} horas y el límite es 30. Puede que haya fallado la copia diaria de las 8:30 de la noche, hora de México. Hay que revisarlo en el servidor hoy."
     elif [ $((MB_SIZE * 4)) -lt $((MB_PREV_SIZE * 3)) ]; then
       maybe_alert /var/lib/mc-watchdog-bundle-shrank-alert \
-        "MC state bundle shrank: ${MB_NAME} is ${MB_SIZE} bytes, the one before ($(basename "$MB_PREV")) is ${MB_PREV_SIZE} bytes — snapshot may be truncated"
+        "La última copia de los datos de Jarvis pesa menos de tres cuartas partes de lo que pesa la anterior: ${MB_NAME} pesa ${MB_SIZE} bytes y la de antes ($(basename "$MB_PREV")) pesa ${MB_PREV_SIZE} bytes. Puede estar incompleta. Hay que revisarla en el servidor hoy."
     elif [ "$MB_SIZE" -lt 52428800 ]; then
       maybe_alert /var/lib/mc-watchdog-bundle-alert \
-        "MC state bundle suspiciously small: ${MB_NAME} is ${MB_SIZE} bytes (expected >=50 MB) — snapshot may be truncated"
+        "La última copia de los datos de Jarvis (${MB_NAME}) es demasiado pequeña: pesa ${MB_SIZE} bytes y se esperan al menos 50 MB. Puede estar incompleta. Hay que revisarla en el servidor hoy."
     fi
   fi
 fi
@@ -370,7 +386,7 @@ fi
 PROM_RUNNING=$(docker inspect -f '{{.State.Running}}' mc-prometheus 2>/dev/null || echo "missing")
 if [ "$PROM_RUNNING" != "true" ]; then
   maybe_alert /var/lib/mc-watchdog-prometheus-alert \
-    "mc-prometheus container is not running (state: ${PROM_RUNNING}) — all Prometheus-based watchdog checks (cost/heap/latency) are blind. Restart: docker restart mc-prometheus"
+    "El medidor de Jarvis (Prometheus) no aparece encendido (estado: ${PROM_RUNNING}). Mientras esté apagado no puedo vigilar el gasto, la memoria ni la rapidez de Jarvis. Hay que revisar el medidor en el servidor hoy y encenderlo si está apagado."
 fi
 
 # --- Check 9: MC observability thresholds (Prometheus-scraped) ---
@@ -389,7 +405,7 @@ P95=$(prom_query "max(mc_provider_latency_p95_ms)")
 if [ -n "$HOURLY_SPEND" ] && [ -n "$HOURLY_LIMIT" ]; then
   if awk -v s="$HOURLY_SPEND" -v l="$HOURLY_LIMIT" 'BEGIN{exit !(l>0 && s/l >= 0.95)}'; then
     maybe_alert /var/lib/mc-watchdog-hourly-alert \
-      "MC hourly spend \$${HOURLY_SPEND} of \$${HOURLY_LIMIT} limit (>=95%, hourly budget nearly exhausted) — cost anomaly / possible retry-storm" \
+      "Jarvis gastó ${HOURLY_SPEND} dólares en una hora y su límite es de ${HOURLY_LIMIT}: ya usó al menos el 95 por ciento. Puede estar repitiendo algo sin parar. Hay que revisar en el servidor hoy qué está gastando tanto." \
       3600
   fi
 fi
@@ -399,7 +415,7 @@ if [ -n "$HEAP_USED" ]; then
   HEAP_MB=$(awk -v b="$HEAP_USED" 'BEGIN{print int(b/1048576)}')
   if [ "$HEAP_MB" -gt 500 ]; then
     maybe_alert /var/lib/mc-watchdog-heap-alert \
-      "MC Node.js heap at ${HEAP_MB} MB (threshold 500 MB) — possible leak, investigate"
+      "Jarvis está usando ${HEAP_MB} MB de memoria y el límite para avisar es 500 MB. Puede que esté acumulando memoria sin soltarla. Hay que revisarlo en el servidor hoy."
   fi
 fi
 
@@ -408,7 +424,7 @@ if [ -n "$P95" ]; then
   P95_INT=$(awk -v p="$P95" 'BEGIN{print int(p)}')
   if [ "$P95_INT" -gt 30000 ]; then
     maybe_alert /var/lib/mc-watchdog-latency-alert \
-      "MC provider p95 latency ${P95_INT}ms (threshold 30000ms) — inference degraded"
+      "Al menos uno de los servicios de inteligencia artificial de Jarvis ha estado lento: cerca de 5 de cada 100 respuestas tardaron ${P95_INT} milisegundos o más y el límite es 30000. Jarvis puede tardar en contestar. Hay que revisarlo en el servidor hoy."
   fi
 fi
 
@@ -426,7 +442,7 @@ if [ -n "$RITUAL_FRESHEST_AGE" ]; then
   RITUAL_AGE_INT=$(awk -v a="$RITUAL_FRESHEST_AGE" 'BEGIN{print int(a)}')
   if [ "$RITUAL_AGE_INT" -gt 1800 ]; then
     maybe_alert /var/lib/mc-watchdog-ritual-wedge-alert \
-      "MC ritual loop wedged: freshest ritual success is ${RITUAL_AGE_INT}s old (threshold 1800s; the */2min poller heartbeat should stamp continuously) — scheduler/event-loop stuck, restart mission-control"
+      "Las rutinas de Jarvis parecen atoradas: su última señal de éxito fue hace ${RITUAL_AGE_INT} segundos, el límite es 1800 y lo normal es una cada 2 minutos. Alguien tiene que revisarlo en el servidor ahora y reiniciar Jarvis si siguen atoradas."
   fi
 fi
 
@@ -437,7 +453,7 @@ DISK_USED_GB=$(df -BG / | tail -1 | awk '{print $3}' | tr -d 'G')
 if [ "$DISK_USED_GB" -ge 150 ]; then
   TOP=$(du -sh /var/lib/docker /opt/supabase/backups /root/claude/mission-control/data 2>/dev/null | awk '{printf "%s=%s ", $2, $1}')
   maybe_alert /var/lib/mc-watchdog-disk-soft-alert \
-    "Disk at ${DISK_USED_GB} GB (soft cap 150 / hard 200). Trim time. Top: ${TOP}"
+    "El disco del servidor ya usa ${DISK_USED_GB} GB (aviso desde 150, tope previsto 200). Tamaño de las carpetas que suelo medir: ${TOP}. Esta semana hay que liberar espacio en el servidor, o hoy mismo si otro aviso dice que el disco sigue arriba del 90 por ciento."
 fi
 
 # --- Check 11: Offsite pull staleness (alert-only) ---
@@ -465,7 +481,7 @@ DESKTOP_FP=$(ssh-keygen -lf /root/.ssh/authorized_keys 2>/dev/null \
   | awk '/windows-desktop-backup/ {print $2; exit}')
 if [ -z "$DESKTOP_FP" ]; then
   maybe_alert "$PULL_STATE" \
-    "Offsite backup key 'windows-desktop-backup' is NOT in /root/.ssh/authorized_keys — the nightly pull cannot authenticate. Nothing is leaving this box."
+    "No encuentro el permiso de entrada al servidor de la computadora que debe llevarse las copias cada noche, así que puede que ninguna copia esté saliendo de aquí. Hay que revisar ese permiso en el servidor hoy y volver a darlo si falta."
 else
   PULL_NEWEST=$(grep -hF "$DESKTOP_FP" /var/log/auth.log.1 /var/log/auth.log 2>/dev/null \
     | grep -F 'Accepted publickey' | tail -1 | cut -d' ' -f1)
@@ -482,7 +498,7 @@ else
       | awk -v c="$PULL_CUTOFF" '$1 >= c' | wc -l)
     if [ "$PULL_COUNT" -lt 10 ]; then
       maybe_alert "$PULL_STATE" \
-        "Offsite pull has NOT run in 36h (${PULL_COUNT} desktop auths in window, a full pull is ~21; last seen ${PULL_NEWEST:-never}). VPS backups are being produced normally — they are just not shipping. Check WSL cron on the PC; dumps age out of retention in ~4 days and are then gone."
+        "Puede que las copias no estén saliendo completas del servidor: en las últimas 36 horas los registros muestran ${PULL_COUNT} conexiones de tu computadora y lo normal es unas 21. Última conexión (hora UTC): ${PULL_NEWEST:-ninguna en los registros}. Las copias de Supabase suelen borrarse del servidor a los 4 días más o menos. Hay que revisar hoy que tu computadora esté encendida y haciendo su copia de cada noche."
     fi
   fi
 fi
@@ -513,7 +529,7 @@ elif [ -f "$MC_DB" ]; then
       ROUTINE_CRON=$(printf '%s' "${CRON_FIELDS[*]}" | tr -cd 'A-Za-z0-9*/, -')
       ROUTINE_NAME=$(printf '%s' "$ROUTINE_NAME" | tr -cd 'A-Za-z0-9 ._-' | cut -c1-40)
       maybe_alert "/var/lib/mc-watchdog-routine-${ROUTINE_ID}-alert" \
-        "Daily routine did not run: \"${ROUTINE_NAME:-unnamed}\" (${ROUTINE_ID}, cron ${ROUTINE_CRON}) has no run in the last 26 hours — nothing was started late; a routine switched on again within the last day shows up here once"
+        "La rutina diaria \"${ROUTINE_NAME:-sin nombre legible}\" (${ROUTINE_ID}, horario ${ROUTINE_CRON}) no tiene registro de haber corrido en las últimas 26 horas y no la inicié tarde por mi cuenta. Si la activaste o le cambiaste el horario hace poco y todavía no le ha tocado correr, no tienes que hacer nada, si no, hay que revisarla en el servidor hoy."
     done <<< "$ROUTINES"
   else
     echo "$LOG_PREFIX daily-routine check skipped (schedules): store not readable"
@@ -533,7 +549,7 @@ elif [ -f "$MC_DB" ]; then
                AND paused = 1);" 2>/dev/null); }; then
     if [ "${NIGHTLY%|*}" = 0 ] && [ "$NIGHTLY_PAUSED" = 0 ]; then
       maybe_alert /var/lib/mc-watchdog-routine-nightly-close-alert \
-        "Daily routine did not run: the nightly close has no finished run in the last 26 hours — nothing was started late"
+        "No hay registro de que el cierre de la noche haya terminado en las últimas 26 horas y no lo inicié tarde por mi cuenta. Si estaba en pausa la última vez que le tocaba correr y ya lo reactivaste, no tienes que hacer nada. Si no, hay que revisarlo en el servidor hoy."
     fi
   else
     echo "$LOG_PREFIX daily-routine check skipped (nightly close): store not readable"

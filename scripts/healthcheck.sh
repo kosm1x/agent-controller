@@ -144,7 +144,7 @@ if UNIT_STATE=$(unit_switched_off); then
 fi
 
 echo "[$(date)] healthcheck: FAILED (HTTP $RESP)"
-send_telegram "⚠️ Jarvis health check FAILED (HTTP $RESP). Attempting restart..."
+send_telegram "⚠️ Jarvis no responde bien (código $RESP). Si sigue así se va a intentar un reinicio automático, por ahora no tienes que hacer nada."
 
 # Restart-only recovery. Deploys belong to ./scripts/deploy.sh — the worktree is
 # SHARED with the operator + Jarvis and routinely holds uncommitted mid-session
@@ -169,9 +169,9 @@ send_telegram "⚠️ Jarvis health check FAILED (HTTP $RESP). Attempting restar
   done
   if [ "$RESP2" = "200" ]; then
     echo "[$(date)] healthcheck: recovered after restart"
-    send_telegram "✅ Jarvis recovered after restart."
+    send_telegram "✅ Mandé reiniciar Jarvis y ya responde, no tienes que hacer nada."
   else
     echo "[$(date)] healthcheck: STILL DOWN (HTTP $RESP2)"
-    send_telegram "🔴 Jarvis STILL DOWN after restart (HTTP $RESP2). Manual intervention needed."
+    send_telegram "🔴 Jarvis sigue sin responder bien después de mandarlo reiniciar (código $RESP2). Alguien tiene que revisarlo en el servidor ahora."
   fi
 ) 9>/var/lock/watchdog.lock
