@@ -874,8 +874,9 @@ describe("task templates", () => {
       expect(task.title).toBe("Weekly review — 2026-04-05");
       expect(task.agentType).toBe("fast");
       // 2026-11-08: the week is harness-loaded; no model-side file read.
-      expect(task.tools).toEqual(["project_list", "memory_search", "gmail_send"]);
-      expect(task.requiredTools).toEqual(["gmail_send"]);
+      // 2026-12-29: chat only, no mail tool.
+      expect(task.tools).toEqual(["project_list", "memory_search"]);
+      expect(task.requiredTools).toEqual([]);
     } finally {
       setPrivateSettingsForTest(null);
     }
@@ -920,13 +921,14 @@ describe("task templates", () => {
       // Outside the caveat, a quiet project is never called stalled.
       expect(d.replace(caveat, "")).not.toMatch(/estancad[oa]s?\b/i);
       expect(d).toMatch(/máximo 3 prioridades/);
-      const mail = PRIVATE_SETTINGS_FIXTURE["operator.mail"];
-      expect(d).toContain(`gmail_send a ${mail} con asunto "Revisión Semanal — 2026-11-08"`);
+      // 2026-12-29: chat only — the report is the final output, no mail.
+      expect(d).toContain("Entrega el reporte completo como tu texto final");
+      expect(d).not.toMatch(/gmail_send|correo/i);
+      expect(d).not.toContain(PRIVATE_SETTINGS_FIXTURE["operator.mail"]);
       for (const banned of [/northstar/i, /visiones/i, /metas/i, /objetivos/i]) {
         expect(d).not.toMatch(banned);
       }
-      // The operator's name: the delivery address is the only place the operator appears.
-      expect(d.replaceAll(mail, "")).not.toContain(PRIVATE_SETTINGS_FIXTURE["operator.name"]);
+      expect(d).not.toContain(PRIVATE_SETTINGS_FIXTURE["operator.name"]);
     } finally {
       setPrivateSettingsForTest(null);
     }

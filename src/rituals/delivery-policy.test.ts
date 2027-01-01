@@ -425,39 +425,6 @@ describe("Phase 5 seam — ledger columns and reading budget (5.6, plan-literal)
     expect(pointer).toBe("Completo en el correo.");
   });
 
-  // 4az c (2026-11-08): weekly-review emails the full review, so it is an
-  // emailed ritual — capped push with the inbox pointer, and it shares the
-  // one-emailed-push-a-day budget (a delivered digest the same day defers it).
-  it("weekly-review is emailed: capped push with the inbox pointer, inside the emailed share", () => {
-    const review = Array.from({ length: 60 }, (_, i) => `- proyecto ${i} avanzó con el despliegue esta semana`).join("\n");
-    const d = applyRitualDeliveryPolicy("weekly-review", "t-week", review, { now: NOW });
-    expect(d.deliver).toBe(true);
-    const [body, pointer] = d.text.split("\n\n📄 ");
-    expect(body.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(EMAILED_PUSH_WORD_CAP);
-    expect(pointer).toBe("Completo en el correo.");
-    expect(budgetUsed(DAY)).toMatchObject({ pushes: 1, emailedPushes: 1 });
-    const later = applyRitualDeliveryPolicy("signal-intelligence", "t-dig", "palabra ".repeat(50).trim(), { now: NOW });
-    expect(later).toMatchObject({ deliver: false, reason: "budget" });
-  });
-
-  // Audit R1 W3: the real Sunday order — the 06:00 digest takes the emailed
-  // share, so the 20:00 review push is deferred (the email itself is sent by
-  // the ritual's gmail_send, untouched by this seam). Exempting weekly-review
-  // from the share is a pending operator ruling.
-  it("weekly-review after a delivered 06:00 digest the same MX day is deferred (emailed share) and queued", () => {
-    const morning = new Date("2026-08-24T12:00:00Z"); // 06:00 MX
-    const evening = new Date("2026-08-25T02:00:00Z"); // 20:00 MX, same MX day
-    const digest = applyRitualDeliveryPolicy("signal-intelligence", "t-dig", "palabra ".repeat(50).trim(), { now: morning });
-    expect(digest.deliver).toBe(true);
-    const review = "- proyecto avanzó con el despliegue esta semana\n".repeat(20).trim();
-    const d = applyRitualDeliveryPolicy("weekly-review", "t-week", review, { now: evening });
-    expect(d).toMatchObject({ deliver: false, reason: "budget" });
-    expect(budgetUsed(DAY)).toMatchObject({ pushes: 1, emailedPushes: 1 });
-    const queued = pendingDeferrals();
-    expect(queued).toHaveLength(1);
-    expect(queued[0].title).toBe("weekly-review");
-  });
-
   it("R2 C1: the sent-before ledger records the PRE-cap text — a repeat beyond the Telegram cut is still a repeat", () => {
     const digest = Array.from({ length: 30 }, (_, i) => `- Hallazgo número ${i} sobre agentes autónomos y orquestación en producción — https://example.com/${i}`).join("\n");
     applyRitualDeliveryPolicy("signal-intelligence", "t1", digest, { now: NOW });
@@ -470,7 +437,7 @@ describe("Phase 5 seam — ledger columns and reading budget (5.6, plan-literal)
   it(`emailed pushes take at most ${EMAILED_SHARE.pushes} push / ${EMAILED_SHARE.words} words a day; Telegram-only readings keep the rest`, () => {
     const scan = "palabra ".repeat(180).trim();
     expect(applyRitualDeliveryPolicy("signal-intelligence", "t1", scan, { now: NOW }).deliver).toBe(true);
-    const second = applyRitualDeliveryPolicy("market-morning-scan", "t2", scan, { now: NOW });
+    const second = applyRitualDeliveryPolicy("schedule:mailed", "t2", scan, { displayName: "Reporte", scheduleId: "mailed", emailed: true, now: NOW });
     expect(second).toMatchObject({ deliver: false, reason: "budget" });
     const essay = "palabra ".repeat(200).trim();
     const d = applyRitualDeliveryPolicy("schedule:post", "t4", essay, { displayName: "Posthumanismo", scheduleId: "post", now: NOW });
@@ -560,10 +527,12 @@ describe("Phase 5 seam — ledger columns and reading budget (5.6, plan-literal)
     expect(pendingDeferrals().map((r) => r.title)).toEqual(["market-eod-scan"]);
   });
 
-  it("an operator-forced run (/run) delivers over the cap", () => {
+  it("an operator-forced run (/run) delivers over the cap, as an ordinary counted push", () => {
     fillBudget(PUSH_CAP - 2);
+    const before = budgetUsed(DAY).pushes;
     const d = applyRitualDeliveryPolicy("schedule:x", "t8", "manual", { displayName: "Química", scheduleId: "x", forced: true, now: NOW });
-    expect(d.deliver).toBe(true);
+    expect(d).toMatchObject({ deliver: true, reason: "default" });
+    expect(budgetUsed(DAY).pushes).toBe(before + 1);
   });
 
   it("deferred pushes are NOT counted as delivered", () => {
@@ -575,6 +544,138 @@ describe("Phase 5 seam — ledger columns and reading budget (5.6, plan-literal)
   it("words are counted after the deliverable filter (R1 W4)", () => {
     const d = applyRitualDeliveryPolicy("market-eod-scan", "t1", "STATUS: DONE\nuno dos tres", { now: NOW });
     expect(d.words).toBe(3);
+  });
+});
+
+// Operator ruling 2026-12-29: chat only, each in a place of its own on top of
+// the open places.
+describe.each(["market-morning-scan", "weekly-review"])("reserved place — %s", (id) => {
+  beforeEach(() => {
+    mem.db = new Database(":memory:");
+    seedSync();
+  });
+  afterEach(() => {
+    db().close();
+    vi.restoreAllMocks();
+  });
+  const run = (text: string, task = "t-res") => applyRitualDeliveryPolicy(id, task, text, { now: NOW });
+  const words = (n: number) => "palabra ".repeat(n).trim();
+  /** Longer than the chat cap; `long(n)` has 6 words a line. */
+  const long = (n: number) => Array.from({ length: n }, (_, i) => `línea ${i} con seis palabras aquí`).join("\n");
+
+  it("budget full by pushes → delivered, recorded as `reserved`, uncounted", () => {
+    fillBudget(PUSH_CAP - 2);
+    const before = budgetUsed(DAY);
+    expect(before.pushes).toBe(PUSH_CAP);
+    expect(run("Reporte breve")).toMatchObject({ deliver: true, reason: "reserved", text: "Reporte breve" });
+    expect(ledger().at(-1)).toEqual({ ritual_id: id, delivered: 1, reason: "reserved", words: 2, day: DAY });
+    expect(budgetUsed(DAY)).toEqual(before);
+    expect(deferrals()).toEqual([]);
+  });
+
+  it("budget full by words → delivered, uncounted", () => {
+    applyRitualDeliveryPolicy("schedule:ms", "a-sync", words(1400), SYNC);
+    expect(optional(0, 1).reason).toBe("budget"); // the words are gone, a push slot is free
+    expect(run(words(200))).toMatchObject({ deliver: true, reason: "reserved", words: 200 });
+    expect(budgetUsed(DAY)).toMatchObject({ pushes: 1, words: 1400 });
+  });
+
+  it("mailed share taken by the digest → delivered; and it takes no mailed share itself", () => {
+    expect(run(words(100)).deliver).toBe(true);
+    expect(budgetUsed(DAY)).toEqual({ pushes: 0, words: 0, emailedPushes: 0, emailedWords: 0 });
+    expect(applyRitualDeliveryPolicy("signal-intelligence", "t-dig", words(100), { now: NOW })).toMatchObject({ deliver: true, reason: "default" });
+    expect(run(words(100), "t-after")).toMatchObject({ deliver: true, reason: "reserved" });
+    expect(db().prepare("SELECT SUM(emailed) AS n FROM ritual_deliveries WHERE ritual_id = ?").get(id)).toEqual({ n: 0 });
+  });
+
+  it.each([GLOBAL_MUTE_ID, id])("silenced (%s) → deferred as `muted`, queued", (muteId) => {
+    setMutedUntil(muteId, new Date("2026-08-24T21:00:00Z"));
+    expect(run("Reporte breve")).toMatchObject({ deliver: false, reason: "muted" });
+    expect(ledger().at(-1)).toMatchObject({ ritual_id: id, delivered: 0, reason: "muted" });
+    expect(pendingDeferrals().map((r) => r.title)).toEqual([id]);
+  });
+
+  it("twice in a day → both delivered in the reserved place, neither counted", () => {
+    fillBudget(PUSH_CAP - 2);
+    const before = budgetUsed(DAY);
+    expect(run("Primera corrida", "r1")).toMatchObject({ deliver: true, reason: "reserved" });
+    expect(run("Segunda corrida", "r2")).toMatchObject({ deliver: true, reason: "reserved" });
+    expect(budgetUsed(DAY)).toEqual(before);
+  });
+
+  it(`over ${TELEGRAM_PUSH_WORD_CAP} words → cut at the chat cap with the full-text handle, never the inbox pointer`, () => {
+    const full = long(120);
+    const d = run(full);
+    expect(d).toMatchObject({ deliver: true, reason: "reserved" });
+    const [body, pointer] = d.text.split("\n\n📄 ");
+    expect(countWords(body)).toBeLessThanOrEqual(TELEGRAM_PUSH_WORD_CAP);
+    expect(countWords(body)).toBeGreaterThan(EMAILED_PUSH_WORD_CAP);
+    expect(pointer).toMatch(/^Completo: \/rituales completo \d+$/);
+    const stored = db().prepare("SELECT text, reason FROM ritual_deferrals WHERE id = ?").get(Number(pointer.match(/\d+$/)![0]));
+    expect(stored).toEqual({ text: full, reason: "capped" });
+    expect(pendingDeferrals()).toEqual([]);
+  });
+
+  it("the ledger write failing → the full text is delivered", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    run("tablas creadas", "t-0");
+    db().exec("CREATE TRIGGER no_write BEFORE INSERT ON ritual_deliveries BEGIN SELECT RAISE(ABORT, 'disk I/O'); END");
+    const full = long(120);
+    expect(run(full)).toMatchObject({ deliver: true, reason: "default", text: full });
+  });
+
+  it("the anchors still deliver after it", () => {
+    run(words(200));
+    expect(applyRitualDeliveryPolicy("schedule:ms", "a-sync", "Buenos días", SYNC)).toMatchObject({ deliver: true, reason: "default" });
+    expect(applyRitualDeliveryPolicy("nightly-close", "a-close", "Cierre", { now: NOW })).toMatchObject({ deliver: true, reason: "default" });
+    expect(budgetUsed(DAY).pushes).toBe(2);
+  });
+});
+
+describe("reserved places — the other pushes lose nothing", () => {
+  afterEach(() => {
+    db().close();
+    vi.restoreAllMocks();
+  });
+
+  /** A day of other pushes; with `reserved`, both reserved rituals deliver before each of them. */
+  function day(reserved: boolean, syncWords: number) {
+    mem.db = new Database(":memory:");
+    seedSync();
+    const text = (n: number) => "palabra ".repeat(n).trim();
+    const mailed = (i: number) =>
+      applyRitualDeliveryPolicy(`schedule:mailed-${i}`, `m${i}`, text(100), { displayName: `Mailed ${i}`, scheduleId: `mailed-${i}`, emailed: true, now: NOW });
+    const pushes = [
+      () => applyRitualDeliveryPolicy("signal-intelligence", "dig", text(100), { now: NOW }),
+      () => mailed(1),
+      () => applyRitualDeliveryPolicy("schedule:ms", "sync", text(syncWords), SYNC),
+      () => optional(1, 200),
+      () => applyRitualDeliveryPolicy("market-eod-scan", "eod", text(200), { now: NOW }),
+      () => optional(2, 5),
+      () => applyRitualDeliveryPolicy("nightly-close", "close", text(100), { now: NOW }),
+      () => optional(3, 5),
+    ];
+    return pushes.map((push) => {
+      if (reserved) {
+        for (const id of ["market-morning-scan", "weekly-review"]) {
+          expect(applyRitualDeliveryPolicy(id, `r-${id}`, text(240), { now: NOW })).toMatchObject({ deliver: true, reason: "reserved" });
+        }
+      }
+      const d = push();
+      return { deliver: d.deliver, reason: d.reason, text: d.text, words: d.words };
+    });
+  }
+
+  it.each([
+    // Push-bound: digest, sync, two chat-only, close = 5; the rest are held.
+    [300, [true, false, true, true, true, false, true, false]],
+    // Word-bound after the sync: 100 + 1100 + 200 = 1400.
+    [1100, [true, false, true, true, false, false, true, false]],
+  ])("the same day (sync of %i words) gives the same decisions with and without them", (syncWords, delivered) => {
+    const without = day(false, syncWords);
+    db().close();
+    expect(without.map((d) => d.deliver)).toEqual(delivered);
+    expect(day(true, syncWords)).toEqual(without);
   });
 });
 

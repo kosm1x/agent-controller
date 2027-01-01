@@ -8,19 +8,15 @@
  *
  * Delivery: the task's final output text is broadcast to all active channels
  * (Telegram / WhatsApp / etc.) by `router.watchRitualTask` →
- * `broadcastToAll` — there is no `telegram_send` tool. The email copy is
- * sent explicitly via `gmail_send` inside the ritual.
+ * `broadcastToAll` — there is no `telegram_send` tool. No mail: the
+ * chat push has its own reserved place (RESERVED_RITUALS, delivery-policy.ts).
  *
  * Budget: 10k tokens default (see DEFAULT_LIMITS in alert-budget.ts). When
  * exhausted, the ritual degrades to a headline-only summary.
  */
 
 import type { TaskSubmission } from "../dispatch/dispatcher.js";
-import {
-  operatorMail,
-  operatorMailConfigured,
-  operatorName,
-} from "./operator-contact.js";
+import { operatorName } from "./operator-contact.js";
 
 export function createMarketMorningScan(dateLabel: string): TaskSubmission {
   return {
@@ -45,7 +41,7 @@ export function createMarketMorningScan(dateLabel: string): TaskSubmission {
 
 8. Call market_signals with lookback=5 to check fresh technical firings across the watchlist.
 
-9. Compose the morning message in Spanish (Mexican tone) using the format below and emit it as your final output (the messaging router broadcasts it to Telegram automatically). Also send an email copy via gmail_send to ${operatorMail()} with subject "Escaneo pre-mercado — ${dateLabel}" and the same body.
+9. Compose the morning message in Spanish (Mexican tone) using the format below and emit it as your final output (the messaging router broadcasts it to Telegram automatically).
 
 IMPORTANT:
 - There is NO \`telegram_send\` tool. Your final text output IS the Telegram message — the messaging router broadcasts it on task completion.
@@ -84,9 +80,6 @@ IMPORTANT:
       "paper_portfolio",
       "market_signals",
       "intel_query",
-      // Without an operator address the text says to send no mail, so the
-      // mail tool is not offered.
-      ...(operatorMailConfigured() ? ["gmail_send"] : []),
     ],
     requiredTools: ["market_calendar", "paper_portfolio"],
   };

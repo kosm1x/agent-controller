@@ -29,8 +29,6 @@ export const RITUAL_EMAIL_TITLE_PREFIXES = [
   "Morning briefing",
   "Nightly close",
   "Signal intelligence",
-  "Weekly review",
-  "Market morning scan",
 ] as const;
 
 /** Last-24h task-stats statement; exported so its query plan is pinned (queue 4aq). */
@@ -112,10 +110,9 @@ export function runCanaryCheck(): CanaryResult {
   // Status: `completed_with_concerns` OR `failed`. The `failed` case is the
   // one the canary MOST wants to catch — rituals that require gmail_send in
   // `requiredTools` get downgraded to `failed` when the dispatcher's retry
-  // also misses the tool. Plain `completed` is excluded deliberately: rituals
-  // where gmail_send is optional (e.g. market-morning-scan's "also send email
-  // copy") may land `completed` without emailing by design, and counting them
-  // would reintroduce noise.
+  // also misses the tool. Plain `completed` is excluded deliberately: a task
+  // where gmail_send is optional may land `completed` without emailing by
+  // design, and counting it would reintroduce noise.
   let deliveryMisses = 0;
   try {
     // Build `(title LIKE ? OR title LIKE ?)` groups for each prefix — two

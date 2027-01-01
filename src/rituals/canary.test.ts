@@ -189,6 +189,21 @@ describe("runCanaryCheck", () => {
     expect(result.deliveryMisses).toBe(3);
   });
 
+  it("never counts the chat-only rituals (Market morning scan / Weekly review) as email misses", () => {
+    const db = getDatabase();
+    const metadata = JSON.stringify({ ritualId: "x", tools: ["project_list", "memory_search"] });
+    const output = JSON.stringify({ text: "Reporte", toolCalls: ["project_list"] });
+    const statuses = ["completed_with_concerns", "failed"];
+    for (const title of ["Market morning scan — 2026-12-28", "Weekly review — 2026-12-27", "Market morning scan", "Weekly review"]) {
+      for (const status of statuses) {
+        db.prepare(
+          "INSERT INTO tasks (task_id, title, description, status, metadata, output, created_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+        ).run(`${title}-${status}`, title, "ritual", status, metadata, output);
+      }
+    }
+    expect(runCanaryCheck().deliveryMisses).toBe(0);
+  });
+
   it("counts a ritual that FAILED without calling gmail_send (retry-exhausted case)", () => {
     const db = getDatabase();
     for (let i = 0; i < 5; i++) {

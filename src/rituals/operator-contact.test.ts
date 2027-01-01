@@ -95,18 +95,24 @@ const ROUTINES: Array<{
     required: ["exa_search", "gmail_send"],
     requiredAbsent: ["exa_search"],
   },
+];
+
+/** Chat-only routines (operator ruling 2026-12-29): no mail with or without an address. */
+const CHAT_ONLY: Array<{
+  file: string;
+  submit: () => TaskSubmission;
+  offered: string[];
+  required: string[];
+}> = [
   {
     file: "weekly-review.ts",
     submit: () => createWeeklyReview(DATE),
-    names: [],
-    offered: ["project_list", "memory_search", "gmail_send"],
-    required: ["gmail_send"],
-    requiredAbsent: [],
+    offered: ["project_list", "memory_search"],
+    required: [],
   },
   {
     file: "market-morning-scan.ts",
     submit: () => createMarketMorningScan(DATE),
-    names: [[(w) => `You are Jarvis, ${w}'s market-intelligence ritual.`, "the operator"]],
     offered: [
       "market_calendar",
       "alert_budget_status",
@@ -116,10 +122,8 @@ const ROUTINES: Array<{
       "paper_portfolio",
       "market_signals",
       "intel_query",
-      "gmail_send",
     ],
     required: ["market_calendar", "paper_portfolio"],
-    requiredAbsent: ["market_calendar", "paper_portfolio"],
   },
 ];
 
@@ -177,13 +181,34 @@ describe("operatorMail / operatorName", () => {
   });
 });
 
-describe("the five routines build their text from the settings", () => {
+describe("the chat-only routines never mail", () => {
+  for (const r of CHAT_ONLY) {
+    it.each([true, false])(`${r.file}: address configured = %s → no mail tool offered or required, no mail in the text`, (configured) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      if (configured) setPrivateSettingsForTest(PRIVATE_SETTINGS_FIXTURE);
+      const s = r.submit();
+      expect(s.tools).toEqual(r.offered);
+      expect(s.requiredTools).toEqual(r.required);
+      expect(s.description).not.toMatch(/mail|correo/i);
+      expect(s.description).not.toMatch(ADDRESS_RE);
+      expect(warn).not.toHaveBeenCalled();
+    });
+  }
+
+  it("market-morning-scan.ts names the operator from the settings, with the fallback word when absent", () => {
+    expect(createMarketMorningScan(DATE).description).toContain("You are Jarvis, the operator's market-intelligence ritual.");
+    setPrivateSettingsForTest(PRIVATE_SETTINGS_FIXTURE);
+    expect(createMarketMorningScan(DATE).description).toContain(`You are Jarvis, ${NAME}'s market-intelligence ritual.`);
+  });
+});
+
+describe("the three mailed routines build their text from the settings", () => {
   for (const r of ROUTINES) {
     it(`${r.file}: hook set after import → the stand-ins are in the built text; offered and required tools as today`, () => {
       setPrivateSettingsForTest(PRIVATE_SETTINGS_FIXTURE);
       const s = r.submit();
       const d = s.description;
-      expect(d).toContain(`gmail_send ${r.file === "weekly-review.ts" ? "a" : "to"} ${MAIL} `);
+      expect(d).toContain(`gmail_send to ${MAIL} `);
       for (const [at] of r.names) expect(d).toContain(at(NAME));
       expect(d).not.toContain(OPERATOR_MAIL_ABSENT);
       expect(s.tools).toEqual(r.offered);
@@ -208,7 +233,7 @@ describe("the five routines build their text from the settings", () => {
   }
 
   it("no routine file holds a mail address literal", () => {
-    for (const r of ROUTINES) {
+    for (const r of [...ROUTINES, ...CHAT_ONLY]) {
       const source = readFileSync(new URL(`./${r.file}`, import.meta.url), "utf8");
       expect(source, r.file).not.toMatch(ADDRESS_RE);
     }

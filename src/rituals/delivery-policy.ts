@@ -23,7 +23,8 @@
  *   5.4 the signal digest gets the ≥10 % moves lead line prepended.
  *   5.6 reading budget: PUSH_CAP pushes / WORD_CAP words per MX day. Morning
  *       Sync and nightly-close always deliver (they count); everything else
- *       over the cap is deferred into the next Morning Sync.
+ *       over the cap is deferred into the next Morning Sync, except
+ *       RESERVED_RITUALS (own place, never counted; ruling 2026-12-29).
  *       Ruling 2026-08-27: 5/1400 (was 4/700). Root cause: push-cap+word-cap
  *       both blocked the 12:00 reading (bdb82f0c): 2 optionals + the delivered
  *       Morning Sync + the reserved close = 4 = old PUSH_CAP, and 543+176 = 719
@@ -74,14 +75,24 @@ export const CHANGE_ONLY_RITUALS: ReadonlySet<string> = new Set([
  */
 export const EMAILED_RITUALS: ReadonlySet<string> = new Set([
   "signal-intelligence",
-  "market-morning-scan",
   "nightly-close",
-  // 4az c, 2026-11-08: emails the full review; Telegram gets the capped push.
+]);
+
+/**
+ * Chat-only rituals with a place of their own on top of the 5.6 budget
+ * (operator ruling 2026-12-29: no mail, their own slot). Never held by the
+ * budget and never counted in it (`budgetUsed` skips reason `reserved`), so no
+ * other push loses a place or a word. A mute still defers them; every run of
+ * the day is delivered this way.
+ */
+export const RESERVED_RITUALS: ReadonlySet<string> = new Set([
+  "market-morning-scan",
   "weekly-review",
 ]);
 
 /**
  * 5.6 reading budget — plan-literal, per MX calendar day, ALL pushes counted
+ * except those of RESERVED_RITUALS, which nothing below holds back
  * (R2 audit C2: with the anchors outside the caps the layer delivered 6
  * pushes / ~1,350 words and deferred the whole afternoon). The two anchors
  * (Morning Sync, nightly-close) always deliver and count; everything else:
@@ -90,7 +101,7 @@ export const EMAILED_RITUALS: ReadonlySet<string> = new Set([
  *     to TELEGRAM_PUSH_WORD_CAP with the full text kept behind
  *     `/rituales completo <id>` (R1 audit C2: nothing becomes unreachable);
  *   - emailed pushes may take at most EMAILED_SHARE of the day, so the
- *     06:00/07:00 scans cannot spend what the operator-scheduled readings
+ *     06:00 signals digest cannot spend what the operator-scheduled readings
  *     (Posthumanismo, the tweet report, PM changes) need;
  *   - over the caps → deferred into the next delivered Morning Sync, full
  *     text still reachable by id.
@@ -138,7 +149,9 @@ export type DeliveryReason =
   | "first"
   | "no_new_items"
   | "muted"
-  | "budget";
+  | "budget"
+  /** Delivered in the ritual's own place, outside the budget (RESERVED_RITUALS). */
+  | "reserved";
 
 export interface DeliveryDecision {
   deliver: boolean;
@@ -335,7 +348,7 @@ export interface BudgetUsed {
   emailedWords: number;
 }
 
-/** Pushes and words already delivered on the given MX day — anchors included (plan-literal). */
+/** Pushes and words already delivered on the given MX day — anchors included (plan-literal), reserved places not. */
 /**
  * A ritual's FAILURE notice is the one output that must reach the phone
  * regardless of the reading budget — the MexicoNecesario tweet failure
@@ -360,7 +373,7 @@ export function budgetUsed(day: string): BudgetUsed {
       `SELECT COUNT(*) AS pushes, COALESCE(SUM(words), 0) AS words,
               COALESCE(SUM(CASE WHEN emailed = 1 AND anchor = 0 THEN 1 ELSE 0 END), 0) AS emailedPushes,
               COALESCE(SUM(CASE WHEN emailed = 1 AND anchor = 0 THEN words ELSE 0 END), 0) AS emailedWords
-       FROM ritual_deliveries WHERE delivered = 1 AND day = ?`,
+       FROM ritual_deliveries WHERE delivered = 1 AND reason <> 'reserved' AND day = ?`,
     )
     .get(day) as BudgetUsed;
 }
@@ -436,7 +449,8 @@ export function applyRitualDeliveryPolicy(
       return decision;
     }
     const fingerprint = decision.fingerprint;
-    const reason = decision.reason;
+    const reserved = RESERVED_RITUALS.has(ritualId);
+    const reason = reserved ? "reserved" : decision.reason;
     let text = rawText;
 
     // 5.1 sent-before: drop items already sent; nothing new → silence.
@@ -509,7 +523,7 @@ export function applyRitualDeliveryPolicy(
       };
       // 5.5 mute → defer.
       if (activeMuteUntil(ritualId, now)) return defer("muted");
-      // 5.6 reading budget → defer.
+      // 5.6 reading budget → defer (a reserved ritual has its own place).
       const used = budgetUsed(day);
       const overPushes = used.pushes + anchorsPending(day) >= PUSH_CAP;
       const overWords = used.words + words > WORD_CAP;
@@ -517,7 +531,7 @@ export function applyRitualDeliveryPolicy(
         emailed &&
         (used.emailedPushes >= EMAILED_SHARE.pushes ||
           used.emailedWords + words > EMAILED_SHARE.words);
-      if ((overPushes || overWords || overEmailedShare) && !isFailureNotice(rawText)) {
+      if ((overPushes || overWords || overEmailedShare) && !reserved && !isFailureNotice(rawText)) {
         const cause = [overPushes && "push-cap", overWords && "word-cap", overEmailedShare && "emailed-share"]
           .filter(Boolean)
           .join("+");

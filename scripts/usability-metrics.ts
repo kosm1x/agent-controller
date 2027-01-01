@@ -171,6 +171,7 @@ let silenced = 0;
 let deferred = 0;
 let ledgerWords: number | null = null;
 let ledgerPushes: number | null = null;
+let ledgerReserved: number | null = null;
 /** SQLite `datetime('now')` shape of the window start, for coverage checks against MIN(created_at). */
 const sinceStamp = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 19).replace("T", " ");
 try {
@@ -197,14 +198,19 @@ try {
     // Ledger-covered window: pushes AND words come from the ledger — every
     // Telegram push (rituals + schedules) has a row, email-only schedules do
     // not (R2 audit W2: the task-row count charged Pharma's email as a push).
+    // Reserved places sit on top of the caps: counted apart (`IS` keeps a row
+    // without a reason in the capped figures).
     const inWindow = db
       .prepare(
-        `SELECT SUM(words) AS w, COUNT(*) AS n FROM ritual_deliveries
+        `SELECT SUM(CASE WHEN reason IS 'reserved' THEN 0 ELSE words END) AS w,
+                SUM(reason IS NOT 'reserved') AS n, SUM(reason IS 'reserved') AS reserved
+         FROM ritual_deliveries
          WHERE delivered = 1 AND words IS NOT NULL AND created_at > ${since}`,
       )
-      .get() as { w: number | null; n: number };
+      .get() as { w: number | null; n: number | null; reserved: number | null };
     ledgerWords = inWindow.w ?? 0;
-    ledgerPushes = inWindow.n;
+    ledgerPushes = inWindow.n ?? 0;
+    ledgerReserved = inWindow.reserved ?? 0;
   }
 } catch {
   /* table appears with the first post-deploy ritual */
@@ -350,6 +356,8 @@ const out = {
   empty_replies: emptyReplies,
   pushes_per_day: Number(pushesPerDay.toFixed(1)),
   push_words_per_day: Math.round(wordsPerDay),
+  reserved_pushes_per_day:
+    ledgerReserved === null ? null : Number((ledgerReserved / effectiveDays).toFixed(1)),
   rituals_silenced: silenced,
   rituals_deferred: deferred,
   ledger_covered: ledgerCovered,
@@ -397,6 +405,7 @@ if (asJson) {
   console.log("  PROACTIVE LAYER");
   row("pushes / day", out.pushes_per_day, `≤ ${PUSH_CAP}`);
   row("push words / day", out.push_words_per_day, `≤ ${WORD_CAP}`);
+  row("reserved pushes / day", out.reserved_pushes_per_day ?? "–", "— (on top of the caps)");
   row("rituals silenced (no change)", out.rituals_silenced, "—");
   row("rituals deferred → Morning Sync", out.rituals_deferred, "—");
   row("ritual repeats > 2 days", out.ritual_repeats_gt2, "0");
