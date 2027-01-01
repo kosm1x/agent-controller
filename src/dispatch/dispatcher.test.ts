@@ -165,6 +165,7 @@ import { classify } from "./classifier.js";
 import { checkoutTask } from "./checkout.js";
 import { recordCost } from "../budget/service.js";
 import { takeConcernDetail } from "../db/task-outcomes.js";
+import { complaintsSql } from "../complaints/query.js";
 import {
   PASSWORD_WITHHELD_PLACEHOLDER,
   passwordFingerprint,
@@ -3262,6 +3263,180 @@ describe("dispatchTask trace emits", () => {
     const serialized = JSON.stringify(attrs);
     expect(serialized).not.toContain("SYNTHETIC-OUTPUT-TEXT");
     expect(serialized).not.toContain("SYNTHETIC-CONCERN-TEXT");
+  });
+});
+
+describe("the terminal event says where a concerns flag came from and keeps the model's reason", () => {
+  const savedMode = process.env.TASK_GATES_MODE;
+  afterEach(() => {
+    if (savedMode === undefined) delete process.env.TASK_GATES_MODE;
+    else process.env.TASK_GATES_MODE = savedMode;
+    mockGet.mockReset();
+    mockAll.mockReset().mockReturnValue([]);
+  });
+
+  /** Runs one task and returns its id and the terminal event. */
+  async function finish(result: Partial<RunnerOutput>) {
+    emitTraceMock.mockClear();
+    registerRunner({ type: "fast", execute: async () => ({ success: true, output: "x", durationMs: 0, ...result }) });
+    const { taskId } = await submitTask({ title: "Origen", description: "concern origin spec" });
+    return vi.waitFor(() => {
+      const terminal = emitTraceMock.mock.calls
+        .map((c) => c[0])
+        .find((e) => e.taskId === taskId && ["task.completed", "task.failed"].includes(e.name));
+      if (!terminal) throw new Error("no terminal trace event yet");
+      return { taskId, attrs: terminal.attrs as Record<string, unknown> };
+    });
+  }
+  const facts = (a: Record<string, unknown>) => [a.concern_model, a.concern_check, a.concern_forced];
+  const NONE = [undefined, undefined, undefined];
+  const CONCERNS = { status: "DONE_WITH_CONCERNS" as const, concerns: ["faltó una fuente"] };
+
+  /** One ledger row in `state`, under `mode`. */
+  function ledgerRow(mode: string, state: string, over: Record<string, unknown> = {}) {
+    process.env.TASK_GATES_MODE = mode;
+    mockRun.mockReturnValue({ changes: 1 });
+    mockGet.mockReturnValue({ 1: 1 });
+    const row = {
+      task_id: "x", gate_id: "G1", criterion: "zz", check_kind: "manual", check_cmd: null, expect: null, state,
+      evidence: null, abandon_reason: null, source: "submission", frozen_at: null, checked_at: null, created_at: "", ...over,
+    };
+    mockAll.mockImplementation(() =>
+      (mockPrepare.mock.calls.at(-1)?.[0] as string)?.includes("FROM task_gates") ? [row] : [],
+    );
+  }
+
+  it("each origin the runner states is its own yes/no fact", async () => {
+    const model = await finish({ ...CONCERNS, concernOrigin: { model: true }, modelReason: "faltó una fuente" });
+    expect(facts(model.attrs)).toEqual([true, false, false]);
+    expect(model.attrs.model_reason).toBe("faltó una fuente");
+    expect(factsRun.mock.calls.at(-1)).toEqual([model.taskId, SYN_BUILD, "faltó una fuente"]);
+    expect(facts((await finish({ ...CONCERNS, concernOrigin: { check: true } })).attrs)).toEqual([false, true, false]);
+    const forced = await finish({ ...CONCERNS, concernOrigin: { forced: true } });
+    expect(facts(forced.attrs)).toEqual([false, false, true]);
+    expect(forced.attrs).not.toHaveProperty("model_reason");
+  });
+
+  it("a clean done carries no fact and no reason", async () => {
+    const { attrs } = await finish({ status: "DONE", modelReason: "zz" });
+    expect(attrs.status).toBe("completed");
+    expect(facts(attrs)).toEqual(NONE);
+    expect(attrs).not.toHaveProperty("model_reason");
+  });
+
+  it("a failed ledger check on a finished task: check yes, model no", async () => {
+    ledgerRow("enforce", "failed");
+    const { attrs } = await finish({ status: "DONE" });
+    expect(attrs.status).toBe("completed_with_concerns");
+    expect(facts(attrs)).toEqual([false, true, false]);
+  });
+
+  it("a model concern and a failed ledger check: both", async () => {
+    ledgerRow("enforce", "failed");
+    const { attrs } = await finish({ ...CONCERNS, concernOrigin: { model: true } });
+    expect(facts(attrs)).toEqual([true, true, false]);
+  });
+
+  it.each([
+    ["failed", "failed", { evidence: "zz" }],
+    ["unread", "abandoned", { abandon_reason: "not re-read" }],
+  ])("a %s read-back on an ending that carries the model's concern: both, in shadow mode too", async (_name, state, over) => {
+    const readback = { check_cmd: 'readback:{"tool":"zz","data":{}}', source: "harness", ...over };
+    for (const mode of ["shadow", "enforce"]) {
+      ledgerRow(mode, state, readback);
+      const { attrs } = await finish({ ...CONCERNS, concernOrigin: { model: true }, modelReason: "faltó una fuente" });
+      expect(attrs.status).toBe("completed_with_concerns");
+      expect(facts(attrs)).toEqual([true, true, false]);
+    }
+  });
+
+  it("a check that demotes nothing (shadow mode, or a met row) is not a failed check", async () => {
+    ledgerRow("shadow", "failed");
+    expect(facts((await finish({ ...CONCERNS, concernOrigin: { model: true } })).attrs)).toEqual([true, false, false]);
+    ledgerRow("enforce", "met", { evidence: "zz" });
+    expect(facts((await finish({ ...CONCERNS, concernOrigin: { model: true } })).attrs)).toEqual([true, false, false]);
+  });
+
+  it.each([
+    ["NEEDS_CONTEXT", "needs_context"],
+    ["BLOCKED", "blocked"],
+  ] as const)("%s: status unchanged, the model's reason stored redacted and capped, no fact", async (status, mapped) => {
+    // Built at runtime — no key-shaped literal in the (public) repo.
+    const key = "AIza" + "b".repeat(35);
+    const { attrs } = await finish({ success: false, status, modelReason: ` falta un dato ${key} ${"z".repeat(600)}` });
+    expect(attrs.status).toBe(mapped);
+    expect(facts(attrs)).toEqual(NONE);
+    const reason = attrs.model_reason as string;
+    expect(reason.startsWith("falta un dato [REDACTED")).toBe(true);
+    expect(reason).not.toMatch(/AIza|bbbbb/);
+    expect(reason.length).toBe(500);
+  });
+
+  it.each([
+    ["control characters", "\u0001", " "],
+    ["lone surrogates", "\ud800", " "],
+    ["quotes", '"', '"'],
+  ])("a reason full of %s: the facts reach the row through the real trace helper", async (_name, char, kept) => {
+    const real = await vi.importActual<typeof import("../observability/task-trace.js")>("../observability/task-trace.js");
+    const { attrs } = await finish({
+      ...CONCERNS,
+      concernOrigin: { model: true },
+      modelReason: `a${char.repeat(700)}`,
+      terminationReason: "required_tools_missing",
+    });
+    mockRun.mockClear();
+    real.emitTraceEvent({ taskId: "zz", name: "task.completed", attrs });
+    const stored = mockRun.mock.calls[0].at(-1) as string;
+    expect(stored.length).toBeLessThanOrEqual(real.ATTRS_MAX_CHARS);
+    const row = JSON.parse(stored) as Record<string, unknown>;
+    expect(facts(row)).toEqual([true, false, false]);
+    expect(row.model_reason).toBe(`a${kept.repeat(499)}`.trim());
+  });
+
+  it("a reason of control characters only is not stored", async () => {
+    const { attrs } = await finish({ ...CONCERNS, concernOrigin: { model: true }, modelReason: "\u0001\u0002" });
+    expect(facts(attrs)).toEqual([true, false, false]);
+    expect(attrs).not.toHaveProperty("model_reason");
+  });
+
+  it("an unsuccessful run whose only text is an error stores no reason", async () => {
+    const blocked = await finish({ success: false, status: "BLOCKED", concerns: ["API Error: 400 zz"], error: "API Error: 400 zz" });
+    expect(blocked.attrs).not.toHaveProperty("model_reason");
+    const failed = await finish({ success: false, error: "zz falló", modelReason: "zz" });
+    expect(failed.attrs.status).toBe("failed");
+    expect(failed.attrs).not.toHaveProperty("model_reason");
+  });
+
+  it("the complaints digest reads the same rows with and without a model's reason", async () => {
+    /** What the dispatcher wrote for one ending, read back through the digest's own query. */
+    async function digestRows(result: Partial<RunnerOutput>) {
+      const { taskId, attrs } = await finish(result);
+      const db = new Database(":memory:");
+      try {
+        db.exec(`CREATE TABLE tasks (task_id TEXT, status TEXT, output TEXT, error TEXT, metadata TEXT, created_at TEXT);
+          CREATE TABLE task_trace_events (task_id TEXT, name TEXT, tool TEXT, attrs TEXT);
+          CREATE TABLE task_outcomes (id INTEGER PRIMARY KEY, task_id TEXT, concern_detail TEXT);
+          CREATE TABLE scheduled_tasks (schedule_id TEXT, name TEXT);
+          CREATE TABLE task_completion_facts (task_id TEXT, build TEXT, concern_detail TEXT)`);
+        db.prepare("INSERT INTO tasks VALUES ('t', ?, '{}', NULL, ?, '2026-11-10 12:00:00')").run(attrs.status, '{"ritualId":"zz"}');
+        db.prepare("INSERT INTO task_trace_events VALUES ('t', 'task.completed', NULL, ?)").run(JSON.stringify(attrs));
+        db.prepare("INSERT INTO task_outcomes (task_id, concern_detail) VALUES ('t', ?)").run(takeConcernDetail(taskId));
+        db.prepare("INSERT INTO task_completion_facts VALUES ('t', ?, ?)").run(factsRun.mock.calls.at(-1)![1], factsRun.mock.calls.at(-1)![2]);
+        return db.prepare(complaintsSql(true)).all({ since: "2026-11-01 00:00:00", now: "2026-11-20 00:00:00" }) as Array<{ concern_detail: string | null }>;
+      } finally {
+        db.close();
+      }
+    }
+    const modelReason = "falta la fecha";
+    for (const [ending, stored] of [
+      [{ success: false, status: "NEEDS_CONTEXT" }, null],
+      [{ success: false, status: "BLOCKED" }, null],
+      [{ ...CONCERNS, concerns: ["Original status: BLOCKED. zz"], concernOrigin: { forced: true } }, "Original status: BLOCKED. zz"],
+    ] as Array<[Partial<RunnerOutput>, string | null]>) {
+      const before = await digestRows(ending);
+      expect(before).toMatchObject([{ concern_detail: stored }]);
+      expect(await digestRows({ ...ending, modelReason })).toEqual(before);
+    }
   });
 });
 

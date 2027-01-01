@@ -220,6 +220,7 @@ describe("fan-out children still running at the hard ceiling", () => {
     expect(result.success).toBe(true);
     expect(result).not.toHaveProperty("error");
     expect(result.status).toBe("DONE_WITH_CONCERNS");
+    expect(result.concernOrigin).toEqual({ forced: true });
     expect(result.concerns).toHaveLength(1);
     const note = result.concerns![0];
     expect(note).toContain("task-zz-a1-child-1, task-zz-a1-child-2");

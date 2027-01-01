@@ -23,6 +23,17 @@ export interface ParsedStatus {
    * (`mc-ctl gates --status-sources`) instead of quoted from a comment.
    */
   statusSource: "explicit" | "default" | "api_error";
+  /** Where the with-concerns flag came from: independent facts, set by whoever set the flag. */
+  concernOrigin?: {
+    /** The model's own status line. */
+    model?: true;
+    /** A failed check: gate, read-back, write or delivery verification. */
+    check?: true;
+    /** The harness or the model adapter ended or promoted the run. */
+    forced?: true;
+  };
+  /** The reason the model wrote on its own status line; never error or harness text. */
+  modelReason?: string;
 }
 
 const STATUS_RE =
@@ -113,5 +124,7 @@ export function parseRunnerStatus(content: string): ParsedStatus {
     concerns: status === "DONE_WITH_CONCERNS" && detail ? [detail] : undefined,
     cleanContent: content.slice(0, match.index).trim(),
     statusSource: "explicit",
+    ...(status === "DONE_WITH_CONCERNS" && { concernOrigin: { model: true } }),
+    ...(status !== "DONE" && detail && { modelReason: detail }),
   };
 }

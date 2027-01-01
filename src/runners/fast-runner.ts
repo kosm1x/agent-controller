@@ -686,12 +686,22 @@ const leg1BodyOf = (text: string): string =>
     text.replace(/^\[[^\]]*\]\s*(Partial response below[^\n]*)?\n*/, ""),
   ).trim();
 // R2 audit C2: leg-1's streamed work must survive when leg-2 returns
-// only a thin closer — the partial IS the deliverable.
-const keepLeg1Partial = (firstText: string, secondText: string): string | null => {
+// only a thin closer — the partial IS the deliverable. A leg-1 body that still
+// ends as the adapter's text did kept its closing line (the trailer cut takes
+// only the with-concerns one): the parser reads that line first, so it is marked.
+const keepLeg1Partial = (
+  first: SdkResult,
+  secondText: string,
+): Pick<SdkResult, "text" | "syntheticStatus"> | null => {
   const leg2Body = stripFinalStatusLine(secondText).trim();
   if (leg2Body.length >= 200) return null;
-  const leg1Body = leg1BodyOf(firstText);
-  return leg1Body.length >= 200 ? `${leg1Body}\n\n${secondText}` : null;
+  const leg1Body = leg1BodyOf(first.text);
+  if (leg1Body.length < 200) return null;
+  return {
+    text: `${leg1Body}\n\n${secondText}`,
+    ...(first.syntheticStatus &&
+      first.text.trimEnd().endsWith(leg1Body) && { syntheticStatus: true }),
+  };
 };
 
 /** The task context's gated-call filter, whether a confirmation ended the turn, and which ran calls had side effects. */
@@ -725,6 +735,13 @@ function sdkTurnGuards(taskContext: RunnerTaskContext) {
   return { withoutGated, turnEnded, sideEffectsOf };
 }
 
+/** Marks a status the harness or the adapter wrote: a forced ending, no reason of the model's. */
+const forcedStatus = (parsed: ParsedStatus): ParsedStatus => ({
+  ...parsed,
+  concernOrigin: { forced: true },
+  modelReason: undefined,
+});
+
 /** The SDK reply's parsed status, with the double-cap checkpoint and the safety net applied. */
 function sdkParsedStatus(
   input: RunnerInput,
@@ -735,6 +752,7 @@ function sdkParsedStatus(
 ) {
   // Map SDK result to RunnerOutput
   let parsed = parseRunnerStatus(sdkResult.text);
+  if (sdkResult.syntheticStatus) parsed = forcedStatus(parsed);
 
   // Double cap (resume also hit the limit): deliver the partial, ask
   // the ONE allowed short question, and leave a checkpoint so
@@ -784,6 +802,7 @@ function sdkParsedStatus(
       concerns: [
         `Original status: ${parsed.status}. ${parsed.concerns?.[0] ?? "Response promoted to success because content was produced."}`,
       ],
+      concernOrigin: { forced: true },
     };
   }
   return { parsed };
@@ -835,6 +854,8 @@ function sdkRunnerOutput({
       parsed.status === "DONE" || parsed.status === "DONE_WITH_CONCERNS",
     status: parsed.status,
     concerns: parsed.concerns,
+    concernOrigin: parsed.concernOrigin,
+    modelReason: parsed.modelReason,
     output: {
       text: parsed.cleanContent,
       toolCalls: sdkResult.toolCalls,
@@ -880,9 +901,30 @@ function sdkRunnerOutput({
   };
 }
 
+/** The exits that force a leg's ending: six at which the harness ended the tool loop, two inference failures; at "natural" and "stop" the model stopped by itself. */
+const FORCED_EXITS: ReadonlySet<string> = new Set([
+  "max_rounds",
+  "token_budget",
+  "compaction_exhausted",
+  "think_exhaustion",
+  "escalation_wrapup",
+  "escalation_abort",
+  "provider_failure",
+  "wrapup_failed",
+]);
+
+/** One tool-loop leg's parsed status; an ending the harness imposed is marked forced, beside the model's own line if it wrote one. */
+function loopLegStatus({ content, exitReason }: LoopResult): ParsedStatus {
+  const parsed = parseRunnerStatus(content);
+  if (!FORCED_EXITS.has(exitReason)) return parsed;
+  return exitReason === "provider_failure" || exitReason === "wrapup_failed"
+    ? forcedStatus(parsed)
+    : { ...parsed, concernOrigin: { ...parsed.concernOrigin, forced: true } };
+}
+
 /** The tool loop's parsed status, with the inference-failure concern and the safety net applied. */
 function parseLoopStatus(result: LoopResult, maxRounds: number) {
-  let parsed = parseRunnerStatus(result.content);
+  let parsed = loopLegStatus(result);
 
   // Provider failure or wrap-up failure: force DONE_WITH_CONCERNS regardless
   // of what the LLM says. The task is incomplete — don't claim success.
@@ -912,6 +954,7 @@ function parseLoopStatus(result: LoopResult, maxRounds: number) {
       concerns: [
         `Original status: ${parsed.status}. ${parsed.concerns?.[0] ?? "Response promoted to success because content was produced."}`,
       ],
+      concernOrigin: { forced: true },
     };
   }
   return { parsed };
@@ -1191,7 +1234,7 @@ function writeRetryMessages({
 
 /** The retry leg's parsed status and the tools it called without an error. */
 function retryLegCalls(retryResult: LoopResult) {
-  const retryParsed = parseRunnerStatus(retryResult.content);
+  const retryParsed = loopLegStatus(retryResult);
 
   // Collect retry tools (only successfully executed ones)
   const retryToolsCalled: string[] = [];
@@ -1394,6 +1437,8 @@ function honestReplacement({
       `Hallucination detected — ${reason}. Response mechanically replaced with honest tool inventory`,
     ],
     statusSource: parsed.statusSource,
+    concernOrigin: { ...parsed.concernOrigin, check: true },
+    modelReason: parsed.modelReason,
   };
   emitTraceEvent({
     taskId: input.taskId,
@@ -1444,6 +1489,7 @@ function refusalFallback(
         concerns: [
           "LLM refused to format tool results. Raw tool output shown.",
         ],
+        concernOrigin: { ...parsed.concernOrigin, forced: true },
       };
       emitTraceEvent({
         taskId: input.taskId,
@@ -1580,6 +1626,7 @@ function qualityChecks({
       ...parsed,
       status: "DONE_WITH_CONCERNS",
       concerns: [...(parsed.concerns ?? []), ...qpConcerns],
+      concernOrigin: { ...parsed.concernOrigin, check: true },
     };
   }
   return { parsed };
@@ -1748,6 +1795,8 @@ function loopRunnerOutput({
       parsed.status === "DONE" || parsed.status === "DONE_WITH_CONCERNS",
     status: parsed.status,
     concerns: parsed.concerns,
+    concernOrigin: parsed.concernOrigin,
+    modelReason: parsed.modelReason,
     output: {
       text: parsed.cleanContent,
       toolCalls: toolsCalled,
@@ -2086,6 +2135,10 @@ async function writeRetryLeg({
   if (retryCalledWrite && !retryAborted) {
     // Retry succeeded — use its results
     parsed = retryParsed;
+    // The run still ended where leg 1 did: a forced exit stays on the record.
+    if (FORCED_EXITS.has(result.exitReason)) {
+      parsed.concernOrigin = { ...parsed.concernOrigin, forced: true };
+    }
     toolsCalled.length = 0;
     toolsCalled.push(...retryToolsCalled);
   }
@@ -2276,6 +2329,7 @@ function confirmationReply(
         concerns: [
           `Original status: ${parsed.status}. Awaiting operator confirmation for ${pendingNames}.`,
         ],
+        concernOrigin: { forced: true },
       };
     }
     if (parsed.cleanContent.trim() === "") {
@@ -2491,9 +2545,8 @@ const fastRunnerBranches = {
                 ...(sdkImages.length > 0 && { images: sdkImages }),
               }),
             );
-            sdkResult = mergeSdkLegs(sdkResult, resumeLeg);
-            const kept = keepLeg1Partial(firstLegText, resumeLeg.text);
-            if (kept) sdkResult = { ...sdkResult, text: kept };
+            const kept = keepLeg1Partial(sdkResult, resumeLeg.text);
+            sdkResult = { ...mergeSdkLegs(sdkResult, resumeLeg), ...kept };
             sdkAutoResumed = true;
             console.log(
               `[recovery] auto-resume finished (task ${input.taskId})`,
@@ -2555,9 +2608,8 @@ const fastRunnerBranches = {
               }),
             );
             if (!sdkAuthFailed(authLeg.text)) {
-              sdkResult = mergeSdkLegs(sdkResult, authLeg);
-              const kept = ranTools && keepLeg1Partial(firstLegText, authLeg.text);
-              if (kept) sdkResult = { ...sdkResult, text: kept };
+              const kept = ranTools && keepLeg1Partial(sdkResult, authLeg.text);
+              sdkResult = { ...mergeSdkLegs(sdkResult, authLeg), ...kept };
               console.log(
                 `[recovery] auth retry succeeded (task ${input.taskId})`,
               );
@@ -2581,6 +2633,7 @@ const fastRunnerBranches = {
               sdkResult = {
                 ...mergeSdkLegs(sdkResult, authLeg),
                 text: "⚠️ Credenciales del proveedor de inferencia inválidas, expiradas o revocadas. Reintenté una vez sin éxito — no reintentaré más. Operador: `claude /login` en el VPS (o rotar el token).\n\nSTATUS: DONE_WITH_CONCERNS — fallo de autenticación, tarea no ejecutada.",
+                syntheticStatus: true,
               };
               emitTraceEvent({
                 taskId: input.taskId,

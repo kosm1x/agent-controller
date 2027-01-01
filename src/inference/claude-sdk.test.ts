@@ -5915,8 +5915,11 @@ describe("zero-content failures are counted and marked on the run's trace row", 
       trace: { taskId: "task-zc", runId: "run-zc" },
       ...(opts.abortSignal && { abortSignal: opts.abortSignal }),
     });
+    synthetic = result.syntheticStatus;
     return result.text;
   };
+  /** The last run's `syntheticStatus`: who wrote its closing status line. */
+  let synthetic: true | undefined;
   const expectKind = async (kind: string) => {
     expect(await counts()).toEqual({ [kind]: 1 });
     expect(completedAttrs()).toMatchObject({ zero_content: kind });
@@ -6029,6 +6032,28 @@ describe("zero-content failures are counted and marked on the run's trace row", 
   ])("not counted: %s", async (_name, messages) => {
     await run(messages);
     await expectNone();
+  });
+
+  it.each([
+    ["a cap after streamed text", [text("parcial"), errorResult]],
+    ["a cap with nothing streamed", [errorResult]],
+    ["an API error after partial content", [text("parcial"), apiError("API Error: 529")]],
+    ["an API error with no content", [apiError("API Error: 529")]],
+    ["a refusal with no text", [refusal, success("")]],
+  ])("the adapter marks its own status line: %s", async (_name, messages) => {
+    expect(await run(messages)).toContain("STATUS: ");
+    expect(synthetic).toBe(true);
+  });
+
+  it("the adapter marks its own status line: the call's own timer firing after streamed text", async () => {
+    fireOwnTimer(1);
+    expect(await run([text("parcial")], { throws: true })).toContain("STATUS: ");
+    expect(synthetic).toBe(true);
+  });
+
+  it("a status line the model wrote is not marked", async () => {
+    await run([text("Listo."), success("Listo.\n\nSTATUS: DONE_WITH_CONCERNS — faltó una fuente")]);
+    expect(synthetic).toBeUndefined();
   });
 
   it("a stream that ends normally with no result and no text counts no_result", async () => {

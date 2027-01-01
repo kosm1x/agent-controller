@@ -297,6 +297,7 @@ export const nanoclawRunner: Runner = {
           concerns: [
             "container worker returned no `success` field — completion not self-attested",
           ],
+          concernOrigin: { forced: true as const },
         }),
         // `error` stays unset: the dispatcher's chat fallback needs it empty.
         ...(parsed.success === false && {

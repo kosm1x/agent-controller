@@ -1247,6 +1247,7 @@ function buildSwarmResult(
       reflectionResult.success && {
         status: "DONE_WITH_CONCERNS" as const,
         concerns,
+        concernOrigin: { forced: true as const },
       }),
     // The incomplete line follows the footer, on the same field.
     output: incomplete

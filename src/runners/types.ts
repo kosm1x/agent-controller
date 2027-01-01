@@ -2,7 +2,7 @@
  * Shared types for all runner implementations.
  */
 
-import type { RunnerStatus } from "./status.js";
+import type { ParsedStatus, RunnerStatus } from "./status.js";
 
 /** Agent/runner type identifiers. */
 export type AgentType = "fast" | "nanoclaw" | "heavy" | "swarm" | "a2a";
@@ -98,6 +98,9 @@ export interface RunnerOutput {
   status?: RunnerStatus;
   /** Concerns when status is DONE_WITH_CONCERNS. */
   concerns?: string[];
+  /** Where the with-concerns flag came from, and the model's own reason. */
+  concernOrigin?: ParsedStatus["concernOrigin"];
+  modelReason?: string;
   /** Result content — a string deliverable or the canonical structured shape. */
   output?: RunnerStructuredOutput | string;
   /** Error message if failed. */

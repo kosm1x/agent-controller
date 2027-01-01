@@ -134,6 +134,10 @@ async function executeInProcess(input: RunnerInput): Promise<RunnerOutput> {
               ]
             : []),
         ],
+        concernOrigin: {
+          ...(exitNote && { forced: true as const }),
+          ...((!exitNote || unverifiedGoals.length > 0) && { check: true as const }),
+        },
       }),
       output: {
         content: result.reflection.summary,
@@ -430,6 +434,10 @@ async function executeInContainer(input: RunnerInput): Promise<RunnerOutput> {
             ? "Success criteria not fully verified (best-effort goals)"
             : "container worker returned no `success` field — completion not self-attested",
         ],
+        concernOrigin: {
+          ...((containerExitNote || !containerPromoted) && { forced: true as const }),
+          ...(containerPromoted && { check: true as const }),
+        },
       }),
       output: {
         content: parsed.content,

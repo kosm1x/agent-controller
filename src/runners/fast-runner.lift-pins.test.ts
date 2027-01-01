@@ -9,6 +9,8 @@
  * the prompt-building side modules are stand-ins; no database is opened.
  */
 
+import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { ChatMessage } from "../inference/adapter.js";
 import type { RunnerOutput } from "./types.js";
@@ -1469,5 +1471,311 @@ describe("liveness heartbeat", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+/** Every value `source` gives an `exitReason` variable or field; one that is not a literal is returned as its source text, so it cannot pass unread. */
+function exitLiterals(source: string): string[] {
+  const found: string[] = [];
+  const read = (value: ts.Expression): void => {
+    if (ts.isConditionalExpression(value)) {
+      read(value.whenTrue);
+      read(value.whenFalse);
+    } else {
+      found.push(ts.isStringLiteralLike(value) ? value.text : value.getText());
+    }
+  };
+  // `exitReason`, `x.exitReason`, and the quoted forms `"exitReason"`, `["exitReason"]` and `x["exitReason"]`.
+  const isExit = (target: ts.Node): boolean => /(^|\.|\[)(["'`]?)exitReason\2\]?$/.test(target.getText());
+  const ASSIGNMENTS = [
+    ts.SyntaxKind.EqualsToken,
+    ts.SyntaxKind.QuestionQuestionEqualsToken,
+    ts.SyntaxKind.BarBarEqualsToken,
+    ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+  ];
+  const visit = (node: ts.Node): void => {
+    if (ts.hasOnlyExpressionInitializer(node) && isExit(node.name)) {
+      if (node.initializer) read(node.initializer);
+    } else if (ts.isBinaryExpression(node) && ASSIGNMENTS.includes(node.operatorToken.kind) && isExit(node.left)) {
+      read(node.right);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile("adapter.ts", source, ts.ScriptTarget.Latest, true));
+  return found;
+}
+
+describe("where a concerns flag came from, and the model's own reason", () => {
+  const facts = (r: RunnerOutput) => [r.status, r.concernOrigin, r.modelReason];
+  const REASON = "falta la fecha de la reunión";
+  const CAP = `[error_max_turns — zz] zz\n\n${LONG_BODY}\n\nSTATUS: DONE_WITH_CONCERNS — zz del adaptador`;
+
+  describe("claude-sdk path", () => {
+    beforeEach(() => {
+      useSdkPath();
+    });
+    const sdkRun = (text: string, extra: Record<string, unknown> = {}) => {
+      mockSdk.mockResolvedValue(sdkResult({ text, ...extra } as Parameters<typeof sdkResult>[0]));
+      return run("task-zz-o1", { conversationHistory: [{ role: "user", content: "hola" }] });
+    };
+
+    it("the model's own concerns line: model, with its reason", async () => {
+      const r = await sdkRun(`Listo.\n\nSTATUS: DONE_WITH_CONCERNS — ${REASON}`);
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { model: true }, REASON]);
+      expect(r.concerns).toEqual([REASON]);
+    });
+
+    it("the adapter's status line: forced, never the model's, no reason of the model's; the concern as before", async () => {
+      const r = await sdkRun(CAP, { syntheticStatus: true });
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, undefined]);
+      expect(r.concerns).toEqual(["zz del adaptador"]);
+    });
+
+    it("the adapter's BLOCKED line, kept or promoted, gives no reason of the model's", async () => {
+      const short = await sdkRun("zz\n\nSTATUS: BLOCKED — zz del adaptador", { syntheticStatus: true });
+      expect([short.status, short.modelReason]).toEqual(["BLOCKED", undefined]);
+      const long = await sdkRun(`${LONG_BODY}\n\nSTATUS: BLOCKED — zz del adaptador`, { syntheticStatus: true });
+      expect(facts(long)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, undefined]);
+    });
+
+    it("a promoted NEEDS_CONTEXT: forced, the model's reason kept beside the harness sentence", async () => {
+      const r = await sdkRun(`${LONG_BODY}\n\nSTATUS: NEEDS_CONTEXT — ${REASON}`);
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, REASON]);
+      expect(r.concerns?.[0]).toMatch(/^Original status: NEEDS_CONTEXT\. /);
+    });
+
+    it("a promoted BLOCKED without a reason: forced, no reason of the model's", async () => {
+      const r = await sdkRun(`${LONG_BODY}\n\nSTATUS: BLOCKED`);
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, undefined]);
+    });
+
+    it.each(["NEEDS_CONTEXT", "BLOCKED"])("a short %s ending: status kept, no fact, the model's reason", async (status) => {
+      const r = await sdkRun(`Corto.\n\nSTATUS: ${status} — ${REASON}`);
+      expect(facts(r)).toEqual([status, undefined, REASON]);
+      expect(r.success).toBe(false);
+      expect(r.concerns).toBeUndefined();
+    });
+
+    it("a clean DONE sets nothing", async () => {
+      expect(facts(await sdkRun("Listo.\n\nSTATUS: DONE"))).toEqual(["DONE", undefined, undefined]);
+    });
+
+    it("a raw API error is not a reason of the model's", async () => {
+      const r = await sdkRun("API Error: 400 zz");
+      expect(facts(r)).toEqual(["BLOCKED", undefined, undefined]);
+    });
+
+    it("a blocked reply waiting on a confirmation card: forced, the model's reason kept", async () => {
+      mockSdk.mockImplementationOnce(async () => {
+        currentExecutionContext()!.setPendingConfirmation("file_write", { path: "/tmp/zz" });
+        return sdkResult({ text: `¿Procedo?\n\nSTATUS: BLOCKED — ${REASON}` });
+      });
+      const r = await run("task-zz-o2");
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, REASON]);
+    });
+
+    it("the runner's own escalation after a failed auth retry: forced, never the model's", async () => {
+      const r = await sdkRun("[error_api_response — authentication_failed, status 401: zz 401 Unauthorized] zz", {
+        toolCalls: ["file_write"],
+        syntheticStatus: undefined,
+      });
+      expect(mockSdk).toHaveBeenCalledTimes(2);
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, undefined]);
+    });
+
+    /** An adapter text with nothing streamed: its error text holds a closing bracket and runs long after it. */
+    const blockedLeg = (marker: string) => ({
+      ...sdkResult({
+        text: `[${marker} zz [a] ${LONG_BODY}${LONG_BODY}] No content produced.\n\nSTATUS: BLOCKED — zz del adaptador`,
+        toolCalls: ["file_write"],
+      }),
+      syntheticStatus: true as const,
+    });
+
+    it.each([
+      ["the auth retry", "error_api_response — authentication_failed, status 401:", "DONE"],
+      ["the auth retry", "error_api_response — authentication_failed, status 401:", `DONE_WITH_CONCERNS — ${REASON}`],
+      ["the cap resume", "error_max_turns —", "DONE"],
+      ["the cap resume", "error_max_turns —", `DONE_WITH_CONCERNS — ${REASON}`],
+    ])("%s keeps a leg 1 the adapter closed (%s), leg 2 ends %s: forced, the adapter's line is no reason", async (_leg, marker, closing) => {
+      mockSdk.mockResolvedValueOnce(blockedLeg(marker));
+      mockSdk.mockResolvedValueOnce(sdkResult({ text: `Listo.\n\nSTATUS: ${closing}` }));
+      const r = await run("task-zz-o4");
+      expect(mockSdk).toHaveBeenCalledTimes(2);
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, undefined]);
+      expect(r.concerns?.[0]).toMatch(/^Original status: BLOCKED\. /);
+    });
+
+    it("a kept partial whose adapter trailer was cut: leg 2's own line decides", async () => {
+      mockSdk.mockResolvedValueOnce({
+        ...sdkResult({ text: `[error_max_turns — zz] Partial response below — zz\n\n${LONG_BODY}${LONG_BODY}\n\nSTATUS: DONE_WITH_CONCERNS — zz del adaptador` }),
+        syntheticStatus: true,
+      });
+      mockSdk.mockResolvedValueOnce(sdkResult({ text: `Listo.\n\nSTATUS: DONE_WITH_CONCERNS — ${REASON}` }));
+      const r = await run("task-zz-o5");
+      expect(outputOf(r).text).toContain(LONG_BODY.trim());
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { model: true }, REASON]);
+    });
+
+    describe.each([
+      ["the auth retry", "error_api_response — authentication_failed, status 401:"],
+      ["the cap resume", "error_max_turns —"],
+    ])("%s keeps a leg 1 that ended with the model's own blocked line", (_leg, marker) => {
+      const keptRun = (body: string) => {
+        mockSdk.mockResolvedValueOnce(sdkResult({ text: `[${marker} zz] Partial response below — zz\n\n${body}`, toolCalls: ["file_write"] }));
+        mockSdk.mockResolvedValueOnce(sdkResult({ text: "Listo.\n\nSTATUS: DONE" }));
+        return run("task-zz-o9");
+      };
+
+      it("promoted: the stored reason is the model's", async () => {
+        const r = await keptRun(`${LONG_BODY}${LONG_BODY}\n\nSTATUS: BLOCKED — ${REASON}`);
+        expect(mockSdk).toHaveBeenCalledTimes(2);
+        expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, REASON]);
+      });
+
+      it("too short to promote: the model's reason, and no forced mark", async () => {
+        const longReason = `${REASON}, ${LONG_BODY}${LONG_BODY}`.trim();
+        const r = await keptRun(`Corto.\n\nSTATUS: BLOCKED — ${longReason}`);
+        expect(mockSdk).toHaveBeenCalledTimes(2);
+        expect(facts(r)).toEqual(["BLOCKED", undefined, longReason]);
+      });
+    });
+  });
+
+  describe("tool-loop path", () => {
+    const loopRun = (over: Parameters<typeof inferResult>[0]) => {
+      mockInfer.mockResolvedValueOnce(inferResult(over));
+      return run("task-zz-o3");
+    };
+    const unverifiedWrite = (content: string) => ({
+      content,
+      messages: callsWith([["gdocs_write", '{"ok":true}']]),
+    });
+
+    it.each(["provider_failure", "wrapup_failed"])("a %s exit: forced only, whatever the text says", async (exitReason) => {
+      const r = await loopRun({ content: `Parcial.\n\nSTATUS: DONE_WITH_CONCERNS — ${REASON}`, exitReason });
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, undefined]);
+    });
+
+    /** Leg 1 claims a write that failed; the retry leg writes it and ends at `exitReason`. */
+    const retryRun = (exitReason: string, content: string, main: Parameters<typeof inferResult>[0] = {}) => {
+      const leg1 = callsWith([["file_write", '{"error":"timeout after 30s"}']]);
+      const wrote = callsWith([["file_write", '{"ok":true}']]).map((m) => ({
+        ...m,
+        ...(m.tool_calls && { tool_calls: m.tool_calls.map((tc) => ({ ...tc, id: "zz-r" })) }),
+        ...(m.tool_call_id && { tool_call_id: "zz-r" }),
+      }));
+      // A capped main leg is resumed once: the resume ends the same way.
+      const mainLegs = ["max_rounds", "token_budget"].includes(main.exitReason ?? "") ? 2 : 1;
+      for (let i = 0; i < mainLegs; i++) {
+        mockInfer.mockResolvedValueOnce(inferResult({ content: "✅ Escribí el archivo.", messages: leg1, ...main }));
+      }
+      mockInfer.mockResolvedValueOnce(inferResult({ content, messages: [...leg1, ...wrote], exitReason }));
+      return run("task-zz-o6");
+    };
+    /** One leg that ends at `exitReason`; a capped one is resumed and ends there again. */
+    const mainRun = (exitReason: string, content: string) => {
+      mockInfer.mockResolvedValue(inferResult({ content, exitReason }));
+      return run("task-zz-o7");
+    };
+    const OWN = `Parcial.\n\nSTATUS: DONE_WITH_CONCERNS — ${REASON}`;
+    const LEGS = [["main", mainRun], ["write-retry", retryRun]] as const;
+
+    /** What the runner records for each exit a status line can follow; "aborted" has its own case. */
+    const EXITS: Array<[string, RunnerOutput["concernOrigin"], string | undefined]> = [
+      ["natural", { model: true }, REASON],
+      ["stop", { model: true }, REASON],
+      ["max_rounds", { model: true, forced: true }, REASON],
+      ["token_budget", { model: true, forced: true }, REASON],
+      ["compaction_exhausted", { model: true, forced: true }, REASON],
+      ["think_exhaustion", { model: true, forced: true }, REASON],
+      ["escalation_wrapup", { model: true, forced: true }, REASON],
+      ["escalation_abort", { model: true, forced: true }, REASON],
+      ["provider_failure", { forced: true }, undefined],
+      ["wrapup_failed", { forced: true }, undefined],
+    ];
+
+    describe.each(LEGS)("how the %s leg ended", (_leg, legRun) => {
+      it.each(EXITS)("%s", async (exitReason, origin, reason) => {
+        const r = await legRun(exitReason, OWN);
+        expect(outputOf(r).text).toContain("Parcial.");
+        expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", origin, reason]);
+      });
+    });
+
+    it("every exit the adapters can report is classified above", () => {
+      const reported = ["../inference/adapter.ts", "../inference/adapter-openai.ts", "../inference/claude-sdk.ts"].flatMap((file) =>
+        exitLiterals(readFileSync(new URL(file, import.meta.url), "utf8")),
+      );
+      expect([...new Set(reported)].sort()).toEqual([...EXITS.map(([exit]) => exit), "aborted"].sort());
+    });
+
+    it.each(EXITS)("main leg ended at %s, the retry's own status adopted: the model's line kept, forced iff the main exit was", async (exitReason, origin) => {
+      const r = await retryRun("natural", OWN, { exitReason });
+      expect(outputOf(r).text).toContain("Parcial.");
+      expect(outputOf(r).exitReason).toBe(exitReason);
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { model: true, ...(origin?.forced && { forced: true }) }, REASON]);
+    });
+
+    it("a capped main leg without a status line, retry adopted: its missing line is logged once, the record says forced", async () => {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const r = await retryRun("natural", OWN, { exitReason: "max_rounds" });
+      const missing = log.mock.calls.filter(([line]) => String(line).startsWith("[status] No STATUS line"));
+      log.mockRestore();
+      expect(missing).toHaveLength(1);
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { model: true, forced: true }, REASON]);
+    });
+
+    it("a main leg that ended by itself and was promoted leaves no mark on the adopted retry", async () => {
+      const r = await retryRun("natural", OWN, {
+        exitReason: "natural",
+        content: `✅ Escribí el archivo. ${LONG_BODY}\n\nSTATUS: BLOCKED`,
+      });
+      expect(outputOf(r).text).toContain("Parcial.");
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { model: true }, REASON]);
+    });
+
+    it("a capped run that said DONE and failed a write check: check and forced", async () => {
+      mockInfer.mockResolvedValue(inferResult({ ...unverifiedWrite("Listo.\n\nSTATUS: DONE"), exitReason: "max_rounds" }));
+      expect(facts(await run("task-zz-o8"))).toEqual(["DONE_WITH_CONCERNS", { check: true, forced: true }, undefined]);
+    });
+
+    it("an aborted loop ends with no status: no concerns flag to explain", async () => {
+      const r = await mainRun("aborted", OWN);
+      expect([r.success, r.status]).toEqual([false, undefined]);
+    });
+
+    it("a promoted BLOCKED: forced, the model's reason kept", async () => {
+      const r = await loopRun({ content: `${LONG_BODY}\n\nSTATUS: BLOCKED — ${REASON}` });
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, REASON]);
+    });
+
+    it("a failed write verification on a finished task: check only", async () => {
+      const r = await loopRun(unverifiedWrite("Listo.\n\nSTATUS: DONE"));
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { check: true }, undefined]);
+    });
+
+    it("the model's concern and a failed write verification: both", async () => {
+      const r = await loopRun(unverifiedWrite(`Listo.\n\nSTATUS: DONE_WITH_CONCERNS — ${REASON}`));
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { model: true, check: true }, REASON]);
+    });
+
+    it("a claimed write that failed, answer replaced: check only", async () => {
+      const r = await loopRun({
+        content: "✅ Escribí el archivo.",
+        messages: callsWith([["file_write", '{"error":"zz not found"}']]),
+      });
+      expect(r.concerns?.[0]).toContain("Hallucination detected");
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { check: true }, undefined]);
+    });
+
+    it("a refusal replaced by the tool's result: forced", async () => {
+      const r = await loopRun({
+        content: "No puedo.\n\nSTATUS: DONE",
+        messages: callsWith([["file_read", `{"ok":true,"content":"${LONG_BODY}"}`]]),
+      });
+      expect(r.concerns?.[0]).toMatch(/^LLM refused/);
+      expect(facts(r)).toEqual(["DONE_WITH_CONCERNS", { forced: true }, undefined]);
+    });
   });
 });

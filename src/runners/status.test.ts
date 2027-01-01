@@ -174,3 +174,19 @@ describe("statusSource (V8.4 measurement, 2026-08-16)", () => {
     expect(parseRunnerStatus("API Error: 400 bad request").statusSource).toBe("api_error");
   });
 });
+
+describe("where a concerns flag came from, and the model's own reason", () => {
+  it.each([
+    ["STATUS: DONE_WITH_CONCERNS — faltó una fuente", { model: true }, "faltó una fuente"],
+    ["STATUS: DONE_WITH_CONCERNS", { model: true }, undefined],
+    ["STATUS: NEEDS_CONTEXT — falta la fecha", undefined, "falta la fecha"],
+    ["STATUS: BLOCKED — sin acceso al archivo", undefined, "sin acceso al archivo"],
+    ["STATUS: DONE — todo listo", undefined, undefined],
+    ["Sin línea de cierre.", undefined, undefined],
+    ["API Error: 400 bad request", undefined, undefined],
+  ])("%s", (content, origin, reason) => {
+    const p = parseRunnerStatus(content);
+    expect(p.concernOrigin).toEqual(origin);
+    expect(p.modelReason).toBe(reason);
+  });
+});

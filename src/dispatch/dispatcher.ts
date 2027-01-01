@@ -53,6 +53,7 @@ import { storeReplacer, withholdForStore } from "../lib/v8-4/store-withhold.js";
 import {
   declareGates,
   freezeGates,
+  gatesMode,
   listGates,
   renderGatesBlock,
   type GateSource,
@@ -61,14 +62,16 @@ import {
 import {
   appendToDeliverable,
   applyCompletionLedger,
+  type CompletionLedgerOutcome,
 } from "../lib/v8-4/consumer.js";
+import { isReadbackRow, isUnreadReadback } from "../lib/v8-4/readback.js";
 import { REPORT_PERSIST_PREFIX } from "../lib/v8-4/ledger-lines.js";
 import { upsertFile } from "../db/jarvis-fs.js";
 import { deriveTopicSlug } from "../memory/auto-persist.js";
 import { scrubSecrets } from "../lib/secret-refs.js";
 import { nowMexIsoDate } from "../lib/timezone.js";
 import { takeToolEvidence } from "../lib/v8-4/numbers.js";
-import { noteConcernDetail } from "../db/task-outcomes.js";
+import { cleanConcernDetail, noteConcernDetail } from "../db/task-outcomes.js";
 import {
   recordCompletionFacts,
   recordTaskBuild,
@@ -1224,6 +1227,9 @@ async function dispatchWithSlot(
       result,
       taskStatus,
     });
+    if (ledgerCheckFailed(taskStatus, ledgerOutcome)) {
+      result.concernOrigin = { ...result.concernOrigin, check: true };
+    }
     taskStatus = ledgerOutcome.taskStatus;
     result.output = persistLongRootAnswer(
       taskId,
@@ -1938,6 +1944,47 @@ function taskStatusOf(result: RunnerOutput): string {
   return taskStatus;
 }
 
+/** Whether the ledger demoted the run, or one of its checks failed on a run that carried concerns already (it demotes only `completed`). */
+function ledgerCheckFailed(
+  statusBefore: string,
+  { taskStatus, gates }: CompletionLedgerOutcome,
+): boolean {
+  if (taskStatus !== statusBefore) return true;
+  return !!gates?.rows.some((r) =>
+    r.state === "failed"
+      ? isReadbackRow(r) || gatesMode() === "enforce"
+      : isUnreadReadback(r),
+  );
+}
+
+/**
+ * Terminal trace attrs: on a with-concerns ending, where the flag came from as
+ * three independent facts (absent on every other ending); on it and on a
+ * needs-context or blocked ending, the reason the model itself wrote. Kept
+ * here, not in concern_detail: the complaints digest reads that column.
+ * Control characters and lone surrogates (six characters each in JSON) become
+ * spaces: the 500-character reason then takes at most 1,002 of the 2,000
+ * (ATTRS_MAX_CHARS) past which the trace helper drops every attr, facts too.
+ */
+function concernAttrs(taskStatus: string, result: RunnerOutput) {
+  const flagged = taskStatus === "completed_with_concerns";
+  const origin = result.concernOrigin;
+  const reason =
+    flagged || taskStatus === "needs_context" || taskStatus === "blocked"
+      ? cleanConcernDetail(result.modelReason)
+          ?.replace(/[\p{Cc}\p{Cs}]/gu, " ")
+          .trim()
+      : null;
+  return {
+    ...(flagged && {
+      concern_model: origin?.model === true,
+      concern_check: origin?.check === true,
+      concern_forced: origin?.forced === true,
+    }),
+    ...(reason && { model_reason: reason }),
+  };
+}
+
 /** Records a finished run's cost, terminal trace, concern and completion facts, then emits its bus event. */
 function recordRunOutcome({
   result,
@@ -1996,6 +2043,7 @@ function recordRunOutcome({
             : JSON.stringify(result.output),
         result.error ?? null,
       ),
+      ...concernAttrs(taskStatus, result),
       // Redact BEFORE the cut: a fixed-length key rule misses a split key.
       ...(result.error && {
         error: redactCredentialsForPersist(result.error)!.slice(0, 300),

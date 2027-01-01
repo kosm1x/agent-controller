@@ -296,6 +296,7 @@ describe("heavyRunner", () => {
     expect(result.concerns).toEqual([
       "Goal g-2: success criteria not verified (best-effort)",
     ]);
+    expect(result.concernOrigin).toEqual({ check: true });
     // The deliverable survives — finalAnswer joins the per-goal answers.
     expect((result.output as { finalAnswer: string }).finalAnswer).toContain(
       "verified figures report",
@@ -381,6 +382,7 @@ describe("heavyRunner", () => {
     expect(result.concerns).toEqual([
       "Orchestrator iteration budget exhausted before every goal finished — unfinished: g-3",
     ]);
+    expect(result.concernOrigin).toEqual({ forced: true });
   });
 
   it("should catch thrown errors and return failure", async () => {
@@ -714,6 +716,7 @@ describe("heavyRunner container mode", () => {
       description: "worker sent null",
     });
     expect(nul.status).toBe("DONE_WITH_CONCERNS");
+    expect(nul.concernOrigin).toEqual({ forced: true });
   });
 
   describe("a stop on the container path", () => {
@@ -859,6 +862,7 @@ describe("heavyRunner container mode", () => {
     expect(result.concerns).toEqual([
       "Success criteria not fully verified (best-effort goals)",
     ]);
+    expect(result.concernOrigin).toEqual({ check: true });
     expect((result.output as { finalAnswer: string }).finalAnswer).toBe(
       "the container report",
     );

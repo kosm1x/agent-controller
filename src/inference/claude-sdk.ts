@@ -1021,6 +1021,8 @@ export interface ClaudeSdkResult {
    * the fast-runner's SDK last line (2026-10-23).
    */
   errorClass?: string;
+  /** True when this adapter, not the model, wrote the closing status line. */
+  syntheticStatus?: true;
 }
 
 /** Vision input: base64 image payload already split from the data URL. */
@@ -1587,6 +1589,7 @@ export async function queryClaudeSdk(
       errorClass,
       resultText,
     },
+    metrics,
   ));
 
   recordSdkBreakerOutcome(providerOutcome, opts, breaker, probe, {
@@ -1626,6 +1629,7 @@ export async function queryClaudeSdk(
   // If we timed out, annotate the partial response so the LLM/user know
   // delivery was interrupted.
   if (timedOut && resultText && !resultText.startsWith("[timeout]")) {
+    metrics.syntheticStatus = true;
     resultText = `[timeout after ${SDK_TIMEOUT_MS / 1000}s — partial response below]\n\n${resultText}\n\nSTATUS: DONE_WITH_CONCERNS — query hit the ${SDK_TIMEOUT_MS / 1000}s hard timeout, response is incomplete`;
   }
 
@@ -1662,6 +1666,7 @@ export async function queryClaudeSdk(
     costAuthoritative: metrics.costAuthoritative,
     durationMs: metrics.durationMs,
     ...(errorClass !== undefined && { errorClass }),
+    ...(metrics.syntheticStatus && { syntheticStatus: true }),
   };
   benchmarkOverride?.tap?.(result);
   return result;
@@ -2081,6 +2086,8 @@ interface SdkRunMetrics {
   refusalNotice?: "fallback" | "no_fallback";
   /** How the run failed without producing any content; unset otherwise. */
   zeroContent?: ZeroContentFailureKind;
+  /** See `ClaudeSdkResult.syntheticStatus`. */
+  syntheticStatus?: true;
 }
 
 /** Writes how a terminal result says the run stopped into `metrics`; a null, missing or empty value is left unset. */
@@ -2173,6 +2180,7 @@ function sdkSuccessApiError(
     const partial = (
       rawErrText ? streamingText.split(rawErrText).join("") : streamingText
     ).trim();
+    metrics.syntheticStatus = true;
     if (partial) {
       resultText =
         `${marker} Partial response below — the turn ended on an API error.\n\n${partial}\n\n` +
@@ -2263,6 +2271,7 @@ function sdkErrorOutcome(
   },
   metrics: SdkRunMetrics,
 ) {
+  metrics.syntheticStatus = true;
   if (
     streamingText ||
     ((opts.selectionProbe || opts.maxTurns === 1) &&
@@ -2321,6 +2330,7 @@ function applySdkRefusalOverride(
     errorClass: string | undefined;
     resultText: string;
   },
+  metrics: SdkRunMetrics,
 ) {
   // A refused turn is a WORKING provider making a safety decision, not an
   // outage — it must not trip the circuit breaker (which would cascade
@@ -2349,6 +2359,7 @@ function applySdkRefusalOverride(
     errorClass = undefined;
     if (!hadRealAnswer) {
       const cat = refusalCategory ? ` (category: ${refusalCategory})` : "";
+      metrics.syntheticStatus = true;
       resultText =
         `[refusal] The model declined to complete this request${cat}.\n\n` +
         `STATUS: BLOCKED — safety refusal from the model; rephrasing or narrowing the request may help.`;

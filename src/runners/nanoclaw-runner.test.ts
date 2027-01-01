@@ -443,6 +443,7 @@ describe("nanoclawRunner", () => {
     });
     expect(nul.success).toBe(true);
     expect(nul.status).toBe("DONE_WITH_CONCERNS");
+    expect(nul.concernOrigin).toEqual({ forced: true });
   });
 
   // Regression (2026-07-12, tasks 7413/7416): the worker's `content` is the
