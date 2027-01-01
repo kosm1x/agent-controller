@@ -4,7 +4,7 @@
  */
 
 import type { Tool } from "../types.js";
-import { getRecentAlerts, type AlertTier } from "../../intel/alert-router.js";
+import { getRecentAlerts, RETIRED_VIA, type AlertTier } from "../../intel/alert-router.js";
 import { toMexTime } from "../../lib/timezone.js";
 
 export const intelAlertHistoryTool: Tool = {
@@ -71,7 +71,9 @@ Tiers: FLASH (critical, immediate), PRIORITY (high, same day), ROUTINE (moderate
     for (const a of alerts) {
       const delivery = a.delivered_at
         ? `✅ ${a.delivered_via} at ${toMexTime(a.delivered_at)}`
-        : "⏳ pending";
+        : a.delivered_via === RETIRED_VIA
+          ? "🔕 not sent, and will not be (chat alerts were switched off)"
+          : "⏳ pending";
       lines.push(`[${a.tier}] ${a.title}`);
       lines.push(`  ${a.body.slice(0, 150)}`);
       lines.push(

@@ -54,7 +54,7 @@ describe("alert-delivery", () => {
 
     expect(count).toBe(1);
     expect(broadcast).toHaveBeenCalledTimes(1);
-    expect(broadcast.mock.calls[0][0]).toContain("FLASH");
+    expect(broadcast.mock.calls[0][0]).toContain("🚨 Alerta urgente");
     expect(mockMarkDelivered).toHaveBeenCalledWith(1, "telegram");
   });
 

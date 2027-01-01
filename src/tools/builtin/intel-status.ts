@@ -6,7 +6,7 @@
 import type { Tool } from "../types.js";
 import { getCollectorHealth, isRunning } from "../../intel/scheduler.js";
 import { getSignalCounts } from "../../intel/signal-store.js";
-import { getRecentAlerts } from "../../intel/alert-router.js";
+import { getRecentAlerts, RETIRED_VIA } from "../../intel/alert-router.js";
 
 export const intelStatusTool: Tool = {
   name: "intel_status",
@@ -69,9 +69,12 @@ DO NOT USE WHEN:
 
     lines.push("", `Alerts (last 24h): ${alerts.length}`);
     for (const a of alerts.slice(0, 5)) {
-      lines.push(
-        `  [${a.tier}] ${a.title} (${a.delivered_at ? "delivered" : "pending"})`,
-      );
+      const state = a.delivered_at
+        ? "delivered"
+        : a.delivered_via === RETIRED_VIA
+          ? "not sent, and will not be: chat alerts were switched off"
+          : "pending";
+      lines.push(`  [${a.tier}] ${a.title} (${state})`);
     }
 
     return lines.join("\n");

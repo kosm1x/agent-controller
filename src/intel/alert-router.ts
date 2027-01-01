@@ -201,7 +201,8 @@ function formatChange(d: Delta): string {
 // Dedup + cooldown
 // ---------------------------------------------------------------------------
 
-const DEDUP_WINDOW_HOURS = 4;
+/** The switch-on reply in rituales-command.ts states this window to the operator. */
+export const DEDUP_WINDOW_HOURS = 4;
 const COOLDOWN_HOURS = [0, 4, 8, 24]; // 1st immediate, 2nd +4h, 3rd +8h, 4th+ +24h
 
 export function shouldSuppress(candidate: AlertCandidate): boolean {
@@ -275,11 +276,15 @@ export function createAlert(candidate: AlertCandidate): number {
 // Queries
 // ---------------------------------------------------------------------------
 
+/**
+ * Alerts still waiting to be sent. `delivered_via` without `delivered_at` is
+ * an alert skipped by the chat switch (skipPendingAlerts): never sent, and
+ * never due again.
+ */
 export function getUndeliveredAlerts(tier?: AlertTier): AlertRow[] {
   const db = getDatabase();
-  const where = tier
-    ? "WHERE delivered_at IS NULL AND tier = ?"
-    : "WHERE delivered_at IS NULL";
+  const pending = "WHERE delivered_at IS NULL AND delivered_via IS NULL";
+  const where = tier ? `${pending} AND tier = ?` : pending;
   const params = tier ? [tier] : [];
 
   return db
@@ -317,4 +322,21 @@ export function markDelivered(alertId: number, via: string): void {
   db.prepare(
     "UPDATE signal_alerts SET delivered_at = datetime('now'), delivered_via = ? WHERE id = ?",
   ).run(via, alertId);
+}
+
+/** `delivered_via` of an alert retired by the chat switch; its `delivered_at` stays NULL. */
+export const RETIRED_VIA = "off";
+
+/**
+ * Retire every waiting FLASH/PRIORITY alert because the chat switch is off.
+ * No row limit: the pending query reads 20 at a time, and a rest left behind
+ * would be sent when the switch goes back on.
+ */
+export function skipPendingAlerts(): void {
+  getDatabase()
+    .prepare(
+      `UPDATE signal_alerts SET delivered_via = ?
+       WHERE delivered_at IS NULL AND delivered_via IS NULL AND tier IN ('FLASH', 'PRIORITY')`,
+    )
+    .run(RETIRED_VIA);
 }

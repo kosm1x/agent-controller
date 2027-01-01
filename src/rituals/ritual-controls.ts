@@ -3,7 +3,8 @@
  *
  *   ritual_controls  — per-ritual `paused` (code rituals; DB schedules use
  *                      scheduled_tasks.active) and `muted_until`; the row
- *                      id `*` is the global "silencio hasta <hora>".
+ *                      id `*` is the global "silencio hasta <hora>" and
+ *                      `*world-alerts` the switch of the world-event alerts.
  *   ritual_deferrals — pushes the delivery seam did NOT send (reading budget
  *                      hit, or muted) — folded into the next Morning Sync
  *                      prompt by `takeDeferredBlock`, then marked consumed.
@@ -14,6 +15,7 @@ import { getSyncSurfaceScheduleId } from "../lib/v8-2/flags.js";
 import { PASSWORD_WITHHELD_LINE } from "../lib/v8-4/password-gate.js";
 
 export const GLOBAL_MUTE_ID = "*";
+const WORLD_ALERTS_ID = "*world-alerts";
 
 /**
  * The Morning Sync is the deferral consumer and the exempt morning anchor.
@@ -78,6 +80,15 @@ export function setRitualPaused(ritualId: string, paused: boolean): void {
        ON CONFLICT(ritual_id) DO UPDATE SET paused = excluded.paused, updated_at = excluded.updated_at`,
     )
     .run(ritualId, paused ? 1 : 0);
+}
+
+/** World-event alerts reach the chat: on without a row and on a read error. */
+export function worldAlertsOn(): boolean {
+  return !isRitualPaused(WORLD_ALERTS_ID);
+}
+
+export function setWorldAlerts(on: boolean): void {
+  setRitualPaused(WORLD_ALERTS_ID, !on);
 }
 
 /** `until` is an ISO instant; null clears the mute. */

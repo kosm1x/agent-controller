@@ -18,6 +18,8 @@ import {
   pendingDeferrals,
   setMutedUntil,
   setRitualPaused,
+  setWorldAlerts,
+  worldAlertsOn,
 } from "./ritual-controls.js";
 import {
   PASSWORD_WITHHELD_LINE,
@@ -44,6 +46,17 @@ describe("ritual controls", () => {
   it("isRitualPaused fails OPEN (not paused) on a broken DB", () => {
     mem.db = { exec: () => { throw new Error("disk I/O"); } };
     expect(isRitualPaused("signal-intelligence")).toBe(false);
+  });
+
+  it("world alerts: on without a row, off/on round-trips, on when the store cannot be read", () => {
+    expect(worldAlertsOn()).toBe(true);
+    setWorldAlerts(false);
+    expect(worldAlertsOn()).toBe(false);
+    setWorldAlerts(true);
+    expect(worldAlertsOn()).toBe(true);
+    setWorldAlerts(false);
+    (mem.db as Database.Database).close();
+    expect(worldAlertsOn()).toBe(true);
   });
 
   it("global mute applies to every ritual; expired mutes do not", () => {

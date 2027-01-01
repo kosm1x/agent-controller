@@ -8,6 +8,8 @@
  *   /rituales silencio hasta <hora>  global mute: deliveries are deferred
  *                                  into the next Morning Sync, runs continue
  *   /rituales silencio off         clear the mute
+ *   /rituales alertas apagar|encender  world-event alerts in the chat (either
+ *                                  word order, common synonyms)
  *
  * Numbers come from the listing (code rituals in config order, then DB
  * schedules by id) — stable unless a schedule is created in between; names
@@ -26,7 +28,10 @@ import {
   pendingDeferrals,
   setMutedUntil,
   setRitualPaused,
+  setWorldAlerts,
+  worldAlertsOn,
 } from "./ritual-controls.js";
+import { DEDUP_WINDOW_HOURS, skipPendingAlerts } from "../intel/alert-router.js";
 import { RITUALES_RE } from "./rituales-pattern.js";
 
 export interface RitualEntry {
@@ -178,7 +183,40 @@ export type RitualesCommand =
   | { kind: "mute"; until: string }
   | { kind: "unmute" }
   | { kind: "full"; id: number }
+  | { kind: "worldAlerts"; on: boolean }
   | { kind: "help" };
+
+/**
+ * The routine named after the alerts noun, whatever its number or article.
+ * The noun as typed wins; the other number is tried only when it finds nothing.
+ */
+function findAlertsRoutine(entries: RitualEntry[], target: string): RitualEntry | "ambiguous" | null {
+  const noun = fold(target).replace(/[\s.]+$/, "");
+  const typed = findEntry(entries, noun) ?? findEntry(entries, noun.replace(/^las?\s+/, ""));
+  if (typed) return typed;
+  const name = noun.endsWith("mundo") ? /\balertas?\s+del\s+mundo\b/ : /\balertas?\b/;
+  const hits = entries.filter((e) => name.test(fold(e.name)));
+  return hits.length > 1 ? "ambiguous" : (hits[0] ?? null);
+}
+
+// Matched on folded text (no accents, lower case); a trailing full stop is allowed.
+const ALERTS_NOUN = "(?:las?\\s+)?alertas?(?:\\s+del\\s+mundo)?";
+const alertsForm = (verbs: string) =>
+  new RegExp(`^(?:(${ALERTS_NOUN})\\s+(?:${verbs})|(?:${verbs})\\s+(${ALERTS_NOUN}))[\\s.]*$`);
+const ALERTS_OFF_RE = alertsForm(
+  "apagar|apaga|quitar|quita|silenciar|silencia|off|no",
+);
+const ALERTS_ON_RE = alertsForm("encender|enciende|prender|prende|on|si");
+// Verbs shared with the routines: a routine named after the noun comes first.
+// Each OFF verb has an ON verb in its own family. "activar" is also an
+// everyday opposite of the OFF verbs above, and it looks for a routine first.
+const ALERTS_PAUSE_RE = alertsForm("pausar|pausa|pause|desactivar|desactiva|detener|deten");
+const ALERTS_RESUME_RE = alertsForm("activar|activa|reanudar|reanuda|resume");
+// "no alertas" and "alerta activa" describe; they order nothing.
+const ALERTS_DESCRIPTION_RE = new RegExp(
+  `^(?:no\\s+${ALERTS_NOUN}|(?:las?\\s+)?alerta(?:\\s+del\\s+mundo)?\\s+activa)[\\s.]*$`,
+);
+const ALERTS_TARGET_RE = new RegExp(`^${ALERTS_NOUN}[\\s.]*$`);
 
 export function parseRitualesCommand(text: string): RitualesCommand | null {
   const m = RITUALES_RE.exec(text.trim());
@@ -190,13 +228,20 @@ export function parseRitualesCommand(text: string): RitualesCommand | null {
   if ((mm = /^(?:reanuda|reanudar|resume|activa|activar)\s+(.+)$/i.exec(rest)))
     return { kind: "resume", target: mm[1] };
   if ((mm = /^(?:completo|completa|full)\s+#?(\d+)\s*$/i.exec(rest))) return { kind: "full", id: Number(mm[1]) };
+  const folded = fold(rest);
+  if (ALERTS_DESCRIPTION_RE.test(folded)) return { kind: "help" };
+  if (ALERTS_OFF_RE.test(folded)) return { kind: "worldAlerts", on: false };
+  if (ALERTS_ON_RE.test(folded)) return { kind: "worldAlerts", on: true };
+  if ((mm = ALERTS_PAUSE_RE.exec(folded))) return { kind: "pause", target: mm[1] ?? mm[2] };
+  if ((mm = ALERTS_RESUME_RE.exec(folded))) return { kind: "resume", target: mm[1] ?? mm[2] };
   if (/^silencio\s+(?:off|fin|quitar|no)\s*$/i.test(rest)) return { kind: "unmute" };
   if ((mm = /^silencio\s+(?:hasta\s+)?(.+)$/i.exec(rest))) return { kind: "mute", until: mm[1] };
   return { kind: "help" };
 }
 
 const HELP =
-  "Comandos: /rituales · /rituales pausa <n> · /rituales reanuda <n> · /rituales silencio hasta <hora> · /rituales silencio off · /rituales completo <id>";
+  "Comandos: /rituales · /rituales pausa <n> · /rituales reanuda <n> · /rituales silencio hasta <hora> · /rituales silencio off · /rituales alertas apagar · /rituales alertas encender · /rituales completo <id>\n" +
+  "Las alertas del mundo avisan de eventos del mundo (por ejemplo, mercados, conflictos, sismos, ciberseguridad); a este chat solo van las urgentes y las prioritarias. Apagarlas solo detiene los mensajes.";
 
 function fmtMx(at: Date): string {
   return formatFire(at, RITUALS_TIMEZONE);
@@ -217,12 +262,23 @@ export function renderList(entries: RitualEntry[], now = new Date()): string {
   const mute = activeMuteUntil(GLOBAL_MUTE_ID, now);
   const head = "🗓 Rituales (hora MX)";
   const tail = mute ? `\n🔇 Silencio hasta ${fmtMx(new Date(mute))} — lo que llegue va al Morning Sync. El Morning Sync y el cierre nocturno llegan de todos modos.` : "";
+  const world = `\n🌍 Alertas del mundo: ${worldAlertsOn() ? "encendidas" : "APAGADAS"}`;
   const pending = pendingDeferrals();
   const queued =
     pending.length > 0
       ? `\n📬 Diferidos pendientes (${pending.length}): ${pending.map((d) => `${d.title} → /rituales completo ${d.id}`).join(" · ")}`
       : "";
-  return `${head}\n${lines.join("\n")}${tail}${queued}\n\n${HELP}`;
+  return `${head}\n${lines.join("\n")}${tail}${world}${queued}\n\n${HELP}`;
+}
+
+// The replies promise only what holds in every case; the rest says "puede".
+function switchWorldAlerts(on: boolean): string {
+  // What waited while the switch was off is retired before it opens.
+  if (on && !worldAlertsOn()) skipPendingAlerts();
+  setWorldAlerts(on);
+  return on
+    ? `🌍 Alertas del mundo encendidas. Las registradas mientras estaban apagadas pueden no enviarse. Una alerta muy parecida a otra registrada en las últimas ${DEDUP_WINDOW_HOURS} horas puede no enviarse.`
+    : "🌍 Alertas del mundo apagadas. Todavía puede llegar alguna que ya se estaba enviando. Lo que se registra para el resumen diario no cambia, y los avisos del sistema tampoco. Para encenderlas: /rituales alertas encender.";
 }
 
 /** Execute a `/rituales …` text; returns the reply, or null when not a command. */
@@ -237,7 +293,12 @@ export function handleRitualesCommand(text: string, now = new Date()): string | 
     case "pause":
     case "resume": {
       const entries = listRitualEntries(now);
-      const hit = findEntry(entries, cmd.target);
+      let hit = findEntry(entries, cmd.target);
+      if (!hit && ALERTS_TARGET_RE.test(fold(cmd.target))) {
+        // A routine named after alerts keeps priority over the switch.
+        hit = findAlertsRoutine(entries, cmd.target);
+        if (!hit) return switchWorldAlerts(cmd.kind === "resume");
+      }
       if (hit === "ambiguous") return `"${cmd.target}" coincide con varios. Usa el número de /rituales.`;
       if (!hit) return `No encuentro "${cmd.target}". Manda /rituales para ver la lista.`;
       const on = cmd.kind === "resume";
@@ -261,5 +322,7 @@ export function handleRitualesCommand(text: string, now = new Date()): string | 
     case "unmute":
       setMutedUntil(GLOBAL_MUTE_ID, null);
       return "🔔 Silencio desactivado.";
+    case "worldAlerts":
+      return switchWorldAlerts(cmd.on);
   }
 }
