@@ -150,6 +150,93 @@ To use an OpenAI-compatible endpoint instead of the Claude SDK, leave
 The web dashboard is at `http://127.0.0.1:8080/dashboard/`. It asks for the API key in the page.
 Stop the server with Ctrl+C in its terminal.
 
+### 5. Get a first chat reply (Telegram)
+
+You need a Telegram account and step 4 of this Quick start working: a chat message becomes a task,
+so without working inference there is no answer. Stop the server from step 2 first. The five
+points below are called point 1 to point 5.
+
+1. **Create the bot.** In Telegram, open a chat with `@BotFather`, send `/newbot` and follow its
+   questions. It gives you a bot token. Treat it as a password: whoever has it controls the bot.
+2. **Write to your bot.** Open a private chat with the new bot, press Start and send any message.
+   Nothing answers yet. The message is there so that point 3 has something to list.
+3. **Find your chat id**, before the first start with the chat settings. The bot cannot tell you
+   later: it answers only the chat it is configured for. Run this line alone. It shows no prompt
+   and waits: paste the token (it is not shown) and press Enter.
+
+   ```bash
+   read -rs TELEGRAM_BOT_TOKEN && export TELEGRAM_BOT_TOKEN
+   ```
+
+   Now run:
+
+   ```bash
+   curl -s "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates"
+   ```
+
+   In the JSON, find `message`, then `chat`. Your chat id is the number in `id` inside `chat`,
+   next to `"type":"private"`. It is not `update_id` or `message_id`. If `result` is empty, no
+   message is waiting: none was sent, or another program using the same token already took it. Send
+   the bot a new message and run `curl` again. If the answer says `"ok":false`, look at
+   `error_code`: 401 or 404 means the token is wrong (run the `read` line again), and 409 means
+   another program is using the token.
+4. **Start the server with the three chat settings**, in the same terminal:
+
+   ```bash
+   export TELEGRAM_OWNER_CHAT_ID='<the chat id from point 3>'
+   TELEGRAM_ENABLED=true MC_API_KEY=dev-local-key MC_BIND_HOST=127.0.0.1 INFERENCE_PRIMARY_PROVIDER=claude-sdk npm run dev
+   ```
+
+   `TELEGRAM_ENABLED` must be exactly `true`, `TELEGRAM_BOT_TOKEN` is the token from point 1, and
+   `TELEGRAM_OWNER_CHAT_ID` is the one chat the bot listens to. With an OpenAI-compatible endpoint,
+   set its three variables instead of `INFERENCE_PRIMARY_PROVIDER`. Wait for
+   `[messaging] Telegram channel active`, which comes after the `listening` line.
+5. **Send a plain sentence**, for example `Hola, ¿qué puedes hacer?`. Do not start with a slash:
+   apart from a few commands, a slash message gets one fixed line back and starts no task. You may
+   first get answers to the messages from point 2, or a line saying they arrived too late (over ten
+   minutes old). The notices listed below under "without being asked" may also arrive before your
+   reply.
+
+If no reply comes, look at the server's output:
+
+| What you see | Meaning |
+| --- | --- |
+| `[messaging] Telegram channel FAILED — skipped: …` | The reason follows on the same line, for example a missing setting. The rest of the server keeps running. Correct the setting and start again. |
+| No `[telegram] inbound …` line after your message | The chat id is probably wrong. Messages from any other chat are dropped with no reply and no log line, on purpose. Repeat point 3 with the server stopped. |
+| `[telegram] 409 conflict …` | Another program is reading messages with the same token. Stop it. |
+| An `inbound` line, but no useful reply | Your message arrived. Check inference with [step 4](#4-run-a-task-needs-credentials). |
+
+**What a fresh copy does without being asked**
+
+- At each start it sends a notice that the MCP servers missing from your machine did not
+  connect (see the table in [step 2](#2-start-the-server-no-credentials)), and another for each
+  server when it gives up. To avoid them, remove those entries from `mcp-servers.json`.
+- It sends world-event alerts (such as markets, conflicts and earthquakes), mostly in Spanish. They
+  are on from the first start; only the two highest levels reach the chat. `/rituales alertas apagar`
+  turns them off and `/rituales alertas encender` turns them on again. Off stops the messages, not
+  the data collection.
+- The scheduled rituals run only with `RITUALS_ENABLED=true`.
+- Most of the chat's fixed texts are in Spanish, and the model is always given Mexico City date and
+  time. `RITUALS_TIMEZONE` (default `America/Mexico_City`) moves the rituals, except the two market
+  scans, which follow New York time. It does not move that clock.
+- Other background jobs start with the server too. This list covers what was checked for this page.
+- Project files can be written only under one fixed folder; see [Requirements](#requirements).
+
+**Private settings file (optional; not needed for a first reply).** `data/private/settings.json`,
+under the repo root, holds `operator.name`, used in instruction texts, and `operator.mail`, the
+address for ritual mail. Without the name a neutral word is used. Without the address the nightly
+close is not given the mail tool. To create the file, with your own values in the placeholders (no apostrophes or double quotes in
+the values):
+
+```bash
+mkdir -p data/private && chmod 700 data/private
+(umask 077; echo '{"version":1,"values":{"operator.name":"<your name>","operator.mail":"<your address>"}}' > data/private/settings.json)
+npx tsx scripts/private-settings.ts check
+```
+
+The file must be yours and closed to others (mode 600), or it is ignored. The check never prints a
+value; it exits 0 when both keys and the permissions are right. Start the server again after a change.
+
 ---
 
 ## Requirements
@@ -178,7 +265,7 @@ All configuration comes from environment variables. Core settings are parsed onc
 `src/config.ts`. Runner limits are in `src/config/constants.ts`. Feature flags are read where they
 are used. In production the variables come from systemd: `EnvironmentFile=.env` plus drop-ins
 under `/etc/systemd/system/mission-control.service.d/`. `.env.example` in the repo root is the
-maintained template for that file (`env.example`, without the dot, is an older copy).
+maintained template for that file (`env.example`, without the dot, only points to it).
 
 ### Required
 
@@ -211,7 +298,7 @@ maintained template for that file (`env.example`, without the dot, is an older c
 | `OPENSANDBOX_URL` / `OPENSANDBOX_API_KEY` / `SANDBOX_EGRESS_ALLOW` | `127.0.0.1:8098` / unset / empty | OpenSandbox server, its key, and the egress allow-list (comma-separated domains). |
 | `A2A_AGENT_NAME` / `A2A_AGENT_URL` | unset / `http://localhost:<port>` | Setting the name turns on `/.well-known/agent.json` and `/a2a`. Without it those routes do not exist. |
 | `JARVIS_MCP_ENABLED` | unset | `true`/`1`/`yes`/`on` turns on the read-only MCP server at `/mcp`. |
-| `RITUALS_ENABLED` | unset | `true` starts the scheduled rituals and proactive triggers. |
+| `RITUALS_ENABLED` | unset | `true` starts the scheduled rituals and proactive triggers. World-event alerts do not depend on it; see [step 5](#5-get-a-first-chat-reply-telegram). |
 | `BUDGET_ENABLED` / `BUDGET_ENFORCE` | `false` / `false` | Spend checks at dispatch. They log and show on `/health`. Production never blocks a task on budget. |
 
 ### Channels and integrations (optional)
@@ -220,7 +307,7 @@ Each integration is off until its variables are set.
 
 | Feature | Variables |
 | --- | --- |
-| Telegram | `TELEGRAM_ENABLED=true`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_CHAT_ID` |
+| Telegram | `TELEGRAM_ENABLED=true`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_CHAT_ID`; see [Get a first chat reply](#5-get-a-first-chat-reply-telegram) |
 | WhatsApp (via Baileys, an unofficial WhatsApp Web library; the paired session is stored in `./data/whatsapp-session`) | `WHATSAPP_ENABLED=true`, `WHATSAPP_OWNER_JID`, optional `WHATSAPP_GROUP_JIDS` |
 | Email | `EMAIL_ENABLED=true` plus per-account variables; see `docs/EMAIL-CHANNEL.md` |
 | Google Workspace tools | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`; see `docs/GOOGLE-OAUTH-RUNBOOK.md` |
