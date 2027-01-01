@@ -55,6 +55,13 @@ const LATE_MESSAGE_LINE =
   "Uno o más mensajes tuyos me llegaron con más de diez minutos de retraso porque el servicio no estaba disponible, y no los atendí. Reenvía lo que todavía necesites, por favor.";
 /** Age above which a message is not acted on; also the gap between two late lines. */
 const LATE_MESSAGE_SECONDS = 600;
+const UNREAD_LINES = {
+  message:
+    "Hay algo que mandaste y no leí: no puedo abrir cosas como videos, stickers, ubicaciones, contactos o encuestas. Escríbemelo o mándame una foto o una nota de voz, por favor.",
+  edit: "No leí tu edición: no puedo ver los cambios en mensajes ya enviados. Manda la corrección en un mensaje nuevo, por favor.",
+};
+/** The shortest time between two sent lines of one sort; see `tellUnread`. */
+const UNREAD_QUIET_MS = 120_000;
 
 /**
  * One journal line + gauge per inbound: lag = now − message.date, so a stalled
@@ -672,11 +679,17 @@ export class TelegramAdapter implements ChannelAdapter {
   private readonly handledUpdates = createHandledUpdates();
   /** When the late line was last attempted, in ms; 0 before the first one. */
   private lateLineAt = 0;
+  /**
+   * When the last line of each sort was sent, in ms; 0 before the first one and
+   * after a failed one, Infinity while one is on its way.
+   */
+  private readonly unreadLineAt = { message: 0, edit: 0 };
 
   /**
    * Runs before every handler. An owner update is handed on once, and only while
-   * its message is at most ten minutes old; an older one gets the late line, at
-   * most one line per ten minutes. Updates of other chats pass through untouched.
+   * its message (or its edit, by the edit's own date) is at most ten minutes old;
+   * an older one gets the late line, at most one line per ten minutes. Updates of
+   * other chats pass through untouched.
    */
   private async admit(ctx: Context, next: NextFunction): Promise<void> {
     const chatId = String(ctx.chat?.id);
@@ -690,11 +703,15 @@ export class TelegramAdapter implements ChannelAdapter {
       log.info(`[telegram] Update ${updateId} is already taken on: skipped`);
       return;
     }
+    // A live location edits itself for hours; its first message got the line.
+    if (ctx.editedMessage?.location) return;
     const now = Date.now();
-    const ageS = ctx.message ? now / 1000 - ctx.message.date : 0;
-    if (ctx.message && ageS > LATE_MESSAGE_SECONDS) {
+    const msg = ctx.message ?? ctx.editedMessage;
+    const date = ctx.message?.date ?? ctx.editedMessage?.edit_date;
+    const ageS = date ? now / 1000 - date : 0;
+    if (msg && ageS > LATE_MESSAGE_SECONDS) {
       log.warn(
-        `[telegram] Late message not acted on: msgId=${ctx.message.message_id} age_s=${Math.floor(ageS)}`,
+        `[telegram] Late message not acted on: msgId=${msg.message_id} age_s=${Math.floor(ageS)}`,
       );
       if (now - this.lateLineAt >= LATE_MESSAGE_SECONDS * 1000) {
         this.lateLineAt = now;
@@ -957,6 +974,31 @@ export class TelegramAdapter implements ChannelAdapter {
       }
     });
 
+    // What a person can send and no handler above takes. Named one by one, so a
+    // service message (pinned, title, members…) never gets a line.
+    this.bot.on(
+      [
+        "message:video",
+        "message:video_note",
+        "message:sticker",
+        "message:location",
+        "message:venue",
+        "message:contact",
+        "message:poll",
+        "message:dice",
+        "message:game",
+        "message:story",
+        "message:paid_media",
+        "message:checklist",
+        "message:rich_message",
+        "message:invoice",
+        "message:giveaway",
+        "message:giveaway_winners",
+      ],
+      (ctx) => this.tellUnread(ctx, "message"),
+    );
+    this.bot.on("edited_message", (ctx) => this.tellUnread(ctx, "edit"));
+
     this.bot.catch((err) => {
       console.error("[telegram] Bot error:", err.message);
       // A handler error leaves polling running: there is nothing to restart.
@@ -964,17 +1006,37 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   /**
+   * Tells the owner that a message or an edit was not read; it goes nowhere else.
+   * At most one line of a sort per two minutes, counted from the last line SENT,
+   * and one on its way at a time; after a failed one the next item tries again.
+   * Not awaited: updates are handled one by one, so waiting here while sends time
+   * out would age a real message behind this one until `admit` drops it.
+   */
+  private tellUnread(ctx: Context, sort: keyof typeof UNREAD_LINES): void {
+    const chatId = String(ctx.chat?.id);
+    if (chatId !== OWNER_CHAT_ID || ctx.from?.id === ctx.me.id) return;
+    log.info(`[telegram] Unread ${sort}: msgId=${ctx.msgId}`);
+    if (Date.now() - this.unreadLineAt[sort] < UNREAD_QUIET_MS) return;
+    this.unreadLineAt[sort] = Infinity;
+    void this.tellSender(chatId, UNREAD_LINES[sort]).then((sent) => {
+      this.unreadLineAt[sort] = sent ? Date.now() : 0;
+    });
+  }
+
+  /**
    * Sends one fixed line to the chat whose message could not be processed.
    * Goes through `this.send` so the line is counted like every other send.
-   * Never throws: a failed send leaves one warning.
+   * Never throws: a failed send leaves one warning and returns false.
    */
-  private async tellSender(chatId: string, line: string): Promise<void> {
+  private async tellSender(chatId: string, line: string): Promise<boolean> {
     try {
       await this.send({ channel: "telegram", to: chatId, text: line });
+      return true;
     } catch {
       log.warn(
         "[telegram] Could not tell the sender that a message was not processed",
       );
+      return false;
     }
   }
 
