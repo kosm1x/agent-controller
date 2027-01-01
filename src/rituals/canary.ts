@@ -56,6 +56,9 @@ export const CANARY_DELIVERY_MISS_SQL = `SELECT output FROM tasks
            OR ${DELIVERY_MISS_TITLE_CLAUSES}
          )`;
 
+/** Whole per cent, rounded down: a rate below the minimum never prints as the minimum. */
+const wholePercent = (rate: number): number => Math.floor(rate * 100 + 1e-9);
+
 interface CanaryResult {
   taskSuccessRate: number;
   totalTasks: number;
@@ -90,7 +93,7 @@ export function runCanaryCheck(): CanaryResult {
 
   if (taskStats.total >= 5 && successRate < 0.7) {
     alerts.push(
-      `Task success rate ${(successRate * 100).toFixed(0)}% (${taskStats.succeeded}/${taskStats.total}) — below 70% threshold`,
+      `Solo ${taskStats.succeeded} de ${taskStats.total} tareas constan completadas: ${wholePercent(successRate)}%, el mínimo es 70%.`,
     );
   }
 
@@ -148,7 +151,7 @@ export function runCanaryCheck(): CanaryResult {
 
     if (deliveryMisses > 2) {
       alerts.push(
-        `${deliveryMisses} scheduled/ritual email deliveries did not call gmail_send in last 24h — above threshold of 2`,
+        `Al menos ${deliveryMisses} tareas fallaron o tuvieron observaciones, sin constancia de envío de correo, el límite es 2.`,
       );
     }
   } catch {
@@ -180,8 +183,8 @@ export function scheduleCanary(): void {
         const result = runCanaryCheck();
         if (result.alerts.length > 0) {
           const message =
-            `🐦 **CANARY ALERT**\n\n${result.alerts.join("\n")}\n\n` +
-            `Metrics: ${result.totalTasks} tasks, ${(result.taskSuccessRate * 100).toFixed(0)}% success, ${result.deliveryMisses} delivery misses`;
+            `🐦 **REVISIÓN DE JARVIS**\n\n${result.alerts.join("\n")}\n\n` +
+            `Tareas creadas en 24 horas: ${result.totalTasks}, terminadas o no, ${wholePercent(result.taskSuccessRate)}% completadas, ${result.deliveryMisses} señaladas por el correo.\n\nEsta revisión solo avisa: mira hoy esas tareas y vuelve a pedir lo que haga falta.`;
 
           console.warn(`[canary] ${result.alerts.length} alerts triggered`);
           const router = getRouter();

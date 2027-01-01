@@ -17,6 +17,7 @@ import { probeAllAccounts } from "./index.js";
 import { getXProbeCron } from "./config.js";
 import type { RouterProbe } from "./types.js";
 import { errMsg } from "../err-msg.js";
+import { safeSlice } from "../unicode-safe.js";
 import { noteJobFailure } from "../../observability/failure-counters.js";
 
 export interface XProbeLog {
@@ -62,16 +63,16 @@ export async function runXProbeTick(deps: XProbeTickDeps): Promise<void> {
 
         if (!r.ok) {
           const why = r.authExpired
-            ? "auth expired — refresh cookies"
-            : r.detail;
+            ? "El acceso fue rechazado, y lo más probable es que sus credenciales ya no sirvan. Hoy hay que pedir que las revisen en el servidor, y quizá haga falta entrar a X con esa cuenta para renovarlas."
+            : `Puede ser pasajero, pero hay que pedir esta semana que lo revisen en el servidor aunque no llegue otro aviso. Detalle técnico: ${safeSlice(r.detail, 200)}`;
           await notify(
-            `🔴 X "${account}" backend "${r.backend}" UNHEALTHY (${why}). ` +
-              `Refresh: log into x.com → copy auth_token + ct0 → update ` +
-              `X_AUTH_TOKEN__${account} / X_CT0__${account}.`,
+            `🔴 La cuenta ${account} de X ` +
+              `no pasó la comprobación por la vía ${r.backend}, ` +
+              `así que publicar por ahí puede fallar. ${why}`,
           ).catch((e) => log.warn(`[x-probe] notify failed: ${errMsg(e)}`));
         } else {
           await notify(
-            `🟢 X "${account}" backend "${r.backend}" recovered (${r.detail}).`,
+            `🟢 La cuenta ${account} de X ya pasa la comprobación por la vía ${r.backend}. No tienes que hacer nada por esta vía. Detalle técnico: ${safeSlice(r.detail, 200)}`,
           ).catch((e) => log.warn(`[x-probe] notify failed: ${errMsg(e)}`));
         }
       }

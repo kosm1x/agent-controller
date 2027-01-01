@@ -197,7 +197,7 @@ describe("McpManager beginStop", () => {
       expect(internals.reconnectTimer).toBeNull();
       sdk.clients[0]!.onclose!();
       expect(sent).toHaveLength(1);
-      expect(sent[0]).toContain("MCP server a disconnected");
+      expect(sent[0]).toContain("⚠️ Se desconectó a,");
       expect(manager.getFailedServerIds()).toEqual(["a"]);
       expect(internals.reconnectTimer).not.toBeNull();
       expect(manager.getServerIds()).toEqual(["b"]);

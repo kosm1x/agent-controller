@@ -41,7 +41,13 @@ vi.mock("@modelcontextprotocol/sdk/client/stdio.js", () => ({
   getDefaultEnvironment: () => ({ PATH: "/usr/bin" }),
 }));
 
+import { readFileSync } from "node:fs";
 import { McpManager } from "./manager.js";
+
+/** What tells the notices apart: a server is down / is back / was given up. */
+const DOWN = "el sistema reintenta cada minuto";
+const BACK = "ya está conectado";
+const GAVE_UP = "ya no lo intentará más";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -237,7 +243,7 @@ describe("McpManager", () => {
     await manager.init({ weather: { command: "bad" } }, registry);
 
     expect(alertSpy).toHaveBeenCalledTimes(1);
-    expect(alertSpy.mock.calls[0][0]).toContain("DEGRADED");
+    expect(alertSpy.mock.calls[0][0]).toContain(DOWN);
     expect(alertSpy.mock.calls[0][0]).toContain("weather");
   });
 
@@ -452,7 +458,7 @@ describe("McpManager lazy-load", () => {
 
     // Alert was fired
     expect(alertSpy).toHaveBeenCalledTimes(1);
-    expect(alertSpy.mock.calls[0][0]).toContain("lazy activation failed");
+    expect(alertSpy.mock.calls[0][0]).toContain("No se pudo conectar playwright");
   });
 
   it("should treat lazy:true with empty tools array as a normal server", async () => {
@@ -708,7 +714,7 @@ describe("McpManager dead-server recovery", () => {
     expect(manager.getFailedServerIds()).toEqual(["browser"]);
     expect(manager.getServerIds()).toEqual([]);
     expect(alertSpy).toHaveBeenCalledTimes(1);
-    expect(alertSpy.mock.calls[0][0]).toContain("DEGRADED");
+    expect(alertSpy.mock.calls[0][0]).toContain(DOWN);
     expect(alertSpy.mock.calls[0][0]).toContain("browser");
     expect(vi.getTimerCount()).toBe(1); // reconnect interval armed
 
@@ -773,7 +779,7 @@ describe("McpManager dead-server recovery", () => {
     expect(registry.list().length).toBe(before);
     expect(registerSpy).toHaveBeenCalledTimes(2); // one per tool
     expect(alertSpy).toHaveBeenCalledTimes(2);
-    expect(alertSpy.mock.calls[1][0]).toContain("reconnected");
+    expect(alertSpy.mock.calls[1][0]).toContain(BACK);
     expect(vi.getTimerCount()).toBe(0); // loop stopped
 
     // The registered tool now calls through the NEW client, not the dead one.
@@ -812,8 +818,8 @@ describe("McpManager dead-server recovery", () => {
     await vi.advanceTimersByTimeAsync(11 * 60_000);
 
     const msgs = alertSpy.mock.calls.map((c) => c[0] as string);
-    expect(msgs.filter((m) => m.includes("DEGRADED"))).toHaveLength(1);
-    expect(msgs.filter((m) => m.includes("giving up"))).toHaveLength(1);
+    expect(msgs.filter((m) => m.includes(DOWN))).toHaveLength(1);
+    expect(msgs.filter((m) => m.includes(GAVE_UP))).toHaveLength(1);
     expect(manager.getFailedServerIds()).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
 
@@ -853,7 +859,7 @@ describe("McpManager dead-server recovery", () => {
     const alertSpy = vi.fn();
     manager.setAlertFn(alertSpy);
     expect(alertSpy).toHaveBeenCalledTimes(1);
-    expect(alertSpy.mock.calls[0][0]).toContain("DEGRADED");
+    expect(alertSpy.mock.calls[0][0]).toContain(DOWN);
     expect(alertSpy.mock.calls[0][0]).toContain("xpoz");
 
     manager.setAlertFn(alertSpy); // re-wiring does not replay it
@@ -896,9 +902,9 @@ describe("McpManager dead-server recovery", () => {
 
     const msgs = alertSpy.mock.calls.map((c) => c[0] as string);
     expect(msgs).toHaveLength(3);
-    expect(msgs[0]).toContain("DEGRADED");
-    expect(msgs[1]).toContain("reconnected");
-    expect(msgs[2]).toContain("giving up");
+    expect(msgs[0]).toContain(DOWN);
+    expect(msgs[1]).toContain(BACK);
+    expect(msgs[2]).toContain(GAVE_UP);
     expect(manager.getFailedServerIds()).toEqual([]);
     expect(manager.getServerIds()).toEqual([]);
     expect(mockConnect).toHaveBeenCalledTimes(11); // boot + 10 reconnects
@@ -925,11 +931,11 @@ describe("McpManager dead-server recovery", () => {
     }
 
     const kinds = at.map(({ msg }) =>
-      msg.includes("DEGRADED")
+      msg.includes(DOWN)
         ? "D"
-        : msg.includes("reconnected")
+        : msg.includes(BACK)
           ? "R"
-          : msg.includes("giving up")
+          : msg.includes(GAVE_UP)
             ? "G"
             : "?",
     );
@@ -940,14 +946,14 @@ describe("McpManager dead-server recovery", () => {
     for (const { t } of at) {
       const hour = at.filter((a) => a.t >= t && a.t < t + 60 * 60_000);
       expect(
-        hour.filter((a) => a.msg.includes("DEGRADED")).length,
+        hour.filter((a) => a.msg.includes(DOWN)).length,
       ).toBeLessThanOrEqual(2);
       expect(
-        hour.filter((a) => a.msg.includes("reconnected")).length,
+        hour.filter((a) => a.msg.includes(BACK)).length,
       ).toBeLessThanOrEqual(2);
     }
     expect(at[4].msg).toContain(
-      "giving up after 10 reconnect attempts that failed or did not stay up. Manual restart required.",
+      "10 intentos de conexión fallaron o no duraron, y el sistema ya no lo intentará más.",
     );
     expect(manager.getFailedServerIds()).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
@@ -981,11 +987,11 @@ describe("McpManager dead-server recovery", () => {
     }
 
     const kind = (m: string) =>
-      m.includes("DEGRADED")
+      m.includes(DOWN)
         ? "D"
-        : m.includes("reconnected")
+        : m.includes(BACK)
           ? "R"
-          : m.includes("giving up")
+          : m.includes(GAVE_UP)
             ? "G"
             : "?";
     expect(at.map((a) => kind(a.msg))).toEqual(["D", "R", "D", "R", "G"]);
@@ -1014,7 +1020,7 @@ describe("McpManager dead-server recovery", () => {
     createdClients[2].onclose!(); // death at 60:00 — 3rd in the closed hour
 
     const msgs = alertSpy.mock.calls.map((c) => c[0] as string);
-    expect(msgs.filter((m) => m.includes("DEGRADED"))).toHaveLength(2);
+    expect(msgs.filter((m) => m.includes(DOWN))).toHaveLength(2);
     expect(manager.getFailedServerIds()).toEqual(["browser"]);
 
     warn.mockRestore();
@@ -1035,9 +1041,9 @@ describe("McpManager dead-server recovery", () => {
 
     const msgs = alertSpy.mock.calls.map((c) => c[0] as string);
     expect(msgs).toHaveLength(6);
-    expect(msgs[4]).toContain("DEGRADED");
-    expect(msgs[5]).toContain("reconnected");
-    expect(msgs[5]).toContain("attempt 1)");
+    expect(msgs[4]).toContain(DOWN);
+    expect(msgs[5]).toContain(BACK);
+    expect(msgs[5]).toContain("en el intento 1. ");
 
     await manager.shutdown();
   });
@@ -1082,9 +1088,9 @@ describe("McpManager dead-server recovery", () => {
 
     const msgs = alertSpy.mock.calls.map((c) => c[0] as string);
     expect(msgs).toHaveLength(4);
-    expect(msgs[2]).toContain("DEGRADED");
-    expect(msgs[3]).toContain("reconnected");
-    expect(msgs[3]).toContain("attempt 1)");
+    expect(msgs[2]).toContain(DOWN);
+    expect(msgs[3]).toContain(BACK);
+    expect(msgs[3]).toContain("en el intento 1. ");
 
     await manager.shutdown();
   });
@@ -1224,6 +1230,239 @@ describe("McpManager dead-server recovery", () => {
     expect(createdClients).toHaveLength(0);
     expect(manager.getFailedServerIds()).toEqual([]);
     await manager.shutdown();
+  });
+});
+
+describe("every notice is in Spanish and says what to do", () => {
+  const DETAIL = "Detalle técnico";
+  const ENGLISH =
+    /\b(mcp|degraded|servers?|tools?|failed|connect|connected|disconnected|reconnect|reconnected|attempts?|giving|restart|required|lazy|activation|started|unavailable|the|is|are)\b/i;
+  const COMMAND_SHAPE = /`|\/\w|\b[\w-]+\.(service|timer|sh|ts|js|json|env|db)\b|_/;
+  const CONFIG = { navegador: { command: "node" } };
+
+  let warn: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockConnect.mockReset().mockResolvedValue(undefined);
+    mockClose.mockReset().mockResolvedValue(undefined);
+    mockListTools.mockReset().mockResolvedValue(makeMcpTools([{ name: "a" }, { name: "b" }]));
+  });
+  afterEach(() => {
+    warn.mockRestore();
+    vi.useRealTimers();
+  });
+
+  function wired() {
+    const sent: string[] = [];
+    const registry = new ToolRegistry();
+    const manager = new McpManager();
+    manager.setAlertFn((msg: string) => sent.push(msg));
+    return { sent, registry, manager };
+  }
+
+  /** The sentence without the technical detail stands on its own. */
+  function expectPlainSpanish(text: string, whatToDo: string) {
+    const head = text.split(DETAIL)[0]!;
+    expect(head).toContain(whatToDo);
+    expect(head).not.toMatch(ENGLISH);
+    expect(head).not.toMatch(COMMAND_SHAPE);
+    expect(head.length).toBeLessThan(400);
+  }
+
+  it("boot: the count, when to ask for help, then the names as a detail cut at 200", async () => {
+    mockConnect.mockRejectedValue(new Error("Timeout"));
+    const { sent, registry, manager } = wired();
+    await manager.init({ uno: { command: "x" }, dos: { command: "x" } }, registry);
+    expect(sent).toHaveLength(1);
+    expectPlainSpanish(sent[0]!, "Normalmente el sistema reintenta cada minuto durante unos diez minutos. Si después no llega el aviso de conexión de alguno, puede que siga sin conectar: hay que pedir hoy que lo revisen en el servidor.");
+    expect(sent[0]).not.toContain("si después falta el aviso"); // that notice can be lost though the server is back
+    expect(sent[0]).toContain("Servidores de herramientas sin conectar al arrancar: 2.");
+    expect(sent[0]!.split(`${DETAIL}, servidores: `)[1]).toBe("uno, dos");
+    await manager.shutdown();
+
+    const many = wired();
+    const long = "n".repeat(300);
+    await many.manager.init({ [long]: { command: "x" } }, many.registry);
+    expect(many.sent[0]!.split(`${DETAIL}, servidores: `)[1]).toBe("n".repeat(200));
+    await many.manager.shutdown();
+  });
+
+  it("a server drops and comes back: name, tool count and attempt, and what to do", async () => {
+    const { sent, registry, manager } = wired();
+    await manager.init(CONFIG, registry);
+    createdClients[0]!.onclose!();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sent).toHaveLength(2);
+    expectPlainSpanish(sent[0]!, "Normalmente el sistema reintenta cada minuto durante unos diez minutos, y si después falta el aviso de conexión hay que pedir hoy que lo revisen en el servidor.");
+    expect(sent[0]).toContain("Se desconectó navegador, un servidor de herramientas.");
+    expect(sent[0]).toContain("Herramientas sin servicio por ahora: 2.");
+    expectPlainSpanish(sent[1]!, "ya está conectado y por ahora no tienes que hacer nada.");
+    expect(sent[1]).toContain("navegador, un servidor de herramientas,");
+    expect(sent[1]).toContain("Se logró en el intento 1. Herramientas: 2.");
+    await manager.shutdown();
+  });
+
+  it("given up: name, number of attempts, someone is needed at the server now", async () => {
+    const { sent, registry, manager } = wired();
+    await manager.init(CONFIG, registry);
+    mockConnect.mockRejectedValue(new Error("spawn ENOENT"));
+    createdClients[0]!.onclose!();
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(sent).toHaveLength(2);
+    expectPlainSpanish(sent[1]!, "Para recuperarlo hace falta que alguien lo revise en el servidor y reinicie Jarvis ahora.");
+    expect(sent[1]).not.toContain("alguien reinicie Jarvis"); // a restart alone may not be enough
+    expect(sent[1]).toContain("navegador, un servidor de herramientas, quedó fuera de servicio:");
+    expect(sent[1]).toContain("10 intentos de conexión fallaron o no duraron");
+    await manager.shutdown();
+  });
+
+  it("a server that starts on use fails: what to do, then the raw error cut at 200", async () => {
+    mockConnect.mockRejectedValue(new Error(`boom ${"x".repeat(500)}`));
+    const { sent, registry, manager } = wired();
+    const lazy = { command: "x", lazy: true, tools: [{ name: "a", description: "A" }] };
+    await manager.init({ navegador: lazy }, registry);
+    await expect(registry.get("navegador__a")!.execute({})).rejects.toThrow("boom");
+    expect(sent).toHaveLength(1);
+    expectPlainSpanish(sent[0]!, "Se intentará otra vez cuando vuelva a hacer falta, y si el aviso se repite hay que pedir hoy que lo revisen en el servidor.");
+    expect(sent[0]).toContain("No se pudo conectar navegador, un servidor de herramientas que se enciende al usarse, y la tarea que lo pidió puede quedar incompleta.");
+    expect(sent[0]!.split(`${DETAIL}: `)[1]).toBe(`boom ${"x".repeat(195)}`);
+    await manager.shutdown();
+  });
+
+  it("the duration in the two outage notices is the one the loop keeps: a try each minute, given up after ten or eleven", async () => {
+    /** Minutes until the give-up notice, and the connects tried in them. */
+    async function untilGivenUp(sent: string[]) {
+      const before = mockConnect.mock.calls.length;
+      let minutes = 0;
+      while (!sent.some((m) => m.includes(GAVE_UP)) && minutes < 60) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        minutes++;
+      }
+      return { minutes, tries: mockConnect.mock.calls.length - before };
+    }
+    const DURATION = "reintenta cada minuto durante unos diez minutos";
+
+    mockConnect.mockRejectedValue(new Error("Timeout"));
+    const boot = wired();
+    await boot.manager.init(CONFIG, boot.registry);
+    expect(boot.sent[0]).toContain(DURATION);
+    expect(await untilGivenUp(boot.sent)).toEqual({ minutes: 10, tries: 9 }); // the boot try is the tenth
+    await boot.manager.shutdown();
+
+    mockConnect.mockReset().mockResolvedValue(undefined);
+    const drop = wired();
+    await drop.manager.init(CONFIG, drop.registry);
+    mockConnect.mockRejectedValue(new Error("Timeout"));
+    createdClients.at(-1)!.onclose!();
+    expect(drop.sent[0]).toContain(DURATION);
+    expect(await untilGivenUp(drop.sent)).toEqual({ minutes: 11, tries: 10 });
+    await drop.manager.shutdown();
+  });
+
+  it("a server of a project that is no longer active is never retried: its notices already say when to ask for help", async () => {
+    const source = { kind: "record" as const, slug: "syn-rec", trusted: true };
+    const config = { navegador: { command: "node", source } };
+    for (const atBoot of [true, false]) {
+      mockConnect.mockReset().mockResolvedValue(undefined);
+      if (atBoot) mockConnect.mockRejectedValue(new Error("Timeout"));
+      const { sent, registry, manager } = wired();
+      (manager as unknown as { currentProjectStatus(): string }).currentProjectStatus = () => "paused";
+      await manager.init(config, registry);
+      if (!atBoot) createdClients.at(-1)!.onclose!();
+      const tries = mockConnect.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(mockConnect).toHaveBeenCalledTimes(tries);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toContain("Normalmente el sistema reintenta");
+      expect(sent[0]).toContain(atBoot ? "Si después no llega el aviso de conexión" : "si después falta el aviso de conexión");
+      expect(sent[0]).not.toContain("No tienes que hacer nada");
+      await manager.shutdown();
+    }
+  });
+
+  it("a cut never splits a character, in the boot and in the start-on-use notice", async () => {
+    const lazy = { command: "x", lazy: true, tools: [{ name: "a", description: "A" }] };
+    const split = `${"x".repeat(199)}😀 tail`;
+    mockConnect.mockRejectedValue(new Error(split));
+    const { sent, registry, manager } = wired();
+    await manager.init({ [split]: { command: "x" }, navegador: lazy }, registry);
+    await expect(registry.get("navegador__a")!.execute({})).rejects.toThrow();
+    expect(sent.map((m) => m.split(DETAIL)[1]!.split(": ")[1])).toEqual(["x".repeat(199), "x".repeat(199)]);
+    await manager.shutdown();
+  });
+
+  describe("the journal keeps its own line, tagged and uncut; the operator's text never reaches it", () => {
+    /** Every line written to the journal as a warning. */
+    const journal = () => warn.mock.calls.map((c: unknown[]) => String(c[0]));
+    function expectJournal(line: string, sent: string[]) {
+      expect(journal()).toContain(line);
+      for (const text of sent) expect(journal()).not.toContain(text);
+      for (const l of journal()) expect(l.startsWith("[mcp] ")).toBe(true);
+    }
+
+    it("boot", async () => {
+      mockConnect.mockRejectedValue(new Error("Timeout"));
+      const { sent, registry, manager } = wired();
+      const long = "n".repeat(300);
+      await manager.init({ uno: { command: "x" }, [long]: { command: "x" } }, registry);
+      expect(sent).toHaveLength(1);
+      expectJournal(`[mcp] ⚠️ DEGRADED: 2 MCP server(s) failed to connect (uno, ${long}). Auto-reconnect started.`, sent);
+      await manager.shutdown();
+    });
+
+    it("disconnect", async () => {
+      const { sent, registry, manager } = wired();
+      await manager.init(CONFIG, registry);
+      createdClients[0]!.onclose!();
+      expect(sent).toHaveLength(1);
+      expectJournal("[mcp] ⚠️ DEGRADED: MCP server navegador disconnected (2 tools unavailable). Auto-reconnect started.", sent);
+      await manager.shutdown();
+    });
+
+    it("start on use: the whole error", async () => {
+      const error = `boom ${"x".repeat(500)}`;
+      mockConnect.mockRejectedValue(new Error(error));
+      const { sent, registry, manager } = wired();
+      await manager.init({ navegador: { command: "x", lazy: true, tools: [{ name: "a", description: "A" }] } }, registry);
+      await expect(registry.get("navegador__a")!.execute({})).rejects.toThrow("boom");
+      expect(sent).toHaveLength(1);
+      expectJournal(`[mcp] ⚠️ navegador: lazy activation failed — ${error}`, sent);
+      await manager.shutdown();
+    });
+
+    it("given up", async () => {
+      const { sent, registry, manager } = wired();
+      await manager.init(CONFIG, registry);
+      mockConnect.mockRejectedValue(new Error("spawn ENOENT"));
+      createdClients[0]!.onclose!();
+      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      expect(sent).toHaveLength(2);
+      expectJournal("[mcp] ❌ navegador: giving up after 10 reconnect attempts that failed or did not stay up. Manual restart required.", sent);
+      await manager.shutdown();
+    });
+
+    it("reconnected, and reconnected again in silence", async () => {
+      const { sent, registry, manager } = wired();
+      await manager.init(CONFIG, registry);
+      createdClients[0]!.onclose!();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sent).toHaveLength(2);
+      expectJournal("[mcp] ✅ navegador: reconnected (2 tools recovered, attempt 1)", sent);
+      createdClients[1]!.onclose!(); // dies at once: flapping, no notice
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sent).toHaveLength(2);
+      expectJournal("[mcp] ✅ navegador: reconnected (2 tools recovered, attempt 2)", sent);
+      await manager.shutdown();
+    });
+  });
+
+  it("the send sites are the ones proven above: a new one must be added here", () => {
+    const source = readFileSync(new URL("./manager.ts", import.meta.url), "utf8");
+    expect(source.split("this.alert(").length - 1).toBe(5);
+    expect(source.split("this.deliver(").length - 1).toBe(2);
+    expect(source.split("this.alertFn(").length - 1).toBe(1);
+    expect(source.split("this.pendingBootAlert = msg").length - 1).toBe(1);
   });
 });
 

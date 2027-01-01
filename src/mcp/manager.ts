@@ -18,6 +18,7 @@ import { getToolAnnotations } from "../tools/types.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { Tool } from "../tools/types.js";
 import { errMsg } from "../lib/err-msg.js";
+import { safeSlice } from "../lib/unicode-safe.js";
 import { recordToolServerGivenUp } from "../observability/outcome-counters.js";
 import { getProject } from "../db/projects.js";
 import { projectCredentialByName } from "../lib/secret-refs.js";
@@ -209,9 +210,10 @@ export class McpManager {
     }
   }
 
-  private alert(msg: string): void {
-    console.warn(msg);
-    this.deliver(msg);
+  /** `line` goes to the journal; the operator gets `notice`. */
+  private alert(line: string, notice = line): void {
+    console.warn(line);
+    this.deliver(notice);
   }
 
   /**
@@ -288,9 +290,9 @@ export class McpManager {
     // Alert on startup degradation
     if (this.failedServers.size > 0) {
       const failed = Array.from(this.failedServers.keys()).join(", ");
-      const msg = `[mcp] ⚠️ DEGRADED: ${this.failedServers.size} MCP server(s) failed to connect (${failed}). Auto-reconnect started.`;
+      const msg = `⚠️ Servidores de herramientas sin conectar al arrancar: ${this.failedServers.size}. Lo que dependa de ellos puede fallar por ahora. Normalmente el sistema reintenta cada minuto durante unos diez minutos. Si después no llega el aviso de conexión de alguno, puede que siga sin conectar: hay que pedir hoy que lo revisen en el servidor. Detalle técnico, servidores: ${safeSlice(failed, 200)}`;
       if (!this.alertFn) this.pendingBootAlert = msg;
-      this.alert(msg);
+      this.alert(`[mcp] ⚠️ DEGRADED: ${this.failedServers.size} MCP server(s) failed to connect (${failed}). Auto-reconnect started.`, msg);
     }
 
     // Start reconnection loop if any servers failed
@@ -526,6 +528,7 @@ export class McpManager {
     } else {
       this.alert(
         `[mcp] ⚠️ DEGRADED: MCP server ${serverId} disconnected (${entry.toolNames.length} tools unavailable). Auto-reconnect started.`,
+        `⚠️ Se desconectó ${serverId}, un servidor de herramientas. Herramientas sin servicio por ahora: ${entry.toolNames.length}. Normalmente el sistema reintenta cada minuto durante unos diez minutos, y si después falta el aviso de conexión hay que pedir hoy que lo revisen en el servidor.`,
       );
     }
     this.startReconnectLoop();
@@ -653,7 +656,7 @@ export class McpManager {
         // Reset so next call retries instead of replaying cached rejection
         lazy.connecting = undefined;
         const msg = errMsg(err);
-        this.alert(`[mcp] ⚠️ ${serverId}: lazy activation failed — ${msg}`);
+        this.alert(`[mcp] ⚠️ ${serverId}: lazy activation failed — ${msg}`, `⚠️ No se pudo conectar ${serverId}, un servidor de herramientas que se enciende al usarse, y la tarea que lo pidió puede quedar incompleta. Se intentará otra vez cuando vuelva a hacer falta, y si el aviso se repite hay que pedir hoy que lo revisen en el servidor. Detalle técnico: ${safeSlice(msg, 200)}`);
         throw err;
       }
     };
@@ -699,6 +702,7 @@ export class McpManager {
         // stay up (carried over from flapping deaths).
         this.alert(
           `[mcp] ❌ ${serverId}: giving up after ${state.attempts} reconnect attempts that failed or did not stay up. Manual restart required.`,
+          `❌ ${serverId}, un servidor de herramientas, quedó fuera de servicio: ${state.attempts} intentos de conexión fallaron o no duraron, y el sistema ya no lo intentará más. Para recuperarlo hace falta que alguien lo revise en el servidor y reinicie Jarvis ahora.`,
         );
         this.failedServers.delete(serverId);
         this.deathTimes.delete(serverId);
@@ -738,9 +742,9 @@ export class McpManager {
         this.failedServers.delete(serverId);
         // Recovered before the boot alert could be delivered: drop it.
         if (this.failedServers.size === 0) this.pendingBootAlert = null;
-        const msg = `[mcp] ✅ ${serverId}: reconnected (${toolCount} tools recovered, attempt ${state.attempts + 1})`;
-        if (state.quiet) console.warn(msg);
-        else this.alert(msg);
+        const line = `[mcp] ✅ ${serverId}: reconnected (${toolCount} tools recovered, attempt ${state.attempts + 1})`;
+        if (state.quiet) console.warn(line);
+        else this.alert(line, `✅ ${serverId}, un servidor de herramientas, ya está conectado y por ahora no tienes que hacer nada. Se logró en el intento ${state.attempts + 1}. Herramientas: ${toolCount}.`);
       } catch {
         if (this.isShutdown) return; // shutdown raced the attempt: quiet
         state.attempts++;
