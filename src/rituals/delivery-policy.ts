@@ -180,6 +180,38 @@ export function countWords(text: string): number {
   return text.split(/\s+/).filter(Boolean).length;
 }
 
+/** The whole line gates.ts `formatLedgerBlock` renders: change both or neither. */
+const CHECK_LINE_RE =
+  /^📋 Revisión automática, puntos cumplidos: \d+ de \d+\.(?: Cambios confirmados al releerlos: \d+ de \d+\.)? Resultado: (?:no pasó la revisión|la revisión quedó incompleta|se cumplió todo lo revisado|se cumplió solo una parte; lo demás se dejó de lado)\.(?: (?:Falló la comprobación de|Sin confirmar|Dejado de lado sin confirmar): .+\.)?$/u;
+/**
+ * No rendered line is longer: 4 named checks of 120 characters in «», every
+ * fixed word of the line at its longest (293), 7 numbers of up to 6 digits.
+ */
+const CHECK_LINE_MAX = 4 * 122 + 293 + 7 * 6;
+
+/**
+ * The report and the harness's check line apart, the line with the blank line
+ * before it. Only the LAST line of the harness's form and length is the check
+ * line; any other one is the model's and stays in the report. No decision below
+ * reads the check line, and no cut drops it. The other ledger lines stay in the
+ * report: «No quedó» is a failure the class must see.
+ */
+function splitCheckLine(text: string): { report: string; check: string[] } {
+  const lines = text.split("\n");
+  const at = lines
+    .map((line) => line.length <= CHECK_LINE_MAX && CHECK_LINE_RE.test(line))
+    .lastIndexOf(true);
+  if (at === -1) return { report: text, check: [] };
+  const check = lines.splice(at, 1);
+  if (lines[at - 1] === "") lines.splice(at - 1, 1);
+  return { report: lines.join("\n"), check };
+}
+
+const withoutCheckLine = (text: string): string => splitCheckLine(text).report;
+/** Also without the withheld-password line: the text every word count reads. */
+const withoutHarnessLines = (text: string): string =>
+  withoutCheckLine(withoutWithheldLine(text));
+
 /** Words the operator will actually read: counted AFTER the deliverable filter (R1 audit W4). */
 export function deliveredWords(text: string): number {
   try {
@@ -228,6 +260,7 @@ const FIELD_RES: ReadonlyArray<RegExp> = [
 ];
 
 export function fingerprintReport(text: string): string {
+  text = withoutCheckLine(text);
   const parts: string[] = [];
   for (const re of FIELD_RES) {
     const m = re.exec(text);
@@ -242,7 +275,7 @@ function base(
   fingerprint: string | null,
   text: string,
 ): DeliveryDecision {
-  return { deliver, reason, fingerprint, text, words: countWords(text), droppedItems: 0 };
+  return { deliver, reason, fingerprint, text, words: countWords(withoutCheckLine(text)), droppedItems: 0 };
 }
 
 /** Phase 0 decision (suppressed / change-only / default) — pure. */
@@ -258,11 +291,12 @@ export function decideRitualDelivery(
     return base(true, "default", null, text);
   }
   const fingerprint = fingerprintReport(text);
-  const m = ORDERS_RE.exec(text);
+  const report = withoutCheckLine(text);
+  const m = ORDERS_RE.exec(report);
   if (m && (Number(m[1]) > 0 || Number(m[2]) > 0)) {
     return base(true, "orders", fingerprint, text);
   }
-  if (ERROR_RE.test(text)) {
+  if (ERROR_RE.test(report)) {
     return base(true, "error", fingerprint, text);
   }
   if (lastDeliveredFingerprint === null) {
@@ -277,10 +311,15 @@ export function decideRitualDelivery(
 /**
  * Cut `text` to at most `cap` words at a line boundary and append the
  * pointer. A text within the cap is returned untouched. The password-withheld
- * line is not counted and survives the cut whole (password-gate.ts).
+ * line is not counted and survives the cut whole (password-gate.ts); so does
+ * the check line, after the pointer.
  */
 export function capWords(text: string, cap: number, pointer: string): string {
-  return cutKeepingWithheldLine(text, (body) => capBodyWords(body, cap, pointer));
+  return cutKeepingWithheldLine(text, (body) => {
+    const { report, check } = splitCheckLine(body);
+    const cut = capBodyWords(report, cap, pointer);
+    return cut === report ? body : [cut, ...check].join("\n\n");
+  });
 }
 
 function capBodyWords(text: string, cap: number, pointer: string): string {
@@ -364,7 +403,8 @@ export interface BudgetUsed {
 const FAILURE_VERDICT_RE =
   /^\s*(?:#{1,4}\s*)?(?:\*{0,2}(?:Resultado|Result|Estado|Status)\*{0,2}\s*:\s*)?❌|^\s*(?:[-*]\s*)?\*{0,2}ERROR\b/m;
 export function isFailureNotice(rawText: string): boolean {
-  return countWords(rawText) <= 300 && FAILURE_VERDICT_RE.test(rawText);
+  const report = withoutCheckLine(rawText);
+  return countWords(report) <= 300 && FAILURE_VERDICT_RE.test(report);
 }
 
 export function budgetUsed(day: string): BudgetUsed {
@@ -455,14 +495,16 @@ export function applyRitualDeliveryPolicy(
 
     // 5.1 sent-before: drop items already sent; nothing new → silence.
     if (SENT_BEFORE_FILTER_RITUALS.has(ritualId)) {
-      const f = filterSentBefore(ritualId, text);
+      const { report, check } = splitCheckLine(text);
+      const f = filterSentBefore(ritualId, report);
       if (f.items > 0 && f.dropped >= f.items) {
         decision = { ...base(false, "no_new_items", fingerprint, text), droppedItems: f.dropped };
         recordRitualDelivery(ritualId, taskId, decision, day, flags);
         return decision;
       }
       if (f.dropped > 0) {
-        text = `${f.text}\n\n(${f.dropped} ${f.dropped === 1 ? "señal ya enviada omitida" : "señales ya enviadas omitidas"})`;
+        const note = `(${f.dropped} ${f.dropped === 1 ? "señal ya enviada omitida" : "señales ya enviadas omitidas"})`;
+        text = [f.text, note, ...check].join("\n\n");
       }
       decision = { ...decision, droppedItems: f.dropped };
     }
@@ -471,7 +513,7 @@ export function applyRitualDeliveryPolicy(
     if (ritualId === "signal-intelligence") {
       const lead = movesLeadLine(safeTrackedMoves(now));
       if (lead) {
-        if (/\bestables?\b|\bsin cambios\b/i.test(text)) {
+        if (/\bestables?\b|\bsin cambios\b/i.test(withoutCheckLine(text))) {
           console.warn(
             `[rituals] signal-intelligence wrote "estables" while a tracked series moved — lead line prepended`,
           );
@@ -483,7 +525,7 @@ export function applyRitualDeliveryPolicy(
     // 5.1 ledger for next time: the filtered text BEFORE any cap (R2 audit
     // C1: ledgering the capped text left the digest's tail unseen and the
     // filter inert). An item dropped today was recorded when first sent.
-    const ledgerText = text;
+    const ledgerText = withoutCheckLine(text);
 
     // 5.3 word cap. Anchors: only their explicit cap. Others: emailed →
     // pointer to the inbox; Telegram-only → full text stored, pointer to
@@ -496,19 +538,19 @@ export function applyRitualDeliveryPolicy(
     } else if (emailed) {
       text = capWords(text, explicitCap ?? EMAILED_PUSH_WORD_CAP, IN_THE_MAIL);
     } else if (
-      countWords(withoutWithheldLine(text)) >
+      countWords(withoutHarnessLines(text)) >
       (explicitCap ?? TELEGRAM_PUSH_WORD_CAP)
     ) {
       const id = enqueueDeferral(ritualId, taskId, title, text, "capped");
-      // The log reports the count the decision used (line excluded).
+      // The log reports the count the decision used (both lines excluded).
       console.log(
-        `[rituals] ${ritualId}: capped ${countWords(withoutWithheldLine(text))} → ${explicitCap ?? TELEGRAM_PUSH_WORD_CAP} words, full text = /rituales completo ${id}`,
+        `[rituals] ${ritualId}: capped ${countWords(withoutHarnessLines(text))} → ${explicitCap ?? TELEGRAM_PUSH_WORD_CAP} words, full text = /rituales completo ${id}`,
       );
       text = capWords(text, explicitCap ?? TELEGRAM_PUSH_WORD_CAP, `📄 Completo: /rituales completo ${id}`);
     }
 
-    // The withheld-password line counts against no cap, the budget included.
-    const words = deliveredWords(withoutWithheldLine(text));
+    // Neither line counts against a cap, the budget included.
+    const words = deliveredWords(withoutHarnessLines(text));
     const exempt = opts.forced === true || anchor;
 
     if (!exempt) {

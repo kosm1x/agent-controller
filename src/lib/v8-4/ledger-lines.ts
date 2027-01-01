@@ -47,7 +47,8 @@ export const LEDGER_LINE_PREFIXES: readonly string[] = [
   "✔ Verificado:",
   "⚠️ No quedó:",
   "⏳ Sin releer",
-  "Gates:", // the enforce-mode block is ONE line joined with " · "
+  "📋 Revisión automática, puntos cumplidos:", // the enforce-mode block, ONE line (gates.ts formatLedgerBlock)
+  "Gates:", // the same block in reports stored before it was Spanish
   // Usability Phase 3 (numbers.ts / citations.ts) — harness-appended notes.
   "⚠️ Y ", // "⚠️ Y N cifras más sin respaldo…" (inline-annotation overflow)
   "⚠️ Cifras sin respaldo",
@@ -66,7 +67,7 @@ export function isLedgerLine(line: string): boolean {
 /**
  * Reserved surrender reasons: the harness could not settle the check, so the
  * row is closed as `abandoned` but proves nothing. The first two are followed
- * by `: <cause>`. The operator sees this text on the `Gates:` line.
+ * by `: <cause>`. Kept in the record (`ledgerSummaryJson`), not in the report.
  */
 export const NOT_GRADED_REASON = "not graded";
 export const NOT_REREAD_REASON = "not re-read";

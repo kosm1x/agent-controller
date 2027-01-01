@@ -388,7 +388,7 @@ describe("applyCompletionLedger — write-class enforce under shadow", () => {
     );
   });
 
-  it("R1 audit C3: under `enforce` the Spanish lines still render and no English ledger block mentions the read-back", async () => {
+  it("R1 audit C3: under `enforce` the Spanish lines still render and no ledger block mentions the read-back", async () => {
     process.env.TASK_GATES_MODE = "enforce";
     registerReadback("jarvis_file_write", async () => ({
       ok: false,
@@ -415,8 +415,8 @@ describe("applyCompletionLedger — write-class enforce under shadow", () => {
     expect(text).toContain(
       "⚠️ No quedó: KB ghost.md escrito y legible — KB ghost.md: no existe tras la escritura",
     );
-    expect(text).not.toContain("Gates:");
-    expect(text).not.toContain("FAILED:");
+    expect(text).not.toContain("Revisión automática");
+    expect(text).not.toContain("Falló la comprobación");
   });
 
   it("R2 audit C1: under `enforce`, one failed read-back + one met shell gate → no contradictory headline, JSON populations agree", async () => {
@@ -452,7 +452,7 @@ describe("applyCompletionLedger — write-class enforce under shadow", () => {
     // The block counts the populations apart and states the ONE ledger
     // verdict (task 60c6bf31): `failed`, the same as «No quedó» and the trace…
     expect(text).toContain(
-      "Gates: 1/1 met · readback 0/1 met · verdict failed",
+      "📋 Revisión automática, puntos cumplidos: 1 de 1. Cambios confirmados al releerlos: 0 de 1. Resultado: no pasó la revisión.",
     );
     // …and the stored JSON carries that verdict, counts per population.
     const gates = (out.output as { gates: Record<string, unknown> }).gates;

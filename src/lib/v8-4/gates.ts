@@ -864,7 +864,7 @@ const isReadbackRowLike = (r: Pick<GateRow, "check_kind" | "check_cmd">) =>
 
 /**
  * One line, credentials redacted, capped — the shape `evidenceTail` gives
- * shell evidence. Grader evidence and plan prose land in the `Gates:` line,
+ * shell evidence. Plan prose lands in the line `formatLedgerBlock` renders,
  * which must stay a single ledger line (`isLedgerLine`; R1 audit W3).
  */
 export function singleLineRedacted(text: string, max: number): string {
@@ -937,11 +937,16 @@ export function ledgerSummaryJson(
   };
 }
 
+/** Checks named in the block; the rest are counted and stay in the record. */
+const MAX_NAMED_CHECKS = 4;
+
 /**
- * Human-readable ledger block appended to a delivered report (enforce mode).
- * `verdict` is the ONE ledger verdict over the FULL ledger (see
- * `ledgerSummaryJson`); the plan count stays first (`Gates: N/M met`), the
- * read-back count follows when there is one, then the verdict.
+ * The one Spanish line appended to a delivered report (enforce mode), for a
+ * reader who never sees the ledger: how many plan rows held, how many
+ * read-backs did when there are any, the outcome, then the rows that failed,
+ * stayed open or were abandoned, each named by its criterion. Ids, evidence
+ * and abandon reasons stay in `ledgerSummaryJson`. `verdict` is the ONE
+ * ledger verdict over the FULL ledger, read-back rows included.
  */
 export function formatLedgerBlock(
   rows: readonly GateRow[],
@@ -953,30 +958,38 @@ export function formatLedgerBlock(
   rows = rows.filter((r) => !isReadbackRowLike(r));
   const v = ledgerVerdict(rows);
   if (v.total === 0) return "";
-  const parts = [`Gates: ${v.met}/${v.total} met`];
+  // The start of the line is in LEDGER_LINE_PREFIXES: change both or neither.
+  const parts = [
+    `📋 Revisión automática, puntos cumplidos: ${v.met} de ${v.total}.`,
+  ];
   if (readback.total > 0) {
-    parts.push(`readback ${readback.met}/${readback.total} met`);
-  }
-  parts.push(`verdict ${verdict}`);
-  if (v.failedRows.length) {
-    // A grade gate's criterion is prose the report never showed (it lived in
-    // the plan) — name it, or "FAILED: GR-g-1.1" says nothing to the reader.
     parts.push(
-      `FAILED: ${v.failedRows
-        .map(
-          (r) =>
-            `${r.gate_id}${isGradeRow(r) ? ` "${singleLineRedacted(r.criterion, 120)}"` : ""} (${isGradeRow(r) && r.evidence ? singleLineRedacted(r.evidence, MAX_EVIDENCE) : (r.evidence ?? "no evidence")})`,
-        )
-        .join("; ")}`,
+      `Cambios confirmados al releerlos: ${readback.met} de ${readback.total}.`,
     );
   }
-  if (v.pendingRows.length) {
-    parts.push(`unverified: ${v.pendingRows.map((r) => r.gate_id).join(", ")}`);
-  }
-  if (v.abandonedRows.length) {
-    parts.push(
-      `ABANDONED: ${v.abandonedRows.map((r) => `${r.gate_id} (${r.abandon_reason})`).join("; ")}`,
-    );
-  }
-  return parts.join(" · ");
+  parts.push(
+    verdict === "failed"
+      ? "Resultado: no pasó la revisión."
+      : verdict !== "met"
+        ? "Resultado: la revisión quedó incompleta."
+        : v.met === v.total // under `met` a read-back is met or withdrawn, never left open
+          ? "Resultado: se cumplió todo lo revisado."
+          : "Resultado: se cumplió solo una parte; lo demás se dejó de lado.",
+  );
+  let left = MAX_NAMED_CHECKS;
+  const list = (label: string, group: readonly GateRow[]): void => {
+    if (group.length === 0) return;
+    const items = group
+      .slice(0, left)
+      .map((r) => `«${singleLineRedacted(r.criterion, 120).replace(/[«»]/g, "'")}»`);
+    left -= items.length;
+    const rest = group.length - items.length;
+    if (rest > 0) items.push(`${rest}${items.length > 0 ? " más" : ""} en el registro`);
+    parts.push(`${label}: ${items.join("; ")}.`);
+  };
+  // «Falló la comprobación», not «no se cumplió»: a check that timed out fails too.
+  list("Falló la comprobación de", v.failedRows);
+  list("Sin confirmar", v.pendingRows);
+  list("Dejado de lado sin confirmar", v.abandonedRows);
+  return parts.join(" ");
 }

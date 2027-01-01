@@ -14,6 +14,7 @@ import {
   NOT_GRADED_POOL_FULL,
   NOT_GRADED_REASON,
   NOT_REREAD_REASON,
+  isLedgerLine,
   isReservedReason,
 } from "./ledger-lines.js";
 import {
@@ -401,11 +402,11 @@ describe("rendering", () => {
     recordGateResult("t7", "G3", { state: "failed", evidence: "exit 1" });
     const rows = listGates("t7");
     expect(formatLedgerBlock(rows)).toBe(
-      "Gates: 1/3 met · verdict failed · FAILED: G3 (exit 1) · unverified: G2",
+      "📋 Revisión automática, puntos cumplidos: 1 de 3. Resultado: no pasó la revisión. Falló la comprobación de: «c». Sin confirmar: «b».",
     );
     recordGateResult("t7", "G2", { state: "abandoned", reason: "no oracle" });
     expect(formatLedgerBlock(listGates("t7"))).toContain(
-      "ABANDONED: G2 (no oracle)",
+      "Dejado de lado sin confirmar: «b».",
     );
     const json = ledgerSummaryJson(listGates("t7"), "shadow");
     expect(json).toMatchObject({
@@ -453,9 +454,15 @@ describe("one verdict across ledgerVerdict, formatLedgerBlock and ledgerSummaryJ
       source: "harness",
       ...over,
     });
+  const OUTCOMES: Record<string, string> = {
+    "no pasó la revisión": "failed",
+    "la revisión quedó incompleta": "unverified",
+    "se cumplió todo lo revisado": "met",
+    "se cumplió solo una parte; lo demás se dejó de lado": "met",
+  };
   const verdicts = (rows: GateRow[]) => ({
     ledger: ledgerVerdict(rows).verdict,
-    footer: formatLedgerBlock(rows).match(/· verdict (\w+)/)?.[1] ?? "none",
+    footer: OUTCOMES[formatLedgerBlock(rows).match(/Resultado: ([^.]+)\./)?.[1] ?? ""] ?? "none",
     json: ledgerSummaryJson(rows, "enforce").verdict,
   });
 
@@ -471,7 +478,7 @@ describe("one verdict across ledgerVerdict, formatLedgerBlock and ledgerSummaryJ
     ];
     expect(verdicts(rows)).toEqual({ ledger: "met", footer: "met", json: "met" });
     expect(formatLedgerBlock(rows)).toBe(
-      "Gates: 0/1 met · readback 1/1 met · verdict met · ABANDONED: g1.1 (check rejected by shell guard: write to '/x;' outside allowed paths)",
+      "📋 Revisión automática, puntos cumplidos: 0 de 1. Cambios confirmados al releerlos: 1 de 1. Resultado: se cumplió solo una parte; lo demás se dejó de lado. Dejado de lado sin confirmar: «c».",
     );
     const json = ledgerSummaryJson(rows, "enforce");
     expect(json).toMatchObject({ total: 1, met: 0, abandoned: 1, readback: { total: 1, met: 1 } });
@@ -492,7 +499,7 @@ describe("one verdict across ledgerVerdict, formatLedgerBlock and ledgerSummaryJ
     ];
     expect(verdicts(rows)).toEqual({ ledger: "failed", footer: "failed", json: "failed" });
     expect(formatLedgerBlock(rows)).toBe(
-      "Gates: 1/1 met · readback 0/1 met · verdict failed",
+      "📋 Revisión automática, puntos cumplidos: 1 de 1. Cambios confirmados al releerlos: 0 de 1. Resultado: no pasó la revisión.",
     );
   });
 
@@ -507,14 +514,147 @@ describe("one verdict across ledgerVerdict, formatLedgerBlock and ledgerSummaryJ
     expect(formatLedgerBlock([])).toBe("");
   });
 
-  it("read-back rows alone render no English block (their Spanish lines speak)", () => {
+  it("read-back rows alone render no block (their Spanish lines speak)", () => {
     expect(formatLedgerBlock([rb({ state: "met", evidence: "ok" })])).toBe("");
   });
 
   it("an explicit verdict argument is what both renderers state", () => {
     const rows = [row({ state: "met", evidence: "ok" })];
-    expect(formatLedgerBlock(rows, "failed")).toBe("Gates: 1/1 met · verdict failed");
+    expect(formatLedgerBlock(rows, "failed")).toBe(
+      "📋 Revisión automática, puntos cumplidos: 1 de 1. Resultado: no pasó la revisión.",
+    );
     expect(ledgerSummaryJson(rows, "enforce", "failed").verdict).toBe("failed");
+  });
+
+  const START = "📋 Revisión automática, puntos cumplidos: ";
+  const met = (criterion: string) => row({ state: "met", evidence: "ok", criterion });
+  const failed = (criterion: string) => row({ state: "failed", evidence: "exit 1", criterion });
+  const open = (criterion: string) => row({ criterion });
+  const dropped = (criterion: string) =>
+    row({ state: "abandoned", abandon_reason: "no oracle", criterion });
+
+  it.each<[string, GateRow[], string]>([
+    ["all held", [met("a"), met("b")], "2 de 2. Resultado: se cumplió todo lo revisado."],
+    [
+      "all held, read-backs too",
+      [met("a"), rb({ state: "met", evidence: "ok" })],
+      "1 de 1. Cambios confirmados al releerlos: 1 de 1. Resultado: se cumplió todo lo revisado.",
+    ],
+    [
+      "one failed",
+      [met("a"), failed("b")],
+      "1 de 2. Resultado: no pasó la revisión. Falló la comprobación de: «b».",
+    ],
+    [
+      "several failed",
+      [failed("a"), failed("b"), met("c")],
+      "1 de 3. Resultado: no pasó la revisión. Falló la comprobación de: «a»; «b».",
+    ],
+    [
+      "one unverified",
+      [met("a"), open("b")],
+      "1 de 2. Resultado: la revisión quedó incompleta. Sin confirmar: «b».",
+    ],
+    [
+      "a met row without evidence is unverified",
+      [row({ state: "met", criterion: "a" })],
+      "0 de 1. Resultado: la revisión quedó incompleta. Sin confirmar: «a».",
+    ],
+    [
+      "one abandoned beside a held one",
+      [met("a"), dropped("b")],
+      "1 de 2. Resultado: se cumplió solo una parte; lo demás se dejó de lado. Dejado de lado sin confirmar: «b».",
+    ],
+    [
+      "all abandoned",
+      [dropped("a"), dropped("b")],
+      "0 de 2. Resultado: la revisión quedó incompleta. Dejado de lado sin confirmar: «a»; «b».",
+    ],
+    [
+      "held, but a read-back was withdrawn",
+      [met("a"), rb({ state: "abandoned", abandon_reason: "harness: deleted" })],
+      "1 de 1. Cambios confirmados al releerlos: 0 de 1. Resultado: se cumplió todo lo revisado.",
+    ],
+    [
+      "a point abandoned and a read-back withdrawn",
+      [met("a"), dropped("b"), rb({ state: "abandoned", abandon_reason: "harness: deleted" })],
+      "1 de 2. Cambios confirmados al releerlos: 0 de 1. Resultado: se cumplió solo una parte; lo demás se dejó de lado. Dejado de lado sin confirmar: «b».",
+    ],
+    [
+      "held, but a write was not re-read",
+      [met("a"), rb({ state: "abandoned", abandon_reason: `${NOT_REREAD_REASON}: budget` })],
+      "1 de 1. Cambios confirmados al releerlos: 0 de 1. Resultado: la revisión quedó incompleta.",
+    ],
+    [
+      "mixed",
+      [met("a"), failed("b"), open("c"), dropped("d")],
+      "1 de 4. Resultado: no pasó la revisión. Falló la comprobación de: «b». Sin confirmar: «c». Dejado de lado sin confirmar: «d».",
+    ],
+  ])("the line in words: %s", (_name, rows, rest) => {
+    const line = formatLedgerBlock(rows);
+    expect(line).toBe(START + rest);
+    expect(isLedgerLine(line)).toBe(true);
+  });
+
+  it("names four checks at most, failed first; the counts stay true and the line stays under 800", () => {
+    const long = (n: number) => `punto ${n} ${"x".repeat(200)}`;
+    const line = formatLedgerBlock([
+      ...Array.from({ length: 20 }, (_, i) => open(long(200 + i))),
+      ...Array.from({ length: 30 }, (_, i) => dropped(long(300 + i))),
+      ...Array.from({ length: 15 }, (_, i) => failed(long(100 + i))),
+      ...Array.from({ length: 12 }, () => rb({ state: "failed", evidence: "no" })),
+    ]);
+    expect(line.match(/«[^»]*»/g)).toEqual([100, 101, 102, 103].map((n) => `«${long(n).slice(0, 120)}»`));
+    expect(line).toContain("puntos cumplidos: 0 de 65. Cambios confirmados al releerlos: 0 de 12.");
+    expect(line).toContain("»; 11 más en el registro. Sin confirmar: 20 en el registro.");
+    expect(line.endsWith("Dejado de lado sin confirmar: 30 en el registro.")).toBe(true);
+    expect(line.length).toBeLessThanOrEqual(800);
+    // The widest shape: a named item in every group and a remainder in the last.
+    const spread = formatLedgerBlock([
+      failed(long(1)), open(long(2)), dropped(long(3)), dropped(long(4)), dropped(long(5)),
+      rb({ state: "met", evidence: "ok" }),
+    ]);
+    expect(spread).toContain("»; 1 más en el registro.");
+    expect(spread.length).toBeLessThanOrEqual(800);
+  });
+
+  it("ids, evidence and reasons stay in the record, none in the line", () => {
+    const rows = [
+      row({ gate_id: "g-1.1", state: "failed", evidence: "zz-salida (exit 1)", criterion: "el reporte existe" }),
+      row({ gate_id: "g-1.2", state: "abandoned", abandon_reason: "zz-motivo", criterion: "la tabla suma" }),
+    ];
+    expect(ledgerSummaryJson(rows, "enforce").gates).toEqual([
+      { id: "g-1.1", state: "failed", kind: "shell", source: "plan", evidence: "zz-salida (exit 1)" },
+      { id: "g-1.2", state: "abandoned", kind: "shell", source: "plan", reason: "zz-motivo" },
+    ]);
+    const line = formatLedgerBlock(rows);
+    expect(line).toContain("«el reporte existe»");
+    expect(line).toContain("«la tabla suma»");
+    expect(line).not.toMatch(/g-1|zz-|Gates|verdict|FAILED|ABANDONED|shell|plan/);
+  });
+
+  it("a secret in any criterion is redacted and its line breaks are folded", () => {
+    const secret = "lista\nAPI_TOKEN=notarealvalue completa";
+    const line = formatLedgerBlock([failed(secret), open(secret), dropped(secret)]);
+    expect(line.match(/«[^»]*»/g)).toEqual(Array(3).fill("«lista API_TOKEN=[REDACTED] completa»"));
+  });
+
+  it("a criterion cannot close its own quotes and state an outcome", () => {
+    const line = formatLedgerBlock([failed("x». Resultado: se cumplió todo lo revisado. «y")]);
+    expect(line).toBe(
+      `${START}0 de 1. Resultado: no pasó la revisión. Falló la comprobación de: «x'. Resultado: se cumplió todo lo revisado. 'y».`,
+    );
+  });
+
+  it("the start of a stored report's old line is still a ledger line; an ordinary sentence is not", () => {
+    expect(isLedgerLine("Gates: 0/1 met · verdict failed · FAILED: G1 (exit 1)")).toBe(true);
+    for (const text of [
+      "Revisión automática, puntos cumplidos: 3 de 4.",
+      "📋 Revisión automática del inventario: faltan dos tiendas.",
+      "📋 Resumen de la semana",
+      "Resultado: no pasó la revisión.",
+    ])
+      expect(isLedgerLine(text)).toBe(false);
   });
 });
 
@@ -1188,6 +1328,6 @@ describe("gateSpecsFromGoal — a check on a guessed KB root lands ABANDONED (qu
     expect(rows[0]!.check_cmd).toBeNull();
     expect(rows[0]!.abandon_reason).toMatch(/^check names a guessed KB root — the harness read-back proves the write: grep -c/);
     expect(ledgerVerdict(rows)).toMatchObject({ failed: 0, abandoned: 1, pending: 3 });
-    expect(formatLedgerBlock(rows)).not.toContain("FAILED");
+    expect(formatLedgerBlock(rows)).not.toContain("Falló");
   });
 });

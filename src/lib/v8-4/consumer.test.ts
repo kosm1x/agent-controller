@@ -212,8 +212,8 @@ describe("applyCompletionLedger — modes", () => {
     );
     expect(out.taskStatus).toBe("completed_with_concerns");
     const output = out.output as Record<string, unknown>;
-    expect(output.finalAnswer).toMatch(
-      /^Report\n\nGates: 0\/2 met · verdict failed · FAILED: G1 \(.*exit 1\)\) · unverified: G2$/,
+    expect(output.finalAnswer).toBe(
+      "Report\n\n📋 Revisión automática, puntos cumplidos: 0 de 2. Resultado: no pasó la revisión. Falló la comprobación de: «fails». Sin confirmar: «manual».",
     );
     expect(output.text).toBe("meta"); // only the first deliverable field is annotated
   });
@@ -224,7 +224,7 @@ describe("applyCompletionLedger — modes", () => {
     const out = await applyCompletionLedger(base());
     expect(out.taskStatus).toBe("completed");
     expect((out.output as { text: string }).text).toBe(
-      "Listo. Hice todo.\n\nGates: 1/1 met · verdict met",
+      "Listo. Hice todo.\n\n📋 Revisión automática, puntos cumplidos: 1 de 1. Resultado: se cumplió todo lo revisado.",
     );
   });
 
@@ -242,7 +242,7 @@ describe("applyCompletionLedger — modes", () => {
     );
     expect(out.taskStatus).toBe("completed"); // abandoned ≠ failed
     expect(out.output).toBe(
-      "Report body\nABANDON: G1 the sandbox has no network\n\nGates: 0/1 met · verdict unverified · ABANDONED: G1 (the sandbox has no network)",
+      "Report body\nABANDON: G1 the sandbox has no network\n\n📋 Revisión automática, puntos cumplidos: 0 de 1. Resultado: la revisión quedó incompleta. Dejado de lado sin confirmar: «impossible».",
     );
     expect(listGates("t1")[0]).toMatchObject({ state: "abandoned" });
   });
@@ -919,7 +919,7 @@ describe("applyCompletionLedger — V9 W1 grader shadow (background, trace-only)
     await _drainShadowGradesForTests();
     expect(out.taskStatus).toBe("completed");
     expect((out.output as { text: string }).text).toBe(
-      "Listo. Hice todo.\n\nGates: 0/1 met · verdict unverified · unverified: G1",
+      "Listo. Hice todo.\n\n📋 Revisión automática, puntos cumplidos: 0 de 1. Resultado: la revisión quedó incompleta. Sin confirmar: «operator confirmed».",
     );
     expect(listGates("t1")[0]).toMatchObject({ state: "pending", evidence: null });
     expect(mockRunGrader.mock.calls[0]![0].specs.map((s) => s.id)).toEqual([
@@ -1085,7 +1085,7 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
     const out = await applyCompletionLedger(base());
     expect(out.taskStatus).toBe("completed_with_concerns");
     expect((out.output as { text: string }).text).toBe(
-      'Listo. Hice todo.\n\nGates: 0/1 met · verdict failed · FAILED: GR-g-1.1 "every provider is listed" (Conekta is missing)',
+      "Listo. Hice todo.\n\n📋 Revisión automática, puntos cumplidos: 0 de 1. Resultado: no pasó la revisión. Falló la comprobación de: «every provider is listed».",
     );
     expect(listGates("t1")[0]).toMatchObject({
       state: "failed",
@@ -1105,7 +1105,9 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
     graderReturns([{ id: "GR-g-1.1", verdict: "met", evidence: "all three listed" }]);
     const met = await applyCompletionLedger(base());
     expect(met.taskStatus).toBe("completed");
-    expect((met.output as { text: string }).text).toBe("Listo. Hice todo.\n\nGates: 1/1 met · verdict met");
+    expect((met.output as { text: string }).text).toBe(
+      "Listo. Hice todo.\n\n📋 Revisión automática, puntos cumplidos: 1 de 1. Resultado: se cumplió todo lo revisado.",
+    );
 
     registerGradeSpecs("t2", PROSE, "do the thing");
     graderReturns(
@@ -1115,7 +1117,7 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
     const pend = await applyCompletionLedger(base({ taskId: "t2" }));
     expect(pend.taskStatus).toBe("completed");
     expect((pend.output as { text: string }).text).toBe(
-      "Listo. Hice todo.\n\nGates: 0/1 met · verdict unverified · ABANDONED: GR-g-1.1 (not graded: budget)",
+      "Listo. Hice todo.\n\n📋 Revisión automática, puntos cumplidos: 0 de 1. Resultado: la revisión quedó incompleta. Dejado de lado sin confirmar: «every provider is listed».",
     );
     expect(listGates("t2")[0]).toMatchObject({
       state: "abandoned",
@@ -1257,8 +1259,8 @@ describe("applyCompletionLedger — V9 W1 grader enforce", () => {
     expect(listGates("t-ecap-over")[0]!.abandon_reason).toMatch(
       /^not graded: capacity$/,
     );
-    expect((over.output as { text: string }).text).toMatch(
-      /ABANDONED: GR-g-1\.1.*not graded: capacity/,
+    expect((over.output as { text: string }).text).toContain(
+      "Dejado de lado sin confirmar: «every provider is listed».",
     );
     const tr = gradedTraces("t-ecap-over");
     expect(tr).toHaveLength(1); // the decision's own trace, no second one
@@ -1861,12 +1863,12 @@ describe("applyCompletionLedger — ONE verdict for trace, footer and output.gat
     ).toBe(true);
     const out = await applyCompletionLedger(base());
     const text = (out.output as { text: string }).text;
-    const footer = text.split("\n").find((l) => l.startsWith("Gates:"));
+    const footer = text.split("\n").find((l) => l.startsWith("📋 Revisión automática"));
     const trace = traceNames("t1").find((e) => e.name === "gates.evaluated");
     return {
       out,
       footer,
-      footerVerdict: footer?.match(/· verdict (\w+)/)?.[1],
+      footerOutcome: footer?.match(/Resultado: ([^.]+)\./)?.[1],
       jsonVerdict: (out.output as { gates: { verdict: string } }).gates.verdict,
       traceVerdict: trace?.attrs.verdict,
     };
@@ -1883,12 +1885,12 @@ describe("applyCompletionLedger — ONE verdict for trace, footer and output.gat
       abandon_reason: expect.stringMatching(/^check rejected by shell guard: /),
     });
     expect(r.traceVerdict).toBe("met");
-    expect(r.footerVerdict).toBe("met");
+    expect(r.footerOutcome).toBe("se cumplió solo una parte; lo demás se dejó de lado");
     expect(r.jsonVerdict).toBe("met");
     expect(r.out.gates?.verdict).toBe("met");
-    // Populations stay apart; the abandoned plan gate is still listed with its reason.
-    expect(r.footer).toMatch(
-      /^Gates: 0\/1 met · readback 1\/1 met · verdict met · ABANDONED: G1 \(check rejected by shell guard: write to '\/var\/y' outside allowed paths\)$/,
+    // Populations stay apart; the abandoned plan gate is still listed.
+    expect(r.footer).toBe(
+      "📋 Revisión automática, puntos cumplidos: 0 de 1. Cambios confirmados al releerlos: 1 de 1. Resultado: se cumplió solo una parte; lo demás se dejó de lado. Dejado de lado sin confirmar: «report written».",
     );
     expect(isLedgerLine(r.footer!)).toBe(true);
     expect(r.out.taskStatus).toBe("completed");
@@ -1897,7 +1899,7 @@ describe("applyCompletionLedger — ONE verdict for trace, footer and output.gat
   it("plan gate FAILED + met read-back → failed everywhere (and demoted)", async () => {
     const r = await threeVerdicts({ criterion: "tests green", check: "false" });
     expect(r.traceVerdict).toBe("failed");
-    expect(r.footerVerdict).toBe("failed");
+    expect(r.footerOutcome).toBe("no pasó la revisión");
     expect(r.jsonVerdict).toBe("failed");
     expect(r.out.taskStatus).toBe("completed_with_concerns");
   });
@@ -1905,7 +1907,7 @@ describe("applyCompletionLedger — ONE verdict for trace, footer and output.gat
   it("plan gate still pending (manual) + met read-back → unverified everywhere", async () => {
     const r = await threeVerdicts({ criterion: "reads well" });
     expect(r.traceVerdict).toBe("unverified");
-    expect(r.footerVerdict).toBe("unverified");
+    expect(r.footerOutcome).toBe("la revisión quedó incompleta");
     expect(r.jsonVerdict).toBe("unverified");
     expect(r.out.taskStatus).toBe("completed");
   });

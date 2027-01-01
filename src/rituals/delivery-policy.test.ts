@@ -31,6 +31,7 @@ import {
 import { GLOBAL_MUTE_ID, pendingDeferrals, setMutedUntil } from "./ritual-controls.js";
 import { ensureScheduledTasksTable } from "./dynamic.js";
 import { ensureIntelTables } from "../db/intel-schema.js";
+import { formatLedgerBlock, type GateRow } from "../lib/v8-4/gates.js";
 import {
   PASSWORD_WITHHELD_LINE,
   PASSWORD_WITHHELD_PLACEHOLDER,
@@ -280,6 +281,82 @@ Alertas:
       deliver: false,
       reason: "unchanged",
     });
+  });
+
+  // The harness's check line is not part of the report: same decision without it.
+  const CHECK = "📋 Revisión automática, puntos cumplidos: 0 de 1. Resultado: ";
+  it.each([
+    `${CHECK}no pasó la revisión. Falló la comprobación de: «el reporte existe».`,
+    `${CHECK}la revisión quedó incompleta. Sin confirmar: «responde antes del timeout».`,
+    `${CHECK}la revisión quedó incompleta. Sin confirmar: «Universo: 7 | Pesos: +1, −2 | Rechazos: 3 | Órdenes: 3/2/1».`,
+  ])("the check line decides nothing: %s", (line) => {
+    for (const report of [ZERO_DAY_1, WITH_FILLS, "Reporte sin cifras", "Error: disk full"]) {
+      const withLine = `${report}\n\n${line}`;
+      const fp = fingerprintReport(report);
+      expect(fingerprintReport(withLine)).toBe(fp);
+      for (const last of [fp, null, "otra"]) {
+        expect(decideRitualDelivery("pm-daily-rebalance", withLine, last)).toEqual({
+          ...decideRitualDelivery("pm-daily-rebalance", report, last),
+          text: withLine,
+        });
+      }
+    }
+  });
+
+  it("only the check line is left out: «No quedó» and the withheld-password line are read as before", () => {
+    expect(reasonWith("x\n\n⚠️ No quedó: la última escritura (gmail_send) falló")).toBe("error");
+    const text = `${ZERO_DAY_1}\n\n${PASSWORD_WITHHELD_LINE}`;
+    expect(decideRitualDelivery("pm-daily-rebalance", text, null).words).toBe(countWords(text));
+  });
+
+  // Only what the harness itself can have appended is set aside.
+  const gate = (state: GateRow["state"], check_cmd: string | null = null) =>
+    ({ state, check_cmd, check_kind: "manual", criterion: "x".repeat(500), evidence: "ok", abandon_reason: null }) as GateRow;
+  const many = (n: number, state: GateRow["state"]) => Array.from({ length: n }, () => gate(state));
+  const decideWith = (tail: string) =>
+    decideRitualDelivery("pm-daily-rebalance", `${ZERO_DAY_1}\n\n${tail}`, fingerprintReport(ZERO_DAY_1));
+
+  it.each([
+    ["all held", [gate("met")]],
+    ["a part left aside, one item", [gate("met"), gate("abandoned")]],
+    ["open", [gate("pending"), gate("met", "readback:x")]],
+    ["the longest: four named checks, three groups, read-backs", [...many(1002, "failed"), ...many(1001, "pending"), ...many(1001, "abandoned"), gate("met", "readback:x")]],
+    ["the longest with every group named", [...many(2, "failed"), gate("pending"), ...many(1001, "abandoned"), gate("met", "readback:x")]],
+  ])("a line the renderer emits is set aside: %s", (_name, rows) => {
+    const line = formatLedgerBlock(rows);
+    expect(decideWith(line)).toMatchObject({ reason: "unchanged", words: countWords(ZERO_DAY_1) });
+  });
+
+  it("a model line of the check line's form before the harness's own is report text", () => {
+    const own = `${CHECK}no pasó la revisión. Falló la comprobación de: «hubo un timeout».`;
+    const harness = `${CHECK}la revisión quedó incompleta.`; // no error word, another word count
+    expect(decideWith(`${own}\n\n${harness}`)).toMatchObject({
+      reason: "error",
+      words: countWords(`${ZERO_DAY_1} ${own}`),
+    });
+  });
+
+  it.each([
+    ["longer than any rendered line", `${CHECK}no pasó la revisión. Falló la comprobación de: «${"timeout ".repeat(900).trim()}».`],
+    ["the start alone", "📋 Revisión automática, puntos cumplidos: hubo un timeout"],
+    ["an outcome the harness never writes", `${CHECK}falló el paso 2.`],
+    ["text after the outcome", `${CHECK}se cumplió todo lo revisado. Error: disk full.`],
+    ["the old English form", "Gates: 0/1 met · verdict failed · FAILED: G1 (timeout)"],
+  ])("a line the harness cannot have appended is report text: %s", (_name, line) => {
+    expect(decideWith(line)).toMatchObject({ reason: "error", words: countWords(`${ZERO_DAY_1} ${line}`) });
+  });
+
+  it("a report without a check line is decided on its exact text", () => {
+    expect(decideRitualDelivery("pm-daily-rebalance", ZERO_DAY_1, null)).toEqual({
+      deliver: true,
+      reason: "first",
+      fingerprint: "100|0/0|198|0/0/0",
+      text: ZERO_DAY_1,
+      words: ZERO_DAY_1.split(/\s+/).length,
+      droppedItems: 0,
+    });
+    expect(capWords("a  b\n\n\n c d \n\ne f\n", 4, "P")).toBe("a  b\n\n\n c d\n\nP");
+    expect(capWords("a  b\n\n\n c d \n", 4, "P")).toBe("a  b\n\n\n c d \n");
   });
 });
 
@@ -915,5 +992,82 @@ describe("word cap after the reply check: the password-withheld line survives wh
     });
     expect(d.text).toBe(text);
     expect(deferrals()).toEqual([]);
+  });
+
+  // The harness's check line: counted nowhere, dropped by no cut.
+  const C = `📋 Revisión automática, puntos cumplidos: 0 de 1. Resultado: no pasó la revisión. Falló la comprobación de: «${"punto ".repeat(20).trim()} https://example.com/punto».`;
+  const chatOnly = (text: string, task = "t1") =>
+    applyRitualDeliveryPolicy("schedule:williams", task, text, {
+      displayName: "Williams Journal",
+      scheduleId: "williams",
+      now: NOW,
+    });
+
+  it("a chat text over the cap only because of the check line is delivered whole", () => {
+    const text = `${"palabra ".repeat(TELEGRAM_PUSH_WORD_CAP).trim()}\n\n${C}`;
+    expect(chatOnly(text)).toMatchObject({ deliver: true, text, words: TELEGRAM_PUSH_WORD_CAP });
+    expect(deferrals()).toEqual([]);
+  });
+
+  it("a 900-word line of the check line's form is capped like any report", () => {
+    const d = chatOnly(C.replace("punto ", "punto ".repeat(900)));
+    expect(words(d.text.split("\n\n📄 ")[0])).toBe(TELEGRAM_PUSH_WORD_CAP);
+    expect(d.words).toBe(words(d.text));
+  });
+
+  it("the stored full text of a cut push holds the check line as it came in", () => {
+    const text = `${filler(120)}\n\n${C}`;
+    chatOnly(text);
+    expect(db().prepare("SELECT text, reason FROM ritual_deferrals").all()).toEqual([{ text, reason: "capped" }]);
+  });
+
+  it.each([
+    ["muted", () => setMutedUntil(GLOBAL_MUTE_ID, new Date("2026-08-24T21:00:00Z"))],
+    ["budget", () => fillBudget(PUSH_CAP - 2)],
+  ])("a held-back report (%s) is queued and recorded with the check line as it came in", (reason, holdBack) => {
+    holdBack();
+    const text = `Reporte breve\n\n${C}`;
+    const d = chatOnly(text);
+    const queued = db().prepare("SELECT text, reason FROM ritual_deferrals").all();
+    expect({ deliver: d.deliver, text: d.text, queued }).toEqual({ deliver: false, text, queued: [{ text, reason }] });
+    expect(ledger().at(-1)).toMatchObject({ delivered: 0, reason, words: 2 });
+  });
+
+  it("a cut keeps the same lines as without the check line, which follows the pointer whole", () => {
+    expect(capWords(`${filler(10)}\n\n${C}`, 13, PTR)).toBe(`${capWords(filler(10), 13, PTR)}\n\n${C}`);
+    const d = chatOnly(`${filler(120)}\n\n${C}`);
+    expect(d.text).toMatch(/\n\n📄 Completo: \/rituales completo \d+\n\n📋 /);
+    expect(d.text.endsWith(C)).toBe(true);
+    expect(d.words).toBe(words(d.text) - words(C));
+  });
+
+  it("a cut keeps both harness lines, the withheld one last", () => {
+    const text = `clave: ${P}\n${filler(10)}\n\n${L}\n\n${C}`;
+    expect(capWords(text, 10, PTR)).toBe(`clave: ${P}\nlínea 0 con seis palabras aquí\n\n${PTR}\n\n${C}\n\n${L}`);
+  });
+
+  it("a mailed push stays inside the emailed share with the check line", () => {
+    const digest = Array.from({ length: 80 }, (_, i) => `- señal ${i} con ocho palabras en la línea aquí`).join("\n");
+    const d = applyRitualDeliveryPolicy("signal-intelligence", "t1", `${digest}\n\n${C}`, { now: NOW });
+    expect(d).toMatchObject({ deliver: true, reason: "default" });
+    expect(d.text.endsWith(`📄 Completo en el correo.\n\n${C}`)).toBe(true);
+  });
+
+  it("sent-before: a link in the check line is no item, and the line stays when items are dropped", () => {
+    const a = "- Hallazgo uno sobre agentes — https://example.com/uno";
+    const b = "- Novedad distinta del mercado eléctrico — https://example.com/dos";
+    const run = (task: string, text: string) =>
+      applyRitualDeliveryPolicy("signal-intelligence", task, text, { now: NOW, forced: true });
+    run("t1", `${a}\n\n${C}`);
+    expect(db().prepare("SELECT COUNT(*) AS n FROM ritual_sent_items").get()).toEqual({ n: 1 });
+    expect(run("t2", `${a}\n${b}\n\n${C}`).text).toBe(`${b}\n\n(1 señal ya enviada omitida)\n\n${C}`);
+    expect(run("t3", `${a}\n\n${C.replace("/punto", "/nuevo")}`)).toMatchObject({ deliver: false, reason: "no_new_items" });
+  });
+
+  it("a failure notice near its word bound is still one with the check line", () => {
+    fillBudget(PUSH_CAP - 2);
+    const notice = `### Resultado: ❌ Error al publicar\n${"palabra ".repeat(290).trim()}`;
+    expect(chatOnly(notice)).toMatchObject({ deliver: true });
+    expect(chatOnly(`${notice}\n\n${C}`, "t2")).toMatchObject({ deliver: true });
   });
 });

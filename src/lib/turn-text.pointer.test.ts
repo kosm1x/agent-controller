@@ -33,6 +33,12 @@ describe("an earlier long reply in a history", () => {
     expect(shown(`${"a".repeat(5000)}\n\n${LEDGER}`)).toBe(`${"a".repeat(1200)}…\n\n${LEDGER}\n\n${POINTER}`);
   });
 
+  it("keeps the ledger's Spanish check line whole after the cut", () => {
+    const line = "📋 Revisión automática, puntos cumplidos: 0 de 1. Resultado: no pasó la revisión. Falló la comprobación de: «zz-tres».";
+    expect(shown(`${"a".repeat(5000)}\n\n${line}`)).toBe(`${"a".repeat(1200)}…\n\n${line}\n\n${POINTER}`);
+    expect(today(`${"a".repeat(5000)}\n\n${line}`)).toBe(`${"a".repeat(3000)}…\n\n${line}`);
+  });
+
   it("without ledger lines is its opening and the pointer", () => {
     expect(shown("a".repeat(5000))).toBe(`${"a".repeat(1200)}…\n\n${POINTER}`);
   });

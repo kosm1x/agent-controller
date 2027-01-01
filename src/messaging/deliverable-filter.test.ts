@@ -304,4 +304,12 @@ describe("sanitizeDeliverable — V8.4 read-back lines are harness lines (Phase 
     expect(r.text).toBe(raw);
     expect(r.stripped).toEqual([]);
   });
+
+  it("the Spanish check line does not count as content either", () => {
+    const raw =
+      "Voy a escribir el archivo.\n\n📋 Revisión automática, puntos cumplidos: 0 de 1. Resultado: no pasó la revisión. Falló la comprobación de: «el archivo existe y se puede leer completo en la carpeta del proyecto».";
+    const r = sanitizeDeliverable(raw);
+    expect(r.text).toBe(raw);
+    expect(r.stripped).toEqual([]);
+  });
 });

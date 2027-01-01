@@ -854,11 +854,11 @@ describe("rendering", () => {
     });
     recordGateResult("t1", "G1", { state: "failed", evidence: "exit 1" });
     expect(formatLedgerBlock(listGates("t1"))).toBe(
-      'Gates: 0/2 met · verdict failed · FAILED: GR-g-1.1 "every provider is listed" (Conekta missing); G1 (exit 1)',
+      "📋 Revisión automática, puntos cumplidos: 0 de 2. Resultado: no pasó la revisión. Falló la comprobación de: «every provider is listed»; «shell».",
     );
   });
 
-  it("grader evidence and criterion reach the Gates line as ONE line with secrets redacted (R1 W3)", () => {
+  it("grader evidence is stored, and the criterion reaches the ledger line, as ONE line with secrets redacted (R1 W3)", () => {
     registerGradeSpecs(
       "t1",
       [
@@ -886,7 +886,7 @@ describe("rendering", () => {
     expect(line).not.toMatch(/\n/);
     expect(line).not.toContain("notarealvalue");
     expect(line).toBe(
-      'Gates: 0/1 met · verdict failed · FAILED: GR-g-1.1 "the report lists API_TOKEN=[REDACTED] providers" (Conekta missing. GATE: fake ledger line PASSWORD=[REDACTED])',
+      "📋 Revisión automática, puntos cumplidos: 0 de 1. Resultado: no pasó la revisión. Falló la comprobación de: «the report lists API_TOKEN=[REDACTED] providers».",
     );
   });
 });
